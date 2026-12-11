@@ -26,6 +26,7 @@ import {
   api,
   type ProviderAuthStyle,
   type ProviderDTO,
+  type ProviderEffortCheck,
   type ProviderModelMap,
   type ProviderProbe,
   type ProvidersList,
@@ -33,6 +34,8 @@ import {
 import { ApiError, errorMessage } from "../lib/apiError";
 import { keyShapeWarningText } from "../lib/providerKeyShape";
 import { sanitizeLabel } from "../lib/sanitizeLabel";
+import { EffortCheckResult } from "./EffortCheckResult";
+import { EffortSelect } from "./EffortSelect";
 import {
   AUTH_LABELS,
   AuthStyleSelect,
@@ -127,7 +130,7 @@ function ProbeResults({ probe }: { probe: ProviderProbe | null }) {
       <p>{AUTH_RESULT_TEXT[probe.auth_result]}</p>
       <p>{TOOL_RESULT_TEXT[probe.tool_result ?? "not_run"]}</p>
       <p className="text-faint">
-        Neither result certifies full compatibility. Last tested {new Date(probe.probed_at).toLocaleString()}.
+        No result certifies full compatibility. Last tested {new Date(probe.probed_at).toLocaleString()}.
       </p>
     </div>
   );
@@ -212,6 +215,10 @@ const DELETE_SOURCE_REASON = "This is your model source. Stop using it before yo
 
 type Panel = "edit" | "endpoint" | "key" | "select" | null;
 
+// The tuple a Test result belongs to. A change to any of these (here, or seen on a list reload)
+// retires the row's effort check, which describes the provider as it was tested.
+const testedTuple = (p: ProviderDTO) => `${p.current_revision}:${p.has_key}:${p.key_enabled}:${p.retired}`;
+
 function ProviderRow({
   provider,
   allowed,
@@ -245,7 +252,15 @@ function ProviderRow({
   // those two responses carry it, so it lives here rather than on the provider read: the row is
   // keyed by id, so it survives the list reload after a save, and any later row action clears it.
   const [keyWarning, setKeyWarning] = useState<string | null>(null);
+  // The effort check (issue #5112) of this row's last Test, and the level to send with the next
+  // one ("" = the caller's own default, sent as no body). The server never stores the check, so it
+  // lives here until the next Test or a change to the key or definition, and through the list
+  // reloads between (the row is keyed by id).
+  const [effortLevel, setEffortLevel] = useState("");
+  const [effort, setEffort] = useState<{ check: ProviderEffortCheck; tuple: string } | null>(null);
+  const effortCheck = effort?.tuple === testedTuple(p) ? effort.check : null;
   const disclosureId = `${uid}-disclosure`;
+  const effortId = `${uid}-effort`;
   const disclosureRef = useRef<HTMLElement>(null);
 
   // Every action on this row goes through rowRun, so a stale advisory never outlives the next one.
@@ -253,6 +268,11 @@ function ProviderRow({
   const rowRun: RunFn = (...args) => {
     setKeyWarning(null);
     return run(...args);
+  };
+  // A key or definition change: what the last effort check tested is gone.
+  const changeRun: RunFn = (...args) => {
+    setEffort(null);
+    return rowRun(...args);
   };
   const warnFrom = (value: unknown) => setKeyWarning(keyShapeWarningText(value, { name: sanitizeLabel(p.name), scope: "user" }));
 
@@ -293,7 +313,7 @@ function ProviderRow({
       setPanel(null);
       return;
     }
-    if (await rowRun(() => api.patchProvider(p.id, body), "Provider updated.", "Failed to update the provider")) {
+    if (await changeRun(() => api.patchProvider(p.id, body), "Provider updated.", "Failed to update the provider")) {
       setPanel(null);
     }
   };
@@ -302,7 +322,7 @@ function ProviderRow({
     e.preventDefault();
     if (baseUrl === "") return setFormError("Pick a base URL.");
     setFormError("");
-    if (await rowRun(() => api.patchProviderEndpoint(p.id, { base_url: baseUrl, auth_style: auth }), "Endpoint updated.", "Failed to update the endpoint")) {
+    if (await changeRun(() => api.patchProviderEndpoint(p.id, { base_url: baseUrl, auth_style: auth }), "Endpoint updated.", "Failed to update the endpoint")) {
       setPanel(null);
     }
   };
@@ -316,18 +336,20 @@ function ProviderRow({
     setFormError("");
     setKey("");
     const save = async () => warnFrom((await api.putProviderKey(p.id, value)).key_shape_warning);
-    if (await rowRun(save, "Key saved. It will not be shown again.", "Failed to save the key")) {
+    if (await changeRun(save, "Key saved. It will not be shown again.", "Failed to save the key")) {
       setPanel(null);
     }
   };
 
   const test = async () => {
     setTesting(true);
+    const tuple = testedTuple(p);
     try {
-      await rowRun(
+      await changeRun(
         async () => {
-          const res = await api.testProvider(p.id);
+          const res = await api.testProvider(p.id, effortLevel || undefined);
           warnFrom(res.key_shape_warning);
+          if (res.effort_check) setEffort({ check: res.effort_check, tuple });
           // A null probe is no new result: the stored one stays on screen.
           if (res.probe) onProbe(p.id, res.probe);
         },
@@ -407,6 +429,10 @@ function ProviderRow({
             <dt className="text-muted">{shared ? "Latest test of your key" : "Latest test"}</dt>
             <dd>
               <ProbeResults probe={p.probe} />
+              {/* Live, so the result a Test brings is read out; it starts empty, so a list load is not. */}
+              <div aria-live="polite">
+                {effortCheck && <EffortCheckResult check={effortCheck} testId={`effort-check-${p.id}`} />}
+              </div>
             </dd>
           </>
         )}
@@ -473,7 +499,7 @@ function ProviderRow({
                   variant="secondary"
                   disabled={rowBusy}
                   onClick={() =>
-                    void rowRun(
+                    void changeRun(
                       () => api.setProviderKeyEnabled(p.id, !p.key_enabled),
                       p.key_enabled ? "Key disabled." : "Key enabled.",
                       "Failed to change the key",
@@ -494,17 +520,32 @@ function ProviderRow({
             )}
           </>
         )}
+        {/* The level picker sits with the Test it configures, and wraps with it as one unit. */}
         {!operator && (
-          <Button size="sm" disabled={rowBusy || !canTest} onClick={() => void test()}>
-            {testing ? "Testing…" : "Test"}
-          </Button>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1" data-testid={`test-controls-${p.id}`}>
+            <label htmlFor={effortId} className="text-xs text-muted">Effort to check</label>
+            {/* On a narrow row the label wraps above; the picker never parts from its Test. */}
+            <div className="flex items-center gap-2">
+              <EffortSelect
+                id={effortId}
+                value={effortLevel}
+                onChange={setEffortLevel}
+                defaultLabel="Your default"
+                disabled={rowBusy || !canTest}
+                className="h-7! w-auto! py-0! pl-2! text-xs!"
+              />
+              <Button size="sm" disabled={rowBusy || !canTest} onClick={() => void test()}>
+                {testing ? "Testing…" : "Test"}
+              </Button>
+            </div>
+          </div>
         )}
         {!p.retired && !shared && !operator && (
           <Button
             size="sm"
             variant="secondary"
             disabled={rowBusy}
-            onClick={() => void rowRun(() => api.retireProvider(p.id), "Provider retired.", "Failed to retire the provider")}
+            onClick={() => void changeRun(() => api.retireProvider(p.id), "Provider retired.", "Failed to retire the provider")}
           >
             Retire
           </Button>
@@ -553,7 +594,7 @@ function ProviderRow({
               variant="dangerSolid"
               disabled={rowBusy}
               onClick={async () => {
-                await rowRun(() => api.deleteProvider(p.id), "Provider deleted.", "Failed to delete the provider");
+                await changeRun(() => api.deleteProvider(p.id), "Provider deleted.", "Failed to delete the provider");
                 setConfirmDelete(false);
               }}
             >
@@ -575,7 +616,7 @@ function ProviderRow({
               variant="dangerSolid"
               disabled={rowBusy}
               onClick={async () => {
-                await rowRun(() => api.deleteProviderKey(p.id), "Key deleted.", "Failed to delete the key");
+                await changeRun(() => api.deleteProviderKey(p.id), "Key deleted.", "Failed to delete the key");
                 setConfirmKeyDelete(false);
               }}
             >

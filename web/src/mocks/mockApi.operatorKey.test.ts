@@ -447,3 +447,40 @@ describe("mock recipient view, Codex", () => {
     await expect(api.adminDeleteSharedProvider(id)).resolves.toEqual({ deleted: true, deleted_key_count: 0 });
   });
 });
+
+// Issue #5112: the admin route's effort check. An organization key is checked only at a level the
+// admin picks (the admin's own preference is never used); the demo's organization gateway takes
+// every level, and a definition on the limited internal gateway rejects medium and max.
+describe("mock organization key Test effort check (admin route)", () => {
+  const BAD = "effort must be one of low, medium, high, xhigh, max";
+
+  it("answers not_run level_required without a level, and checks a level when one is sent", async () => {
+    const api = await load();
+    await api.putMySettings({ default_effort: "high" });
+    expect((await api.adminTestOperatorKey(OP)).effort_check).toEqual({ outcome: "not_run", model: "org-small", reason: "level_required" });
+    expect((await api.adminTestOperatorKey(OP, "medium")).effort_check).toEqual({ outcome: "accepted", level: "medium", model: "org-small", source: "requested" });
+  });
+
+  it("rejects the levels the limited gateway refuses, and names a Codex definition's default model", async () => {
+    const api = await load();
+    const limited = { ...CODEX_ORG, engine: "claude", name: "limited-org", base_url: "https://llm-gateway.example.internal/anthropic", model_map: MAP } as const;
+    const { provider } = await api.adminCreateSharedProvider(limited);
+    await api.adminPutOperatorKey(provider.id, "organization-key");
+    for (const [level, outcome] of [["low", "accepted"], ["medium", "rejected"], ["high", "accepted"], ["xhigh", "accepted"], ["max", "rejected"]] as const) {
+      expect((await api.adminTestOperatorKey(provider.id, level)).effort_check).toEqual({ outcome, level, model: "org-small", source: "requested" });
+    }
+    const { provider: codex } = await api.adminCreateSharedProvider(CODEX_ORG);
+    await api.adminPutOperatorKey(codex.id, "organization-key");
+    expect((await api.adminTestOperatorKey(codex.id, "xhigh")).effort_check).toMatchObject({ outcome: "accepted", model: "org-code" });
+  });
+
+  it("refuses a level outside the five with the server's fixed 400, before the key checks", async () => {
+    const api = await load();
+    await api.adminDeleteOperatorKey(OP);
+    for (const effort of ["runtime", "Max", "off"]) {
+      const err = await api.adminTestOperatorKey(OP, effort).catch((e) => e);
+      expect(err).toMatchObject({ status: 400, message: BAD, body: { error: BAD } });
+      expect(err.body.reason).toBeUndefined();
+    }
+  });
+});

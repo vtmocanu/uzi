@@ -178,13 +178,13 @@ export interface ProviderEffortCheck {
 
 /** The 200 body of a provider key Test (POST /me/providers/{id}/test and
  *  /admin/providers/{id}/test). probe mirrors the Go DTO's pointer, so it can be null;
- *  key_shape_warning is omitted for a key cross-check can use. The server always sends
- *  effort_check; it is optional here only because a server that predates it omits it, and the web
- *  milestone that renders it may tighten this. */
+ *  key_shape_warning is omitted for a key cross-check can use. effort_check mirrors the Go DTO's
+ *  pointer: the server sends it on every Test, and the web and API ship together, so the key is
+ *  required here. A client still renders a null one as no effort result. */
 export interface ProviderTestResult {
   probe: ProviderProbe | null;
   key_shape_warning?: ProviderKeyShapeWarning;
-  effort_check?: ProviderEffortCheck | null;
+  effort_check: ProviderEffortCheck | null;
 }
 
 export interface ProviderDTO {

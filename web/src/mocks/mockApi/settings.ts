@@ -573,6 +573,12 @@ export function mockWeeklyWarningMarginPts(): number {
   return userSettings.weekly_warning_margin_pts ?? MOCK_WEEKLY_WARNING_MARGIN_PTS;
 }
 
+// Issue #5112: the demo user's stored ordinary effort preference for one engine (null = unset), which
+// a provider Test without a level checks, as the server's user route does.
+export function mockOrdinaryEffortPreference(engine: "claude" | "codex"): string | null {
+  return (engine === "codex" ? userSettings.default_codex_effort : userSettings.default_effort) ?? null;
+}
+
 // PRD #1551 D3: the effective-harness lane the deprecated default_model projects to and
 // bridges through. A codex pin resolves to Codex, a claude pin to Claude; with no pin it
 // follows D11 — Codex only when it is the SOLE usable harness — and falls back to Claude

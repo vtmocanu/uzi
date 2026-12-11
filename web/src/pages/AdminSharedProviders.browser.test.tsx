@@ -184,7 +184,7 @@ it.each(["claude", "codex"] as const)("shows the %s organization-key shape advis
   mock.listProviders.mockResolvedValue({ enabled: true, allowed_base_urls: [row.base_url], providers: [] });
   mock.listUsers.mockResolvedValue({ users: [] });
   mock.adminListProviderGrants.mockResolvedValue({ operator_all_users: false, named_grant_count: 0, grants: [], next_cursor: null });
-  mock.adminTestOperatorKey.mockResolvedValue({ probe, key_shape_warning: "structural_character" });
+  mock.adminTestOperatorKey.mockResolvedValue({ probe, key_shape_warning: "structural_character", effort_check: null });
   render(<MemoryRouter><div className="px-4"><AdminSharedProviders /></div></MemoryRouter>);
   const panel = await screen.findByTestId("operator-key-o2");
   const loads = mock.adminListSharedProviders.mock.calls.length;
@@ -231,5 +231,55 @@ it.each(["claude", "codex"] as const)("shows the six %s disclosures at 390px and
   await userEvent.click(form.getByRole("checkbox", { name: /acknowledge/i }));
   expect(create.disabled).toBe(false);
   expect(formEl.scrollWidth).toBeLessThanOrEqual(formEl.clientWidth + 1);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+});
+
+// Issue #5112: the organization key's effort picker and result at phone width. The admin picks a
+// level by keyboard, Test sends it, and the result (outcome, level, model, caveat) is still there
+// after the reload that follows the Test, wrapped inside the panel.
+it("picks a level by keyboard and keeps the effort result through the post-Test reload at 390px", async () => {
+  await page.viewport(390, 844);
+  const mock = vi.mocked(api);
+  const probe = { auth_result: "ok" as const, tool_result: "passed" as const, probed_at: "2026-11-21T00:00:00Z" };
+  const row: AdminSharedProvider = {
+    id: "o3", name: "org-gateway", engine: "claude", retired: false, current_revision: 1,
+    protocol: "anthropic_messages", base_url: "https://gateway.example.com/v1", auth_style: "bearer",
+    model_map: { haiku: { model: "org-small" } },
+    credential_mode: "operator_key", selected_user_count: 0, attached_key_count: 0, operator_all_users: false, named_grant_count: 0,
+    operator_key: { present: true, enabled: true, set_at: "2026-11-20T10:00:00Z" },
+  };
+  mock.adminListSharedProviders.mockResolvedValue({ providers: [row] });
+  mock.listProviders.mockResolvedValue({ enabled: true, allowed_base_urls: [row.base_url], providers: [] });
+  mock.listUsers.mockResolvedValue({ users: [] });
+  mock.adminListProviderGrants.mockResolvedValue({ operator_all_users: false, named_grant_count: 0, grants: [], next_cursor: null });
+  mock.adminTestOperatorKey.mockResolvedValue({ probe, effort_check: { outcome: "accepted", level: "xhigh", model: "org-small", source: "requested" } });
+  render(<MemoryRouter><div className="px-4"><AdminSharedProviders /></div></MemoryRouter>);
+  const panel = await screen.findByTestId("operator-key-o3");
+  const p = within(panel);
+  const select = p.getByLabelText("Effort to check") as HTMLSelectElement;
+  expect(select.value).toBe("");
+  expect(select.selectedOptions[0].textContent).toBe("No effort check");
+  select.focus();
+  await userEvent.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}{ArrowDown}");
+  expect(select.value).toBe("xhigh");
+  const loads = mock.adminListSharedProviders.mock.calls.length;
+  mock.adminListSharedProviders.mockResolvedValue({ providers: [{ ...row, operator_key: { ...row.operator_key!, probe } }] });
+  await userEvent.tab();
+  const test = p.getByRole("button", { name: "Test organization key for org-gateway" });
+  expect(document.activeElement).toBe(test);
+  await userEvent.keyboard("{Enter}");
+  await expect.poll(() => mock.adminListSharedProviders.mock.calls.length).toBeGreaterThan(loads);
+  await expect.poll(() => (test as HTMLButtonElement).disabled).toBe(false);
+  expect(mock.adminTestOperatorKey).toHaveBeenCalledWith("o3", "xhigh");
+  const result = p.getByTestId("effort-check-o3");
+  const lines = Array.from(result.querySelectorAll("p"));
+  expect(lines.map((l) => l.textContent)).toEqual([
+    "Effort xhigh: accepted by the gateway (model org-small)",
+    "A pass means only that the gateway accepted this one request; it may ignore effort, or behave differently for another model, a run override or a subagent.",
+  ]);
+  for (const line of lines) expect(line.scrollWidth).toBeLessThanOrEqual(line.clientWidth + 1);
+  const controls = p.getByTestId("test-controls-o3");
+  expect(controls.scrollWidth).toBeLessThanOrEqual(controls.clientWidth + 1);
+  expect(panel.scrollWidth).toBeLessThanOrEqual(panel.clientWidth + 1);
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
 });

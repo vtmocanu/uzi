@@ -31,7 +31,7 @@ it("creates, keys, tests, selects and clears Codex while preserving Claude", asy
     providers = [{ ...providers[0], has_key: true, key_enabled: true }];
     return { provider: providers[0] };
   });
-  mock.testProvider.mockResolvedValue({ probe: { auth_result: "ok", tool_result: "passed", probed_at: "2026-11-21T00:00:00Z" } });
+  mock.testProvider.mockResolvedValue({ probe: { auth_result: "ok", tool_result: "passed", probed_at: "2026-11-21T00:00:00Z" }, effort_check: null });
   mock.setCodexProviderSource.mockImplementation(async id => { codex = id; return { codex_provider_id: id }; });
   const { container } = render(<Providers />);
   const form = within(await screen.findByRole("form", { name: "Add a provider" }));
@@ -217,5 +217,53 @@ it("shows the cross-check key-shape advisory on the row after a key save at 390p
   expect(getComputedStyle(status).visibility).toBe("visible");
   expect(box.right).toBeLessThanOrEqual(rowEl.getBoundingClientRect().right + 1);
   expect(status.scrollWidth).toBeLessThanOrEqual(status.clientWidth + 1);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+});
+
+// Issue #5112: the effort picker beside Test, and the effort result with its caveat, at phone width.
+// The picker is reached and set by keyboard, the level reaches the API, the picker and Test wrap as
+// one unit, and the long caveat wraps inside the row without pushing the page sideways.
+it("picks an effort level by keyboard, tests, and wraps the effort result at 390px", async () => {
+  await page.viewport(390, 844);
+  const mock = vi.mocked(api);
+  const row: ProviderDTO = {
+    id: "ef", name: "team-gateway", engine: "claude", retired: false, current_revision: 1,
+    protocol: "anthropic_messages", base_url: "https://llm-gateway.example.internal/anthropic", auth_style: "bearer",
+    model_map: { haiku: { model: "gateway-small-with-a-long-deployment-name", context_window: 32768 } },
+    credential_mode: null, has_key: true, key_enabled: true, probe: null,
+  };
+  mock.listProviders.mockImplementation(async () => ({ enabled: true, allowed_base_urls: [row.base_url], providers: [row] }));
+  mock.getMySettings.mockImplementation(async () => ({ settings: { claude_provider_id: null, codex_provider_id: null } }) as never);
+  mock.testProvider.mockClear();
+  mock.testProvider.mockResolvedValue({
+    probe: { auth_result: "ok", tool_result: "not_supported", probed_at: "2026-11-21T00:00:00Z" },
+    effort_check: { outcome: "rejected", level: "medium", model: row.model_map.haiku!.model, source: "requested" },
+  });
+  render(<div className="px-4"><Providers /></div>);
+  const rowEl = await screen.findByTestId("provider-ef");
+  const r = within(rowEl);
+  const select = r.getByLabelText("Effort to check") as HTMLSelectElement;
+  await userEvent.selectOptions(select, "medium");
+  expect(select.value).toBe("medium");
+  const controls = r.getByTestId("test-controls-ef");
+  expect(controls.scrollWidth).toBeLessThanOrEqual(controls.clientWidth + 1);
+  expect(controls.getBoundingClientRect().right).toBeLessThanOrEqual(rowEl.getBoundingClientRect().right + 1);
+  // The compact picker stays the height of the small buttons beside it.
+  const test = r.getByRole("button", { name: "Test" });
+  expect(Math.abs(select.getBoundingClientRect().height - test.getBoundingClientRect().height)).toBeLessThanOrEqual(2);
+  select.focus();
+  await userEvent.tab();
+  expect(document.activeElement).toBe(test);
+  await userEvent.keyboard("{Enter}");
+  const result = await r.findByTestId("effort-check-ef");
+  expect(mock.testProvider).toHaveBeenCalledWith("ef", "medium");
+  const lines = Array.from(result.querySelectorAll("p"));
+  expect(lines[0].textContent).toBe("Effort medium: rejected by the gateway (model gateway-small-with-a-long-deployment-name)");
+  expect(lines[2].textContent).toMatch(/^A pass means only that the gateway accepted this one request/);
+  for (const line of lines) {
+    expect(line.getBoundingClientRect().height).toBeGreaterThan(0);
+    expect(line.scrollWidth).toBeLessThanOrEqual(line.clientWidth + 1);
+  }
+  expect(result.getBoundingClientRect().right).toBeLessThanOrEqual(rowEl.getBoundingClientRect().right + 1);
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
 });

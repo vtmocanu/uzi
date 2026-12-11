@@ -218,3 +218,60 @@ describe("mock admin-shared providers", () => {
     expect((await api.getMySettings()).settings.claude_provider_id).toBeNull();
   });
 });
+
+// Issue #5112: the user route's effort check. The seeded team-gateway sits on the demo's limited
+// gateway, which accepts only low, high and xhigh (the gateway in the issue) and has no tool use.
+// With no level the check follows the demo user's own preference for the provider's engine.
+describe("mock provider Test effort check (user route)", () => {
+  const GW = "prov-gateway";
+  const BAD = "effort must be one of low, medium, high, xhigh, max";
+
+  it("checks the uzi default when no preference is set, and rejects medium on the limited gateway", async () => {
+    const api = await load();
+    const res = await api.testProvider(GW);
+    expect(res.probe).toMatchObject({ auth_result: "ok", tool_result: "not_supported" });
+    expect(res.effort_check).toEqual({ outcome: "rejected", level: "medium", model: "gateway-small", source: "builtin" });
+  });
+
+  it("checks a requested level ahead of the preference", async () => {
+    const api = await load();
+    await api.putMySettings({ default_effort: "medium" });
+    expect((await api.testProvider(GW, "high")).effort_check).toEqual({ outcome: "accepted", level: "high", model: "gateway-small", source: "requested" });
+    expect((await api.testProvider(GW, "max")).effort_check).toMatchObject({ outcome: "rejected", level: "max", source: "requested" });
+  });
+
+  it("follows the saved preference, and sends nothing for Runtime default", async () => {
+    const api = await load();
+    await api.putMySettings({ default_effort: "low" });
+    expect((await api.testProvider(GW)).effort_check).toEqual({ outcome: "accepted", level: "low", model: "gateway-small", source: "user_default" });
+    await api.putMySettings({ default_effort: "runtime" });
+    expect((await api.testProvider(GW)).effort_check).toEqual({ outcome: "not_run", model: "gateway-small", source: "user_default", reason: "runtime_default" });
+  });
+
+  it("uses the Codex preference and default model for a Codex provider, on a gateway that takes every level", async () => {
+    const api = await load();
+    const { allowed_base_urls } = await api.listProviders();
+    const other = allowed_base_urls.find((u) => u !== "https://llm-gateway.example.internal/anthropic")!;
+    const { provider } = await api.createProvider({
+      name: "code", engine: "codex", protocol: "openai_responses", base_url: other, auth_style: "bearer", model_map: { default: { model: "gw-code" } },
+    });
+    await api.putProviderKey(provider.id, "k".repeat(24));
+    await api.putMySettings({ default_effort: "runtime", default_codex_effort: "xhigh" });
+    const res = await api.testProvider(provider.id);
+    expect(res.probe?.tool_result).toBe("passed");
+    expect(res.effort_check).toEqual({ outcome: "accepted", level: "xhigh", model: "gw-code", source: "user_default" });
+    expect((await api.testProvider(provider.id, "medium")).effort_check).toMatchObject({ outcome: "accepted", level: "medium" });
+  });
+
+  it("refuses a level outside the five with the server's fixed 400, before touching the stored result", async () => {
+    const api = await load();
+    const before = (await api.listProviders()).providers.find((p) => p.id === GW)!.probe;
+    for (const effort of ["runtime", "HIGH", "minimal"]) {
+      const err = await api.testProvider(GW, effort).catch((e) => e);
+      expect(err).toMatchObject({ status: 400, message: BAD, body: { error: BAD } });
+      expect(err.body.reason).toBeUndefined();
+      expect(err.message).not.toContain(effort);
+    }
+    expect((await api.listProviders()).providers.find((p) => p.id === GW)!.probe).toEqual(before);
+  });
+});
