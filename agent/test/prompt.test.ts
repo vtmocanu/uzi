@@ -1760,7 +1760,7 @@ describe("buildCIFixPlanPrompt empty log tail note", () => {
     const opens = fenceOpenLines(p);
     assert.equal(opens.length, 1, "one fence for the one non-empty job");
     const open = opens[0]!;
-    const close = open.replace("<", "</");
+    const close = `</${open.slice(1)}`;
     const openIdx = p.indexOf(`\n${open}\n`);
     const closeIdx = p.indexOf(`\n${close}\n`);
     const contentIdx = p.indexOf("boom line");
