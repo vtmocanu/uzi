@@ -648,9 +648,11 @@ What it lacks compared with Codex:
   `resolved_model` envelope.
 - There is no guarded claim logger that refuses the grade on a residual key form.
 
-So a number-only key, a key holding a JSON structural character, or a key form that appears only
-after the API re-encodes the body can survive per-string redaction. If it does, it lands in a stored
-grade result, a usage row or a worker log line.
+The lack of a final check leaves room for a supported key form to appear during serialization or
+later API re-encoding. D38 also excludes numeric-only and JSON-structural keys from the Codex
+guarantee. The remaining risk depends on the sink: single-grade results, usage, and worker logs can
+carry dynamic text, while pairwise results serialize to a fixed rubric version and a closed set of
+preference values.
 
 Why this is accepted: the eval owner is a granted recipient who may copy the key (#4540 D4,
 #5028 D3), and every eval route is owner-scoped, so the guard would be defence in depth, not a
