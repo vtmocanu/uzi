@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -627,21 +628,55 @@ func TestEvalConfirmRefreshedPublication(t *testing.T) {
 }
 
 func TestEvalPublicationReportRendering(t *testing.T) {
+	reservationRow := regexp.MustCompile(`(?m)^.*Publication reservation[ \t]+pending.*$`)
 	const summary = `{"publication":{"expected_check_pairs":[{"app_id":7,"name":"unit tests"}]}}`
-	for _, jsonOutput := range []bool{false, true} {
-		code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path != "/api/evals/"+evalTestID+"/report" {
-				t.Errorf("unexpected request %s", r.URL.Path)
+	for _, tc := range []struct {
+		name    string
+		pending bool
+	}{{"hints present", true}, {"hints absent", false}} {
+		for _, jsonOutput := range []bool{false, true} {
+			reservation, awaiting := ``, ``
+			if tc.pending {
+				reservation = `"publication_reservation_pending":true,`
+				awaiting = `,"awaiting_observation":true`
 			}
-			_, _ = io.WriteString(w, `{"id":"`+evalTestID+`","status":"completed","revision":2,"admission_summary":`+summary+
-				`,"publications":[{"ci_on_live_target":{"published_base_sha":"baseline","checks":[{"app_id":7,"name":"unit tests","status":"ungraded"}]}}],"publication_ci_notice":"CI on live target may miss a move and return between polls."}`)
-		}, jsonOutput, "report", evalTestID)
-		if code != uzicli.ExitOK {
-			t.Fatalf("code=%d stderr=%q", code, stderr)
-		}
-		for _, want := range []string{"expected_check_pairs", "unit tests", "published_base_sha", "ungraded", "CI on live target", "between polls"} {
-			if !strings.Contains(out, want) {
-				t.Fatalf("missing %q in %q", want, out)
+			args := []string{"report", evalTestID}
+			if jsonOutput {
+				args = append(args, "--json")
+			}
+			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/api/evals/"+evalTestID+"/report" {
+					t.Errorf("unexpected request %s", r.URL.Path)
+				}
+				_, _ = io.WriteString(w, `{"id":"`+evalTestID+`","status":"completed","revision":2,`+reservation+`"admission_summary":`+summary+
+					`,"publications":[{"ci_on_live_target":{"published_base_sha":"baseline","checks":[{"app_id":7,"name":"unit tests","status":"ungraded"`+awaiting+`}]}}],"publication_ci_notice":"CI on live target may miss a move and return between polls."}`)
+			}, false, args...)
+			if code != uzicli.ExitOK {
+				t.Fatalf("code=%d stderr=%q", code, stderr)
+			}
+			for _, want := range []string{"expected_check_pairs", "unit tests", "published_base_sha", "ungraded", "CI on live target", "between polls"} {
+				if !strings.Contains(out, want) {
+					t.Fatalf("missing %q in %q", want, out)
+				}
+			}
+			if jsonOutput {
+				if got := strings.Contains(out, "publication_reservation_pending"); got != tc.pending {
+					t.Fatalf("json passthrough of reservation key = %v: %q", got, out)
+				}
+				if got := strings.Contains(out, "awaiting_observation"); got != tc.pending {
+					t.Fatalf("json passthrough of awaiting key = %v: %q", got, out)
+				}
+				continue
+			}
+			if tc.pending {
+				if !reservationRow.MatchString(out) {
+					t.Fatalf("human output lacks a reservation row with label and value together: %q", out)
+				}
+			} else if strings.Contains(out, "Publication reservation") {
+				t.Fatalf("human output shows a reservation row without the field: %q", out)
+			}
+			if tc.pending && !strings.Contains(out, "awaiting_observation") {
+				t.Fatalf("human output drops nested awaiting_observation: %q", out)
 			}
 		}
 	}

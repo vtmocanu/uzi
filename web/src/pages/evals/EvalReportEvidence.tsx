@@ -20,9 +20,13 @@ const PENDING_PUBLICATIONS = new Set(["reserved", "ref_pending", "ref_created", 
 
 export function reportIsSettled(report: EvalReport): boolean {
   if (report.publication_reason && RETRY_REASONS.has(report.publication_reason)) return false;
+  const revoked = report.publication_reason === "authority_revoked";
+  // A revoked report never waits on CI evidence or a reservation; only in-flight stages keep polling.
+  if (!revoked && report.publication_reservation_pending) return false;
   return !report.publications?.some((publication) =>
     PENDING_PUBLICATIONS.has(publication.stage) ||
-    (publication.stage === "published" && publication.ci_on_live_target?.checks.some((check) => check.status === "pending")),
+    (!revoked && publication.stage === "published" &&
+      publication.ci_on_live_target?.checks.some((check) => check.status === "pending" || check.awaiting_observation)),
   );
 }
 

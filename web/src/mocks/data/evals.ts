@@ -391,9 +391,9 @@ export function mockCompletedEvalEvidence(evalId: string, trials: EvalTrial[], p
           head_sha: head,
           published_base_sha: MOCK_EVAL_DEFAULT_BASE,
           checks: [
-            { app_id: 15368, name: "build", status: "passed", check_run_id: 40302, observed_at: minsAgo(240), observed_base_sha: MOCK_EVAL_DEFAULT_BASE },
+            { app_id: 15368, name: "build", status: "passed", awaiting_observation: false, check_run_id: 40302, observed_at: minsAgo(240), observed_base_sha: MOCK_EVAL_DEFAULT_BASE },
             // A skipped check is exposed as ungraded by the owner report.
-            { app_id: 15368, name: "optional browser tests", status: "ungraded", observed_at: minsAgo(240), observed_base_sha: MOCK_EVAL_DEFAULT_BASE },
+            { app_id: 15368, name: "optional browser tests", status: "ungraded", awaiting_observation: false, observed_at: minsAgo(240), observed_base_sha: MOCK_EVAL_DEFAULT_BASE },
           ],
         },
       },
@@ -409,6 +409,7 @@ export function mockCompletedEvalEvidence(evalId: string, trials: EvalTrial[], p
         },
       },
     ],
+    publication_reservation_pending: false,
     publication_ci_notice: "CI on live target records observed check evidence. A target move and return between polls can go undetected. The tested merge SHA is unknown.",
   };
 }
