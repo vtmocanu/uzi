@@ -189,8 +189,8 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
   // evidence). A confirm sent before one of them cannot speak for the policy after it.
   const holdoutOkSeqRef = useRef(0);
   // An upload refused holdouts_disabled while the plain read was loading (first load or after an
-  // upload): nextPolicyBlock cannot
-  // tell whether a holdout is attached yet, so the first settled read decides (the effect on holdout).
+  // upload): nextPolicyBlock cannot tell whether a holdout is attached yet, so the first settled
+  // read decides (the effect on holdout).
   const pendingDisabledRef = useRef(false);
   // The notice that refusal set, so the unattached warning replaces only that one.
   const pendingNoticeRef = useRef<ReviewNotice | null>(null);

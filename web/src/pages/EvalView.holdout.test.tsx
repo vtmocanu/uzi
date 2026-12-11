@@ -778,6 +778,27 @@ describe("draft-review timing races (#5083)", () => {
       expect(confirmDisabled()).toBe(false);
     });
 
+    it("a confirm's late holdouts_disabled does not re-block after a verify refused for the image cleared the policy", async () => {
+      ctl.setHoldoutsEnabled(true);
+      const draft = await createDraft();
+      await openDraft(draft.id);
+      await attachFromPage(2);
+      consentAll();
+      const refuseConfirm = holdConfirm();
+      fireEvent.click(confirmButton());
+      expect(confirmButton().textContent).toBe("Confirming…");
+      // A verify sent after the confirm is refused for the image: holdouts were on when it was judged.
+      await evalsApi.adminDeleteHoldoutImage(APPROVED_IMAGE);
+      fireEvent.click(verifyButton());
+      await screen.findByText(
+        "The holdout image is not approved. Choose an approved image, then upload and verify the replacement bundle.",
+      );
+
+      await refuseConfirm("holdouts_disabled");
+      await screen.findByText(/Holdouts are turned off on this instance\./);
+      expect(screen.queryByText(BLOCKED)).toBeNull();
+    });
+
     it("N3: a confirm's late holdouts_disabled does not block after an upload accepted since it was sent", async () => {
       ctl.setHoldoutsEnabled(true);
       const draft = await createDraft();
