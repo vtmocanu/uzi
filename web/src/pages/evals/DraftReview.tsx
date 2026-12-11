@@ -117,9 +117,6 @@ function HoldoutPanel({ review }: { review: Review }) {
   const { holdout } = review;
   const meta = holdout.kind === "attached" ? holdout.meta : undefined;
   const busy = review.holdoutBusy !== null;
-  const attemptPending =
-    review.attempt !== null &&
-    (review.attempt.meta.verification === "pending" || review.attempt.meta.verification === "active");
   const receipt = meta ? receiptOf(meta, review) : null;
   const fileHelpId = "holdout-file-help";
 
@@ -203,7 +200,7 @@ function HoldoutPanel({ review }: { review: Review }) {
             <Button
               variant="secondary"
               onClick={review.verify}
-              disabled={busy || attemptPending || review.needsReupload !== null}
+              disabled={busy || review.verifyWait || review.needsReupload !== null}
             >
               {review.holdoutBusy === "verify" ? "Starting verification…" : "Verify holdout"}
             </Button>
