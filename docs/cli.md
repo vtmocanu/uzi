@@ -3166,7 +3166,7 @@ Codex: `default` (required) plus the optional Codex model ids `gpt-6-astra`, `gp
 source](./providers.md#use-a-provider-as-your-codex-source).
 
 `test` prints an `auth:` line (`ok`, `rejected`, `inconclusive`) and a `tools:` line (`passed`,
-`not_supported`, `inconclusive`, `not_run`), then "Neither result certifies full compatibility
+`not_supported`, `inconclusive`, `not_run`), then "No result certifies full compatibility
 with its engine." `--json` carries the same fields. When up-to-date workers would refuse
 cross-checks with the key, `test` also prints one `warning:` line on stderr in every mode, `--quiet`
 included, and `--json` adds `key_shape_warning` (`structural_character` or `number_only`); the exit

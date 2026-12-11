@@ -294,7 +294,7 @@ func newProviderCmd(env Env, gf *globalFlags) *cobra.Command {
 				}
 				p.Printf("%s\n", providerEffortCheckLine(res.EffortCheck))
 				p.Printf("%s\n", providerEffortCaveat)
-				p.Printf("Neither result certifies full compatibility with its engine.\n")
+				p.Printf("No result certifies full compatibility with its engine.\n")
 			}
 			return nil
 		},

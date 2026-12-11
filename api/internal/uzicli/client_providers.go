@@ -51,13 +51,14 @@ func (c *HTTPClient) RetireProvider(ctx context.Context, id string) (apitypes.Pr
 	return env.Provider, nil
 }
 
-// providerTestTimeout bounds one provider Test call. The probe and the effort check are up to two
-// sequential upstream requests on the server, which can outlast the shared client's 30 second
-// Timeout; TestProvider alone uses this longer bound. A package var so a test can lower it.
+// providerTestTimeout bounds one provider Test call. The probe is up to three sequential upstream
+// requests on the server (auth, tool and effort, each up to 20 s, under a 70 s server write
+// deadline), which can outlast the shared client's 30 second Timeout; TestProvider alone uses this longer bound. A package var so a test can lower it.
 var providerTestTimeout = 90 * time.Second
 
-// TestProvider runs the gateway checks and returns the 200 body: the stored probe result (never
-// nil from a current server; nil when the server sent none), KeyShapeWarning (empty when an older
+// TestProvider runs the gateway checks and returns the 200 body: this invocation's probe result
+// (which can differ from the stored row if two Tests overlap; never nil from a current server;
+// nil when the server sent none), KeyShapeWarning (empty when an older
 // server omits it) and EffortCheck (nil from a server that predates it). The value is returned as
 // the server sent it; the command decides what it may print.
 //

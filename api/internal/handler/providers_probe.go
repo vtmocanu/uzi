@@ -64,8 +64,8 @@ const errProviderTestEffortMessage = "effort must be one of low, medium, high, x
 // providerTestEffortBodyLimit bounds the optional Test request body ({"effort": "<level>"}).
 const providerTestEffortBodyLimit = 1024
 
-// decodeProviderTestEffort reads the optional Test body. An empty body, {}, {"effort": null} and
-// {"effort": ""} all mean no level (""); a level outside agenttmpl.EffortLevels (including "runtime"),
+// decodeProviderTestEffort reads the optional Test body. An empty body, a bare JSON null, {},
+// {"effort": null} and {"effort": ""} all mean no level (""); a level outside agenttmpl.EffortLevels (including "runtime"),
 // a non-string, an unknown field or any other malformed body is a 400 with errProviderTestEffortMessage.
 // It runs before limiter admission, so a refused body consumes no admission and no audit line.
 func decodeProviderTestEffort(w http.ResponseWriter, r *http.Request) (string, bool) {

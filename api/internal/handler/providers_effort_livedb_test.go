@@ -61,6 +61,7 @@ type effortGateway struct {
 	delay        time.Duration
 	effortStatus int    // 0: answer the effort request with a valid envelope
 	effortReply  string // the body of a non-zero effortStatus answer
+	authStatus   int    // 0: answer the auth request with a valid envelope; else this bare status
 }
 
 func newEffortGateway(t *testing.T, responses bool) *effortGateway {
@@ -77,12 +78,17 @@ func newEffortGateway(t *testing.T, responses bool) *effortGateway {
 		}
 		g.mu.Lock()
 		g.reqs = append(g.reqs, effortGatewayReq{kind: kind, auth: r.Header.Get("Authorization"), body: body})
-		delay, status, reply := g.delay, g.effortStatus, g.effortReply
+		delay, status, reply, authStatus := g.delay, g.effortStatus, g.effortReply, g.authStatus
 		g.mu.Unlock()
 		if delay > 0 {
 			time.Sleep(delay)
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if kind == "auth" && authStatus != 0 {
+			w.WriteHeader(authStatus)
+			_, _ = w.Write([]byte(`{"error":{"type":"authentication_error","message":"invalid x-api-key"}}`))
+			return
+		}
 		if kind == "effort" && status != 0 {
 			w.WriteHeader(status)
 			_, _ = w.Write([]byte(reply))
@@ -120,6 +126,13 @@ func (g *effortGateway) kinds() []string {
 func (g *effortGateway) refuseEffort(status int, reply string) {
 	g.mu.Lock()
 	g.effortStatus, g.effortReply = status, reply
+	g.mu.Unlock()
+}
+
+// rejectAuth makes the gateway answer the auth request (and so end the probe) with this status.
+func (g *effortGateway) rejectAuth(status int) {
+	g.mu.Lock()
+	g.authStatus = status
 	g.mu.Unlock()
 }
 
@@ -464,6 +477,58 @@ func TestProviderTestEffortAdminRouteLiveDB(t *testing.T) {
 	}
 }
 
+// A Test whose auth step is rejected sends no effort request: the effort check is not_run with reason
+// auth_not_ok, still carrying the level the handler asked for and where it came from, and the gateway
+// saw the auth request alone. On the user route that level may come from the caller's preference.
+func TestProviderTestEffortAuthRejectedIsNotRunLiveDB(t *testing.T) {
+	t.Run("user route", func(t *testing.T) {
+		f, gw, p, model := effortFixture(t, false)
+		gw.rejectAuth(http.StatusUnauthorized)
+		cases := []struct {
+			name string
+			pref string
+			body string
+			want apitypes.ProviderEffortCheckDTO
+		}{
+			{"requested level", "", `{"effort":"high"}`, apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "auth_not_ok", Level: "high", Model: model, Source: "requested"}},
+			{"no level, built-in preference", "", "", apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "auth_not_ok", Level: "medium", Model: model, Source: "builtin"}},
+			{"no level, saved level preference", "xhigh", "", apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "auth_not_ok", Level: "xhigh", Model: model, Source: "user_default"}},
+			// A runtime-default preference sends no level at all, so the auth failure is not what it reports.
+			{"no level, runtime preference", "runtime", "", apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "runtime_default", Model: model, Source: "user_default"}},
+		}
+		for _, c := range cases {
+			f.setEffortPref(t, false, c.pref)
+			before := len(gw.requests())
+			out := decodeTestResult(t, bearerReqBody(f.router, http.MethodPost, testPathOf(p), f.uzc, c.body))
+			if out.Probe.AuthResult != "rejected" {
+				t.Errorf("%s: auth_result = %q, want rejected", c.name, out.Probe.AuthResult)
+			}
+			wantEffortCheck(t, c.name, out.EffortCheck, c.want)
+			if got := gw.kinds()[before:]; !slices.Equal(got, []string{"auth"}) {
+				t.Errorf("%s: gateway saw %v, want exactly the auth request", c.name, got)
+			}
+		}
+	})
+	t.Run("admin route", func(t *testing.T) {
+		s := newSharedFx(t, false)
+		gw := newEffortGateway(t, false)
+		s.base = gw.srv.URL + "/anthropic"
+		s.f.h.cfg.ProviderAllowedBaseURLs = append(s.f.h.cfg.ProviderAllowedBaseURLs, s.base)
+		op := s.createOperator(t, "org-"+uuid.NewString()[:8])
+		s.mustPutOrgKey(t, op.ID, orgKeyFixture())
+		gw.rejectAuth(http.StatusUnauthorized)
+
+		out := decodeTestResult(t, s.adminDo(t, http.MethodPost, testRoute(op.ID), `{"effort":"high"}`))
+		if out.Probe.AuthResult != "rejected" {
+			t.Errorf("auth_result = %q, want rejected", out.Probe.AuthResult)
+		}
+		wantEffortCheck(t, "admin requested level", out.EffortCheck, apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "auth_not_ok", Level: "high", Model: "corp-haiku", Source: "requested"})
+		if got := gw.kinds(); !slices.Equal(got, []string{"auth"}) {
+			t.Errorf("gateway saw %v, want exactly the auth request", got)
+		}
+	})
+}
+
 // A gateway that rejects the effort with the observed error shape is reported as rejected, and none of
 // the gateway's text, nor the key, appears in a response, an audit line or a log record, on both routes.
 func TestProviderTestEffortGatewayTextNeverLeaksLiveDB(t *testing.T) {
@@ -549,12 +614,13 @@ func overHTTP(t *testing.T, srv *httptest.Server, path, body string, mutate func
 
 // Three probe steps that each stay within the step timeout but together outlast two steps plus the
 // grace must still be answered: the handler sizes its write deadline for three steps. The listener's
-// own WriteTimeout is shorter than the probe; the step timeout is 600 ms, the grace 100 ms, and the
-// gateway takes 500 ms per step, so the Test lasts about 1.5 s: past the old two-step deadline (1.3 s)
-// and inside the three-step one (1.9 s). Both routes, with the result recorded.
+// own WriteTimeout is shorter than the probe; the step timeout is 1 s, the grace 100 ms, and the
+// gateway takes 850 ms per step, so the Test lasts about 2.55 s: past the old two-step deadline (2.1 s)
+// and inside the three-step one (3.1 s), with about 150 ms of slack per step and 0.5 s around each
+// deadline. Both routes, with the result recorded.
 func TestProviderTestEffortOutlastsTwoStepWriteDeadlineLiveDB(t *testing.T) {
 	const (
-		step  = 600 * time.Millisecond
+		step  = 1000 * time.Millisecond
 		grace = 100 * time.Millisecond
 		// What the handler allowed before it sized its deadline for the effort step: two steps plus grace.
 		oldDeadline = 2*step + grace
@@ -575,8 +641,8 @@ func TestProviderTestEffortOutlastsTwoStepWriteDeadlineLiveDB(t *testing.T) {
 	s.f.setKey(t, userProvider.ID)
 	op := s.createOperator(t, "org-"+uuid.NewString()[:8])
 	s.mustPutOrgKey(t, op.ID, orgKeyFixture())
-	gw.setDelay(500 * time.Millisecond)
-	srv := serveOverHTTP(t, s.f.router, 500*time.Millisecond)
+	gw.setDelay(850 * time.Millisecond)
+	srv := serveOverHTTP(t, s.f.router, time.Second)
 
 	t.Run("user route", func(t *testing.T) {
 		start := time.Now()
@@ -585,7 +651,7 @@ func TestProviderTestEffortOutlastsTwoStepWriteDeadlineLiveDB(t *testing.T) {
 		})
 		took := time.Since(start)
 		if err != nil || resp.StatusCode != http.StatusOK {
-			t.Fatalf("user Test over a listener with a 500 ms WriteTimeout failed after %s: status %v, err %v", took, resp, err)
+			t.Fatalf("user Test over a listener with a 1 s WriteTimeout failed after %s: status %v, err %v", took, resp, err)
 		}
 		var out apitypes.ProviderTestResultDTO
 		if err := strictUnmarshal(raw, &out); err != nil || out.Probe == nil || out.EffortCheck == nil ||
@@ -609,7 +675,7 @@ func TestProviderTestEffortOutlastsTwoStepWriteDeadlineLiveDB(t *testing.T) {
 		})
 		took := time.Since(start)
 		if err != nil || resp.StatusCode != http.StatusOK {
-			t.Fatalf("admin Test over a listener with a 500 ms WriteTimeout failed after %s: status %v, err %v", took, resp, err)
+			t.Fatalf("admin Test over a listener with a 1 s WriteTimeout failed after %s: status %v, err %v", took, resp, err)
 		}
 		var out apitypes.ProviderTestResultDTO
 		if err := strictUnmarshal(raw, &out); err != nil || out.Probe == nil || out.EffortCheck == nil ||

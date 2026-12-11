@@ -265,7 +265,7 @@ func TestProviderTestPrintsBothResults(t *testing.T) {
 	if fc.LastProviderID != providerTestID || fc.ProviderTestCalls != 1 {
 		t.Errorf("tested %q x%d", fc.LastProviderID, fc.ProviderTestCalls)
 	}
-	for _, want := range []string{"auth:  ok", "tools: not_supported", "Neither result certifies full compatibility"} {
+	for _, want := range []string{"auth:  ok", "tools: not_supported", "No result certifies full compatibility"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %q in:\n%s", want, out)
 		}
@@ -951,7 +951,7 @@ func TestProviderTestEffortFlagInvalidIsUsageError(t *testing.T) {
 		if !strings.Contains(errOut, "low, medium, high, xhigh, max") {
 			t.Errorf("--effort %q: stderr %q does not name the allowed levels", bad, errOut)
 		}
-		for _, ch := range []string{"\x1b", "‮"} {
+		for _, ch := range []string{"\x1b", "\u202e"} {
 			if strings.Contains(out+errOut, ch) {
 				t.Errorf("--effort %q: raw %q reached the terminal: %q", bad, ch, out+errOut)
 			}
@@ -984,7 +984,7 @@ func TestProviderTestEffortTextOutput(t *testing.T) {
 				t.Fatalf("exit %d stderr %q", code, errOut)
 			}
 			lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
-			wantTail := []string{tc.want, providerEffortCaveatLine, "Neither result certifies full compatibility with its engine."}
+			wantTail := []string{tc.want, providerEffortCaveatLine, "No result certifies full compatibility with its engine."}
 			if len(lines) < 5 || !reflect.DeepEqual(lines[len(lines)-3:], wantTail) {
 				t.Errorf("output tail = %q, want %q (full output %q)", lines[max(0, len(lines)-3):], wantTail, out)
 			}
@@ -1002,7 +1002,7 @@ func TestProviderTestEffortTextOutput(t *testing.T) {
 	// The model is cell-sanitised: control sequences never reach the terminal raw.
 	ec := &apitypes.ProviderEffortCheckDTO{Outcome: "accepted", Level: "high", Model: "m" + hostileANSI + hostileBidi}
 	out, _, _ := runCLI(t, fakeEnv(effortTestFake(ec)), "provider", "test", "corp")
-	for _, bad := range []string{"\x1b", "‮"} {
+	for _, bad := range []string{"\x1b", "\u202e"} {
 		if strings.Contains(out, bad) {
 			t.Errorf("model carried raw %q: %q", bad, out)
 		}
