@@ -153,6 +153,31 @@ func TestEffortRejectionGrammar(t *testing.T) {
 		{"max_tokens is not supported for effort", "max_tokens is not supported for effort", "", EffortInconclusive},
 		{"stream is not supported for effort", "stream is not supported for effort", "", EffortInconclusive},
 
+		// the field may sit anywhere before the indicator and be quoted, bracketed, dotted or carry a value
+		{"a leading article", "The max_tokens: invalid value for the effort parameter", "", EffortInconclusive},
+		{"a leading article, no colon", "the max_tokens value is invalid for effort", "", EffortInconclusive},
+		{"a stream with an article", "a stream is not supported for effort", "", EffortInconclusive},
+		{"single-quoted field", "'max_tokens': invalid value for the effort parameter", "", EffortInconclusive},
+		{"double-quoted field", `"max_tokens": invalid value for the effort parameter`, "", EffortInconclusive},
+		{"backticked field", "`max_tokens`: invalid value for the effort parameter", "", EffortInconclusive},
+		{"a doubled colon", "max_tokens:: invalid value for the effort parameter", "", EffortInconclusive},
+		{"a parenthesised field", "(max_tokens) invalid value for the effort parameter", "", EffortInconclusive},
+		{"a bracketed field", "[max_tokens] invalid value for the effort parameter", "", EffortInconclusive},
+		{"an error: prefix", "error: max_tokens: invalid value for the effort parameter", "", EffortInconclusive},
+		{"a request rejected prefix", "request rejected: max_tokens is invalid for effort", "", EffortInconclusive},
+		{"a field label", "field max_tokens: invalid value for the effort parameter", "", EffortInconclusive},
+		{"a parameter label", "parameter max_tokens: invalid value for the effort parameter", "", EffortInconclusive},
+		{"a dotted path", "body.max_tokens: invalid value for the effort parameter", "", EffortInconclusive},
+		{"a field with a value", "stream=true is not supported for effort", "", EffortInconclusive},
+		{"the same with another level", "the max_tokens value is invalid for effort", "high", EffortInconclusive},
+		{"a clause outside the grammar beside structured-style evidence", "reasoning.effort: unsupported value; max_tokens is invalid, see docs", "", EffortInconclusive},
+		{"a later clause naming another subject", "reasoning.effort: unsupported value; Model: gpt-x is invalid", "", EffortInconclusive},
+
+		// the same purpose form with no other field in front is the effort's own, and so is a direct object
+		{"purpose form with no prefix", "invalid value for the effort parameter", "", EffortRejected},
+		{"a model name before a direct object", "model gpt-x does not support the effort parameter", "", EffortRejected},
+		{"a model name before a direct reasoning_effort", "Model o3-mini does not support reasoning_effort", "", EffortRejected},
+
 		// a conflicting clause two or more clauses after the evidence is still seen
 		{"a conflict two clauses after the evidence", "reasoning.effort: unsupported value; bad request; max_tokens: invalid value", "", EffortInconclusive},
 		{"a conflict three clauses after the evidence", "reasoning.effort: unsupported value\nbad request\nsomething else; stream: unsupported", "", EffortInconclusive},

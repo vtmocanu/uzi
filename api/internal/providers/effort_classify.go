@@ -264,13 +264,15 @@ func effortRejected(body []byte, level, wire string) bool {
 	fills := fillWords(level, wire)
 	for _, clause := range splitClauses(msg) {
 		toks := tokenize(clause)
-		if matchF1(toks, nonEffortFieldSet, fills) || matchF2(toks, nonEffortFieldSet, fills) || f3Other.MatchString(clause) || refusesLeadingOtherField(toks) {
+		otherF2, _ := matchF2(toks, nonEffortFieldSet, fills)
+		effortF2, effortDirect := matchF2(toks, effortFieldSet, fills)
+		if matchF1(toks, nonEffortFieldSet, fills) || otherF2 || f3Other.MatchString(clause) || !effortDirect && otherFieldBeforeInd(toks) {
 			return false
 		}
 		if evidence {
 			continue
 		}
-		if matchF1(toks, effortFieldSet, fills) || matchF2(toks, effortFieldSet, fills) {
+		if matchF1(toks, effortFieldSet, fills) || effortF2 {
 			evidence = true
 		} else if m := f3Effort.FindStringSubmatch(clause); m != nil && m[2] == strings.ToLower(wire) {
 			evidence = true
@@ -437,16 +439,53 @@ func skipModelTail(toks []string, i int) int {
 	return i
 }
 
-// refusesLeadingOtherField reports a clause that opens with a non-effort field (`max_tokens: ...`,
-// `stream is ...`) and has a refusal indicator anywhere after it: the clause is about that field,
-// whatever it names later. It is the part of veto (i) that matchF1 and matchF2 miss when the clause
-// does not end where their grammar does.
-func refusesLeadingOtherField(toks []string) bool {
-	if len(toks) < 2 || !isField(toks[0], nonEffortFieldSet) {
+// normField reduces a token to the field name it may carry: an `=...` suffix is dropped and any
+// surrounding quotes, backticks or brackets and trailing colons are stripped, so `'max_tokens':`,
+// `[max_tokens]` and `stream=true` read as max_tokens and stream. It is O(len) and is used only to
+// spot a non-effort field; the F1/F2/F3 tokenisation is unchanged.
+func normField(tok string) string {
+	if i := strings.IndexByte(tok, '='); i >= 0 {
+		tok = tok[:i]
+	}
+	for {
+		t := strings.Trim(strings.TrimRight(tok, ":"), "'\"`()[]{}")
+		if t == tok {
+			return tok
+		}
+		tok = t
+	}
+}
+
+// isOtherField reports whether tok names a non-effort field: the normalised token or its last dotted
+// segment (`body.max_tokens`) is listed. An effort field, judged on the whole token, never is.
+func isOtherField(tok string) bool {
+	n := normField(tok)
+	if effortFieldSet[n] {
 		return false
 	}
-	for i := 1; i < len(toks); i++ {
+	if nonEffortFieldSet[n] {
+		return true
+	}
+	if i := strings.LastIndexByte(n, '.'); i >= 0 {
+		return nonEffortFieldSet[n[i+1:]]
+	}
+	return false
+}
+
+// otherFieldBeforeInd reports a clause in which a non-effort field token precedes a refusal indicator:
+// the clause is about that field, whatever it names later. It catches what matchF1 and matchF2 miss
+// when the clause does not end where their grammar does. The caller exempts an effort F2 direct-object
+// match (`this model does not support the effort parameter`); an effort F3 clause needs no exemption,
+// as its only prefix tokens are an error class and a `...exception` word, never a field.
+func otherFieldBeforeInd(toks []string) bool {
+	last := -1
+	for i := range toks {
 		if n, _ := matchInd(toks, i); n > 0 {
+			last = i
+		}
+	}
+	for i := 0; i < last; i++ {
+		if isOtherField(toks[i]) {
 			return true
 		}
 	}
@@ -480,8 +519,10 @@ func matchF1(toks []string, fields, fills map[string]bool) bool {
 
 // matchF2 is `WORD* IND FILL2* FIELD FIELDTAIL? END` over the whole clause. The free prefix is any
 // tokens, so every indicator start is tried once; the filler run that follows one cannot contain
-// another indicator start, which keeps the scan linear.
-func matchF2(toks []string, fields, fills map[string]bool) bool {
+// another indicator start, which keeps the scan linear. direct reports a match whose FILL2 run holds
+// neither `for` nor `of` (`does not support the effort parameter`); a match with one of them is the
+// purpose form (`invalid value for the effort parameter`), whose subject is the free prefix.
+func matchF2(toks []string, fields, fills map[string]bool) (matched, direct bool) {
 	for i := range toks {
 		n, list := matchInd(toks, i)
 		if n == 0 {
@@ -491,7 +532,9 @@ func matchF2(toks []string, fields, fills map[string]bool) bool {
 		if list {
 			j = skipList(toks, j)
 		}
+		purpose := false
 		for j < len(toks) && (fill2Tokens[toks[j]] || fills[toks[j]]) {
+			purpose = purpose || toks[j] == "for" || toks[j] == "of"
 			j++
 		}
 		if j >= len(toks) || !isField(toks[j], fields) {
@@ -504,8 +547,11 @@ func matchF2(toks []string, fields, fills map[string]bool) bool {
 			j = skipModelTail(toks, j)
 		}
 		if j == len(toks) {
-			return true
+			if !purpose {
+				return true, true
+			}
+			matched = true
 		}
 	}
-	return false
+	return matched, false
 }
