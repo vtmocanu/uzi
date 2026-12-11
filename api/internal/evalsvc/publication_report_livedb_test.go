@@ -243,8 +243,10 @@ func TestPublicationReportAwaitingObservationLegacyLiveDB(t *testing.T) {
 		dropChecks(t, f)
 		awaitingOf(t, f, "before tick", true)
 		f.runtime.tickCI(t.Context())
-		if row := f.currentDraft(t); !row.CiDeadlineAt.Valid {
-			t.Fatal("tick did not schedule the legacy row")
+		// ScheduleEvalPublicationCI sets the deadline either way; only a
+		// scheduled row is polled, which advances the poll count.
+		if row := f.currentDraft(t); !row.CiDeadlineAt.Valid || row.CiPollCount == 0 {
+			t.Fatalf("tick did not schedule and poll the legacy row: deadline=%v polls=%d", row.CiDeadlineAt, row.CiPollCount)
 		}
 	})
 	t.Run("pending row without a base", func(t *testing.T) {
