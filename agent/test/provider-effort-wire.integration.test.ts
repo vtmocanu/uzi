@@ -127,11 +127,9 @@ describe("provider effort wire capture: the pinned Claude CLI (issue #5112)", ()
   }
 
   for (const authStyle of ["bearer", "x_api_key"] as const) {
-    // Five levels at DRIVE_BUDGET_MS each (300 s worst case) plus slack, kept under the hung-file
-    // window the agent-report timeout guard enforces (DEFAULT_STALL_MS - 120 s).
-    it(`${authStyle}: the effort projection of every level equals the fixture`, { timeout: 7 * 60_000 }, async (t) => {
-      observed[authStyle] = {};
-      for (const level of LEVELS) {
+    for (const level of LEVELS) {
+      // One drive is bounded by DRIVE_BUDGET_MS; the rest is slack, under the runner's 120 s cap.
+      it(`${authStyle} ${level}: the effort projection equals the fixture`, { timeout: 90_000 }, async (t) => {
         const { requests, diagnostic } = await drive(authStyle, level);
         let request: CapturedRequest;
         try {
@@ -147,11 +145,11 @@ describe("provider effort wire capture: the pinned Claude CLI (issue #5112)", ()
         const cli = /^claude-cli\/(\S+)/.exec(String(request.headers["user-agent"] ?? ""))?.[1];
         assert.ok(cli, "the request names the CLI version in its user-agent");
         clis.add(cli);
-        observed[authStyle][level] = projection;
+        (observed[authStyle] ??= {})[level] = projection;
         assert.deepEqual(projection, fixture.protocols.anthropic_messages.levels[level],
           `${authStyle} ${level}: the captured projection differs from the fixture; observed ${JSON.stringify(projection)}`);
-      }
-    });
+      });
+    }
   }
 
   it("the projection is identical across both auth styles", () => {
