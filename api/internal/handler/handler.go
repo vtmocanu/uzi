@@ -68,8 +68,12 @@ type Handler struct {
 	// adminProbeAfterDial does nothing. Neither is set in production.
 	adminProbeWrap      func(operatorProbeStore) operatorProbeStore
 	adminProbeAfterDial func()
-	pool                *pgxpool.Pool
-	q                   *store.Queries
+	// providerProbeAfterWrite is a test-only seam of the user Test (providers_probe.go): it runs between
+	// the evidence write and the reread that confirms the tuple. A nil one does nothing; it is not set in
+	// production.
+	providerProbeAfterWrite func()
+	pool                    *pgxpool.Pool
+	q                       *store.Queries
 	// analyticsPrecomputedDoc is a test seam for the stored all-time Spend read; nil reads h.q
 	// (issue #4771).
 	analyticsPrecomputedDoc func(ctx context.Context, section, key string) (doc []byte, generatedAt time.Time, err error)

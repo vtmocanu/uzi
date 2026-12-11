@@ -96,8 +96,10 @@ func TestCodexProviderRoutesLiveDB(t *testing.T) {
 	if r := bearerReqBody(f.router, http.MethodPut, id+"/key", f.uzc, `{"key":"replacement-dummy-key"}`); r.Code != http.StatusUnauthorized {
 		t.Fatalf("bearer key: %d %s", r.Code, r.Body.String())
 	}
+	// A body-less Test also sends the effort request of the caller's resolved level (issue #5112), here
+	// the built-in medium: three requests, the third answered with an envelope that is not a response.
 	rec = bearerReqBody(f.router, http.MethodPost, id+"/test", f.uzc, "")
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"auth_result":"ok"`) || !strings.Contains(rec.Body.String(), `"tool_result":"passed"`) || hits.Load() != 2 {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"auth_result":"ok"`) || !strings.Contains(rec.Body.String(), `"tool_result":"passed"`) || hits.Load() != 3 {
 		t.Fatalf("probe: %d %s hits=%d", rec.Code, rec.Body.String(), hits.Load())
 	}
 	// A valid default must not hide an unsupported alias in the stored profile.
@@ -121,7 +123,7 @@ func TestCodexProviderRoutesLiveDB(t *testing.T) {
 		}
 	}
 	readKey(&keyAfter, &revAfter)
-	if hits.Load() != 2 || !bytes.Equal(keyBefore, keyAfter) || revBefore != revAfter {
+	if hits.Load() != 3 || !bytes.Equal(keyBefore, keyAfter) || revBefore != revAfter {
 		t.Errorf("invalid profile used key: hits=%d revision=%d -> %d ciphertext changed=%v", hits.Load(), revBefore, revAfter, !bytes.Equal(keyBefore, keyAfter))
 	}
 	cliMustExec(t, f.pool, `UPDATE model_provider_revisions SET model_map = $2 WHERE provider_id = $1`, p.ID, string(raw))
@@ -130,7 +132,7 @@ func TestCodexProviderRoutesLiveDB(t *testing.T) {
 	// Wrong kind must fail before networking even though the provider still owns the row.
 	cliMustExec(t, f.pool, `UPDATE user_secrets SET kind = 'anthropic_compatible_key' WHERE user_id = $1 AND provider_id = $2`, f.user, p.ID)
 	rec = bearerReqBody(f.router, http.MethodPost, id+"/test", f.uzc, "")
-	if rec.Code != http.StatusNotFound || hits.Load() != 2 {
+	if rec.Code != http.StatusNotFound || hits.Load() != 3 {
 		t.Fatalf("wrong kind: %d %s hits=%d", rec.Code, rec.Body.String(), hits.Load())
 	}
 	readKey(&keyBefore, &revBefore)
@@ -144,7 +146,7 @@ func TestCodexProviderRoutesLiveDB(t *testing.T) {
 		}
 	}
 	readKey(&keyAfter, &revAfter)
-	if hits.Load() != 2 || !bytes.Equal(keyBefore, keyAfter) || revBefore != revAfter {
+	if hits.Load() != 3 || !bytes.Equal(keyBefore, keyAfter) || revBefore != revAfter {
 		t.Errorf("wrong kind mutated key: hits=%d revision=%d -> %d ciphertext changed=%v", hits.Load(), revBefore, revAfter, !bytes.Equal(keyBefore, keyAfter))
 	}
 	rec = cookieReq(t, f.router, http.MethodDelete, id+"/key", f.jwt, "")
@@ -159,7 +161,7 @@ func TestCodexProviderRoutesLiveDB(t *testing.T) {
 	// A valid ciphertext sealed for the Claude kind cannot authenticate as a Codex key.
 	cliMustExec(t, f.pool, `UPDATE user_secrets SET ciphertext = (SELECT ciphertext FROM user_secrets WHERE user_id = $1 AND provider_id = $2) WHERE user_id = $1 AND provider_id = $3`, f.user, claude.ID, p.ID)
 	rec = bearerReqBody(f.router, http.MethodPost, id+"/test", f.uzc, "")
-	if rec.Code != http.StatusInternalServerError || hits.Load() != 2 {
+	if rec.Code != http.StatusInternalServerError || hits.Load() != 3 {
 		t.Fatalf("wrong AAD: %d %s hits=%d", rec.Code, rec.Body.String(), hits.Load())
 	}
 	f.setKey(t, p.ID)
