@@ -1733,11 +1733,15 @@ describe("buildCIFixPlanPrompt empty log tail note", () => {
   it("renders the note right after the header for an empty tail (R1)", () => {
     const block = jobBlock(build([{ name: "lint-repo", stage: "lint", logTail: "" }]), "lint-repo");
     assert.ok(block[1]?.includes(NOTE), "note follows the header");
+    // Second, so it never masks the note check on the base: nothing but the note,
+    // in particular no raw tail bytes, follows the header.
+    assert.equal(block.length, 2, "header + note, nothing else");
   });
 
-  it("renders the note for a whitespace-only tail (R2)", () => {
-    const p = build([{ name: "lint-repo", stage: "lint", logTail: "  \n\t" }]);
-    assert.ok(p.includes(NOTE), "note present for a whitespace-only tail");
+  it("renders the note right after the header for a whitespace-only tail (R2)", () => {
+    const block = jobBlock(build([{ name: "lint-repo", stage: "lint", logTail: "  \n\t" }]), "lint-repo");
+    assert.ok(block[1]?.includes(NOTE), "note follows the header for a whitespace-only tail");
+    assert.equal(block.length, 2, "header + note, nothing else");
   });
 
   for (const [label, tail] of [["an empty", ""], ["a whitespace-only", "  \n\t"]] as const) {
