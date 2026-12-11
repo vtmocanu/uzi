@@ -198,7 +198,7 @@ describe("AdminHoldoutImages", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await waitFor(() => expect(screen.queryByRole("button", { name: `Remove ${DIGEST_A}` })).toBeNull());
     expect(screen.getByRole("status").textContent).toBe(`Removed ${DIGEST_A}`);
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: `Remove ${DIGEST_B}` }));
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("button", { name: `Remove ${DIGEST_B}` })));
   });
 
   it("moves focus to the field when the last approved image is removed", async () => {
@@ -212,7 +212,7 @@ describe("AdminHoldoutImages", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: /^remove image$/i }));
 
     await screen.findByText(/no approved holdout images/i);
-    expect(document.activeElement).toBe(field());
+    await waitFor(() => expect(document.activeElement).toBe(field()));
   });
 
   it("cancelling the confirmation leaves the digest approved", async () => {
