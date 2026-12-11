@@ -183,8 +183,8 @@ ignore effort, or behave differently for another model, a run override or a suba
   A message that names only the effort value (`'xhigh' is not supported`) is, on its own, `inconclusive`. In the
   quoted-list form (`unsupported <field> value: '<level>', expected one of (...)`) the field must be
   the effort field and the quoted value must equal the value sent. Alternatively, the error's typed
-  `param` is exactly the effort path that was sent (`output_config.effort` for Claude,
-  `reasoning.effort` for Codex) and its `code` is `unsupported_value`, `unsupported_parameter` or
+  `param` is one of the two effort paths (`output_config.effort` or `reasoning.effort`, matched
+  case-insensitively) and its `code` is `unsupported_value`, `unsupported_parameter` or
   `invalid_value`; that works even when the error has no message. Either way nothing else may point
   at another cause: the message, `code` and `type` must not mention a key, token, credential,
   permission, rate or quota, and the message must not refuse a different field (`max_tokens`,
