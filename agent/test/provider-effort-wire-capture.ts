@@ -37,7 +37,11 @@ export interface CapturedRequest {
   body: string;
 }
 
-/** The three outcomes the plan treats as a material change, not as something to paper over. */
+/** A captured request the fixture cannot represent, which fails the capture instead of being papered
+ *  over: no effort field was sent (`sends_no_effort`), the effort field is not a string
+ *  (`non_string_effort`), or the request carries a budget member the projection does not record
+ *  (`unprojected_budget_member`, which would raise the probe's minimum output budget). The first two
+ *  are contingencies the plan names; the third is this harness's own guard on that budget rule. */
 class WireContingency extends Error {
   constructor(readonly kind: "sends_no_effort" | "non_string_effort" | "unprojected_budget_member", message: string) {
     super(`${kind}: ${message}`);

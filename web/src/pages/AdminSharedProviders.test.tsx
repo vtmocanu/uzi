@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { AdminSharedProviders } from "./AdminSharedProviders";
-import { api, type AdminProviderGrants, type AdminSharedProvider, type ProviderEffortCheck, type User } from "../lib/api";
+import { api, type AdminProviderGrants, type AdminSharedProvider, type ProviderEffortCheck, type ProviderProbe, type User } from "../lib/api";
 import { ApiError } from "../lib/apiError";
 
 vi.mock("../lib/api", async (importOriginal) => {
@@ -1117,6 +1117,53 @@ describe("AdminSharedProviders — organization key effort check (issue #5112)",
     // Once the card is gone (the next Test starts), the stored result shows again.
     mockApi.adminTestOperatorKey.mockReturnValue(new Promise(() => {}));
     fireEvent.click(testButton());
+    await waitFor(() => expect(block()).toBeNull());
+    expect(screen.getByTestId("probe-results-o1").textContent).toMatch(/^Authentication rejected by the gatewayTool use not supported/);
+  });
+
+  // The tuple carries no key identity beyond set_at, so a disable and re-enable elsewhere leaves it
+  // unchanged while the stored probe (paired with the key it tested) goes absent.
+  const withProbe = (probe?: ProviderProbe) =>
+    operator({ operator_key: { present: true, enabled: true, set_at: "2026-11-20T10:00:00Z", ...(probe && { probe }) } });
+
+  it("drops the result and the old key's lines when the reload shows no stored result for the same key state", async () => {
+    await renderPage([operator()]);
+    fireEvent.change(picker(), { target: { value: "high" } });
+    mockApi.adminTestOperatorKey.mockResolvedValue({ probe: OK_PROBE, effort_check: ACCEPTED });
+    mockApi.adminListSharedProviders.mockResolvedValue({ providers: [withProbe()] });
+    const loads = mockApi.adminListSharedProviders.mock.calls.length;
+    fireEvent.click(testButton());
+    await waitFor(() => expect(mockApi.adminListSharedProviders.mock.calls.length).toBeGreaterThan(loads));
+    await waitFor(() => expect(testButton().disabled).toBe(false));
+    await waitFor(() => expect(block()).toBeNull());
+    const results = screen.getByTestId("probe-results-o1");
+    expect(results.textContent).toBe("Not tested yet.");
+  });
+
+  it("keeps the result through reloads that show its own stored result, and drops it once another Test changes that result", async () => {
+    mockApi.adminSetProviderAllUsers.mockResolvedValue(null);
+    await renderPage([operator()]);
+    fireEvent.change(picker(), { target: { value: "high" } });
+    mockApi.adminTestOperatorKey.mockResolvedValue({ probe: OK_PROBE, effort_check: ACCEPTED });
+    // Each read returns fresh objects, as the API does.
+    mockApi.adminListSharedProviders.mockResolvedValue({ providers: [withProbe({ ...OK_PROBE })] });
+    let loads = mockApi.adminListSharedProviders.mock.calls.length;
+    fireEvent.click(testButton());
+    await waitFor(() => expect(mockApi.adminListSharedProviders.mock.calls.length).toBeGreaterThan(loads));
+    await waitFor(() => expect(testButton().disabled).toBe(false));
+    expect(lines()).toEqual([ACCEPTED_TEXT, CAVEAT]);
+
+    const reload = async (probe: ProviderProbe) => {
+      mockApi.adminListSharedProviders.mockResolvedValue({ providers: [withProbe(probe)] });
+      loads = mockApi.adminListSharedProviders.mock.calls.length;
+      fireEvent.click(screen.getByRole("switch", { name: /^All users can use org-gateway/ }));
+      await waitFor(() => expect(mockApi.adminListSharedProviders.mock.calls.length).toBeGreaterThan(loads));
+      await screen.findByText("Every user can now use org-gateway.");
+    };
+    await reload({ ...OK_PROBE });
+    expect(lines()).toEqual([ACCEPTED_TEXT, CAVEAT]);
+    // Another admin's later Test rewrote the stored result: show it, not the held one.
+    await reload({ auth_result: "rejected", tool_result: "not_supported", probed_at: "2026-11-23T00:00:00Z" });
     await waitFor(() => expect(block()).toBeNull());
     expect(screen.getByTestId("probe-results-o1").textContent).toMatch(/^Authentication rejected by the gatewayTool use not supported/);
   });

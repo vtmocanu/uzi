@@ -18,8 +18,9 @@
 // uses dangerouslySetInnerHTML.
 
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
-import { api, type AdminSharedProvider, type ProviderAuthStyle, type ProviderDTO, type ProviderEffortCheck, type ProviderModelMap, type ProviderProbe, type User } from "../lib/api";
+import { api, type AdminSharedProvider, type ProviderAuthStyle, type ProviderDTO, type ProviderModelMap, type ProviderProbe, type User } from "../lib/api";
 import { ApiError, errorMessage } from "../lib/apiError";
+import { heldEffort, reconcileHeld, type HeldEffort } from "../lib/heldEffort";
 import { keyShapeWarningText } from "../lib/providerKeyShape";
 import { sanitizeLabel } from "../lib/sanitizeLabel";
 import { useAsyncData } from "../lib/useAsyncData";
@@ -585,12 +586,19 @@ function OperatorKeyPanel({
   // The invocation's own probe is kept with its check: the reload that follows a Test clears the
   // overlay and shows the stored probe, which another admin's Test of the same key may have written
   // since. The effort card therefore always sits beside the authentication and tool lines of the
-  // Test that produced it (null: that Test brought none, and the card says so).
-  const [effort, setEffort] = useState<{ check: ProviderEffortCheck; tuple: string; probe: ProviderProbe | null } | null>(null);
-  const effortCheck = effort?.tuple === tuple ? effort.check : null;
-  // A Test shows its server result until a key write or list reload supplies a newer provider; while
-  // its effort card is shown, the lines are that Test's own.
-  const shownProbe = (effortCheck ? effort?.probe : null) ?? probe ?? key.probe ?? null;
+  // Test that produced it (null: that Test brought none, and the card says so). The tuple carries
+  // no key identity beyond set_at, so a reload that shows the stored probe gone or changed (the key
+  // disabled and re-enabled, or another admin's later Test) ends the hold: see lib/heldEffort.
+  const [effort, setEffort] = useState<HeldEffort | null>(null);
+  // A Test shows its server result until a key write or list reload supplies a newer provider.
+  const stored = probe ?? key.probe ?? null;
+  const held = effort && reconcileHeld(effort, stored);
+  useEffect(() => {
+    if (held !== effort) setEffort(held);
+  }, [held, effort]);
+  const effortCheck = held?.tuple === tuple ? held.check : null;
+  // While its effort card is shown, the lines are that Test's own.
+  const shownProbe = (effortCheck ? held?.probe : null) ?? stored;
 
   // Clicking Edit swaps this card for the edit form, which unmounts the panel while a key action
   // may still be in flight. That action's reply must then neither overlay its (older) answer on the
@@ -675,7 +683,7 @@ function OperatorKeyPanel({
         ) : (
           <p className="text-faint">Not tested yet.</p>
         )}
-        {effortCheck && <EffortCheckResult check={effortCheck} testId={`effort-check-${p.id}`} earlierProbe={!effort?.probe} />}
+        {effortCheck && <EffortCheckResult check={effortCheck} testId={`effort-check-${p.id}`} earlierProbe={!held?.probe} />}
       </div>
 
       {/* Beside the key's state and Test result, above the control that fixes it (Replace key). */}
@@ -768,7 +776,7 @@ function OperatorKeyPanel({
                         warnFrom(res.key_shape_warning);
                         const probe = res.probe;
                         if (mounted.current && probe) onApplyProbe(probe);
-                        if (mounted.current && res.effort_check) setEffort({ check: res.effort_check, tuple, probe });
+                        if (mounted.current && res.effort_check) setEffort(heldEffort(res.effort_check, tuple, probe, stored));
                         await onStale();
                       }, "Failed to test the organization key");
                     } finally {

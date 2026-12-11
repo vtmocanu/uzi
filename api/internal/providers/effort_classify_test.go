@@ -315,6 +315,15 @@ func TestEffortStructuredEvidence(t *testing.T) {
 		{"another param", `"max_tokens"`, `"unsupported_value"`, "bad", EffortInconclusive, ""},
 		{"a non-string param", `["reasoning.effort"]`, `"unsupported_value"`, "bad", EffortInconclusive, ""},
 		{"a leaf name is not a whole path", `"effort"`, `"unsupported_value"`, "bad", EffortInconclusive, ""},
+		// LiteLLM's proxy sometimes sends the string "None" for a missing param: no veto, and no
+		// structured evidence either, so the observed message decides.
+		{"a None param string with the observed message", `"None"`, `"400"`, observedEffortError, EffortRejected, ""},
+		{"a null param string with the observed message", `"null"`, `"400"`, observedEffortError, EffortRejected, ""},
+		{"a padded mixed-case None param with the observed message", `"  NoNe "`, `"400"`, observedEffortError, EffortRejected, ""},
+		{"a blank param with the observed message", `"   "`, `"400"`, observedEffortError, EffortRejected, ""},
+		{"a None param with an unrelated message", `"None"`, `"400"`, "bad", EffortInconclusive, ""},
+		{"a None param is no structured evidence", `"None"`, `"unsupported_value"`, "bad", EffortInconclusive, ""},
+		{"a None param with a conflicting field", `"None"`, `"400"`, "max_tokens: " + observedEffortError, EffortInconclusive, ""},
 	}
 	g := newEffortGateway(t)
 	for _, pr := range effortProtos {

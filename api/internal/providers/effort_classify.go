@@ -249,8 +249,9 @@ var structuredCodes = map[string]bool{"unsupported_value": true, "unsupported_pa
 // its subject is whatever precedes the indicator. Nothing but "model" is ever exempt. A clause that is
 // only a non-effort field name also vetoes: the ". " split cut it off from the sentence it labels.
 //
-// Two body-level rules come before the clauses. A typed param that is a non-empty string and not an
-// effort field (max_tokens, stream, body.max_tokens) points the error at another field, so the body is
+// Two body-level rules come before the clauses. A typed param that is a string other than blank, none
+// or null (any case, trimmed; LiteLLM's proxy sends "None" for a missing param) and not an effort field
+// (max_tokens, stream, body.max_tokens) points the error at another field, so the body is
 // inconclusive whatever the message says; effort and reasoning_effort count as effort fields for that
 // veto only and are never structured evidence, which stays the exact effort path. A message that is
 // present but neither a string nor null is a malformed body and is inconclusive; an absent or null
@@ -276,6 +277,11 @@ func effortRejected(body []byte, level, wire string) bool {
 	// words. An effort alias (reasoning_effort, effort) is an effort field for this veto only; it is
 	// not structured evidence below, which stays an exact path.
 	paramNorm := strings.ToLower(strings.TrimSpace(param))
+	// LiteLLM's proxy sometimes sends the string "None" (or "null") for a param it has none for, which
+	// is an absent param: no veto and no structured evidence.
+	if paramNorm == "none" || paramNorm == "null" {
+		paramNorm = ""
+	}
 	if paramNorm != "" && !effortFieldSet[paramNorm] {
 		return false
 	}

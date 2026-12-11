@@ -187,8 +187,10 @@ ignore effort, or behave differently for another model, a run override or a suba
   case-insensitively) and its `code` is `unsupported_value`, `unsupported_parameter` or
   `invalid_value`; that works even when the error has no message. Either way nothing else may point
   at another cause: the message, `code` and `type` must not mention a key, token, credential,
-  permission, rate or quota, and the message must not refuse a different field (`max_tokens`,
-  `model`, `stream` and the like).
+  permission, rate or quota, the message must not refuse a different field (`max_tokens`,
+  `model`, `stream` and the like), and a typed `param` that names another field (`max_tokens`,
+  `stream`) also makes it `inconclusive`. A `param` that is blank, `none` or `null` (LiteLLM's proxy
+  sometimes sends the string `"None"`) counts as absent.
 - **inconclusive**: anything else, including a generic 400, an auth failure, 429, 5xx, a timeout
   and a malformed or oversized reply.
 

@@ -26,12 +26,12 @@ import {
   api,
   type ProviderAuthStyle,
   type ProviderDTO,
-  type ProviderEffortCheck,
   type ProviderModelMap,
   type ProviderProbe,
   type ProvidersList,
 } from "../lib/api";
 import { ApiError, errorMessage } from "../lib/apiError";
+import { heldEffort, reconcileHeld, type HeldEffort } from "../lib/heldEffort";
 import { keyShapeWarningText } from "../lib/providerKeyShape";
 import { sanitizeLabel } from "../lib/sanitizeLabel";
 import { EffortCheckResult } from "./EffortCheckResult";
@@ -260,10 +260,16 @@ function ProviderRow({
   // The Test's own probe is kept with its check: a list reload (another row's action, a source
   // change) replaces the stored probe, which a Test of the same key elsewhere may have rewritten.
   // While the card is shown, the authentication and tool lines are this Test's (null: it brought
-  // none, and the card says the lines are from an earlier Test).
-  const [effort, setEffort] = useState<{ check: ProviderEffortCheck; tuple: string; probe: ProviderProbe | null } | null>(null);
-  const effortCheck = effort?.tuple === testedTuple(p) ? effort.check : null;
-  const shownProbe = (effortCheck ? effort?.probe : null) ?? p.probe;
+  // none, and the card says the lines are from an earlier Test). A reload that then shows the
+  // stored probe gone or changed (the key replaced, or another Test) ends the hold, since the
+  // tuple above carries no key identity: see lib/heldEffort.
+  const [effort, setEffort] = useState<HeldEffort | null>(null);
+  const held = effort && reconcileHeld(effort, p.probe);
+  useEffect(() => {
+    if (held !== effort) setEffort(held);
+  }, [held, effort]);
+  const effortCheck = held?.tuple === testedTuple(p) ? held.check : null;
+  const shownProbe = (effortCheck ? held?.probe : null) ?? p.probe;
   const disclosureId = `${uid}-disclosure`;
   const effortId = `${uid}-effort`;
   const disclosureRef = useRef<HTMLElement>(null);
@@ -354,7 +360,7 @@ function ProviderRow({
         async () => {
           const res = await api.testProvider(p.id, effortLevel || undefined);
           warnFrom(res.key_shape_warning);
-          if (res.effort_check) setEffort({ check: res.effort_check, tuple, probe: res.probe });
+          if (res.effort_check) setEffort(heldEffort(res.effort_check, tuple, res.probe, p.probe));
           // A null probe is no new result: the stored one stays on screen.
           if (res.probe) onProbe(p.id, res.probe);
         },
@@ -436,7 +442,7 @@ function ProviderRow({
               <ProbeResults probe={shownProbe} />
               {/* Live, so the result a Test brings is read out; it starts empty, so a list load is not. */}
               <div aria-live="polite">
-                {effortCheck && <EffortCheckResult check={effortCheck} testId={`effort-check-${p.id}`} earlierProbe={!effort?.probe} />}
+                {effortCheck && <EffortCheckResult check={effortCheck} testId={`effort-check-${p.id}`} earlierProbe={!held?.probe} />}
               </div>
             </dd>
           </>
