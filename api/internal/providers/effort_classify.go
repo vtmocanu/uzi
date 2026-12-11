@@ -245,6 +245,12 @@ func effortRejected(body []byte, level, wire string) bool {
 	}
 	param, _ := rawString(e["param"])
 	code, _ := rawString(e["code"])
+	errType, _ := rawString(e["type"])
+	// An auth, key, quota or permission failure carried in the typed fields is not an effort rejection,
+	// whatever the message says.
+	if hasDisqualifier(strings.ToLower(code)) || hasDisqualifier(strings.ToLower(errType)) {
+		return false
+	}
 	evidence := effortPathSet[strings.ToLower(strings.TrimSpace(param))] && structuredCodes[strings.ToLower(strings.TrimSpace(code))]
 
 	msg, hasMsg := rawString(e["message"])
@@ -258,7 +264,7 @@ func effortRejected(body []byte, level, wire string) bool {
 	fills := fillWords(level, wire)
 	for _, clause := range splitClauses(msg) {
 		toks := tokenize(clause)
-		if matchF1(toks, nonEffortFieldSet, fills) || matchF2(toks, nonEffortFieldSet, fills) || f3Other.MatchString(clause) {
+		if matchF1(toks, nonEffortFieldSet, fills) || matchF2(toks, nonEffortFieldSet, fills) || f3Other.MatchString(clause) || refusesLeadingOtherField(toks) {
 			return false
 		}
 		if evidence {
@@ -293,7 +299,7 @@ func splitClauses(lower string) []string {
 // so api_key, x-api-key and insufficient_quota split into their words; max_tokens yields "tokens",
 // which is not disqualifying.
 func hasDisqualifier(lower string) bool {
-	for _, tok := range strings.FieldsFunc(lower, func(r rune) bool { return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9') }) {
+	for _, tok := range strings.FieldsFunc(lower, func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') }) {
 		switch tok {
 		case "key", "keys", "token", "rate", "quota", "forbidden", "unauthorized", "unauthenticated":
 			return true
@@ -429,6 +435,22 @@ func skipModelTail(toks []string, i int) int {
 		return j + 1
 	}
 	return i
+}
+
+// refusesLeadingOtherField reports a clause that opens with a non-effort field (`max_tokens: ...`,
+// `stream is ...`) and has a refusal indicator anywhere after it: the clause is about that field,
+// whatever it names later. It is the part of veto (i) that matchF1 and matchF2 miss when the clause
+// does not end where their grammar does.
+func refusesLeadingOtherField(toks []string) bool {
+	if len(toks) < 2 || !isField(toks[0], nonEffortFieldSet) {
+		return false
+	}
+	for i := 1; i < len(toks); i++ {
+		if n, _ := matchInd(toks, i); n > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // matchF1 is `FIELD FILL* IND TAIL? END` over the whole clause: a single left-to-right pass.

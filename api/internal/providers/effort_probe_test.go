@@ -499,6 +499,45 @@ func TestProbeEffortNeverLogsOrReturnsBodies(t *testing.T) {
 	}
 }
 
+// The effort step reads a body only for a 2xx, 400 or 422. A 500 or 429 whose headers arrive and whose
+// body then stalls is answered at once, because the body is never read; a probe that read it would
+// wait out the step timeout.
+func TestProbeEffortDoesNotReadOtherStatusBodies(t *testing.T) {
+	const stepTimeout = 4 * time.Second
+	g := newEffortGateway(t)
+	for _, pr := range effortProtos {
+		for _, status := range []int{500, 429} {
+			t.Run(fmt.Sprintf("%s/%d", pr.name, status), func(t *testing.T) {
+				g.set(pr.okAuth(), pr.okTool(), reply{})
+				g.mu.Lock()
+				g.custom = func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(status)
+					w.(http.Flusher).Flush()
+					select {
+					case <-r.Context().Done():
+					case <-time.After(2 * stepTimeout):
+					}
+				}
+				g.mu.Unlock()
+				p, _ := newEffortProber(t, g, pr, stepTimeout)
+				start := time.Now()
+				res, err := p.Probe(context.Background(), effortTarget(pr, "medium"))
+				elapsed := time.Since(start)
+				if err != nil || res.Effort != EffortInconclusive || res.EffortReason != "" {
+					t.Fatalf("result = %+v, %v", res, err)
+				}
+				if elapsed >= stepTimeout/2 {
+					t.Errorf("the probe took %v with a %v step timeout: it waited on a body it should not read", elapsed, stepTimeout)
+				}
+				if n := len(g.take()); n != 3 {
+					t.Errorf("%d requests, want 3", n)
+				}
+			})
+		}
+	}
+}
+
 func jsonString(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)

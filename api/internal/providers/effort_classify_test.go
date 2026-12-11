@@ -75,6 +75,7 @@ func TestEffortObservedGatewayError(t *testing.T) {
 		{"prefixed with a model group line", "OpenAIException - " + observedEffortError + "\nReceived Model Group=corp-group", "", EffortRejected},
 		{"other litellm 400/422 classes", "litellm.UnprocessableEntityError: OpenAIException - " + observedEffortError, "", EffortRejected},
 		{"trailing period", observedEffortError + ".", "", EffortRejected},
+		{"a model group sentence after a period", observedEffortError + ". Received Model Group=corp-group", "", EffortRejected},
 		{"upper case and spacing", "OPENAIEXCEPTION  -  Unsupported  Reasoning_Effort Value: 'Medium',  Expected One Of ('XHIGH','HIGH','LOW','OFF')", "", EffortRejected},
 		{"bracketed list", strings.Replace(strings.Replace(observedEffortError, "(", "[", 1), ")", "]", 1), "", EffortRejected},
 		{"bare reasoning.effort field", strings.Replace(observedEffortError, "reasoning_effort", "reasoning.effort", 1), "", EffortRejected},
@@ -145,8 +146,56 @@ func TestEffortRejectionGrammar(t *testing.T) {
 		{"forbidden and effort", "reasoning.effort: unsupported value; forbidden", "", EffortInconclusive},
 		{"unauthorized and effort", "reasoning.effort: unsupported value; unauthorized", "", EffortInconclusive},
 		{"x-api-key and effort", "reasoning.effort: unsupported value; x-api-key missing", "", EffortInconclusive},
+
+		// another field's own error is not the effort's, whatever it goes on to name
+		{"max_tokens invalid for the effort parameter", "max_tokens: invalid value for the effort parameter", "", EffortInconclusive},
+		{"max_tokens is invalid for effort", "max_tokens is invalid for effort", "", EffortInconclusive},
+		{"max_tokens is not supported for effort", "max_tokens is not supported for effort", "", EffortInconclusive},
+		{"stream is not supported for effort", "stream is not supported for effort", "", EffortInconclusive},
+
+		// a conflicting clause two or more clauses after the evidence is still seen
+		{"a conflict two clauses after the evidence", "reasoning.effort: unsupported value; bad request; max_tokens: invalid value", "", EffortInconclusive},
+		{"a conflict three clauses after the evidence", "reasoning.effort: unsupported value\nbad request\nsomething else; stream: unsupported", "", EffortInconclusive},
 	}
 	runErrorCases(t, cases, 2)
+}
+
+// An auth, key, quota or permission cause in the error's typed `code` or `type` is inconclusive on a
+// 400 or 422, whatever the message says; the codes and types a real rejection carries are not.
+func TestEffortAuthCauseInCodeOrType(t *testing.T) {
+	const msg = "reasoning_effort is invalid"
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"openai invalid_api_key code", `{"error":{"code":"invalid_api_key","param":null,"message":` + jsonString(msg) + `}}`, EffortInconclusive},
+		{"anthropic authentication_error type", `{"type":"error","error":{"type":"authentication_error","message":` + jsonString(msg) + `}}`, EffortInconclusive},
+		{"anthropic permission_error type", `{"type":"error","error":{"type":"permission_error","message":` + jsonString(msg) + `}}`, EffortInconclusive},
+		{"anthropic rate_limit_error type", `{"type":"error","error":{"type":"rate_limit_error","message":` + jsonString(msg) + `}}`, EffortInconclusive},
+		{"insufficient_quota code", `{"error":{"code":"insufficient_quota","param":null,"message":` + jsonString(msg) + `}}`, EffortInconclusive},
+		{"auth code beside effort evidence", `{"error":{"code":"invalid_api_key","param":"reasoning.effort","message":"unsupported value"}}`, EffortInconclusive},
+		{"auth type with no message", `{"error":{"type":"authentication_error","param":"reasoning.effort","code":"unsupported_value"}}`, EffortInconclusive},
+
+		{"invalid_request_error type", `{"type":"error","error":{"type":"invalid_request_error","message":` + jsonString(msg) + `}}`, EffortRejected},
+		{"string 400 code", `{"error":{"code":"400","param":null,"message":` + jsonString(msg) + `}}`, EffortRejected},
+		{"unsupported_value code", `{"error":{"type":"invalid_request_error","code":"unsupported_value","param":"reasoning.effort","message":"bad"}}`, EffortRejected},
+		{"unsupported_parameter code", `{"error":{"type":"invalid_request_error","code":"unsupported_parameter","param":"output_config.effort","message":"bad"}}`, EffortRejected},
+		{"invalid_value code", `{"error":{"type":"invalid_request_error","code":"invalid_value","param":"reasoning.effort","message":"bad"}}`, EffortRejected},
+	}
+	g := newEffortGateway(t)
+	for _, pr := range effortProtos {
+		for _, status := range []int{400, 422} {
+			for _, c := range cases {
+				t.Run(pr.name+"/"+strconv.Itoa(status)+"/"+c.name, func(t *testing.T) {
+					res, reqs := probeEffort(t, g, pr, "medium", pr.okAuth(), pr.okTool(), reply{status: status, body: c.body})
+					if len(reqs) != 3 || res.Effort != c.want {
+						t.Fatalf("result = %+v, %d requests, want effort %q", res, len(reqs), c.want)
+					}
+				})
+			}
+		}
+	}
 }
 
 // "tokens" (from max_tokens), "generate" and "accurate" are whole words that are not disqualifiers.
@@ -180,6 +229,7 @@ func TestEffortStructuredEvidence(t *testing.T) {
 		{"effort param with a key-invalid message", `"reasoning.effort"`, `"unsupported_value"`, "Invalid API key provided", EffortInconclusive, ""},
 		{"effort param with a rate message", `"reasoning.effort"`, `"unsupported_value"`, "rate limit", EffortInconclusive, ""},
 		{"effort param with a conflicting field", `"reasoning.effort"`, `"unsupported_value"`, "max_tokens: invalid value", EffortInconclusive, ""},
+		{"effort param with a conflicting field in a later clause", `"reasoning.effort"`, `"unsupported_value"`, "bad; something; max_tokens: invalid value", EffortInconclusive, ""},
 		{"effort param with another code", `"reasoning.effort"`, `"invalid_api_key"`, "bad", EffortInconclusive, ""},
 		{"effort param with a numeric code", `"reasoning.effort"`, `400`, "bad", EffortInconclusive, ""},
 		{"effort param with no code", `"reasoning.effort"`, `null`, "bad", EffortInconclusive, ""},
@@ -194,6 +244,35 @@ func TestEffortStructuredEvidence(t *testing.T) {
 				t.Run(pr.name+"/"+strconv.Itoa(status)+"/"+c.name, func(t *testing.T) {
 					body := `{"error":{"message":` + jsonString(c.msg) + `,"param":` + c.param + `,"code":` + c.code + `}}`
 					res, reqs := probeEffort(t, g, pr, "medium", pr.okAuth(), pr.okTool(), reply{status: status, body: body})
+					if len(reqs) != 3 || res.Effort != c.want {
+						t.Fatalf("result = %+v, %d requests, want effort %q", res, len(reqs), c.want)
+					}
+				})
+			}
+		}
+	}
+}
+
+// Structured evidence stands on its own: with no usable message there is no text to conflict with it.
+func TestEffortStructuredEvidenceWithoutMessage(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"no message key", `{"error":{"param":"reasoning.effort","code":"unsupported_value"}}`, EffortRejected},
+		{"message null", `{"error":{"message":null,"param":"output_config.effort","code":"unsupported_parameter"}}`, EffortRejected},
+		{"message a number", `{"error":{"message":7,"param":"reasoning.effort","code":"invalid_value"}}`, EffortRejected},
+		{"no message and a code that is not structured evidence", `{"error":{"param":"reasoning.effort","code":"400"}}`, EffortInconclusive},
+		{"no message and another param", `{"error":{"param":"max_tokens","code":"unsupported_value"}}`, EffortInconclusive},
+		{"no message and no param", `{"error":{"code":"unsupported_value"}}`, EffortInconclusive},
+	}
+	g := newEffortGateway(t)
+	for _, pr := range effortProtos {
+		for _, status := range []int{400, 422} {
+			for _, c := range cases {
+				t.Run(pr.name+"/"+strconv.Itoa(status)+"/"+c.name, func(t *testing.T) {
+					res, reqs := probeEffort(t, g, pr, "medium", pr.okAuth(), pr.okTool(), reply{status: status, body: c.body})
 					if len(reqs) != 3 || res.Effort != c.want {
 						t.Fatalf("result = %+v, %d requests, want effort %q", res, len(reqs), c.want)
 					}

@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"testing"
+
+	"github.com/vtmocanu/uzi/api/internal/agenttmpl"
 )
 
 // wireFixture is fixtures/provider-effort-wire/wire.json, written by the agent capture tests from the
@@ -60,6 +62,43 @@ func (fx *wireFixture) level(t *testing.T, protocol, level string) wireLevel {
 
 func (fx *wireFixture) headerValue(protocol, level, name string) string {
 	return strings.Join(fx.Protocols[protocol].Levels[level].CompanionHeaders[name], ",")
+}
+
+// The level sets of the fixture and of the probe's wire spec are each exactly the closed set of
+// effort levels the product accepts, so a level added there cannot be silently untested here.
+func TestEffortLevelSetsEqualAgenttmplEffortLevels(t *testing.T) {
+	want := append([]string(nil), agenttmpl.EffortLevels...)
+	sort.Strings(want)
+	keys := func(m map[string]string) []string {
+		var out []string
+		for k := range m {
+			out = append(out, k)
+		}
+		sort.Strings(out)
+		return out
+	}
+	fx := loadWireFixture(t)
+	if len(fx.Protocols) == 0 {
+		t.Fatal("the fixture has no protocols")
+	}
+	for protocol, fp := range fx.Protocols {
+		var got []string
+		for level := range fp.Levels {
+			got = append(got, level)
+		}
+		sort.Strings(got)
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("fixture %s levels = %v, want agenttmpl.EffortLevels %v", protocol, got, want)
+		}
+	}
+	if len(effortWires) == 0 {
+		t.Fatal("effortWires is empty")
+	}
+	for protocol, w := range effortWires {
+		if got := keys(w.levels); !reflect.DeepEqual(got, want) {
+			t.Errorf("effortWires %s levels = %v, want agenttmpl.EffortLevels %v", protocol, got, want)
+		}
+	}
 }
 
 func TestEffortWireConstantsEqualTheFixture(t *testing.T) {
