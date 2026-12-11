@@ -520,6 +520,9 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
           ((h.kind === "attached" && h.meta.attempt_id === named && !pending(h.meta)) ||
             (t?.id === named && !pending(t.meta)));
         // (i)/(ii) Something newer on this version was followed or read after this verify was sent.
+        // (iv) A different attempt on this same version is open in the target, at any seq: a version
+        // cannot have two open attempts, so the target is newer than this reply (keep it), or older and
+        // finished, in which case the refetch names this attempt and the plain read adopts it.
         const superseded =
           named !== undefined &&
           !finished &&
@@ -527,11 +530,22 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
             (h.kind === "attached" &&
               h.seq > sendSeq &&
               h.meta.version === meta.version &&
-              h.meta.attempt_id !== named));
+              h.meta.attempt_id !== named) ||
+            (t !== null && pending(t.meta) && t.id !== named && t.meta.version === meta.version));
+        // A reply for an older holdout version than the one shown: its attempt is not installed.
+        const olderVersion =
+          !finished &&
+          !superseded &&
+          ((h.kind === "attached" && h.meta.version > meta.version) || (t !== null && t.meta.version > meta.version));
         if (finished) {
           setHoldoutNotice({
             tone: "info",
             text: "That verification attempt has already finished; its result is shown below.",
+          });
+        } else if (olderVersion) {
+          setHoldoutNotice({
+            tone: "info",
+            text: "That verification was for an older holdout version; the latest version is shown below.",
           });
         } else if (superseded) {
           refetchPlain();

@@ -2,6 +2,7 @@ import "../index.css";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, screen } from "@testing-library/react";
 import { api, type Repo } from "../lib/api";
+import type { EvalHoldoutMetadata } from "../lib/apiTypes";
 import { evalMockControls as ctl, evalsApi } from "../mocks/mockApi/evals";
 import { chooseFile, createDraft, manifestFile, renderEval } from "./evals/evalDraft.testkit";
 
@@ -87,11 +88,26 @@ describe("draft holdout verification in Chromium", () => {
     expect(verify.matches(":disabled")).toBe(true);
     expect(verify.getBoundingClientRect().height).toBeGreaterThan(0);
 
-    ctl.completeVerification(draft.id, "red"); // B resolves
-    await advance(3000);
+    // Hold B's exact poll answer, so B's terminal result reaches the page only when released.
+    let heldB: Promise<EvalHoldoutMetadata> | null = null;
+    let releaseB: () => void = () => {};
+    mocked.getEvalHoldout.mockImplementation((id, attempt, signal) => {
+      if (attempt !== b.attempt_id) return evalsApi.getEvalHoldout(id, attempt, signal);
+      heldB = new Promise<void>((resolve) => {
+        releaseB = resolve;
+      }).then(() => evalsApi.getEvalHoldout(id, attempt, signal));
+      return heldB;
+    });
+    await advance(3000); // B's poll fires and is pending
+    await expect.poll(() => heldB !== null).toBe(true);
+    expect(verifyButton().matches(":disabled")).toBe(true);
+
+    ctl.completeVerification(draft.id, "red"); // B resolves on the server
+    await act(async () => {
+      releaseB();
+    });
+    // No further timer advance: the held answer's terminal metadata alone re-enables Verify.
     await expect.poll(() => receipt()).toMatch(/Verified red/);
-    expect(mocked.getEvalHoldout).toHaveBeenCalledWith(draft.id, b.attempt_id, expect.any(AbortSignal));
-    await advance(3000);
     await expect.poll(() => verifyButton().matches(":disabled")).toBe(false);
     expect(mocked.verifyEvalHoldout).toHaveBeenCalledTimes(1);
   });

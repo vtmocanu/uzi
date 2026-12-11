@@ -1179,6 +1179,55 @@ describe("item 6: the attempt the panel shows is the one polled (#5083)", () => 
     );
   });
 
+  it("GUARD: a delayed verify reply for A does not take the poll back from a pending B an older-started read adopted", async () => {
+    // Mutant: remove rule (iv) of the verify reply rule (rules (i)/(ii) need a seq above the send).
+    const draft = await attached();
+    let releaseRead: () => void = () => {};
+    mocked.getEvalHoldout.mockImplementationOnce(
+      (id, attempt, signal) =>
+        new Promise((resolve, reject) => {
+          releaseRead = () => evalsApi.getEvalHoldout(id, attempt, signal).then(resolve, reject);
+        }),
+    );
+    await visible(); // a visibility read starts before the verify is sent, and is held
+    const releaseReply = holdNextVerifyReply();
+    await clickVerify(); // A is created by the POST; its reply is held
+    ctl.completeVerification(draft.id, "red"); // another client finishes A ...
+    const b = await evalsApi.verifyEvalHoldout(draft.id); // ... and starts B
+    await act(async () => {
+      releaseRead();
+    });
+    await waitFor(() => expect(receipt()).toMatch(/Verifying/)); // the older read shows B pending and adopts it
+
+    await releaseReply();
+    expect(screen.queryByText(/Verification started. This page follows that attempt/)).toBeNull();
+    await advance(3000);
+    expect(exactCalls(b.attempt_id as string).length).toBeGreaterThan(0);
+    const polled = mocked.getEvalHoldout.mock.calls.filter((c) => c[1]).map((c) => c[1]);
+    expect(new Set(polled)).toEqual(new Set([b.attempt_id]));
+    expect(receipt()).toMatch(/Verifying/);
+  });
+
+  it("a delayed verify reply for version 1 while version 2 is shown does not announce following it", async () => {
+    // Mutant: remove the older-version branch of the verify reply handler.
+    const draft = await attached();
+    const releaseReply = holdNextVerifyReply();
+    await clickVerify(); // version 1's attempt exists on the server; its reply is held
+    ctl.putHoldoutFromAnotherClient(draft.id); // version 2
+    await visible();
+    await waitFor(() => expect(screen.getByText("Version").nextElementSibling?.textContent).toBe("2"));
+    await waitFor(() => expect(receipt()).toMatch(/Not verified yet/));
+
+    await releaseReply();
+    const a = (await mocked.verifyEvalHoldout.mock.results[0]?.value) as EvalHoldoutMetadata;
+    expect(screen.queryByText(/follows that attempt until it finishes/)).toBeNull();
+    expect(screen.getByText(/That verification was for an older holdout version; the latest version is shown below\./)).toBeTruthy();
+    await waitFor(() => expect(verifyBtn().disabled).toBe(false));
+    await advance(6000);
+    expect(exactCalls(a.attempt_id as string)).toEqual([]);
+    expect(receipt()).toMatch(/Not verified yet/);
+  });
+
   it("GUARD: a delayed verify reply for A after B is terminal leaves B's result and does not show Verifying", async () => {
     // Mutant: drop (i)/(ii) of the verify reply rule.
     const draft = await attached();
