@@ -225,7 +225,9 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
     return h.kind === "attached" ? h.meta.version : null;
   }, []);
   const raiseReupload = useCallback((startVersion: number | null, afterSeq: number) => {
-    reuploadCandidateRef.current = startVersion === null ? null : { version: startVersion, afterSeq };
+    // A refusal sent without a visible version cannot replace an identified candidate.
+    if (startVersion === null) return;
+    reuploadCandidateRef.current = { version: startVersion, afterSeq };
   }, []);
   // Bumped by every outcome that proves the instance allows holdouts (nextPolicyBlock's clearing
   // evidence). A confirm sent before one of them cannot speak for the policy after it.
@@ -529,7 +531,8 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
         const changedAttempt =
           (h.kind === "attached" && h.meta.version === meta.version && newlyVisible(h.meta.attempt_id)) ||
           (t !== null && t.meta.version === meta.version && newlyVisible(t.id));
-        // (i)/(ii) Something newer on this version was followed or read after this verify was sent.
+        // (i)/(ii) Another attempt on this version was followed or read after the send. A read
+        // of the same plain receipt seen at send may have reached the server before Verify did.
         // (iv) A different attempt on this same version is open in the target, at any seq: a version
         // cannot have two open attempts, so the target is newer than this reply (keep it), or older and
         // finished, in which case the refetch names this attempt and the plain read adopts it.
@@ -540,6 +543,7 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
             (h.kind === "attached" &&
               h.seq > sendSeq &&
               h.meta.version === meta.version &&
+              h.meta.attempt_id !== plainAttemptAtSend &&
               h.meta.attempt_id !== named) ||
             (t !== null && pending(t.meta) && t.id !== named && t.meta.version === meta.version) ||
             changedAttempt);

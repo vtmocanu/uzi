@@ -774,6 +774,33 @@ describe("draft-review timing races (#5083)", () => {
       await waitFor(() => expect(receipt()).toBe(REUPLOAD_RECEIPT));
       expect(verifyButton().disabled).toBe(true);
     });
+
+    it("keeps a pending re-upload candidate when a confirm was sent without a visible version", async () => {
+      ctl.setHoldoutsEnabled(true);
+      const draft = await createDraft();
+      ctl.putHoldoutFromAnotherClient(draft.id);
+      const initialRead = holdPlainReads();
+      await openDraft(draft.id);
+      consentAll();
+      const refuseConfirm = holdConfirm();
+      fireEvent.click(confirmButton());
+      expect(confirmButton().textContent).toBe("Confirming…");
+      expect(screen.queryByRole("button", { name: "Verify holdout" })).toBeNull();
+
+      await settlePlain(initialRead);
+      const held = holdPlainReads();
+      mocked.verifyEvalHoldout.mockRejectedValueOnce(refusal(409, "holdout_reupload_required", "upload again"));
+      fireEvent.click(await screen.findByRole("button", { name: "Verify holdout" }));
+      await screen.findByText(/The holdout bundle must be uploaded again\./);
+      expect(held).toHaveLength(1);
+      expect(receipt()).not.toBe(REUPLOAD_RECEIPT);
+
+      await refuseConfirm("holdout_reupload_required");
+      expect(held).toHaveLength(2);
+      await settlePlain(held);
+      expect(receipt()).toBe(REUPLOAD_RECEIPT);
+      expect(verifyButton().disabled).toBe(true);
+    });
   });
 
   describe("a policy refusal and the operations that landed after it was sent", () => {
@@ -1352,6 +1379,36 @@ describe("item 6: the attempt the panel shows is the one polled (#5083)", () => 
     const polled = exactCalls(a.attempt_id as string).length;
     expect(polled).toBe(1); // A's own terminal poll, nothing since
     expect(exactCallCount()).toBeGreaterThan(1);
+  });
+
+  it("follows a new Verify attempt when a read after the send still shows the previous receipt", async () => {
+    const draft = await attached();
+    const previous = await startVerify();
+    ctl.completeVerification(draft.id, "red");
+    await advance(3000);
+    await waitFor(() => expect(receipt()).toMatch(/Verified red/));
+
+    let acceptVerify!: () => Promise<void>;
+    mocked.verifyEvalHoldout.mockImplementationOnce((id) =>
+      new Promise((resolve, reject) => {
+        acceptVerify = () => evalsApi.verifyEvalHoldout(id).then(resolve, reject);
+      }),
+    );
+    await clickVerify();
+    await visible(); // This GET sees the old receipt before the Verify POST commits.
+    expect(mocked.getEvalHoldout).toHaveBeenLastCalledWith(draft.id, undefined, expect.any(AbortSignal));
+    expect(await mocked.getEvalHoldout.mock.results.at(-1)?.value).toMatchObject({ attempt_id: previous.attempt_id });
+    expect(receipt()).toMatch(/Verified red/);
+
+    const readsBeforeReply = mocked.getEvalHoldout.mock.calls.length;
+    await act(async () => acceptVerify());
+    expect(receipt()).toMatch(/Verifying/);
+    expect(verifyBtn().disabled).toBe(true);
+    expect(mocked.getEvalHoldout).toHaveBeenCalledTimes(readsBeforeReply);
+    const next = (await mocked.verifyEvalHoldout.mock.results.at(-1)?.value) as EvalHoldoutMetadata;
+    expect(next.attempt_id).not.toBe(previous.attempt_id);
+    await advance(3000);
+    expect(mocked.getEvalHoldout).toHaveBeenLastCalledWith(draft.id, next.attempt_id, expect.any(AbortSignal));
   });
 
   it("PRESERVATION: a verify that answers for version 2 while version 1 is shown is followed", async () => {
