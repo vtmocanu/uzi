@@ -1397,7 +1397,8 @@ describe("item 6: the attempt the panel shows is the one polled (#5083)", () => 
     await clickVerify();
     await visible(); // This GET sees the old receipt before the Verify POST commits.
     expect(mocked.getEvalHoldout).toHaveBeenLastCalledWith(draft.id, undefined, expect.any(AbortSignal));
-    expect(await mocked.getEvalHoldout.mock.results.at(-1)?.value).toMatchObject({ attempt_id: previous.attempt_id });
+    const holdoutReads = mocked.getEvalHoldout.mock.results;
+    expect(await holdoutReads[holdoutReads.length - 1]?.value).toMatchObject({ attempt_id: previous.attempt_id });
     expect(receipt()).toMatch(/Verified red/);
 
     const readsBeforeReply = mocked.getEvalHoldout.mock.calls.length;
@@ -1405,7 +1406,8 @@ describe("item 6: the attempt the panel shows is the one polled (#5083)", () => 
     expect(receipt()).toMatch(/Verifying/);
     expect(verifyBtn().disabled).toBe(true);
     expect(mocked.getEvalHoldout).toHaveBeenCalledTimes(readsBeforeReply);
-    const next = (await mocked.verifyEvalHoldout.mock.results.at(-1)?.value) as EvalHoldoutMetadata;
+    const verifyResults = mocked.verifyEvalHoldout.mock.results;
+    const next = (await verifyResults[verifyResults.length - 1]?.value) as EvalHoldoutMetadata;
     expect(next.attempt_id).not.toBe(previous.attempt_id);
     await advance(3000);
     expect(mocked.getEvalHoldout).toHaveBeenLastCalledWith(draft.id, next.attempt_id, expect.any(AbortSignal));
