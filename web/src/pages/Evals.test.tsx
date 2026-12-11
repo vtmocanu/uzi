@@ -452,7 +452,7 @@ describe("Evals comparison", () => {
     fireEvent.click(screen.getByRole("button", { name: "Refresh comparison" }));
     await screen.findByRole("columnheader", { name: "Saved weights" });
     const cost = screen.getByRole<HTMLInputElement>("spinbutton", { name: "Cost weight" });
-    expect(cost.value).toBe("50");
+    await waitFor(() => expect(cost.value).toBe("50"));
     expect(within(screen.getByRole("table", { name: "Composite weights" })).getByText("80")).toBeTruthy();
     expect(screen.getByRole("spinbutton", { name: "Quality weight" })).toBe(quality);
     expect(quality.value).toBe("65");
@@ -472,8 +472,8 @@ describe("Evals comparison", () => {
     fireEvent.change(quality, { target: { value: "65" } });
     fireEvent.submit(screen.getByRole("button", { name: "Save weights" }).closest("form")!);
     await screen.findByRole("columnheader", { name: "Saved weights" });
+    await waitFor(() => expect(quality.value).toBe("80"));
     expect(screen.getByRole("spinbutton", { name: "Quality weight" })).toBe(quality);
-    expect(quality.value).toBe("80");
     expect(mocked.putEvalWeights).toHaveBeenCalledTimes(1);
   });
 
