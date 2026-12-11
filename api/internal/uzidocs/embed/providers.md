@@ -141,19 +141,59 @@ replaces the whole map, so repeat every alias you want to keep.
 
 ## Test
 
-**Test** (Settings, or `uzi provider test <name|id>`) sends two small requests to the gateway
-and reports them as two separate lines:
+**Test** (Settings, or `uzi provider test <name|id>`) sends up to three small requests to the
+gateway and reports them as three separate results:
 
 - **auth**: `ok`, `rejected` or `inconclusive`. Does the key authenticate and does the endpoint
   speak the Messages protocol (for a Codex provider, the Responses protocol)?
 - **tools**: `passed`, `not_supported`, `inconclusive` or `not_run` (Settings words them as plain sentences). Does the gateway return a
   tool call when asked for one? It is `not_run` when auth did not succeed.
+- **effort**: `accepted`, `rejected`, `inconclusive` or `not_run`. Does the gateway accept one
+  request carrying the effort setting a real run sends? It is sent to the provider's probe model
+  (`haiku` for a Claude provider, `default` for a Codex one) after auth succeeds, whatever the tool
+  result. A Claude provider gets `output_config.effort` with adaptive thinking and the
+  `effort-2025-11-24` beta; a Codex provider gets `reasoning.effort` with `reasoning.context` set to
+  `all_turns`. Both are the fields the pinned harness sends.
 
 `inconclusive` means the gateway could not be judged (a network error, a timeout, a redirect or
-an unexpected reply), which is not a failure of the key. **Neither result certifies full
-compatibility with the engine.** A gateway can pass both and still differ on streaming, long
+an unexpected reply), which is not a failure of the key. **No result certifies full
+compatibility with the engine.** A gateway can pass all three and still differ on streaming, long
 contexts or other features. The Test response, including through a CLI token, may also carry the
 fixed category of your own key's shape (`key_shape_warning`), never the key; see [The key](#the-key).
+
+**Which effort level is checked.** Pick one beside Test, or pass
+`uzi provider test <name|id> --effort <low|medium|high|xhigh|max>`. A level outside those five
+is a 400 (`effort must be one of low, medium, high, xhigh, max`) before anything is sent. With no
+level, a personal provider, and a shared definition tested with your own key, use your own effort
+preference for that engine (Settings). A **Runtime default** preference sends no effort, so the check is
+`not_run` with the reason `runtime_default`. An organization-key Test (admin) needs an explicit
+level: without one the effort check is `not_run` with the reason `level_required`, and the admin's
+own preference is never used. The other `not_run` reasons are `auth_not_ok` and `no_wire_value`.
+The effort check carries the outcome, level, probe model, where the level came from (`requested`,
+`user_default` or `builtin`) and the reason. It is returned only: it is not stored and not audited.
+The Test response carries this invocation's own auth and tool results, so two overlapping Tests of
+one key never mix their results.
+
+**What a result means.** A pass means only that the gateway accepted this one request; it may
+ignore effort, or behave differently for another model, a run override or a subagent.
+
+- **accepted**: a valid success reply.
+- **rejected**: a 400 or 422 whose error names the effort field, or the effort value that was sent,
+  as unsupported or invalid. Nothing else in the message may point at another cause: it must not
+  mention a key, token, credential, permission, rate or quota, and must not refuse a different field
+  (`max_tokens`, `model`, `stream` and the like).
+- **inconclusive**: anything else, including a generic 400, an auth failure, 429, 5xx, a timeout
+  and a malformed or oversized reply.
+
+Known limits of `rejected`. Some real rejections read as `inconclusive`: a double-quoted value, a
+wrapper other than a LiteLLM or `<Provider>Exception - ` prefix, a trailing period after a plain
+"is not supported" message, an unquoted list of allowed values, a gateway that translates the level
+before quoting it, and a message whose model-group or other text contains a word such as `key`.
+Some replies read as `rejected` that are not purely about effort: one that names a second cause
+without a recognised refusal word (for example `max_tokens exceeds the limit. reasoning_effort:
+unsupported value`) or a field spelled other than its exact name ("max tokens", "streaming"). The
+api reads at most 64 KiB of a 400 or 422 body, for this step only, and nothing from it is
+returned, stored or logged.
 
 The probe is dialed from the api directly, not from a worker, and it ignores proxy
 environment variables. It admits private gateway addresses (RFC 1918, carrier-grade NAT,
@@ -161,6 +201,13 @@ IPv6 unique-local) and refuses link-local (including cloud metadata), unspecifie
 and broadcast addresses. Loopback is refused unless the operator turned on the development
 flag. Limits: one test at a time per user, 30 per hour per user, and at most 4 tests running at once across the whole instance; the counts reset when the
 api restarts. Past any of these limits the request fails with the reason `provider_probe_rate_limited`.
+
+Each request keeps its own 20 second timeout, so a Test can take up to about 60 seconds of gateway
+time, and the api's response deadline is 70 seconds. A Test holds its slot for up to about 70
+seconds. The bundled web proxy (Compose and the Helm chart) gives the two Test routes a 90 second
+read timeout, so it does not cut a Test whose requests each stay within their 20 seconds. An operator-set `web.httpRoute.rootTimeouts`, or an
+external proxy with a read timeout under about 75 seconds, can still cut one. `uzi provider test`
+waits up to 90 seconds.
 
 If a change to the provider or your key is still being saved when the Test stores its result, the
 Test waits for it. When the change finishes in time, the Test re-checks that the provider revision
@@ -727,8 +774,13 @@ See [PRD #5028](../prds/5028-codex-organization-funded-provider-keys.md).
   `<base_url>/responses` with Bearer auth and the `default` model. It refuses before any outbound
   request (409) when the definition is retired, has no key or has a disabled key, and refuses a base
   URL that is no longer on the allowlist. The probe follows no redirects. Just before dialling it re-checks that the
-  definition, its model map and its key have not changed, and refuses with 409 if they have. The
-  result (auth and tool outcome, time) is stored for the current definition and key only, so editing
+  definition, its model map and its key have not changed, and refuses with 409 if they have. After a
+  successful auth step it also sends the effort check of [Test](#test), but only when the admin names a
+  level (`{"effort": "<level>"}` in the request body; the CLI has no admin Test verb): an organization key
+  has no effort preference of its own, so without a level the effort check is `not_run` with the
+  reason `level_required`, and the admin's own preference is never used. An invalid level is a 400 before
+  any request is sent. The effort check is returned in the response only; it is neither stored nor
+  written to the audit line. The result (auth and tool outcome, time) is stored for the current definition and key only, so editing
   the model map, replacing, disabling, enabling or deleting the key, or retiring the definition
   hides it: the page shows the current state, not history. A rename does not hide it. A change made
   after that last check can still let the probe already in flight use the key and endpoint it
