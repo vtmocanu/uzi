@@ -775,9 +775,15 @@ describe("report polling for publication evidence", () => {
     };
     delete settled.publication_reservation_pending;
     delete settled.publications![0].ci_on_live_target!.checks[0].awaiting_observation;
+    const awaiting: EvalReport = {
+      ...original,
+      publications: [{ ...published, stage: "published", ci_on_live_target: { ...ci, checks: [{ ...ci.checks[0], status: "ungraded", awaiting_observation: true }, ci.checks[1]] } }, manual],
+    };
+    delete awaiting.publication_reservation_pending;
     await expectPollsThenSettles([
       { ...original, publications: [], publication_reservation_pending: true },
       reservationGone,
+      awaiting,
       settled,
     ]);
   });

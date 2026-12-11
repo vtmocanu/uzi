@@ -628,7 +628,7 @@ func TestEvalConfirmRefreshedPublication(t *testing.T) {
 }
 
 func TestEvalPublicationReportRendering(t *testing.T) {
-	reservationRow := regexp.MustCompile(`(?m)^.*Publication reservation\s+pending.*$`)
+	reservationRow := regexp.MustCompile(`(?m)^.*Publication reservation[ \t]+pending.*$`)
 	const summary = `{"publication":{"expected_check_pairs":[{"app_id":7,"name":"unit tests"}]}}`
 	for _, tc := range []struct {
 		name    string

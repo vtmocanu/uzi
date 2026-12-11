@@ -74,7 +74,7 @@ func TestPublicationReportReservationInterleavedLiveDB(t *testing.T) {
 	_, raw := reportWire(t, f.svc, owner, f.evalID)
 	wantKey(t, "sequential, before reserving", raw, reservationPendingKey, true)
 
-	// The writer applies the reservation (mirroring publicationRuntime.reserve)
+	// The writer applies the reservation (applying reserve()'s writes: reservePublicationTrials and SetEvalPublicationReservationResult; not its scope, policy or existing-row checks)
 	// before the report starts and holds it uncommitted; the hook only commits.
 	writerTx, err := f.pool.Begin(ctx)
 	if err != nil {
