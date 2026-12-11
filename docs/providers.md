@@ -119,7 +119,9 @@ See [Cross-check on a Claude provider](#cross-check-on-a-claude-provider).
 **Organization-funded Codex eval claims apply the same shape rule (D38).** A key with either
 shape is excluded from a Codex organization-funded trial or grade claim before credential delivery.
 Admins can still save and Test it. The eval restriction applies at claim and leaves per-user eval
-keys and Claude evals under their existing rules. Replace the organization key with one that
+keys and Claude evals under their existing rules. Claude organization-funded grades keep per-string
+redaction without the Codex output guard, an accepted residual (ADR-4324, "Accepted residual:
+Claude organization-funded grading"). Replace the organization key with one that
 passes the shape rule before using it for a Codex eval. See
 [Use an organization-funded provider](./evals.md#use-an-organization-funded-provider).
 

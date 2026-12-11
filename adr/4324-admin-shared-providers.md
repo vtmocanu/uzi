@@ -629,3 +629,33 @@ eval blockers. Rolling back past M2 also clears Codex selections and remaining n
 organization-funded runs. Rolling back past M1 additionally requires deleting the Codex organization
 definitions. See [the stopped-API rollback procedure](../docs/providers.md#before-rolling-back-an-image-codex-organization-keys)
 and [the owner decisions in PRD #5028](../prds/5028-codex-organization-funded-provider-keys.md#decision-log).
+
+### Accepted residual: Claude organization-funded grading (owner decision 2026-12-11)
+
+Claude organization-funded eval grades (#4900) do not get the M3 output guard. The owner accepted
+this residual after a review against #5028 M3 found it. What Claude grading has:
+
+- Single grades check the raw result text for supported key forms. They then compare each decoded
+  string with its redacted copy (`validateEvalGradeResult`). The checker logger redacts the
+  registered key forms.
+- Pairwise grades redact the key forms from the result, usage and log lines in the read-only model
+  pass. The pairwise result is re-serialized to fixed constants.
+
+What it lacks compared with Codex:
+
+- There is no D38 key-shape refusal at claim.
+- There is no fail-closed check of the final serialized result or usage body, including the
+  `resolved_model` envelope.
+- There is no guarded claim logger that refuses the grade on a residual key form.
+
+The lack of a final check leaves room for a supported key form to appear during serialization or
+later API re-encoding. D38 also excludes numeric-only and JSON-structural keys from the Codex
+guarantee. The remaining risk depends on the sink: single-grade results, usage, and worker logs can
+carry dynamic text, while pairwise results serialize to a fixed rubric version and a closed set of
+preference values.
+
+Why this is accepted: the eval owner is a granted recipient who may copy the key (#4540 D4,
+#5028 D3), and every eval route is owner-scoped, so the guard would be defence in depth, not a
+recipient boundary. Adding it would also stop Claude organization-funded grading for existing keys
+with those shapes. Claude organization-funded trials stay under the #4540 rules. Revisit this if a
+reader who is not a granted recipient gains access to stored grades, usage rows or worker logs.
