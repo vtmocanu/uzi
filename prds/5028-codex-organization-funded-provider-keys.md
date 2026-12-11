@@ -3,7 +3,7 @@
 **Issue**: #5028
 **Umbrella**: #4319
 **Priority / area**: High / security
-**Status**: M1 merged in #5066. M2 merged in #5085. M3 is approved, with validation pending. The required `task test:codex-m4` check failed at the Docker image prerequisite. Hosted owner acceptance remains pending.
+**Status**: M1 merged in #5066. M2 merged in #5085. M3 merged in #5103 (`5f0411bf`, 2026-12-10) after exact-head CI passed. Hosted owner acceptance remains pending.
 **Entry prerequisites**: #4540 M1 and M2 merged (organization-funded Claude keys, PR #4888). Owner order (2026-12-05): no milestone is dispatched before both #4322 M3 and #4900 (organization-funded Claude evals) have merged; each milestone re-anchors on `main` at dispatch.
 **Disposition**: one milestone per gated run, no on-deck enrollment. Each PR is `non_closing` (`Refs #5028`). The issue closes when the owner acceptance rows pass.
 
@@ -226,3 +226,4 @@ Per CLAUDE.md "Run economy": API/web focused checks and LiveDB focused runs in-r
     eval pin rows carry NULL `run_id`. Apply each milestone's rollback boundary to its own target.
     The accepted Claude boundaries and Codex D2 and D3 risks stand. The hosted grant hold under
     #4540 D31 stays in effect, including for Codex evals.
+- 2026-12-11 (owner): the Claude organization-funded grading gap found in M3 review (no D38 refusal, no fail-closed serialized-body screen) is accepted as a residual under #4540 D4 and #5028 D3 rather than extended to Claude; recorded in ADR-4324 ("Accepted residual: Claude organization-funded grading") and `docs/providers.md`. Revisit if a reader who is not a granted recipient gains access to stored grades, usage rows or worker logs.

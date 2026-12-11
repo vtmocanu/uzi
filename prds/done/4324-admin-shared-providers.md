@@ -87,7 +87,7 @@ Emit structured API audit log lines with actor/provider IDs for create/edit/reti
 Add ADR-4324 for shared visibility, personal custody, the composite scope FK and lock seams. Refresh these anchors after #4323 and update the pre-sharing statements:
 
 - ADR-4320 D3 (L61, “The same reason shapes selection”) and D4 (L70, “it only selects among the caller’s own providers”) point to ADR-4324. Add the image-only rollback hazards and re-upgrade recovery to ADR-4320. Mark the existing “then downgrade” bullet with “(out of band; shipped images run no Downs)”.
-- `prds/4320-custom-providers-core-anthropic.md` L60, “Composite owner-bound FK”.
+- `prds/done/4320-custom-providers-core-anthropic.md` L60, “Composite owner-bound FK”.
 - ADR-4320 L199 attributes admin-shared Codex providers to PRD #4324; repoint it to #4633. ADR-4320 L191 ("the order every edit uses") should note that admin shared edits take no per-user lock, point to ADR-4324, and ADR-4324 should state that order.
 - `api/internal/store/queries/model_providers.sql` (anchors at `814b485c`):
   - near L115, “only under the RUN'S owner”;
