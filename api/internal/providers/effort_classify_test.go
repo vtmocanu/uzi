@@ -181,8 +181,62 @@ func TestEffortRejectionGrammar(t *testing.T) {
 		// a conflicting clause two or more clauses after the evidence is still seen
 		{"a conflict two clauses after the evidence", "reasoning.effort: unsupported value; bad request; max_tokens: invalid value", "", EffortInconclusive},
 		{"a conflict three clauses after the evidence", "reasoning.effort: unsupported value\nbad request\nsomething else; stream: unsupported", "", EffortInconclusive},
+
+		// the direct-object form is the effort's own whatever model it names; `model` is the only exempt token
+		{"this model, article a", "this model does not support a reasoning_effort parameter", "", EffortRejected},
+		{"this model, article an", "this model does not support an effort parameter", "", EffortRejected},
+		{"this model, the submitted level as filler", "this model does not support the 'medium' effort parameter", "", EffortRejected},
+
+		// another field before the last indicator vetoes, even when the clause ends in a direct effort object
+		{"tools then the model", "tools are not allowed and the model does not support reasoning_effort", "", EffortInconclusive},
+		{"messages then the model", "messages are not allowed and the model does not support reasoning_effort", "", EffortInconclusive},
+		{"max_tokens then the model", "max_tokens exceeds the limit and does not support reasoning_effort", "", EffortInconclusive},
+		{"a field as the subject of a direct object", "stream does not support reasoning_effort", "", EffortInconclusive},
+		{"max_tokens as the subject of a direct object", "max_tokens does not support the effort parameter", "", EffortInconclusive},
+		{"a labelled subject of a direct object", "max_tokens: does not support the effort parameter", "", EffortInconclusive},
+		{"a field refusal then the model's", "stream: not supported, and this model does not support the effort parameter", "", EffortInconclusive},
+		{"a field invalid then the model's", "max_tokens: invalid, this model does not support the effort parameter", "", EffortInconclusive},
+		{"a field invalid and the model's", "max_tokens is invalid and the model does not support reasoning_effort", "", EffortInconclusive},
+
+		// the model exemption needs the direct match to be the clause's first indicator
+		{"a model refusal before the model's", "the model is invalid and this model does not support the effort parameter", "", EffortInconclusive},
+		{"a model refusal in the first indicator", "this model is not supported, and does not support the effort parameter", "", EffortInconclusive},
+
+		// the purpose forms: given is not a direct object, so `model` keeps counting
+		{"the model is invalid given the effort", "this model is invalid given the effort parameter", "", EffortInconclusive},
+		{"the model is invalid for the effort", "this model is invalid for the effort parameter", "", EffortInconclusive},
+		{"the model is invalid provided the effort", "this model is invalid provided the effort parameter", "", EffortInconclusive},
+		// given after a field
+		{"given after a labelled field", "max_tokens: invalid value given the effort parameter", "", EffortInconclusive},
+		{"given after a bare field", "max_tokens is invalid given the effort parameter", "", EffortInconclusive},
+
+		// the field is found whatever surrounds it
+		{"curly single quotes", "\u2018max_tokens\u2019: invalid value for the effort parameter", "", EffortInconclusive},
+		{"curly double quotes", "\u201cmax_tokens\u201d: invalid value for the effort parameter", "", EffortInconclusive},
+		{"guillemets", "\u00abmax_tokens\u00bb invalid value for the effort parameter", "", EffortInconclusive},
+		{"angle brackets", "<max_tokens> is invalid for effort", "", EffortInconclusive},
+		{"asterisks", "*max_tokens* is invalid for effort", "", EffortInconclusive},
+		{"a fullwidth colon", "max_tokens\uff1ainvalid value for the effort parameter", "", EffortInconclusive},
+		{"a parenthesised value", "max_tokens(16) is invalid for effort", "", EffortInconclusive},
+		{"a colon-separated value", "max_tokens:16 is invalid for effort", "", EffortInconclusive},
+		{"an indexed body field", "body[max_tokens] is invalid for effort", "", EffortInconclusive},
+		{"a dotted messages path", "messages.0.content: invalid value for the effort parameter", "", EffortInconclusive},
+		{"a dotted tools path", "tools.0.input_schema: invalid value for the effort parameter", "", EffortInconclusive},
+		{"a trailing dot", "max_tokens. is not supported for effort", "", EffortInconclusive},
+		{"a quoted trailing colon", "'max_tokens:' is invalid for effort", "", EffortInconclusive},
+		{"the last indicator decides", "unsupported max_tokens: invalid value for reasoning_effort", "", EffortInconclusive},
 	}
 	runErrorCases(t, cases, 2)
+}
+
+// The field detector gives an effort field no way to read as a non-effort one: none of its dotted
+// segments is in the non-effort list, so the detector needs no effort-field guard.
+func TestEffortFieldsHaveNoNonEffortSegment(t *testing.T) {
+	for _, f := range effortFields {
+		if isOtherField(f) {
+			t.Errorf("effort field %q reads as a non-effort field", f)
+		}
+	}
 }
 
 // An auth, key, quota or permission cause in the error's typed `code` or `type` is inconclusive on a

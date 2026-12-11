@@ -234,6 +234,20 @@ var structuredCodes = map[string]bool{"unsupported_value": true, "unsupported_pa
 // effortRejected reports whether a 400 or 422 body says the gateway refused the effort it was sent:
 // at least one piece of effort-cause evidence and no conflicting cause anywhere in the message.
 // wire is the string value sent in the effort field and level the submitted level.
+//
+// A clause is about another field, and makes the whole message inconclusive, when a non-effort field
+// (max_tokens, stream, tools, ...) appears in any token before the last refusal indicator in that
+// clause: the indicator then refuses that field, whatever the clause goes on to name. A field token is
+// found by splitting it on every character outside [a-z0-9_.] and then on '.', so quotes, brackets,
+// colons, '=' and dotted paths such as messages.0.content or body.max_tokens all expose their field;
+// a whole effort field such as output_config.effort never counts. One exemption: the token "model"
+// does not count when the clause has a direct effort match whose indicator is the clause's first
+// indicator ("this model does not support the effort parameter", "model gpt-x does not support
+// reasoning_effort"). A match is direct when only articles and words like value, parameter, field,
+// argument, option, or the submitted level stand between the indicator and the effort field; a purpose
+// form ("invalid value for the effort parameter", "... given the effort parameter") is not direct, as
+// its subject is whatever precedes the indicator. Nothing but "model" is ever exempt. A clause that is
+// only a non-effort field name also vetoes: the ". " split cut it off from the sentence it labels.
 func effortRejected(body []byte, level, wire string) bool {
 	top, ok := rawObject(body)
 	if !ok {
@@ -264,9 +278,18 @@ func effortRejected(body []byte, level, wire string) bool {
 	fills := fillWords(level, wire)
 	for _, clause := range splitClauses(msg) {
 		toks := tokenize(clause)
-		otherF2, _ := matchF2(toks, nonEffortFieldSet, fills)
-		effortF2, effortDirect := matchF2(toks, effortFieldSet, fills)
-		if matchF1(toks, nonEffortFieldSet, fills) || otherF2 || f3Other.MatchString(clause) || !effortDirect && otherFieldBeforeInd(toks) {
+		// A sentence that is only a non-effort field name ("max_tokens. is not supported for effort") is
+		// the label of the sentence after it, which the ". " split has cut off from its subject.
+		if len(toks) == 1 && isOtherField(toks[0]) {
+			return false
+		}
+		otherF2, _, _ := matchF2(toks, nonEffortFieldSet, fills)
+		effortF2, effortDirect, effortAt := matchF2(toks, effortFieldSet, fills)
+		directAt := -1
+		if effortDirect {
+			directAt = effortAt
+		}
+		if matchF1(toks, nonEffortFieldSet, fills) || otherF2 || f3Other.MatchString(clause) || otherFieldBeforeInd(toks, directAt) {
 			return false
 		}
 		if evidence {
@@ -360,9 +383,11 @@ func fillWords(level, wire string) map[string]bool {
 
 var (
 	fillTokens  = stringSet([]string{"=", "is", "are", "was", "the", "a", "an", "value", "values", "parameter", "field", "extra", "inputs"})
-	fill2Tokens = stringSet([]string{"the", "a", "value", "values", "parameter", "field", "argument", "option", "for", "of", "provided", "given"})
-	tailWords   = stringSet([]string{"value", "parameter", "level"})
-	fieldTails  = stringSet([]string{"parameter", "field", "value"})
+	fill2Tokens = stringSet([]string{"the", "a", "an", "value", "values", "parameter", "field", "argument", "option", "for", "of", "provided", "given"})
+	// directFill is the part of FILL2 that keeps the effort field the direct object of the indicator.
+	directFill = stringSet([]string{"the", "a", "an", "value", "values", "parameter", "field", "argument", "option"})
+	tailWords  = stringSet([]string{"value", "parameter", "level"})
+	fieldTails = stringSet([]string{"parameter", "field", "value"})
 )
 
 // indicators are the phrases that say a value is refused; the last four may be followed by a value
@@ -439,52 +464,47 @@ func skipModelTail(toks []string, i int) int {
 	return i
 }
 
-// normField reduces a token to the field name it may carry: an `=...` suffix is dropped and any
-// surrounding quotes, backticks or brackets and trailing colons are stripped, so `'max_tokens':`,
-// `[max_tokens]` and `stream=true` read as max_tokens and stream. It is O(len) and is used only to
-// spot a non-effort field; the F1/F2/F3 tokenisation is unchanged.
-func normField(tok string) string {
-	if i := strings.IndexByte(tok, '='); i >= 0 {
-		tok = tok[:i]
-	}
-	for {
-		t := strings.Trim(strings.TrimRight(tok, ":"), "'\"`()[]{}")
-		if t == tok {
-			return tok
-		}
-		tok = t
-	}
-}
-
-// isOtherField reports whether tok names a non-effort field: the normalised token or its last dotted
-// segment (`body.max_tokens`) is listed. An effort field, judged on the whole token, never is.
+// isOtherField reports whether tok names a non-effort field. The token is split on every character
+// outside [a-z0-9_.] (quotes, brackets, colons, '=', fullwidth punctuation, digits glued on after a
+// separator) and each piece on '.', and any segment in the non-effort list makes it one:
+// `messages.0.content` is messages, `body.max_tokens` is max_tokens, `max_tokens.` is max_tokens. No
+// effort field has a non-effort segment (asserted by TestEffortFieldsHaveNoNonEffortSegment), so an
+// effort field such as output_config.effort is never reported. It is O(len(tok)).
 func isOtherField(tok string) bool {
-	n := normField(tok)
-	if effortFieldSet[n] {
-		return false
-	}
-	if nonEffortFieldSet[n] {
-		return true
-	}
-	if i := strings.LastIndexByte(n, '.'); i >= 0 {
-		return nonEffortFieldSet[n[i+1:]]
+	for _, piece := range strings.FieldsFunc(tok, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' && r != '.'
+	}) {
+		for _, seg := range strings.Split(piece, ".") {
+			if nonEffortFieldSet[seg] {
+				return true
+			}
+		}
 	}
 	return false
 }
 
-// otherFieldBeforeInd reports a clause in which a non-effort field token precedes a refusal indicator:
-// the clause is about that field, whatever it names later. It catches what matchF1 and matchF2 miss
-// when the clause does not end where their grammar does. The caller exempts an effort F2 direct-object
-// match (`this model does not support the effort parameter`); an effort F3 clause needs no exemption,
-// as its only prefix tokens are an error class and a `...exception` word, never a field.
-func otherFieldBeforeInd(toks []string) bool {
-	last := -1
+// otherFieldBeforeInd reports a clause in which a non-effort field token precedes its last refusal
+// indicator: the clause is about that field, whatever it names later. It catches what matchF1 and
+// matchF2 miss when the clause does not end where their grammar does. directAt is the indicator start
+// of the clause's direct effort F2 match, or -1; when it is the first indicator start in the clause,
+// the token `model`, and only that token, is not counted (`this model does not support the effort
+// parameter`). An effort F3 clause needs no exemption, as its only prefix tokens are an error class and
+// a `...exception` word, never a field.
+func otherFieldBeforeInd(toks []string, directAt int) bool {
+	first, last := -1, -1
 	for i := range toks {
 		if n, _ := matchInd(toks, i); n > 0 {
+			if first < 0 {
+				first = i
+			}
 			last = i
 		}
 	}
+	exemptModel := directAt >= 0 && directAt == first
 	for i := 0; i < last; i++ {
+		if exemptModel && toks[i] == "model" {
+			continue
+		}
 		if isOtherField(toks[i]) {
 			return true
 		}
@@ -520,9 +540,11 @@ func matchF1(toks []string, fields, fills map[string]bool) bool {
 // matchF2 is `WORD* IND FILL2* FIELD FIELDTAIL? END` over the whole clause. The free prefix is any
 // tokens, so every indicator start is tried once; the filler run that follows one cannot contain
 // another indicator start, which keeps the scan linear. direct reports a match whose FILL2 run holds
-// neither `for` nor `of` (`does not support the effort parameter`); a match with one of them is the
-// purpose form (`invalid value for the effort parameter`), whose subject is the free prefix.
-func matchF2(toks []string, fields, fills map[string]bool) (matched, direct bool) {
+// only the words in directFill and the submitted level (`does not support the effort parameter`); a
+// match with any other FILL2 word (`for`, `of`, `given`, `provided`) is the purpose form (`invalid
+// value for the effort parameter`), whose subject is the free prefix. indStart is the token index
+// where the direct match's indicator starts, and is only meaningful when direct is true.
+func matchF2(toks []string, fields, fills map[string]bool) (matched, direct bool, indStart int) {
 	for i := range toks {
 		n, list := matchInd(toks, i)
 		if n == 0 {
@@ -534,7 +556,7 @@ func matchF2(toks []string, fields, fills map[string]bool) (matched, direct bool
 		}
 		purpose := false
 		for j < len(toks) && (fill2Tokens[toks[j]] || fills[toks[j]]) {
-			purpose = purpose || toks[j] == "for" || toks[j] == "of"
+			purpose = purpose || !directFill[toks[j]] && !fills[toks[j]]
 			j++
 		}
 		if j >= len(toks) || !isField(toks[j], fields) {
@@ -548,10 +570,10 @@ func matchF2(toks []string, fields, fills map[string]bool) (matched, direct bool
 		}
 		if j == len(toks) {
 			if !purpose {
-				return true, true
+				return true, true, i
 			}
 			matched = true
 		}
 	}
-	return matched, false
+	return matched, false, -1
 }
