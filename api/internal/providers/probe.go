@@ -12,14 +12,18 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
 
-// The provider Test probe (PRD #4320 section 8). Two requests against <base_url>/v1/messages with
-// the provider's key: (a) a one-token request that says whether the key authenticates and the
-// endpoint speaks the Messages protocol, (b) only if (a) succeeded, a forced single-tool request
-// that says whether the gateway returns a tool_use block. Neither certifies full compatibility.
+// The provider Test probe (PRD #4320 section 8). Up to three requests against the provider's
+// endpoint (<base_url>/v1/messages, or <base_url>/responses for the Responses protocol) with the
+// provider's key: (a) a one-token request that says whether the key authenticates and the endpoint
+// speaks the protocol, (b) only if (a) succeeded, a forced single-tool request that says whether the
+// gateway returns a tool call, and (c) only if (a) succeeded and the caller named an effort level,
+// a request carrying the effort fields a real run sends (effort_wire.go), which says whether the
+// gateway accepted them. None certifies full compatibility.
 //
 // The destination is user-chosen (within the operator's exact-URL allowlist) and the api dials it,
 // so the transport is its own SSRF boundary: no proxy, no redirect, every resolved address checked
@@ -38,7 +42,7 @@ const (
 )
 
 const (
-	// DefaultProbeStepTimeout bounds each of the two requests, dial to last body byte.
+	// DefaultProbeStepTimeout bounds each request of a probe, dial to last body byte.
 	DefaultProbeStepTimeout = 20 * time.Second
 	// MaxProbeRequestBytes bounds a probe request body.
 	MaxProbeRequestBytes = 4 << 10
@@ -112,6 +116,8 @@ type ProbeConfig struct {
 	// RootCAs is the probe client's trust pool (system roots plus the operator's extra CA); nil
 	// means system roots. Used by this client only.
 	RootCAs *x509.CertPool
+	// StepTimeout bounds each request of a probe; zero means DefaultProbeStepTimeout.
+	StepTimeout time.Duration
 }
 
 // Prober runs the Test probe. It is safe for concurrent use.
@@ -126,8 +132,16 @@ type Prober struct {
 
 // NewProber returns a Prober for cfg.
 func NewProber(cfg ProbeConfig) *Prober {
-	return &Prober{cfg: cfg, stepTimeout: DefaultProbeStepTimeout}
+	timeout := cfg.StepTimeout
+	if timeout <= 0 {
+		timeout = DefaultProbeStepTimeout
+	}
+	return &Prober{cfg: cfg, stepTimeout: timeout}
 }
+
+// StepTimeout is the bound on each request of a probe; a caller sizing its own deadline around a
+// probe (up to three sequential requests) reads it here.
+func (p *Prober) StepTimeout() time.Duration { return p.stepTimeout }
 
 // ProbeTarget is what one probe needs. Key is the provider key; the caller drops it afterwards.
 type ProbeTarget struct {
@@ -136,18 +150,35 @@ type ProbeTarget struct {
 	AuthStyle string
 	Model     string // the provider's mapped probe model (Claude haiku or Codex default)
 	Key       []byte
+	// Effort is the level the effort step requests (low, medium, high, xhigh or max); empty means no
+	// effort request is made.
+	Effort string
 }
 
-// ProbeResult is the pair of outcomes of one probe.
+// ProbeResult is the outcomes of one probe.
 type ProbeResult struct {
 	Auth string
 	Tool string
+	// Effort is one of the Effort* outcomes. It is EffortNotRun, with an empty EffortReason, when the
+	// target named no level: the caller supplies the reason (runtime_default, level_required).
+	Effort string
+	// EffortReason is set only with EffortNotRun: EffortReasonAuthNotOK or EffortReasonNoWireValue
+	// from Probe itself.
+	EffortReason string
 }
 
-// Probe runs the two steps. It returns ErrBaseURLNotAllowed (and does no network I/O) when the base
-// URL is not on the allowlist; every other failure is a classification, never an error, and no
-// response bytes leave this function.
+// Probe runs the steps: auth, tool, and (when t.Effort names a level and auth was ok) effort. It
+// returns ErrBaseURLNotAllowed (and does no network I/O) when the base URL is not on the allowlist;
+// every other failure is a classification, never an error, and no response bytes leave this function.
 func (p *Prober) Probe(ctx context.Context, t ProbeTarget) (ProbeResult, error) {
+	res, err := p.probe(ctx, t)
+	if err == nil && res.Auth != AuthOK && t.Effort != "" {
+		res.EffortReason = EffortReasonAuthNotOK
+	}
+	return res, err
+}
+
+func (p *Prober) probe(ctx context.Context, t ProbeTarget) (ProbeResult, error) {
 	if p.cfg.Allowed == nil {
 		return ProbeResult{}, ErrBaseURLNotAllowed
 	}
@@ -155,7 +186,7 @@ func (p *Prober) Probe(ctx context.Context, t ProbeTarget) (ProbeResult, error) 
 	if !ok {
 		return ProbeResult{}, ErrBaseURLNotAllowed
 	}
-	res := ProbeResult{Auth: AuthInconclusive, Tool: ToolNotRun}
+	res := ProbeResult{Auth: AuthInconclusive, Tool: ToolNotRun, Effort: EffortNotRun}
 	protocol := t.Protocol
 	if protocol == "" {
 		protocol = ProtocolAnth
@@ -197,11 +228,44 @@ func (p *Prober) Probe(ctx context.Context, t ProbeTarget) (ProbeResult, error) 
 
 	res.Tool = ToolInconclusive
 	status, body, ok = p.step(ctx, client, target, t, toolPayload)
-	if !ok || status < 200 || status > 299 || !valid(body) {
-		return res, nil
+	if ok && status >= 200 && status <= 299 && valid(body) {
+		res.Tool = verdict(body)
 	}
-	res.Tool = verdict(body)
+
+	// The effort step runs whatever the tool outcome: it is a separate check of a separate request.
+	if t.Effort != "" {
+		res.Effort, res.EffortReason = p.effortStep(ctx, client, target, protocol, t)
+	}
 	return res, nil
+}
+
+// effortStep sends the one effort request (no retry) and classifies the reply. A level the wire
+// spec has no value for sends nothing.
+func (p *Prober) effortStep(ctx context.Context, client *http.Client, target, protocol string, t ProbeTarget) (outcome, reason string) {
+	wire := effortWires[protocol]
+	value, ok := wire.levels[t.Effort]
+	if !ok {
+		return EffortNotRun, EffortReasonNoWireValue
+	}
+	headers := make([][2]string, 0, len(wire.companionHeaders))
+	for name, tokens := range wire.companionHeaders {
+		headers = append(headers, [2]string{name, strings.Join(tokens, ",")})
+	}
+	status, body, ok := p.send(ctx, client, target, t, effortBody(protocol, t.Model, value), headers, readsEffortBody)
+	if !ok {
+		return EffortInconclusive, ""
+	}
+	switch {
+	case status >= 200 && status <= 299:
+		if effortAccepted(protocol, body) {
+			return EffortAccepted, ""
+		}
+	case status == http.StatusBadRequest || status == http.StatusUnprocessableEntity:
+		if effortRejected(body, t.Effort, value) {
+			return EffortRejected, ""
+		}
+	}
+	return EffortInconclusive, ""
 }
 
 func hostOf(rawURL string) (string, error) {
@@ -239,10 +303,27 @@ func toolBody(model string) []byte {
 	return b
 }
 
-// step sends one request under its own timeout. ok is false for anything that is "inconclusive"
-// regardless of status: a transport error, a timeout, an oversized or unreadable 2xx body. The body
-// is read (bounded) only for a 2xx; any other status returns a nil body.
+// step sends one auth or tool request under its own timeout. ok is false for anything that is
+// "inconclusive" regardless of status: a transport error, a timeout, an oversized or unreadable 2xx
+// body. The body is read (bounded) only for a 2xx; any other status returns a nil body.
 func (p *Prober) step(ctx context.Context, client *http.Client, target string, t ProbeTarget, payload []byte) (status int, body []byte, ok bool) {
+	return p.send(ctx, client, target, t, payload, nil, readsSuccessBody)
+}
+
+func readsSuccessBody(status int) bool { return status >= 200 && status <= 299 }
+
+// readsEffortBody is the effort step's read policy: a 2xx body to validate, and a 400 or 422 body
+// to classify. No other status's body is read.
+func readsEffortBody(status int) bool {
+	return readsSuccessBody(status) || status == http.StatusBadRequest || status == http.StatusUnprocessableEntity
+}
+
+// send sends one request under its own timeout. extra headers (name, value) are set first, then
+// anthropic-version, content-type and the single credential header, so nothing in extra can
+// displace those. The body is read, through the bounded reader, only when reads(status) holds; any
+// other status returns a nil body. ok is false for a transport error, a timeout or an oversized or
+// unreadable body that reads(status) asked for.
+func (p *Prober) send(ctx context.Context, client *http.Client, target string, t ProbeTarget, payload []byte, extra [][2]string, reads func(int) bool) (status int, body []byte, ok bool) {
 	if len(payload) > MaxProbeRequestBytes {
 		return 0, nil, false
 	}
@@ -251,6 +332,9 @@ func (p *Prober) step(ctx context.Context, client *http.Client, target string, t
 	req, err := http.NewRequestWithContext(sctx, http.MethodPost, target, bytes.NewReader(payload))
 	if err != nil {
 		return 0, nil, false
+	}
+	for _, h := range extra {
+		req.Header.Set(h[0], h[1])
 	}
 	if t.Protocol == "" || t.Protocol == ProtocolAnth {
 		req.Header.Set("anthropic-version", "2023-06-01")
@@ -266,7 +350,7 @@ func (p *Prober) step(ctx context.Context, client *http.Client, target string, t
 		return 0, nil, false
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+	if !reads(resp.StatusCode) {
 		return resp.StatusCode, nil, true
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxProbeResponseBytes+1))
