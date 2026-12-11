@@ -693,10 +693,16 @@ it("polls explicit publication retries, in-progress stages, and published pendin
   const original = await evalsApi.getEvalReport("eval-completed");
   const [published, manual] = original.publications!;
   const ci = published.ci_on_live_target!;
+  // Older payloads predate publication_reservation_pending; drop the key so the retry reason alone drives polling.
+  const legacyRetry = (reason: string): EvalReport => {
+    const report: EvalReport = { ...original, publications: [], publication_reason: reason };
+    delete report.publication_reservation_pending;
+    return report;
+  };
   const stage = (value: string): EvalReport => ({ ...original, publications: [{ trial_id: published.trial_id, stage: value }, manual] });
   const sequence: EvalReport[] = [
-    { ...original, publications: [], publication_reason: "repository_capacity" },
-    { ...original, publications: [], publication_reason: "artifact_changed" },
+    legacyRetry("repository_capacity"),
+    legacyRetry("artifact_changed"),
     ...["reserved", "ref_pending", "ref_created", "draft_pending", "cleanup_pending"].map(stage),
     { ...original, publications: [{ ...published, ci_on_live_target: { ...ci, checks: [{ ...ci.checks[0], status: "pending" }] } }, manual] },
     {
@@ -719,4 +725,122 @@ it("polls explicit publication retries, in-progress stages, and published pendin
   await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
   expect(mocked.getEvalReport).toHaveBeenCalledTimes(sequence.length);
   expect(mocked.getEval).toHaveBeenCalledTimes(1);
+});
+
+describe("report polling for publication evidence", () => {
+  // Serves each report in turn on the 5s poll cadence, then proves polling stopped after the last one.
+  async function expectPollsThenSettles(sequence: EvalReport[]) {
+    for (const report of sequence) mocked.getEvalReport.mockResolvedValueOnce(report);
+    vi.useFakeTimers();
+    renderAt("/evals/eval-completed");
+    await act(async () => {});
+    expect(mocked.getEvalReport).toHaveBeenCalledTimes(1);
+    for (let i = 1; i < sequence.length; i++) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
+      expect(mocked.getEvalReport).toHaveBeenCalledTimes(i + 1);
+    }
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(mocked.getEvalReport).toHaveBeenCalledTimes(sequence.length);
+  }
+
+  async function fixture() {
+    const original = await evalsApi.getEvalReport("eval-completed");
+    const [published, manual] = original.publications!;
+    const ci = published.ci_on_live_target!;
+    const withCheck = (patch: Record<string, unknown>): EvalReport => ({
+      ...original,
+      publications: [{ ...published, ci_on_live_target: { ...ci, checks: [{ ...ci.checks[0], ...patch }, ci.checks[1]] } }, manual],
+    });
+    const withStage = (stage: string): EvalReport => ({ ...original, publications: [{ trial_id: published.trial_id, stage }, manual] });
+    return { original, published, manual, withCheck, withStage };
+  }
+
+  it("polls while a publication reservation is pending, then settles when it clears", async () => {
+    const { original } = await fixture();
+    await expectPollsThenSettles([
+      { ...original, publications: [], publication_reservation_pending: true },
+      { ...original, publications: [], publication_reservation_pending: true },
+      { ...original, publications: [], publication_reservation_pending: false },
+    ]);
+  });
+
+  it("polls while a published check awaits observation, then settles when it clears", async () => {
+    const { original, withCheck } = await fixture();
+    await expectPollsThenSettles([
+      withCheck({ status: "ungraded", awaiting_observation: true }),
+      withCheck({ status: "ungraded", awaiting_observation: true }),
+      original,
+    ]);
+  });
+
+  it("stops polling when a pending reservation resolves to a terminal report with the field absent", async () => {
+    const { original } = await fixture();
+    const terminal: EvalReport = { ...original, publications: [], publication_reason: "no_publishable_trials" };
+    delete terminal.publication_reservation_pending;
+    await expectPollsThenSettles([
+      { ...original, publications: [], publication_reservation_pending: true },
+      terminal,
+    ]);
+  });
+
+  it("stops polling when an awaited check stays ungraded and the field disappears", async () => {
+    const { original, withCheck } = await fixture();
+    const later = withCheck({ status: "ungraded" });
+    delete later.publications![0].ci_on_live_target!.checks[0].awaiting_observation;
+    expect(original.publications![0].ci_on_live_target!.checks[0].status).toBe("passed");
+    await expectPollsThenSettles([withCheck({ status: "ungraded", awaiting_observation: true }), later]);
+  });
+
+  it("keeps polling explicit retry reasons on older payloads without the reservation field", async () => {
+    const { original } = await fixture();
+    const legacy = (reason: string): EvalReport => {
+      const report: EvalReport = { ...original, publications: [], publication_reason: reason };
+      delete report.publication_reservation_pending;
+      return report;
+    };
+    await expectPollsThenSettles([legacy("repository_capacity"), legacy("artifact_changed"), original]);
+  });
+
+  it("settles at once for a local-only report that carries neither field", async () => {
+    const { original } = await fixture();
+    const local: EvalReport = { ...original, publications: [], publication_reason: undefined };
+    delete local.publication_reservation_pending;
+    await expectPollsThenSettles([local]);
+  });
+
+  describe("authority_revoked", () => {
+    const revoked = { publication_reason: "authority_revoked" };
+
+    it("settles at once on a published pending check", async () => {
+      const { withCheck } = await fixture();
+      await expectPollsThenSettles([{ ...withCheck({ status: "pending" }), ...revoked }]);
+    });
+
+    it("settles at once on a stale pending reservation", async () => {
+      const { original } = await fixture();
+      await expectPollsThenSettles([{ ...original, publications: [], publication_reservation_pending: true, ...revoked }]);
+    });
+
+    it("settles at once on a stale awaiting-observation check", async () => {
+      const { withCheck } = await fixture();
+      await expectPollsThenSettles([{ ...withCheck({ status: "ungraded", awaiting_observation: true }), ...revoked }]);
+    });
+
+    it("polls a reserved row until it is released, then settles", async () => {
+      const { withStage } = await fixture();
+      await expectPollsThenSettles([
+        { ...withStage("reserved"), ...revoked },
+        { ...withStage("reserved"), ...revoked },
+        { ...withStage("released"), ...revoked },
+      ]);
+    });
+
+    it("polls a cleanup_pending row until its stage ends, then settles", async () => {
+      const { withStage } = await fixture();
+      await expectPollsThenSettles([
+        { ...withStage("cleanup_pending"), ...revoked },
+        { ...withStage("released"), ...revoked },
+      ]);
+    });
+  });
 });

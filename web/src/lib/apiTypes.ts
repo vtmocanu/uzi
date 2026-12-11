@@ -8496,6 +8496,7 @@ export interface EvalView {
 export interface EvalReport extends EvalView {
   publications?: EvalReportPublication[];
   publication_reason?: string;
+  publication_reservation_pending?: boolean;
   publication_ci_notice?: string;
   preferences?: EvalReportPreference[];
   preference_tallies?: EvalReportPreferenceTally[];
@@ -8538,6 +8539,7 @@ export interface EvalReportPublication {
       app_id: number | string;
       name: string;
       status: string;
+      awaiting_observation?: boolean;
       check_run_id?: number | string;
       observed_at?: string;
       observed_base_sha?: string;
