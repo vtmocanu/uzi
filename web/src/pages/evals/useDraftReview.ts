@@ -8,10 +8,12 @@
 //    attached (404 = none) and which version it is: an upload's own answer only reports the
 //    revision it moved to. It is refetched on every invalidation and every floor raise, and only
 //    the newest plain read is shown;
-//  - the EXACT verification attempt a verify request returned (GET …/holdout?attempt=<id>), every
-//    few seconds while it is pending or active. Never a different attempt, never the latest one.
-//    Its answer is the receipt shown until a plain read started after the verify names a newer
-//    attempt on the same version (another client verified again); from then on the plain read is.
+//  - the EXACT verification attempt the panel displays (GET …/holdout?attempt=<id>), every few
+//    seconds while it is pending or active. Never a different attempt, never the latest one. The
+//    page follows the attempt the panel displays: the one its own verify returned, or a pending one
+//    a plain read names, including one another client started. followTarget derives which one, on
+//    every render, from the stored attempt and the newest plain read; its answer is the receipt
+//    shown until a plain read names a newer attempt on the same version, from then on that is.
 //
 // Bundle bytes travel only in the upload request: the File is handed straight to the API and the
 // input that held it is remounted empty afterwards. Nothing here touches browser storage.
@@ -80,6 +82,8 @@ export interface DraftReview {
   confirmNotice: ReviewNotice | null;
   holdout: HoldoutState;
   attempt: FollowedAttempt | null;
+  /** Verify must wait: an attempt is open, or a plain read still names one a 404 just dropped. */
+  verifyWait: boolean;
   /** The verification receipt the panel shows for the attached version, if one is attached. */
   receipt: EvalHoldoutMetadata | undefined;
   holdoutBusy: "upload" | "verify" | null;
@@ -126,6 +130,38 @@ function refreshedDraftOf(err: unknown, evalId: string, submitted: number): Eval
 const pending = (meta: EvalHoldoutMetadata | undefined) =>
   meta?.verification === "pending" || meta?.verification === "active";
 
+// Which attempt the page follows, derived from the stored one and the newest plain read.
+//
+// Invariant: `evidence` starts a plain read whenever a newer revision is first seen, so a read that
+// names a lower holdout version than the target is older than it and is discarded (rule b).
+//
+// The rules, for an attached read `m` (plain read number `s`) against the stored target:
+//  (a) a higher version takes over: adopt its pending attempt, else follow nothing;
+//  (b) a lower version never displaces the target;
+//  (c) the same version with another attempt takes over only when the read started after the
+//      target was installed (s > since): adopt it when pending, else follow nothing;
+//  (c') the same attempt, finished, settles a pending target (terminal is final, so no seq bound);
+//  (d) with nothing followed, a pending plain attempt is adopted unless it is the one a 404 just
+//      dropped (s <= droppedAtPlainSeq).
+// When no rule fires the stored object is returned unchanged.
+function followTarget(
+  stored: FollowedAttempt | null,
+  h: HoldoutState,
+  droppedAtPlainSeq: number,
+): FollowedAttempt | null {
+  if (h.kind !== "attached") return stored;
+  const m = h.meta;
+  const s = h.seq;
+  const adopt = (): FollowedAttempt | null =>
+    pending(m) && m.attempt_id ? { id: m.attempt_id, meta: m, since: s } : null;
+  if (!stored) return pending(m) && m.attempt_id && s > droppedAtPlainSeq ? adopt() : null;
+  if (m.version > stored.meta.version) return adopt();
+  if (m.version < stored.meta.version) return stored;
+  if (m.attempt_id !== stored.id) return s > stored.since ? adopt() : stored;
+  if (pending(stored.meta) && !pending(m)) return { id: stored.id, meta: m, since: Math.max(stored.since, s) };
+  return stored;
+}
+
 // A confirm 404 is not "this eval is gone": the eval read still answers. It means the repository,
 // the issue or a provider the draft needs is no longer the owner's.
 const CONFIRM_NOT_FOUND =
@@ -160,9 +196,15 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
   const [holdout, setHoldout] = useState<HoldoutState>({ kind: "loading" });
   const holdoutRef = useRef<HoldoutState>(holdout);
   holdoutRef.current = holdout;
-  const [attempt, setAttempt] = useState<FollowedAttempt | null>(null);
+  const [storedAttempt, setAttempt] = useState<FollowedAttempt | null>(null);
+  // The plain read number current when a 404 dropped the followed attempt: that read (and any
+  // older one) may still name the dropped attempt as pending, so it is not adopted again.
+  const droppedAtPlainSeqRef = useRef(0);
+  const attempt = followTarget(storedAttempt, holdout, droppedAtPlainSeqRef.current);
   const attemptRef = useRef<FollowedAttempt | null>(null);
   attemptRef.current = attempt;
+  // Bumped by every run of the poll effect, so an answer to an earlier run's request is discarded.
+  const pollGenRef = useRef(0);
   const [holdoutBusy, setHoldoutBusy] = useState<"upload" | "verify" | null>(null);
   const [holdoutNotice, setHoldoutNotice] = useState<ReviewNotice | null>(null);
   // The attempt whose red receipt the server no longer accepts. Keyed by attempt, so a later
@@ -361,21 +403,41 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
   }, [refetchPlain]);
 
   // ── The exact verification attempt ────────────────────────────────────────
+  // Writes the derived target into the stored attempt. It writes only when the derived id, since or
+  // terminal-ness differs from the stored one, and never otherwise; followTarget returns a fixed
+  // point of itself for an unchanged read (the stored object, or one whose id, since and
+  // terminal-ness it already carries), so the write cannot trigger another write.
   useEffect(() => {
-    if (!attempt || !pending(attempt.meta)) return;
-    const followed = attempt.id;
+    if (attempt === storedAttempt) return;
+    const same =
+      attempt !== null &&
+      storedAttempt !== null &&
+      attempt.id === storedAttempt.id &&
+      attempt.since === storedAttempt.since &&
+      pending(attempt.meta) === pending(storedAttempt.meta);
+    if (!same) setAttempt(attempt);
+  }, [attempt, storedAttempt]);
+
+  useEffect(() => {
+    const gen = ++pollGenRef.current;
+    if (!storedAttempt || !pending(storedAttempt.meta)) return;
+    const followed = storedAttempt.id;
+    const current = () => liveRef.current && gen === pollGenRef.current && attemptRef.current?.id === followed;
     const timer = setTimeout(() => {
       api.getEvalHoldout(evalId, followed, ctrlRef.current.signal).then(
         (meta) => {
-          if (!liveRef.current || attemptRef.current?.id !== followed) return;
+          if (!current()) return;
+          // Terminal is final: a pending answer never reopens an attempt already shown finished.
+          if (pending(meta) && attemptRef.current && !pending(attemptRef.current.meta)) return;
           evidenceRef.current(meta.revision, false);
           setAttempt((a) => (a && a.id === followed ? { ...a, meta } : a));
           if (!pending(meta)) refetchPlain();
         },
         (err: unknown) => {
-          if (!liveRef.current || isAbort(err) || attemptRef.current?.id !== followed) return;
+          if (isAbort(err) || !current()) return;
           if (err instanceof ApiError && err.status === 404) {
             // The attempt is gone (a newer bundle superseded it): what the page shows may be stale.
+            droppedAtPlainSeqRef.current = plainSeqRef.current;
             setAttempt(null);
             setHoldoutNotice({
               tone: "warning",
@@ -390,7 +452,7 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
       );
     }, ATTEMPT_POLL_MS);
     return () => clearTimeout(timer);
-  }, [attempt, evalId, refetchPlain]);
+  }, [storedAttempt, evalId, refetchPlain]);
 
   // ── Owner operations ──────────────────────────────────────────────────────
   const upload = useCallback(
@@ -446,13 +508,44 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
     setHoldoutBusy("verify");
     setHoldoutNotice(null);
     const startVersion = attachedVersion();
+    const sendSeq = plainSeqRef.current;
     api.verifyEvalHoldout(evalId).then(
       (meta) => {
         if (!liveRef.current) return;
         holdoutOkSeqRef.current += 1;
         setPolicy("verify", { ok: true });
-        if (meta.attempt_id) setAttempt({ id: meta.attempt_id, meta, since: plainSeqRef.current });
-        setHoldoutNotice({ tone: "info", text: "Verification started. This page follows that attempt until it finishes." });
+        const named = meta.attempt_id;
+        const t = attemptRef.current;
+        const h = holdoutRef.current;
+        // (iii) The named attempt already finished as far as the page knows: terminal is final.
+        const finished =
+          named !== undefined &&
+          ((h.kind === "attached" && h.meta.attempt_id === named && !pending(h.meta)) ||
+            (t?.id === named && !pending(t.meta)));
+        // (i)/(ii) Something newer on this version was followed or read after this verify was sent.
+        const superseded =
+          named !== undefined &&
+          !finished &&
+          ((t !== null && t.id !== named && t.meta.version === meta.version && t.since > sendSeq) ||
+            (h.kind === "attached" &&
+              h.seq > sendSeq &&
+              h.meta.version === meta.version &&
+              h.meta.attempt_id !== named));
+        if (finished) {
+          setHoldoutNotice({
+            tone: "info",
+            text: "That verification attempt has already finished; its result is shown below.",
+          });
+        } else if (superseded) {
+          refetchPlain();
+          setHoldoutNotice({
+            tone: "info",
+            text: "Verification started; this page follows the attempt now in progress.",
+          });
+        } else {
+          if (named) setAttempt({ id: named, meta, since: plainSeqRef.current });
+          setHoldoutNotice({ tone: "info", text: "Verification started. This page follows that attempt until it finishes." });
+        }
         evidenceRef.current(meta.revision, false);
       },
       (err: unknown) => {
@@ -559,6 +652,15 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
   };
 
   const meta = holdout.kind === "attached" ? holdout.meta : undefined;
+  // Verify waits while the followed attempt is open, or while a pending plain attempt is the one a
+  // 404 just dropped (rule (d) refused it, and a read started after the drop settles it).
+  const verifyWait =
+    (attempt !== null && pending(attempt.meta)) ||
+    (attempt === null &&
+      holdout.kind === "attached" &&
+      pending(holdout.meta) &&
+      Boolean(holdout.meta.attempt_id) &&
+      holdout.seq <= droppedAtPlainSeqRef.current);
   const shown = shownReceipt();
   const receiptStale = staleAttempt !== null && shown?.attempt_id === staleAttempt;
   const needsReupload: DraftReview["needsReupload"] =
@@ -581,6 +683,7 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
     confirmNotice,
     holdout,
     attempt,
+    verifyWait,
     receipt: shown,
     holdoutBusy,
     holdoutNotice,

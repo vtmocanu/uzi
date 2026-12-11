@@ -1034,6 +1034,275 @@ describe("draft-review timing races (#5083)", () => {
   });
 });
 
+describe("item 6: the attempt the panel shows is the one polled (#5083)", () => {
+  const verifyBtn = () =>
+    screen.getByRole("button", { name: /^(Verify holdout|Starting verification…)$/ }) as HTMLButtonElement;
+  const exactCalls = (attemptId: string) => mocked.getEvalHoldout.mock.calls.filter((c) => c[1] === attemptId);
+  const exactCallCount = () => mocked.getEvalHoldout.mock.calls.filter((c) => c[1] !== undefined).length;
+
+  /** The next verify POST creates its attempt on the server at once but answers only when released. */
+  function holdNextVerifyReply(): () => Promise<void> {
+    let release: () => void = () => {};
+    mocked.verifyEvalHoldout.mockImplementationOnce(async (id) => {
+      const meta = await evalsApi.verifyEvalHoldout(id);
+      return new Promise<EvalHoldoutMetadata>((resolve) => {
+        release = () => resolve(meta);
+      });
+    });
+    return () =>
+      act(async () => {
+        release();
+      });
+  }
+  /** The first exact-attempt read from now on is answered with what the server said when it was sent, once released. */
+  function holdFirstExactRead(): (err?: unknown) => Promise<void> {
+    let taken = false;
+    let release: (err?: unknown) => void = () => {};
+    mocked.getEvalHoldout.mockImplementation((id, attempt, signal) => {
+      if (attempt && !taken) {
+        taken = true;
+        const snapshot = evalsApi.getEvalHoldout(id, attempt, signal);
+        return new Promise((resolve, reject) => {
+          release = (err) => (err === undefined ? snapshot.then(resolve, reject) : reject(err));
+        });
+      }
+      return evalsApi.getEvalHoldout(id, attempt, signal);
+    });
+    return (err) =>
+      act(async () => {
+        release(err);
+      });
+  }
+  async function clickVerify() {
+    await act(async () => {
+      fireEvent.click(verifyBtn());
+    });
+  }
+  async function attached() {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    ctl.setHoldoutsEnabled(true);
+    const draft = await createDraft();
+    await openDraft(draft.id);
+    await attachFromPage(2);
+    return draft;
+  }
+
+  it("follows a pending attempt another client started after the local attempt finished, to its result", async () => {
+    const draft = await attached();
+    const a = await startVerify();
+    ctl.completeVerification(draft.id, "red");
+    const b = await evalsApi.verifyEvalHoldout(draft.id); // another client, after A completed
+    expect(b.attempt_id).not.toBe(a.attempt_id);
+
+    await advance(3000); // A's terminal answer; the plain read it starts shows B pending
+    await waitFor(() => expect(receipt()).toMatch(/Verifying that the holdout fails on the pinned base/));
+    await advance(3000);
+    expect(mocked.getEvalHoldout).toHaveBeenCalledWith(draft.id, b.attempt_id, expect.any(AbortSignal));
+
+    ctl.completeVerification(draft.id, "red");
+    await advance(3000);
+    await waitFor(() => expect(receipt()).toMatch(/Verified red/));
+    expect(mocked.verifyEvalHoldout).toHaveBeenCalledTimes(1); // the page never started a second verify
+  });
+
+  it("disables Verify on the first frame that shows another client's pending attempt, and polls that attempt", async () => {
+    const draft = await attached();
+    const a = await startVerify();
+    ctl.completeVerification(draft.id, "red");
+    await advance(3000);
+    await waitFor(() => expect(receipt()).toMatch(/Verified red/));
+    expect(verifyBtn().disabled).toBe(false);
+
+    const b = await evalsApi.verifyEvalHoldout(draft.id);
+    await visible();
+    // No effect has had to run for this: the read that renders B is the one that locks Verify.
+    expect(receipt()).toMatch(/Verifying/);
+    expect(verifyBtn().disabled).toBe(true);
+    await advance(3000);
+    expect(exactCalls(b.attempt_id as string).length).toBeGreaterThan(0);
+    expect(exactCalls(a.attempt_id as string).length).toBe(1);
+  });
+
+  it("GUARD: a delayed verify reply for A does not take the poll back from B, which a plain read adopted", async () => {
+    // Mutant: drop (i)/(ii) of the verify reply rule.
+    const draft = await attached();
+    const releaseReply = holdNextVerifyReply();
+    await clickVerify(); // A exists on the server; its reply is held
+    ctl.completeVerification(draft.id, "red");
+    const b = await evalsApi.verifyEvalHoldout(draft.id);
+    await visible(); // adopts B
+    await waitFor(() => expect(receipt()).toMatch(/Verifying/));
+
+    await releaseReply();
+    await screen.findByText(/this page follows the attempt now in progress/);
+    await advance(3000);
+    expect(exactCalls(b.attempt_id as string).length).toBeGreaterThan(0);
+    // Only B is ever polled by id.
+    expect(new Set(mocked.getEvalHoldout.mock.calls.filter((c) => c[1]).map((c) => c[1]))).toEqual(
+      new Set([b.attempt_id]),
+    );
+  });
+
+  it("GUARD: a delayed verify reply for A after B is terminal leaves B's result and does not show Verifying", async () => {
+    // Mutant: drop (i)/(ii) of the verify reply rule.
+    const draft = await attached();
+    const releaseReply = holdNextVerifyReply();
+    await clickVerify();
+    ctl.completeVerification(draft.id, "red");
+    await evalsApi.verifyEvalHoldout(draft.id); // B
+    await visible();
+    await waitFor(() => expect(receipt()).toMatch(/Verifying/));
+    ctl.completeVerification(draft.id, "red");
+    await advance(3000);
+    await waitFor(() => expect(receipt()).toMatch(/Verified red/));
+
+    await releaseReply();
+    expect(receipt()).toMatch(/Verified red/);
+    expect(receipt()).not.toMatch(/Verifying/);
+    await advance(6000);
+    expect(receipt()).toMatch(/Verified red/);
+    expect(receipt()).not.toMatch(/Verifying/);
+  });
+
+  it("GUARD: a delayed verify reply for an attempt the page already shows finished changes nothing", async () => {
+    // Mutants: drop (c'); drop (iii) of the verify reply rule.
+    const draft = await attached();
+    const releaseReply = holdNextVerifyReply();
+    await clickVerify(); // A, reply held
+    await visible(); // the plain read shows A pending: adopted
+    await waitFor(() => expect(receipt()).toMatch(/Verifying/));
+    ctl.completeVerification(draft.id, "red");
+    await visible(); // the plain read shows A finished
+    await waitFor(() => expect(receipt()).toMatch(/Verified red/));
+
+    await releaseReply();
+    expect(screen.queryByText(/Verification started/)).toBeNull();
+    expect(screen.getByText(/already finished; its result is shown below/)).toBeTruthy();
+    expect(receipt()).toMatch(/Verified red/);
+    expect(receipt()).not.toMatch(/Verifying/);
+    await waitFor(() => expect(verifyBtn().disabled).toBe(false));
+    await advance(6000);
+    expect(exactCallCount()).toBe(0);
+    expect(receipt()).toMatch(/Verified red/);
+  });
+
+  it("GUARD: an old poll's answer does not disturb the run that replaced it", async () => {
+    // Mutant: remove the generation check. The answer would reset the newer run's timer.
+    await attached();
+    const releaseReply = holdNextVerifyReply();
+    await clickVerify(); // A, reply held
+    await visible(); // adopts A pending
+    await waitFor(() => expect(receipt()).toMatch(/Verifying/));
+    const releasePoll = holdFirstExactRead();
+    await advance(3000); // poll 1 is sent and held
+    expect(exactCallCount()).toBe(1);
+
+    await releaseReply(); // reinstalls A: the poll effect restarts its timer
+    await advance(1500);
+    await releasePoll(); // poll 1 answers pending, late
+    expect(exactCallCount()).toBe(1);
+    await advance(1500); // 3000 since the reinstall: poll 2
+    expect(exactCallCount()).toBe(2);
+  });
+
+  it("PRESERVATION: a held exact answer that lands after a terminal plain read does not reopen the attempt", async () => {
+    const draft = await attached();
+    const a = await startVerify();
+    const releasePoll = holdFirstExactRead();
+    await advance(3000); // poll for A sent, held pending
+    expect(exactCallCount()).toBe(1);
+    ctl.completeVerification(draft.id, "red");
+    await visible();
+    await waitFor(() => expect(receipt()).toMatch(/Verified red/));
+
+    await releasePoll();
+    expect(receipt()).toMatch(/Verified red/);
+    expect(receipt()).not.toMatch(/Verifying/);
+    await advance(9000);
+    expect(exactCalls(a.attempt_id as string).length).toBe(1);
+    expect(verifyBtn().disabled).toBe(false);
+  });
+
+  it("PRESERVATION: a verify after a red on the same version follows the new attempt at once", async () => {
+    // Mutant: drop the sendSeq bound in (i)/(ii).
+    const draft = await attached();
+    const a = await startVerify();
+    ctl.completeVerification(draft.id, "red");
+    await advance(3000);
+    await waitFor(() => expect(receipt()).toMatch(/Verified red/));
+
+    fireEvent.click(verifyBtn());
+    await screen.findByText(/Verification started. This page follows that attempt until it finishes./);
+    expect(receipt()).toMatch(/Verifying/);
+    expect(verifyBtn().disabled).toBe(true);
+    await advance(3000);
+    const polled = exactCalls(a.attempt_id as string).length;
+    expect(polled).toBe(1); // A's own terminal poll, nothing since
+    expect(exactCallCount()).toBeGreaterThan(1);
+  });
+
+  it("PRESERVATION: a verify that answers for version 2 while version 1 is shown is followed", async () => {
+    const draft = await attached();
+    ctl.putHoldoutFromAnotherClient(draft.id); // the server is at version 2; the page shows version 1
+    const meta = await startVerify();
+    expect(meta.version).toBe(2);
+    await advance(3000);
+    expect(mocked.getEvalHoldout).toHaveBeenCalledWith(draft.id, meta.attempt_id, expect.any(AbortSignal));
+    await waitFor(() => expect(screen.getByText("Version").nextElementSibling?.textContent).toBe("2"));
+    expect(receipt()).toMatch(/Verifying/);
+  });
+
+  it("PRESERVATION: a late answer for an attempt a bundle replacement retired raises no notice and no read", async () => {
+    const draft = await attached();
+    await startVerify();
+    const releasePoll = holdFirstExactRead();
+    await advance(3000); // the poll for the version-1 attempt is held
+    ctl.putHoldoutFromAnotherClient(draft.id); // version 2
+    await visible();
+    await waitFor(() => expect(screen.getByText("Version").nextElementSibling?.textContent).toBe("2"));
+    await waitFor(() => expect(receipt()).toMatch(/Not verified yet/));
+    const draftReads = mocked.getEval.mock.calls.length;
+
+    await releasePoll(new ApiError(404, "not found", { error: "not found" }));
+    expect(screen.queryByText(/no longer current/)).toBeNull();
+    expect(mocked.getEval.mock.calls.length).toBe(draftReads);
+    expect(receipt()).toMatch(/Not verified yet/);
+  });
+
+  it("PRESERVATION: a plain read from before a 404 does not bring the dropped attempt back", async () => {
+    // Mutants: remove the droppedAtPlainSeq guard; remove verifyWait's second branch.
+    const draft = await attached();
+    const a = await startVerify();
+    await visible(); // the plain read names A pending
+    await waitFor(() => expect(receipt()).toMatch(/Verifying/));
+    const held = (() => {
+      const reads: (() => Promise<void>)[] = [];
+      mocked.getEvalHoldout.mockImplementation((id, attempt, signal) =>
+        attempt
+          ? evalsApi.getEvalHoldout(id, attempt, signal)
+          : new Promise((resolve, reject) => {
+              reads.push(() => evalsApi.getEvalHoldout(id, attempt, signal).then(resolve, reject));
+            }),
+      );
+      return reads;
+    })();
+    ctl.pruneAttemptSynthetic(draft.id, a.attempt_id as string);
+
+    await advance(3000); // the exact read answers 404
+    await screen.findByText(/no longer current/);
+    expect(held.length).toBe(1); // the read the 404 started is held
+    await advance(9000);
+    expect(exactCalls(a.attempt_id as string).length).toBe(1);
+    expect(verifyBtn().disabled).toBe(true);
+
+    await act(async () => {
+      for (const read of held.splice(0)) await read();
+    });
+    await waitFor(() => expect(verifyBtn().disabled).toBe(false));
+    expect(exactCalls(a.attempt_id as string).length).toBe(1);
+  });
+});
+
 describe("holdouts enabled", () => {
   it("describes a holdout result as evidence about the fix, not proof that the issue is fixed", async () => {
     const draft = await createDraft();
