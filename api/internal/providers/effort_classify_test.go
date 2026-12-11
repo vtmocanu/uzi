@@ -229,6 +229,21 @@ func TestEffortRejectionGrammar(t *testing.T) {
 	runErrorCases(t, cases, 2)
 }
 
+// A refusal whose object is another field vetoes the clause even with trailing words after the field,
+// a value list holding the submitted level is no refusal of it, and a refusal of the Responses
+// companion field reasoning.context is not an effort rejection.
+func TestEffortRefusalObjectAndAllowedList(t *testing.T) {
+	cases := []errCase{
+		{"another field refused with trailing words", "reasoning.effort: invalid; unsupported max_output_tokens on this endpoint", "", EffortInconclusive},
+		{"another field as the purpose object with trailing words", "reasoning_effort: invalid; invalid value for max_tokens on this endpoint", "", EffortInconclusive},
+		{"the effort clause alone", "reasoning.effort: invalid", "", EffortRejected},
+		{"an allowed list holding the submitted level", "allowed values 'medium' or 'high' for reasoning_effort", "", EffortInconclusive},
+		{"an allowed list without the submitted level", "allowed values 'low' or 'high' for reasoning_effort", "", EffortRejected},
+		{"a refusal of the companion field", "reasoning.context is invalid for the effort parameter", "", EffortInconclusive},
+	}
+	runErrorCases(t, cases, 2)
+}
+
 // The field detector gives an effort field no way to read as a non-effort one: none of its dotted
 // segments is in the non-effort list, so the detector needs no effort-field guard.
 func TestEffortFieldsHaveNoNonEffortSegment(t *testing.T) {
@@ -570,6 +585,7 @@ func TestEffortSuccessEnvelopeResponses(t *testing.T) {
 		{"valid", ok, EffortAccepted},
 		{"error null", replace(`"model"`, `"error":null,"model"`), EffortAccepted},
 		{"budget-limited incomplete", status(`"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}`), EffortAccepted},
+		{"budget-limited incomplete with no output", strings.Replace(status(`"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}`), `[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}]`, `[]`, 1), EffortAccepted},
 		{"reasoning item with a summary", output(`[{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"t"}]},{"type":"message","role":"assistant","content":[]}]`), EffortAccepted},
 		{"reasoning item with an empty summary", output(`[{"type":"reasoning","id":"rs_1","summary":[]}]`), EffortAccepted},
 		{"function_call", output(`[{"type":"function_call","name":"n","arguments":"{}"}]`), EffortAccepted},

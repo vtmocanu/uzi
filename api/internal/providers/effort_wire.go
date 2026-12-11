@@ -80,6 +80,7 @@ var effortAliases = []string{"effort", "reasoning_effort"}
 var nonEffortFields = sortedUnique([]string{
 	"model", "max_tokens", "max_output_tokens", "max_completion_tokens", "budget_tokens",
 	"thinking.budget_tokens", "messages", "input", "tools", "tool_choice", "stream", "thinking",
+	"reasoning.context",
 })
 
 // effortPaths are the fixture's effort field paths, one per protocol.

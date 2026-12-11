@@ -125,7 +125,8 @@ func validEffortResponse(body []byte) bool {
 	if e, present := m["error"]; present && !isNull(e) {
 		return false
 	}
-	switch status, _ := rawString(m["status"]); status {
+	status, _ := rawString(m["status"])
+	switch status {
 	case "completed":
 	case "incomplete":
 		details, ok := rawObject(m["incomplete_details"])
@@ -138,8 +139,9 @@ func validEffortResponse(body []byte) bool {
 	default:
 		return false
 	}
+	// A budget-limited reply may end before any output item; only a completed reply must carry one.
 	items, ok := rawArray(m["output"])
-	if !ok || len(items) == 0 {
+	if !ok || len(items) == 0 && status == "completed" {
 		return false
 	}
 	for _, raw := range items {
@@ -326,7 +328,8 @@ func effortRejected(body []byte, level, wire string) bool {
 		if effortDirect {
 			directAt = effortAt
 		}
-		if matchF1(toks, nonEffortFieldSet, fills) || otherF2 || f3Other.MatchString(clause) || otherFieldBeforeInd(toks, directAt) {
+		if matchF1(toks, nonEffortFieldSet, fills) || otherF2 || f3Other.MatchString(clause) ||
+			otherFieldBeforeInd(toks, directAt) || otherFieldAfterInd(toks, fills) {
 			return false
 		}
 		if evidence {
@@ -527,7 +530,8 @@ func skipModelTail(toks []string, i int) int {
 
 // isOtherField reports whether tok names a non-effort field. The token is split on every character
 // outside [a-z0-9_.] (quotes, brackets, colons, '=', fullwidth punctuation, digits glued on after a
-// separator) and each piece on '.', and any segment in the non-effort list makes it one:
+// separator); a whole piece in the non-effort list (the dotted reasoning.context) makes it one, and so
+// does any of the piece's '.' segments in that list:
 // `messages.0.content` is messages, `body.max_tokens` is max_tokens, `max_tokens.` is max_tokens. No
 // effort field has a non-effort segment (asserted by TestEffortFieldsHaveNoNonEffortSegment), so an
 // effort field such as output_config.effort is never reported. It is O(len(tok)).
@@ -535,6 +539,9 @@ func isOtherField(tok string) bool {
 	for _, piece := range strings.FieldsFunc(tok, func(r rune) bool {
 		return (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' && r != '.'
 	}) {
+		if nonEffortFieldSet[piece] {
+			return true
+		}
 		for _, seg := range strings.Split(piece, ".") {
 			if nonEffortFieldSet[seg] {
 				return true
@@ -573,7 +580,46 @@ func otherFieldBeforeInd(toks []string, directAt int) bool {
 	return false
 }
 
-// matchF1 is `FIELD FILL* IND TAIL? END` over the whole clause: a single left-to-right pass.
+// otherFieldAfterInd reports a clause in which a non-effort field is the object of a refusal indicator,
+// whatever words follow the field (`unsupported max_output_tokens on this endpoint`, `invalid value for
+// max_tokens on this endpoint`), which matchF2 misses as it needs the clause to end at the field. The
+// token `model` after a purpose word (`for`, `of`, `given`, `provided`) qualifies the refusal rather
+// than naming its object (`not supported for model x`), so it is not counted there.
+func otherFieldAfterInd(toks []string, fills map[string]bool) bool {
+	for i := range toks {
+		n, list := matchInd(toks, i)
+		if n == 0 {
+			continue
+		}
+		j := i + n
+		if list {
+			j = skipList(toks, j)
+		}
+		purpose := false
+		for j < len(toks) && (fill2Tokens[toks[j]] || fills[toks[j]]) {
+			purpose = purpose || !directFill[toks[j]] && !fills[toks[j]]
+			j++
+		}
+		if j < len(toks) && isOtherField(toks[j]) && !(purpose && strings.Trim(toks[j], "'\"`:") == "model") {
+			return true
+		}
+	}
+	return false
+}
+
+// listHolds reports whether the value list toks[from:to] names the submitted level: a list of allowed
+// values that includes the level sent is no refusal of it.
+func listHolds(toks []string, from, to int, fills map[string]bool) bool {
+	for _, tok := range toks[from:to] {
+		if fills[strings.TrimRight(strings.TrimLeft(tok, "([{"), ")]}.:")] {
+			return true
+		}
+	}
+	return false
+}
+
+// matchF1 is `FIELD FILL* IND TAIL? END` over the whole clause: a single left-to-right pass. A value
+// list after the indicator that names the submitted level is no match.
 func matchF1(toks []string, fields, fills map[string]bool) bool {
 	if len(toks) == 0 || !isField(toks[0], fields) {
 		return false
@@ -588,7 +634,11 @@ func matchF1(toks []string, fields, fills map[string]bool) bool {
 	}
 	i += n
 	if list {
-		i = skipList(toks, i)
+		end := skipList(toks, i)
+		if listHolds(toks, i, end, fills) {
+			return false
+		}
+		i = end
 	}
 	if i < len(toks) && tailWords[toks[i]] {
 		i++
@@ -604,7 +654,8 @@ func matchF1(toks []string, fields, fills map[string]bool) bool {
 // only the words in directFill and the submitted level (`does not support the effort parameter`); a
 // match with any other FILL2 word (`for`, `of`, `given`, `provided`) is the purpose form (`invalid
 // value for the effort parameter`), whose subject is the free prefix. indStart is the token index
-// where the direct match's indicator starts, and is only meaningful when direct is true.
+// where the direct match's indicator starts, and is only meaningful when direct is true. An indicator
+// whose value list names the submitted level is skipped, as in matchF1.
 func matchF2(toks []string, fields, fills map[string]bool) (matched, direct bool, indStart int) {
 	for i := range toks {
 		n, list := matchInd(toks, i)
@@ -613,7 +664,11 @@ func matchF2(toks []string, fields, fills map[string]bool) (matched, direct bool
 		}
 		j := i + n
 		if list {
-			j = skipList(toks, j)
+			end := skipList(toks, j)
+			if listHolds(toks, j, end, fills) {
+				continue
+			}
+			j = end
 		}
 		purpose := false
 		for j < len(toks) && (fill2Tokens[toks[j]] || fills[toks[j]]) {
