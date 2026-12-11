@@ -31,13 +31,13 @@ import {
   type ProvidersList,
 } from "../lib/api";
 import { ApiError, errorMessage } from "../lib/apiError";
-import { heldEffort, reconcileHeld, type HeldEffort } from "../lib/heldEffort";
 import { keyShapeWarningText } from "../lib/providerKeyShape";
 import { sanitizeLabel } from "../lib/sanitizeLabel";
-import { EffortCheckResult } from "./EffortCheckResult";
+import { EffortCheckResult, type LastTest } from "./EffortCheckResult";
 import { EffortSelect } from "./EffortSelect";
 import {
   AUTH_LABELS,
+  AUTH_RESULT_TEXT,
   AuthStyleSelect,
   BaseUrlSelect,
   buildModelMap,
@@ -47,6 +47,7 @@ import {
   rolesFor,
   rowsFromMap,
   sameModelMap,
+  TOOL_RESULT_TEXT,
   validName,
   type ModelRows,
 } from "./providerFields";
@@ -110,18 +111,6 @@ function providerError(err: unknown, fallback: string): string {
   }
   return errorMessage(err, fallback);
 }
-
-const AUTH_RESULT_TEXT: Record<ProviderProbe["auth_result"], string> = {
-  ok: "Authentication worked",
-  rejected: "Authentication rejected by the gateway",
-  inconclusive: "Authentication check inconclusive",
-};
-const TOOL_RESULT_TEXT: Record<NonNullable<ProviderProbe["tool_result"]>, string> = {
-  passed: "Tool use passed",
-  not_supported: "Tool use not supported by the gateway",
-  inconclusive: "Tool use check inconclusive",
-  not_run: "Tool use check not run",
-};
 
 function ProbeResults({ probe }: { probe: ProviderProbe | null }) {
   if (!probe) return <p className="text-xs text-faint">Not tested yet.</p>;
@@ -252,24 +241,16 @@ function ProviderRow({
   // those two responses carry it, so it lives here rather than on the provider read: the row is
   // keyed by id, so it survives the list reload after a save, and any later row action clears it.
   const [keyWarning, setKeyWarning] = useState<string | null>(null);
-  // The effort check (issue #5112) of this row's last Test, and the level to send with the next
-  // one ("" = the caller's own default, sent as no body). The server never stores the check, so it
-  // lives here until the next Test or a change to the key or definition, and through the list
-  // reloads between (the row is keyed by id).
+  // The effort level to send with the next Test (issue #5112; "" = the caller's own default, sent
+  // as no body).
   const [effortLevel, setEffortLevel] = useState("");
-  // The Test's own probe is kept with its check: a list reload (another row's action, a source
-  // change) replaces the stored probe, which a Test of the same key elsewhere may have rewritten.
-  // While the card is shown, the authentication and tool lines are this Test's (null: it brought
-  // none, and the card says the lines are from an earlier Test). A reload that then shows the
-  // stored probe gone or changed (the key replaced, or another Test) ends the hold, since the
-  // tuple above carries no key identity: see lib/heldEffort.
-  const [effort, setEffort] = useState<HeldEffort | null>(null);
-  const held = effort && reconcileHeld(effort, p.probe);
-  useEffect(() => {
-    if (held !== effort) setEffort(held);
-  }, [held, effort]);
-  const effortCheck = held?.tuple === testedTuple(p) ? held.check : null;
-  const shownProbe = (effortCheck ? held?.probe : null) ?? p.probe;
+  // The last Test's own card: its effort result with its own authentication and tool lines, so it
+  // never reads as the stored "Latest test" above it. The server never stores the effort check, so
+  // it lives here until the next Test or a change to the key or definition, and through the list
+  // reloads between (the row is keyed by id). The tuple hides it once a reload shows another
+  // revision or key state.
+  const [last, setLast] = useState<{ test: LastTest; tuple: string } | null>(null);
+  const lastTest = last?.tuple === testedTuple(p) ? last.test : null;
   const disclosureId = `${uid}-disclosure`;
   const effortId = `${uid}-effort`;
   const disclosureRef = useRef<HTMLElement>(null);
@@ -282,7 +263,7 @@ function ProviderRow({
   };
   // A key or definition change: what the last effort check tested is gone.
   const changeRun: RunFn = (...args) => {
-    setEffort(null);
+    setLast(null);
     return rowRun(...args);
   };
   const warnFrom = (value: unknown) => setKeyWarning(keyShapeWarningText(value, { name: sanitizeLabel(p.name), scope: "user" }));
@@ -360,7 +341,9 @@ function ProviderRow({
         async () => {
           const res = await api.testProvider(p.id, effortLevel || undefined);
           warnFrom(res.key_shape_warning);
-          if (res.effort_check) setEffort(heldEffort(res.effort_check, tuple, res.probe, p.probe));
+          if (res.effort_check) {
+            setLast({ test: { check: res.effort_check, probe: res.probe, at: res.probe?.probed_at ?? new Date().toISOString() }, tuple });
+          }
           // A null probe is no new result: the stored one stays on screen.
           if (res.probe) onProbe(p.id, res.probe);
         },
@@ -439,10 +422,10 @@ function ProviderRow({
           <>
             <dt className="text-muted">{shared ? "Latest test of your key" : "Latest test"}</dt>
             <dd>
-              <ProbeResults probe={shownProbe} />
+              <ProbeResults probe={p.probe} />
               {/* Live, so the result a Test brings is read out; it starts empty, so a list load is not. */}
               <div aria-live="polite">
-                {effortCheck && <EffortCheckResult check={effortCheck} testId={`effort-check-${p.id}`} earlierProbe={!held?.probe} />}
+                {lastTest && <EffortCheckResult test={lastTest} testId={`effort-check-${p.id}`} />}
               </div>
             </dd>
           </>

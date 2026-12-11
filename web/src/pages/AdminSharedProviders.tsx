@@ -20,17 +20,17 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { api, type AdminSharedProvider, type ProviderAuthStyle, type ProviderDTO, type ProviderModelMap, type ProviderProbe, type User } from "../lib/api";
 import { ApiError, errorMessage } from "../lib/apiError";
-import { heldEffort, reconcileHeld, type HeldEffort } from "../lib/heldEffort";
 import { keyShapeWarningText } from "../lib/providerKeyShape";
 import { sanitizeLabel } from "../lib/sanitizeLabel";
 import { useAsyncData } from "../lib/useAsyncData";
 import { Alert, Badge, Button, Card, EmptyState, Field, Input, ListSkeleton, Select, Toggle } from "../components/ui";
 import { AdminShell } from "../components/AdminShell";
-import { EffortCheckResult } from "../components/EffortCheckResult";
+import { EffortCheckResult, type LastTest } from "../components/EffortCheckResult";
 import { EffortSelect } from "../components/EffortSelect";
 import { KeyIcon, LockIcon } from "../components/icons";
 import {
   AUTH_LABELS,
+  AUTH_RESULT_TEXT,
   AuthStyleSelect,
   BaseUrlSelect,
   buildModelMap,
@@ -39,6 +39,7 @@ import {
   ModelMapFields,
   rowsFromMap,
   sameModelMap,
+  TOOL_RESULT_TEXT,
   validName,
   type ModelRows,
 } from "../components/providerFields";
@@ -114,18 +115,6 @@ const OPERATOR_DISCLOSURES: { id: string; text: string; codexText?: string }[] =
     text: "Use is restricted to the organization's authorized users.",
   },
 ];
-
-const AUTH_RESULT_TEXT: Record<ProviderProbe["auth_result"], string> = {
-  ok: "Authentication worked",
-  rejected: "Authentication rejected by the gateway",
-  inconclusive: "Authentication check inconclusive",
-};
-const TOOL_RESULT_TEXT: Record<NonNullable<ProviderProbe["tool_result"]>, string> = {
-  passed: "Tool use passed",
-  not_supported: "Tool use not supported by the gateway",
-  inconclusive: "Tool use check inconclusive",
-  not_run: "Tool use check not run",
-};
 
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
@@ -575,30 +564,20 @@ function OperatorKeyPanel({
   const effortId = useId();
   const effortNoteId = useId();
   const testable = key.present && key.enabled && !p.retired;
-  // The effort check (issue #5112) of this panel's last Test, and the level to send with the next
-  // one ("" = no effort check: an organization key is checked only at a level the admin picks). The
-  // server never stores the check, so it is panel state: the card is keyed by the provider id and
-  // stays mounted through the reload that follows a Test. Every panel action (a key write or the
-  // next Test) clears it in run, leaving the page unmounts it, and a reload that shows another
-  // revision or key state (another admin's change) hides it, since it described the key as tested.
+  // The effort level to send with the next Test (issue #5112; "" = no effort check: an organization
+  // key is checked only at a level the admin picks).
   const [effortLevel, setEffortLevel] = useState("");
-  const tuple = `${p.current_revision}:${key.present}:${key.enabled}:${key.set_at ?? ""}:${p.retired}`;
-  // The invocation's own probe is kept with its check: the reload that follows a Test clears the
-  // overlay and shows the stored probe, which another admin's Test of the same key may have written
-  // since. The effort card therefore always sits beside the authentication and tool lines of the
-  // Test that produced it (null: that Test brought none, and the card says so). The tuple carries
-  // no key identity beyond set_at, so a reload that shows the stored probe gone or changed (the key
-  // disabled and re-enabled, or another admin's later Test) ends the hold: see lib/heldEffort.
-  const [effort, setEffort] = useState<HeldEffort | null>(null);
   // A Test shows its server result until a key write or list reload supplies a newer provider.
-  const stored = probe ?? key.probe ?? null;
-  const held = effort && reconcileHeld(effort, stored);
-  useEffect(() => {
-    if (held !== effort) setEffort(held);
-  }, [held, effort]);
-  const effortCheck = held?.tuple === tuple ? held.check : null;
-  // While its effort card is shown, the lines are that Test's own.
-  const shownProbe = (effortCheck ? held?.probe : null) ?? stored;
+  const shownProbe = probe ?? key.probe ?? null;
+  // The last Test's own card: its effort result with its own authentication and tool lines, so it
+  // never reads as the stored result above it. The server never stores the effort check, so it is
+  // panel state: the panel is keyed by the provider id and stays mounted through any list reload,
+  // including one that lands while the Test is still running. Every panel action (a key write or
+  // the next Test) clears it in run, leaving the page unmounts it, and a reload that shows another
+  // revision, key state or key (set_at) hides it.
+  const [last, setLast] = useState<{ test: LastTest; tuple: string } | null>(null);
+  const tuple = `${p.current_revision}:${key.present}:${key.enabled}:${key.set_at ?? ""}:${p.retired}`;
+  const lastTest = last?.tuple === tuple ? last.test : null;
 
   // Clicking Edit swaps this card for the edit form, which unmounts the panel while a key action
   // may still be in flight. That action's reply must then neither overlay its (older) answer on the
@@ -620,7 +599,7 @@ function OperatorKeyPanel({
   const run = async (fn: () => Promise<void>, fallback: string) => {
     setError("");
     setKeyWarning(null);
-    setEffort(null);
+    setLast(null);
     setWorking(true);
     try {
       await fn();
@@ -683,7 +662,10 @@ function OperatorKeyPanel({
         ) : (
           <p className="text-faint">Not tested yet.</p>
         )}
-        {effortCheck && <EffortCheckResult check={effortCheck} testId={`effort-check-${p.id}`} earlierProbe={!held?.probe} />}
+      </div>
+      {/* Its own live region, apart from the stored result above: it starts empty, so a list load is not read out. */}
+      <div aria-live="polite">
+        {lastTest && <EffortCheckResult test={lastTest} testId={`effort-check-${p.id}`} />}
       </div>
 
       {/* Beside the key's state and Test result, above the control that fixes it (Replace key). */}
@@ -771,12 +753,14 @@ function OperatorKeyPanel({
                       await run(async () => {
                         // The 200 body is the stored result for the current tuple: show it now, then reload.
                         // A null probe is no new result, so only the reload changes what shows. The effort
-                        // check is never stored, so it is held here, through that reload.
+                        // check is never stored, so its card is held here, through that reload.
                         const res = await api.adminTestOperatorKey(p.id, effortLevel || undefined);
                         warnFrom(res.key_shape_warning);
                         const probe = res.probe;
                         if (mounted.current && probe) onApplyProbe(probe);
-                        if (mounted.current && res.effort_check) setEffort(heldEffort(res.effort_check, tuple, probe, stored));
+                        if (mounted.current && res.effort_check) {
+                          setLast({ test: { check: res.effort_check, probe, at: probe?.probed_at ?? new Date().toISOString() }, tuple });
+                        }
                         await onStale();
                       }, "Failed to test the organization key");
                     } finally {

@@ -235,9 +235,9 @@ it.each(["claude", "codex"] as const)("shows the six %s disclosures at 390px and
 });
 
 // Issue #5112: the organization key's effort picker and result at phone width. The admin picks a
-// level by keyboard, Test sends it, and the result (outcome, level, model, caveat) is still there
+// level by keyboard, Test sends it, and the card (its own lines, outcome, level, model, caveat) is still there
 // after the reload that follows the Test, wrapped inside the panel.
-it("picks a level by keyboard and keeps the effort result through the post-Test reload at 390px", async () => {
+it("picks a level by keyboard and keeps the Your last Test card through the post-Test reload at 390px", async () => {
   await page.viewport(390, 844);
   const mock = vi.mocked(api);
   const probe = { auth_result: "ok" as const, tool_result: "passed" as const, probed_at: "2026-11-21T00:00:00Z" };
@@ -274,6 +274,9 @@ it("picks a level by keyboard and keeps the effort result through the post-Test 
   const result = p.getByTestId("effort-check-o3");
   const lines = Array.from(result.querySelectorAll("p"));
   expect(lines.map((l) => l.textContent)).toEqual([
+    `Your last Test (${new Date(probe.probed_at).toLocaleString()})`,
+    "Authentication worked",
+    "Tool use passed",
     "Effort xhigh: accepted by the gateway (model org-small)",
     "A pass means only that the gateway accepted this one request; it may ignore effort, or behave differently for another model, a run override or a subagent.",
   ]);

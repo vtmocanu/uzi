@@ -7,7 +7,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Providers } from "./Providers";
-import { api, type ProviderDTO, type ProviderEffortCheck, type ProvidersList } from "../lib/api";
+import { api, type ProviderDTO, type ProviderEffortCheck, type ProviderProbe, type ProvidersList } from "../lib/api";
 import { ApiError } from "../lib/apiError";
 
 vi.mock("../lib/api", async (importActual) => {
@@ -171,15 +171,24 @@ describe("Providers — Test", () => {
 });
 
 // Issue #5112: the effort check. The picker sends no level by default (the server then checks the
-// caller's own preference), and the result is returned only, so the row holds it until the next
-// Test or a change to the key or definition.
+// caller's own preference). The result is returned only, so the row holds it as a "Your last Test"
+// block with that Test's own authentication and tool lines, until the next Test or a change to the
+// key or definition. The stored "Latest test" lines above it always show the list's stored probe.
 describe("Providers — Test effort check (issue #5112)", () => {
   const OK_PROBE = { auth_result: "ok", tool_result: "passed", probed_at: "2026-01-01T00:00:00Z" } as const;
   const CAVEAT =
     "A pass means only that the gateway accepted this one request; it may ignore effort, or behave differently for another model, a run override or a subagent.";
   const picker = (row: HTMLElement) => within(row).getByLabelText("Effort to check") as HTMLSelectElement;
   const block = (row: HTMLElement) => within(row).queryByTestId("effort-check-p1");
+  // Every line of the block: the heading, then the Test's own authentication and tool lines, then
+  // the effort lines.
   const lines = (row: HTMLElement) => Array.from(block(row)?.querySelectorAll("p") ?? []).map((p) => p.textContent);
+  const effortLines = (row: HTMLElement) => lines(row).slice(3);
+  const HEADING = `Your last Test (${new Date(OK_PROBE.probed_at).toLocaleString()})`;
+  const stored = (row: HTMLElement) => within(row).getByTestId("probe-results").textContent ?? "";
+  // A Test reply built fresh on each call, so no probe object is shared with a later list read.
+  const testReturns = (check: ProviderEffortCheck | null, probe: ProviderProbe | null = OK_PROBE) =>
+    mockApi.testProvider.mockImplementation(async () => ({ probe: probe && { ...probe }, effort_check: check && { ...check } }));
 
   async function runTest(row: HTMLElement) {
     const calls = mockApi.testProvider.mock.calls.length;
@@ -242,23 +251,25 @@ describe("Providers — Test effort check (issue #5112)", () => {
   ];
 
   it.each(CASES)("labels $name", async ({ check, text, caveat }) => {
-    mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE, effort_check: check });
+    testReturns(check);
     await renderCard();
     const row = await screen.findByTestId("provider-p1");
     await runTest(row);
-    expect(lines(row)[0]).toBe(text);
-    expect(lines(row).includes(CAVEAT)).toBe(caveat);
-    // The stored result lines stay where they were, above the effort block.
-    expect(within(row).getByTestId("probe-results").textContent).toMatch(/^Authentication worked/);
+    expect(effortLines(row)[0]).toBe(text);
+    expect(effortLines(row).includes(CAVEAT)).toBe(caveat);
+    // The card is one Test's result: a heading, that Test's own lines, then the effort lines.
+    expect(lines(row).slice(0, 3)).toEqual([HEADING, "Authentication worked", "Tool use passed"]);
+    // The stored lines stay a block of their own, apart from the card.
+    expect(stored(row)).toMatch(/^Authentication worked/);
     expect(within(row).getByTestId("probe-results").contains(block(row))).toBe(false);
   });
 
   it("says what a rejection means for runs, under the result and above the caveat", async () => {
-    mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE, effort_check: CASES[1].check });
+    testReturns(CASES[1].check);
     await renderCard();
     const row = await screen.findByTestId("provider-p1");
     await runTest(row);
-    expect(lines(row)).toEqual([CASES[1].text, "Runs that send this level through this provider may fail.", CAVEAT]);
+    expect(effortLines(row)).toEqual([CASES[1].text, "Runs that send this level through this provider may fail.", CAVEAT]);
     expect(block(row)?.getAttribute("data-outcome")).toBe("rejected");
   });
 
@@ -272,41 +283,50 @@ describe("Providers — Test effort check (issue #5112)", () => {
     await renderCard();
     const row = await screen.findByTestId("provider-p1");
     for (const [check, text] of checks) {
-      mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE, effort_check: check as unknown as ProviderEffortCheck });
+      testReturns(check as unknown as ProviderEffortCheck);
       await runTest(row);
-      expect(lines(row)[0]).toBe(text);
+      expect(effortLines(row)[0]).toBe(text);
       expect(document.body.innerHTML).not.toContain(raw);
     }
   });
 
   it("shows the model as plain text, never as markup", async () => {
     const model = "<img src=x onerror=alert(1)>gw\u200e-small";
-    mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE, effort_check: { outcome: "accepted", level: "low", model, source: "requested" } });
+    testReturns({ outcome: "accepted", level: "low", model, source: "requested" });
     await renderCard();
     const row = await screen.findByTestId("provider-p1");
     await runTest(row);
-    expect(lines(row)[0]).toBe("Effort low: accepted by the gateway (model <img src=x onerror=alert(1)>gw-small)");
+    expect(effortLines(row)[0]).toBe("Effort low: accepted by the gateway (model <img src=x onerror=alert(1)>gw-small)");
     expect(block(row)?.querySelector("img")).toBeNull();
   });
 
-  it("keeps the result through a list reload, and clears it when the next Test starts", async () => {
-    mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE, effort_check: CASES[0].check });
+  // A reload through the Use as Claude source action, which refreshes the list without touching the
+  // row's key, revision or retirement.
+  async function reloadWith(row: HTMLElement, p: ProviderDTO) {
     mockApi.setClaudeProviderSource.mockResolvedValue({ claude_provider_id: "p1" });
-    await renderCard();
-    const row = await screen.findByTestId("provider-p1");
-    await runTest(row);
-    expect(lines(row)[0]).toBe(CASES[0].text);
-    // Selecting the provider as the source reloads the list, which carries this Test's stored result
-    // (a fresh object, as a real read is); the row and its result stay.
-    mockApi.listProviders.mockResolvedValue(list({ providers: [provider({ probe: { ...OK_PROBE } })] }));
+    mockApi.listProviders.mockResolvedValue(list({ providers: [p] }));
     const loads = mockApi.listProviders.mock.calls.length;
     fireEvent.click(within(row).getByRole("button", { name: "Use as Claude source" }));
     await waitFor(() => expect(mockApi.listProviders.mock.calls.length).toBeGreaterThan(loads));
     await screen.findByText("This provider is now your Claude source.");
+    // The action settles (busy ends) only after its reload has been applied.
+    await waitFor(() => expect((within(row).getByRole("button", { name: "Use as Claude source" }) as HTMLButtonElement).disabled).toBe(false));
+  }
+
+  it("keeps the card through a list reload, and clears it when the next Test starts", async () => {
+    testReturns(CASES[0].check);
+    await renderCard();
+    const row = await screen.findByTestId("provider-p1");
+    await runTest(row);
+    expect(effortLines(row)[0]).toBe(CASES[0].text);
+    // Selecting the provider as the source reloads the list (fresh objects, as a real read is); the
+    // row and its card stay.
+    await reloadWith(row, provider({ probe: { ...OK_PROBE } }));
     expect(screen.getByTestId("provider-p1")).toBe(row);
-    expect(lines(row)[0]).toBe(CASES[0].text);
+    expect(effortLines(row)[0]).toBe(CASES[0].text);
     // The next Test clears it while in flight, and a failed one leaves none behind.
     let fail!: (err: unknown) => void;
+    mockApi.testProvider.mockReset();
     mockApi.testProvider.mockReturnValue(new Promise((_, reject) => { fail = reject; }));
     fireEvent.click(within(row).getByRole("button", { name: "Test" }));
     await waitFor(() => expect(block(row)).toBeNull());
@@ -315,9 +335,9 @@ describe("Providers — Test effort check (issue #5112)", () => {
     expect(block(row)).toBeNull();
   });
 
-  it("clears the result on a key change (Disable key)", async () => {
+  it("clears the card on a key change (Disable key)", async () => {
     mockApi.setProviderKeyEnabled.mockResolvedValue({ provider: provider({ key_enabled: false }) });
-    mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE, effort_check: CASES[0].check });
+    testReturns(CASES[0].check);
     await renderCard();
     const row = await screen.findByTestId("provider-p1");
     await runTest(row);
@@ -327,8 +347,30 @@ describe("Providers — Test effort check (issue #5112)", () => {
     expect(block(row)).toBeNull();
   });
 
-  it("clears the result on a key rotation, which leaves the key state unchanged", async () => {
-    mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE, effort_check: CASES[0].check });
+  it("does not bring the card back when the key is disabled and enabled again", async () => {
+    testReturns(CASES[0].check);
+    await renderCard();
+    const row = await screen.findByTestId("provider-p1");
+    await runTest(row);
+    expect(block(row)).not.toBeNull();
+    mockApi.setProviderKeyEnabled.mockResolvedValue({ provider: provider({ key_enabled: false }) });
+    mockApi.listProviders.mockResolvedValue(list({ providers: [provider({ key_enabled: false, probe: null })] }));
+    fireEvent.click(within(row).getByRole("button", { name: "Disable key" }));
+    await waitFor(() => expect(mockApi.setProviderKeyEnabled).toHaveBeenLastCalledWith("p1", false));
+    const enable = () => within(row).getByRole("button", { name: "Enable key" }) as HTMLButtonElement;
+    await waitFor(() => expect(enable().disabled).toBe(false));
+    expect(block(row)).toBeNull();
+    // Enabling restores the exact key state the Test described; only the clear keeps the card gone.
+    mockApi.setProviderKeyEnabled.mockResolvedValue({ provider: provider() });
+    mockApi.listProviders.mockResolvedValue(list({ providers: [provider({ probe: { ...OK_PROBE } })] }));
+    fireEvent.click(enable());
+    await waitFor(() => expect(mockApi.setProviderKeyEnabled).toHaveBeenLastCalledWith("p1", true));
+    await waitFor(() => expect((within(row).getByRole("button", { name: "Disable key" }) as HTMLButtonElement).disabled).toBe(false));
+    expect(block(row)).toBeNull();
+  });
+
+  it("clears the card on a key rotation, which leaves the key state unchanged", async () => {
+    testReturns(CASES[0].check);
     mockApi.putProviderKey.mockResolvedValue({ provider: provider() });
     await renderCard();
     const row = await screen.findByTestId("provider-p1");
@@ -341,117 +383,94 @@ describe("Providers — Test effort check (issue #5112)", () => {
     expect(block(row)).toBeNull();
   });
 
-  it("keeps the effort result with its own Test's lines when a reload brings another Test's stored result", async () => {
-    mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE, effort_check: CASES[0].check });
-    mockApi.setClaudeProviderSource.mockResolvedValue({ claude_provider_id: "p1" });
+  // The stored lines are always the list's stored probe. The card is this Test's own result and says
+  // so, so the two can differ without one passing for the other.
+  it("shows another Test's stored result in the stored lines, and this Test's own lines in the card", async () => {
+    testReturns(CASES[0].check);
     await renderCard();
     const row = await screen.findByTestId("provider-p1");
     await runTest(row);
-    // Meanwhile the same key was tested elsewhere with a different result: the reload carries it
-    // for the same revision, key state and retirement, so the effort result stays on screen.
+    // The same key was tested elsewhere with a different result: the reload carries it for the same
+    // revision, key state and retirement.
     const other = { auth_result: "rejected", tool_result: "not_supported", probed_at: "2026-02-02T00:00:00Z" } as const;
-    mockApi.listProviders.mockResolvedValue(list({ providers: [provider({ probe: other })] }));
-    const loads = mockApi.listProviders.mock.calls.length;
-    fireEvent.click(within(row).getByRole("button", { name: "Use as Claude source" }));
-    await waitFor(() => expect(mockApi.listProviders.mock.calls.length).toBeGreaterThan(loads));
-    await screen.findByText("This provider is now your Claude source.");
-    // The card never sits beside the other Test's lines: they are this Test's.
-    expect(lines(row)[0]).toBe(CASES[0].text);
-    const shown = within(row).getByTestId("probe-results").textContent ?? "";
-    expect(shown).toMatch(/^Authentication workedTool use passed/);
-    expect(shown).not.toMatch(/rejected|not supported/);
-    // Once the card is gone (the next Test starts), the stored result shows again.
+    await reloadWith(row, provider({ probe: { ...other } }));
+    expect(stored(row)).toMatch(/^Authentication rejected by the gatewayTool use not supported/);
+    expect(lines(row).slice(0, 3)).toEqual([HEADING, "Authentication worked", "Tool use passed"]);
+    expect(effortLines(row)[0]).toBe(CASES[0].text);
+    // The card is not part of the stored lines.
+    expect(within(row).getByTestId("probe-results").contains(block(row))).toBe(false);
+    // Once the next Test starts the card is gone and only the stored result remains.
+    mockApi.testProvider.mockReset();
     mockApi.testProvider.mockReturnValue(new Promise(() => {}));
     fireEvent.click(within(row).getByRole("button", { name: "Test" }));
     await waitFor(() => expect(block(row)).toBeNull());
-    expect(within(row).getByTestId("probe-results").textContent).toMatch(/^Authentication rejected by the gatewayTool use not supported/);
+    expect(stored(row)).toMatch(/^Authentication rejected by the gatewayTool use not supported/);
   });
 
-  // A reload through the Use as Claude source action, which refreshes the list without touching the
-  // row's key, revision or retirement.
-  async function reloadWith(row: HTMLElement, p: ProviderDTO) {
-    mockApi.listProviders.mockResolvedValue(list({ providers: [p] }));
-    const loads = mockApi.listProviders.mock.calls.length;
-    fireEvent.click(within(row).getByRole("button", { name: "Use as Claude source" }));
-    await waitFor(() => expect(mockApi.listProviders.mock.calls.length).toBeGreaterThan(loads));
-    await screen.findByText("This provider is now your Claude source.");
-    // The action settles (busy ends) only after its reload has been applied.
-    await waitFor(() => expect((within(row).getByRole("button", { name: "Use as Claude source" }) as HTMLButtonElement).disabled).toBe(false));
-  }
-
-  it("drops the result and the old key's lines when a reload shows no stored result for the same key state", async () => {
-    mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE, effort_check: CASES[0].check });
-    mockApi.setClaudeProviderSource.mockResolvedValue({ claude_provider_id: "p1" });
+  it("shows Not tested yet in the stored lines when a reload carries no stored result, and keeps the card", async () => {
+    testReturns(CASES[0].check);
     await renderCard();
     const row = await screen.findByTestId("provider-p1");
     await runTest(row);
-    expect(block(row)).not.toBeNull();
     // The key was replaced in another tab: same revision, has_key and key_enabled, but the stored
     // probe belongs to the key it tested, so it is gone.
     await reloadWith(row, provider({ probe: null }));
-    await waitFor(() => expect(block(row)).toBeNull());
     expect(within(row).queryByTestId("probe-results")).toBeNull();
     expect(within(row).getByText("Not tested yet.")).toBeTruthy();
-    expect(row.textContent).not.toMatch(/Authentication worked|Tool use passed/);
+    // The card is its own Test's result and says so; it does not claim to be the stored one.
+    expect(lines(row).slice(0, 3)).toEqual([HEADING, "Authentication worked", "Tool use passed"]);
+    expect(effortLines(row)[0]).toBe(CASES[0].text);
   });
 
-  it("keeps the result through reloads that show its own stored result, and drops it when another Test changes that result", async () => {
-    mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE, effort_check: CASES[0].check });
-    mockApi.setClaudeProviderSource.mockResolvedValue({ claude_provider_id: "p1" });
+  it("shows the stored result after every reload, and the card stays through them", async () => {
+    testReturns(CASES[0].check);
     await renderCard();
     const row = await screen.findByTestId("provider-p1");
     await runTest(row);
-    // The reloads carry this Test's stored result, each as a fresh object as a real list read does.
-    await reloadWith(row, provider({ probe: { ...OK_PROBE } }));
-    expect(lines(row)[0]).toBe(CASES[0].text);
-    mockApi.setClaudeProviderSource.mockResolvedValue({ claude_provider_id: "p1" });
-    await reloadWith(row, provider({ probe: { ...OK_PROBE } }));
-    expect(lines(row)[0]).toBe(CASES[0].text);
-    expect(within(row).getByTestId("probe-results").textContent).toMatch(/^Authentication workedTool use passed/);
-    // Another Test of the same key elsewhere rewrote the stored result: show it, not the held one.
-    const later = { auth_result: "rejected", tool_result: "not_supported", probed_at: "2026-03-03T00:00:00Z" } as const;
-    await reloadWith(row, provider({ probe: later }));
-    await waitFor(() => expect(block(row)).toBeNull());
-    expect(within(row).getByTestId("probe-results").textContent).toMatch(/^Authentication rejected by the gatewayTool use not supported/);
-  });
-
-  it("does not bring a dropped result back when a later reload shows a stored result again", async () => {
-    mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE, effort_check: CASES[0].check });
-    mockApi.setClaudeProviderSource.mockResolvedValue({ claude_provider_id: "p1" });
-    await renderCard();
-    const row = await screen.findByTestId("provider-p1");
-    await runTest(row);
+    // A key replaced elsewhere, then tested there before this page reloaded: the stored lines follow
+    // each read, whatever the Test here said.
     await reloadWith(row, provider({ probe: null }));
-    await waitFor(() => expect(block(row)).toBeNull());
-    await reloadWith(row, provider({ probe: { ...OK_PROBE } }));
-    expect(block(row)).toBeNull();
+    expect(within(row).getByText("Not tested yet.")).toBeTruthy();
+    const later = { auth_result: "inconclusive", tool_result: "inconclusive", probed_at: "2026-03-03T00:00:00Z" } as const;
+    await reloadWith(row, provider({ probe: { ...later } }));
+    expect(stored(row)).toMatch(/^Authentication check inconclusiveTool use check inconclusive/);
+    await reloadWith(row, provider({ probe: { ...OK_PROBE, tool_result: "not_supported" } }));
+    expect(stored(row)).toMatch(/^Authentication workedTool use not supported by the gateway/);
+    expect(lines(row).slice(0, 3)).toEqual([HEADING, "Authentication worked", "Tool use passed"]);
+    expect(effortLines(row)[0]).toBe(CASES[0].text);
   });
 
-  it("says the lines above are from an earlier Test when the Test brought no result of its own", async () => {
-    mockApi.testProvider.mockResolvedValue({ probe: null, effort_check: CASES[0].check });
-    await renderCard(list({ providers: [provider({ probe: { auth_result: "rejected", tool_result: "not_supported", probed_at: "2026-02-02T00:00:00Z" } })] }));
+  it("says in the card that the Test returned no authentication or tool result, and leaves the stored lines alone", async () => {
+    testReturns(CASES[0].check, null);
+    const earlier = { auth_result: "rejected", tool_result: "not_supported", probed_at: "2026-02-02T00:00:00Z" } as const;
+    await renderCard(list({ providers: [provider({ probe: { ...earlier } })] }));
     const row = await screen.findByTestId("provider-p1");
     await runTest(row);
-    expect(lines(row)).toEqual([
-      CASES[0].text,
-      CAVEAT,
-      "This Test returned no authentication or tool result; the lines above are from an earlier Test.",
-    ]);
+    const all = lines(row);
+    expect(all[0]).toMatch(/^Your last Test \(.+\)$/);
+    expect(all.slice(1)).toEqual(["This Test returned no authentication or tool result", CASES[0].text, CAVEAT]);
+    expect(stored(row)).toMatch(/^Authentication rejected by the gatewayTool use not supported/);
   });
 
-  it("hides the result when a reload shows the provider changed elsewhere", async () => {
-    mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE, effort_check: CASES[0].check });
-    mockApi.setClaudeProviderSource.mockResolvedValue({ claude_provider_id: "p1" });
+  it("hides the card when a reload shows the provider changed elsewhere", async () => {
+    testReturns(CASES[0].check);
     await renderCard();
     const row = await screen.findByTestId("provider-p1");
     await runTest(row);
     // Another session edited the model map meanwhile: the reload carries a new revision.
-    mockApi.listProviders.mockResolvedValue(list({ providers: [provider({ current_revision: 2 })] }));
-    const loads = mockApi.listProviders.mock.calls.length;
-    fireEvent.click(within(row).getByRole("button", { name: "Use as Claude source" }));
-    await waitFor(() => expect(mockApi.listProviders.mock.calls.length).toBeGreaterThan(loads));
-    await screen.findByText("This provider is now your Claude source.");
+    await reloadWith(row, provider({ current_revision: 2 }));
     await waitFor(() => expect(block(row)).toBeNull());
+  });
+
+  it("does not bring the card back after leaving the page", async () => {
+    testReturns(CASES[0].check);
+    await renderCard();
+    const row = await screen.findByTestId("provider-p1");
+    await runTest(row);
+    expect(block(row)).not.toBeNull();
+    cleanup();
+    await renderCard();
+    expect(block(await screen.findByTestId("provider-p1"))).toBeNull();
   });
 });
 

@@ -1,15 +1,17 @@
-// The effort check of a provider Test (issue #5112), shared by Settings → Custom providers and
-// Admin → Shared providers. The server returns it with the Test and never stores it, so it sits in
-// its own block under the stored authentication and tool-use lines, marked by a hairline rule: the
-// stored lines come back on the next visit, this block does not.
+// The last Test of a provider (issue #5112), shared by Settings → Custom providers and Admin →
+// Shared providers. The server returns the effort check with the Test and never stores it, so the
+// page holds it in a block of its own. The block carries that Test's own authentication and tool
+// lines, so it is one invocation's result and never reads as the stored "latest test" above it,
+// which comes back on the next visit while this block does not.
 //
 // Every word comes from a fixed vocabulary here. An outcome, reason, level or source outside it
 // renders a fixed "unrecognised" label, never the server's string. The one free-form field, the
 // model, is the provider's own mapped model name; it renders as React text after sanitizeLabel,
 // like every other provider string.
 
-import type { ProviderEffortCheck } from "../lib/api";
+import type { ProviderEffortCheck, ProviderProbe } from "../lib/api";
 import { sanitizeLabel } from "../lib/sanitizeLabel";
+import { AUTH_RESULT_TEXT, TOOL_RESULT_TEXT } from "./providerFields";
 import { cx } from "./ui";
 
 const LEVELS: ReadonlySet<string> = new Set(["low", "medium", "high", "xhigh", "max"]);
@@ -49,10 +51,18 @@ function headline(check: ProviderEffortCheck): string {
   return `Effort ${level}${note ? ` (${note})` : ""}: ${outcome}${model ? ` (model ${model})` : ""}`;
 }
 
-// EffortCheckResult renders one effort check. The caller owns where it sits and when it clears.
-// earlierProbe: the Test that produced this check brought no authentication or tool result, so the
-// lines above it are from an earlier Test and the block says so.
-export function EffortCheckResult({ check, testId, earlierProbe = false }: { check: ProviderEffortCheck; testId: string; earlierProbe?: boolean }) {
+// One Test's result as the page received it. probe is null when the Test brought no authentication
+// or tool result; at is when it ran (the probe's own time, else when the reply arrived).
+export interface LastTest {
+  check: ProviderEffortCheck;
+  probe: ProviderProbe | null;
+  at: string;
+}
+
+// EffortCheckResult renders one Test: its authentication and tool lines, then its effort check. The
+// caller owns where it sits and when it clears.
+export function EffortCheckResult({ test, testId }: { test: LastTest; testId: string }) {
+  const { check, probe } = test;
   const sent = OUTCOME_TEXT.has(check.outcome);
   const rejected = check.outcome === "rejected";
   return (
@@ -61,10 +71,18 @@ export function EffortCheckResult({ check, testId, earlierProbe = false }: { che
       data-testid={testId}
       data-outcome={sent || check.outcome === "not_run" ? check.outcome : "unrecognised"}
     >
+      <p className="font-medium text-muted">Your last Test ({new Date(test.at).toLocaleString()})</p>
+      {probe ? (
+        <>
+          <p>{AUTH_RESULT_TEXT[probe.auth_result]}</p>
+          <p>{TOOL_RESULT_TEXT[probe.tool_result ?? "not_run"]}</p>
+        </>
+      ) : (
+        <p className="text-faint">This Test returned no authentication or tool result</p>
+      )}
       <p className={cx("[overflow-wrap:anywhere]", rejected && "font-medium text-warn")}>{headline(check)}</p>
       {rejected && <p className="text-muted">Runs that send this level through this provider may fail.</p>}
       {sent && <p className="text-faint">{CAVEAT}</p>}
-      {earlierProbe && <p className="text-faint">This Test returned no authentication or tool result; the lines above are from an earlier Test.</p>}
     </div>
   );
 }

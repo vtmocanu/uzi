@@ -258,8 +258,12 @@ it("picks an effort level by keyboard, tests, and wraps the effort result at 390
   const result = await r.findByTestId("effort-check-ef");
   expect(mock.testProvider).toHaveBeenCalledWith("ef", "medium");
   const lines = Array.from(result.querySelectorAll("p"));
-  expect(lines[0].textContent).toBe("Effort medium: rejected by the gateway (model gateway-small-with-a-long-deployment-name)");
-  expect(lines[2].textContent).toMatch(/^A pass means only that the gateway accepted this one request/);
+  // The card is one Test's result: a heading, that Test's own lines, then the effort lines.
+  expect(lines[0].textContent).toBe(`Your last Test (${new Date("2026-11-21T00:00:00Z").toLocaleString()})`);
+  expect(lines[1].textContent).toBe("Authentication worked");
+  expect(lines[2].textContent).toBe("Tool use not supported by the gateway");
+  expect(lines[3].textContent).toBe("Effort medium: rejected by the gateway (model gateway-small-with-a-long-deployment-name)");
+  expect(lines[5].textContent).toMatch(/^A pass means only that the gateway accepted this one request/);
   for (const line of lines) {
     expect(line.getBoundingClientRect().height).toBeGreaterThan(0);
     expect(line.scrollWidth).toBeLessThanOrEqual(line.clientWidth + 1);
