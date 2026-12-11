@@ -764,6 +764,24 @@ describe("report polling for publication evidence", () => {
     ]);
   });
 
+  it("keeps polling as a pending reservation becomes a reserved publication, then settles once CI is observed", async () => {
+    const { original, published, manual, withStage } = await fixture();
+    const reservationGone: EvalReport = { ...withStage("reserved") };
+    delete reservationGone.publication_reservation_pending;
+    const ci = published.ci_on_live_target!;
+    const settled: EvalReport = {
+      ...original,
+      publications: [{ ...published, stage: "published", ci_on_live_target: { ...ci, checks: [{ ...ci.checks[0], status: "passed" }, ci.checks[1]] } }, manual],
+    };
+    delete settled.publication_reservation_pending;
+    delete settled.publications![0].ci_on_live_target!.checks[0].awaiting_observation;
+    await expectPollsThenSettles([
+      { ...original, publications: [], publication_reservation_pending: true },
+      reservationGone,
+      settled,
+    ]);
+  });
+
   it("polls while a published check awaits observation, then settles when it clears", async () => {
     const { original, withCheck } = await fixture();
     await expectPollsThenSettles([

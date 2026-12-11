@@ -153,6 +153,9 @@ func TestPublicationReportAwaitingObservationDeadlineLiveDB(t *testing.T) {
 			t.Fatalf("expired pass state = %s", got.State)
 		}
 		awaitingOf(t, f, "after the expired pass", false)
+		if !time.Now().Before(past.Add(publicationCIObservationGrace)) {
+			t.Fatal("the final read ran after the observation grace; the absence may come from the cutoff")
+		}
 	})
 	t.Run("expired beyond the grace", func(t *testing.T) {
 		f := newPublicationCIFixture(t, 2*time.Hour)
@@ -256,8 +259,9 @@ func TestPublicationReportAwaitingObservationLegacyLiveDB(t *testing.T) {
 	})
 	t.Run("beyond the window and grace", func(t *testing.T) {
 		f := legacy(t)
-		f.exec(t, `UPDATE eval_publications SET review_expires_at=now()-interval '2 hours'+make_interval(secs=>review_lifetime_seconds)
-			WHERE id=$1`, f.draft.ID)
+		created := time.Now().Add(-2 * time.Hour).Truncate(time.Microsecond)
+		f.exec(t, `UPDATE eval_publications SET review_expires_at=$2::timestamptz+make_interval(secs=>review_lifetime_seconds)
+			WHERE id=$1`, f.draft.ID, created)
 		awaitingOf(t, f, "past the window", false)
 	})
 }

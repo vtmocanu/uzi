@@ -7,6 +7,9 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
 // interleaveDB wraps a DB so a test can commit a competing writer in the
@@ -66,13 +69,47 @@ func TestPublicationReportReservationInterleavedLiveDB(t *testing.T) {
 	f := newReservationReportFixture(t)
 	owner := f.worker.UserID
 	db := &interleaveDB{DB: f.pool}
-	runtime := publicationRuntime{Service: f.svc}
+	ctx := t.Context()
 
 	_, raw := reportWire(t, f.svc, owner, f.evalID)
 	wantKey(t, "sequential, before reserving", raw, reservationPendingKey, true)
 
+	// The writer applies the reservation (mirroring publicationRuntime.reserve)
+	// before the report starts and holds it uncommitted; the hook only commits.
+	writerTx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = writerTx.Rollback(ctx) }()
+	q := f.q.WithTx(writerTx)
+	if err := q.LockEvalOwner(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.LockEvalForOwner(ctx, store.LockEvalForOwnerParams{ID: f.evalID, OwnerUserID: owner}); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := q.GetEvalPublicationSettings(ctx, store.GetEvalPublicationSettingsParams{EvalID: f.evalID, OwnerUserID: owner})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := q.LockEvalPublicationRepository(ctx, store.LockEvalPublicationRepositoryParams{EvalID: f.evalID, OwnerUserID: owner}); err != nil {
+		t.Fatal(err)
+	}
+	retryAt, reason, err := reservePublicationTrials(ctx, q, settings, owner)
+	if err != nil || reason != "" {
+		t.Fatalf("reserve = %v, %q, %v", retryAt, reason, err)
+	}
+	if err := q.SetEvalPublicationReservationResult(ctx, store.SetEvalPublicationReservationResultParams{
+		EvalID: f.evalID, EvalRevision: settings.EvalRevision, Reason: pgconv.TextOrNull(reason), RetryAt: publicationTime(retryAt),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if held, err := q.ListEvalPublicationsForOwner(ctx, store.ListEvalPublicationsForOwnerParams{EvalID: f.evalID, OwnerUserID: owner}); err != nil || len(held) != 1 {
+		t.Fatalf("held writer rows = %d, %v", len(held), err)
+	}
+
 	report, raw := interleavedReport(t, db, owner, f.evalID, func() {
-		if err := runtime.reserve(t.Context(), owner, f.evalID); err != nil {
+		if err := writerTx.Commit(ctx); err != nil {
 			t.Error(err)
 		}
 	})
@@ -99,18 +136,18 @@ func TestPublicationReportCIInterleavedLiveDB(t *testing.T) {
 			t.Fatalf("snapshot = %+v", snapshot)
 		}
 		awaitingOf(t, f, "sequential, before the poll commit", true)
+		// The writer applies the poll before the report starts and holds it
+		// uncommitted; the hook only commits.
+		writerTx, err := f.pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = writerTx.Rollback(ctx) }()
+		if err := savePublicationCIPoll(ctx, f.q.WithTx(writerTx), row, snapshot, time.Now(), true); err != nil {
+			t.Fatal(err)
+		}
 		_, raw := interleavedReport(t, db, f.worker.UserID, f.evalID, func() {
-			tx, err := f.pool.Begin(ctx)
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			defer func() { _ = tx.Rollback(ctx) }()
-			if err := savePublicationCIPoll(ctx, f.q.WithTx(tx), row, snapshot, time.Now(), true); err != nil {
-				t.Error(err)
-				return
-			}
-			if err := tx.Commit(ctx); err != nil {
+			if err := writerTx.Commit(ctx); err != nil {
 				t.Error(err)
 			}
 		})

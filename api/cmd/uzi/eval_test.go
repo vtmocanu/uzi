@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -627,6 +628,7 @@ func TestEvalConfirmRefreshedPublication(t *testing.T) {
 }
 
 func TestEvalPublicationReportRendering(t *testing.T) {
+	reservationRow := regexp.MustCompile(`(?m)^.*Publication reservation\s+pending.*$`)
 	const summary = `{"publication":{"expected_check_pairs":[{"app_id":7,"name":"unit tests"}]}}`
 	for _, tc := range []struct {
 		name    string
@@ -666,8 +668,12 @@ func TestEvalPublicationReportRendering(t *testing.T) {
 				}
 				continue
 			}
-			if got := strings.Contains(out, "Publication reservation") && strings.Contains(out, "pending"); got != tc.pending {
-				t.Fatalf("human reservation row = %v: %q", got, out)
+			if tc.pending {
+				if !reservationRow.MatchString(out) {
+					t.Fatalf("human output lacks a reservation row with label and value together: %q", out)
+				}
+			} else if strings.Contains(out, "Publication reservation") {
+				t.Fatalf("human output shows a reservation row without the field: %q", out)
 			}
 			if tc.pending && !strings.Contains(out, "awaiting_observation") {
 				t.Fatalf("human output drops nested awaiting_observation: %q", out)
