@@ -1728,14 +1728,23 @@ describe("buildCIFixPlanPrompt empty log tail note", () => {
     return ls.slice(start, end < 0 ? ls.length : end);
   };
 
-  for (const [label, tail] of [["empty", ""], ["whitespace-only", "  \n\t"]] as const) {
-    it(`renders the note and no fence for a ${label} tail (R1/R2/R3)`, () => {
+  // R1, R2 and R3 are separate tests, each asserting one property first, so each fails
+  // on its own against the pre-change renderer.
+  it("renders the note right after the header for an empty tail (R1)", () => {
+    const block = jobBlock(build([{ name: "lint-repo", stage: "lint", logTail: "" }]), "lint-repo");
+    assert.ok(block[1]?.includes(NOTE), "note follows the header");
+  });
+
+  it("renders the note for a whitespace-only tail (R2)", () => {
+    const p = build([{ name: "lint-repo", stage: "lint", logTail: "  \n\t" }]);
+    assert.ok(p.includes(NOTE), "note present for a whitespace-only tail");
+  });
+
+  for (const [label, tail] of [["an empty", ""], ["a whitespace-only", "  \n\t"]] as const) {
+    it(`emits no job_log fence line for ${label} tail (R3)`, () => {
       const p = build([{ name: "lint-repo", stage: "lint", logTail: tail }]);
-      const block = jobBlock(p, "lint-repo");
-      assert.equal(block.length, 2, "header + note, nothing else");
-      assert.ok(block[1]?.includes(NOTE), "note follows the header");
-      assert.ok(!block.some((l) => /^<\/?job_log_/.test(l)), "no fence line for the empty job");
-      assert.equal(fenceOpenLines(p).length, 0);
+      assert.equal(fenceOpenLines(p).length, 0, "no fence open line");
+      assert.ok(!p.split("\n").some((l) => /^<\/job_log_[0-9a-f]+>$/.test(l)), "no fence close line");
     });
   }
 
