@@ -191,19 +191,25 @@ type PublicationCheckReport struct {
 	CheckRunID      int64      `json:"check_run_id,omitempty"`
 	ObservedAt      *time.Time `json:"observed_at,omitempty"`
 	ObservedBaseSHA string     `json:"observed_base_sha,omitempty"`
+	// AwaitingObservation is a hint: no check run is attributed yet and the
+	// CI poller may still attribute one before the report-hint cutoff.
+	AwaitingObservation bool `json:"awaiting_observation,omitempty"`
 }
 
 type Report struct {
 	View
-	Publications        []PublicationReport `json:"publications,omitempty"`
-	PublicationReason   string              `json:"publication_reason,omitempty"`
-	PublicationCINotice string              `json:"publication_ci_notice,omitempty"`
-	Preferences         []PreferenceReport  `json:"preferences,omitempty"`
-	PreferenceTallies   []PreferenceTally   `json:"preference_tallies,omitempty"`
-	Grades              []GradeReport       `json:"grades,omitempty"`
-	Counts              []CandidateReport   `json:"candidate_counts"`
-	CostNotice          string              `json:"cost_notice"`
-	TimingNotice        string              `json:"timing_notice"`
+	Publications      []PublicationReport `json:"publications,omitempty"`
+	PublicationReason string              `json:"publication_reason,omitempty"`
+	// PublicationReservationPending is true while the publication scheduler
+	// will still try to reserve this eval's batch.
+	PublicationReservationPending bool               `json:"publication_reservation_pending,omitempty"`
+	PublicationCINotice           string             `json:"publication_ci_notice,omitempty"`
+	Preferences                   []PreferenceReport `json:"preferences,omitempty"`
+	PreferenceTallies             []PreferenceTally  `json:"preference_tallies,omitempty"`
+	Grades                        []GradeReport      `json:"grades,omitempty"`
+	Counts                        []CandidateReport  `json:"candidate_counts"`
+	CostNotice                    string             `json:"cost_notice"`
+	TimingNotice                  string             `json:"timing_notice"`
 }
 
 type GradeReport struct {
@@ -228,9 +234,9 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 		return Report{}, err
 	}
 	report := Report{View: view, CostNotice: CostNotice, TimingNotice: "Active time includes any usage-limit waits."}
-	var attached bool
-	if err := tx.QueryRow(ctx, `SELECT holdout_version IS NOT NULL FROM evals WHERE id=$1 AND owner_user_id=$2`,
-		id, owner).Scan(&attached); err != nil {
+	var attached, confirmed bool
+	if err := tx.QueryRow(ctx, `SELECT holdout_version IS NOT NULL, confirmed_at IS NOT NULL FROM evals WHERE id=$1 AND owner_user_id=$2`,
+		id, owner).Scan(&attached, &confirmed); err != nil {
 		return Report{}, err
 	}
 	grading := view.AdmissionSummary.Grading != nil
@@ -343,7 +349,7 @@ func (s *Service) Report(ctx context.Context, owner, id uuid.UUID) (Report, erro
 		}
 		report.Counts = append(report.Counts, count)
 	}
-	if err := addPublicationReport(ctx, q, owner, &report); err != nil {
+	if err := addPublicationReport(ctx, q, owner, &report, confirmed, time.Now()); err != nil {
 		return Report{}, err
 	}
 	return report, nil
@@ -360,7 +366,7 @@ func allTrialsPassed(count CandidateReport) string {
 	}
 }
 
-func addPublicationReport(ctx context.Context, q *store.Queries, owner uuid.UUID, report *Report) error {
+func addPublicationReport(ctx context.Context, q *store.Queries, owner uuid.UUID, report *Report, confirmed bool, now time.Time) error {
 	settings, err := q.GetEvalPublicationSettings(ctx, store.GetEvalPublicationSettingsParams{EvalID: report.ID, OwnerUserID: owner})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return err
@@ -374,6 +380,10 @@ func addPublicationReport(ctx context.Context, q *store.Queries, owner uuid.UUID
 	if err != nil {
 		return err
 	}
+	retry := settings.ReservationRetryAt
+	report.PublicationReservationPending = settings.EvalID != uuid.Nil && !settings.CancelledAt.Valid && confirmed &&
+		report.Status != "draft" && report.Status != "cancelled" && len(rows) == 0 &&
+		retry.Valid && retry.InfinityModifier == pgtype.Finite && retry.Time.Before(publicationReservationSettled)
 	if len(rows) == 0 {
 		return nil
 	}
@@ -408,7 +418,7 @@ func addPublicationReport(ctx context.Context, q *store.Queries, owner uuid.UUID
 			}
 		}
 		if len(expected) != 0 && hasPublicationDraft(row) {
-			entry.CIOnLiveTarget = publicationCIReport(row, expected, checksByPublication[row.ID])
+			entry.CIOnLiveTarget = publicationCIReport(row, expected, checksByPublication[row.ID], now, settings.CancelledAt.Valid)
 			report.PublicationCINotice = publicationCINotice
 		}
 		report.Publications = append(report.Publications, entry)
@@ -422,7 +432,61 @@ func hasPublicationDraft(row store.EvalPublication) bool {
 		row.PrNodeID.Valid && row.PrNodeID.String != "" && row.ForgeProjectID > 0
 }
 
-func publicationCIReport(row store.EvalPublication, expected []ExpectedPublicationCheck, checks map[ExpectedPublicationCheck]store.EvalTrialCheck) *PublicationCIReport {
+// publicationCIObservationGrace is ONLY a report-hint cutoff. It keeps
+// awaiting_observation true briefly after the CI deadline so a reader keeps
+// polling while a timely read may still be saved (the snapshot.prRead branch
+// of pollCI) or the expired pass has not yet settled the row. It does NOT
+// bound commit visibility or expiry settlement. At the cutoff the hint clears
+// while the status may stay ungraded; a later manual Refresh shows the final
+// state.
+const publicationCIObservationGrace = publicationCIPollLimit + publicationPoll
+
+// publicationCIAwaiting reports whether the CI poller still has or will
+// create a poll schedule for row and the report-hint cutoff has not passed.
+// all holds every stored check row of the publication, expected or not.
+func publicationCIAwaiting(row store.EvalPublication, expected []ExpectedPublicationCheck, all map[ExpectedPublicationCheck]store.EvalTrialCheck, now time.Time, revoked bool) bool {
+	if row.Stage != pubPublished || row.AuthorityRevokedAt.Valid || revoked || row.CiBaseDrift {
+		return false
+	}
+	var deadline time.Time
+	switch {
+	case row.CiNextPollAt.Valid:
+		if !row.CiDeadlineAt.Valid {
+			return false
+		}
+		deadline = row.CiDeadlineAt.Time
+	case !row.CiDeadlineAt.Valid && row.ReviewExpiresAt.Valid && len(expected) > 0:
+		// Legacy row: pollCI seeds and schedules it on its next pass, but only
+		// when a pending row exists or a missing expected row can be seeded
+		// (SeedEvalPublicationChecks plus ScheduleEvalPublicationCI).
+		schedules := false
+		for _, check := range all {
+			if check.State == "pending" {
+				schedules = true
+				break
+			}
+		}
+		if !schedules && row.PublishedBaseSha.Valid {
+			for _, identity := range expected {
+				if _, ok := all[identity]; !ok {
+					schedules = true
+					break
+				}
+			}
+		}
+		if !schedules {
+			return false
+		}
+		created := row.ReviewExpiresAt.Time.Add(-time.Duration(row.ReviewLifetimeSeconds) * time.Second)
+		deadline = created.Add(publicationCIWindow)
+	default:
+		return false
+	}
+	return now.Before(deadline.Add(publicationCIObservationGrace))
+}
+
+func publicationCIReport(row store.EvalPublication, expected []ExpectedPublicationCheck, checks map[ExpectedPublicationCheck]store.EvalTrialCheck, now time.Time, revoked bool) *PublicationCIReport {
+	awaiting := publicationCIAwaiting(row, expected, checks, now, revoked)
 	ci := &PublicationCIReport{
 		PRID: row.PrID.Int64, PRNumber: row.PrNumber.Int64, RepositoryID: row.ForgeProjectID,
 		HeadSHA: observedCICommit(row.NeutralSha).String,
@@ -462,6 +526,7 @@ func publicationCIReport(row store.EvalPublication, expected []ExpectedPublicati
 				result.CheckRunID = check.CheckRunID.Int64
 			}
 		}
+		result.AwaitingObservation = awaiting && result.Status == "ungraded"
 		ci.Checks = append(ci.Checks, result)
 	}
 	return ci

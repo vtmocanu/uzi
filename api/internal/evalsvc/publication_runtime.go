@@ -193,9 +193,13 @@ func (r publicationRuntime) reserve(ctx context.Context, owner, id uuid.UUID) er
 	return tx.Commit(ctx)
 }
 
+// publicationReservationSettled is the reservation_retry_at sentinel for a
+// batch that needs no further reservation attempts.
+var publicationReservationSettled = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+
 func reservePublicationTrials(ctx context.Context, q *store.Queries, settings store.EvalPublicationSetting, owner uuid.UUID) (time.Time, string, error) {
 	// An ineligible or reserved batch needs no further polling.
-	settled := time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+	settled := publicationReservationSettled
 	trials, err := q.ListReadyEvalPublicationTrials(ctx, store.ListReadyEvalPublicationTrialsParams{EvalID: settings.EvalID, OwnerUserID: owner})
 	if err != nil {
 		return time.Time{}, "", err

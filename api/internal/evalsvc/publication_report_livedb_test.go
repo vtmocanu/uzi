@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+
+	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
 func TestPublicationReportLiveDB(t *testing.T) {
@@ -105,4 +107,155 @@ func TestPublicationReportLiveDB(t *testing.T) {
 	if _, err := good.svc.Report(ctx, good.worker.UserID, uuid.New()); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("unknown report: %v", err)
 	}
+}
+
+func awaitingOf(t *testing.T, f publicationCIFixture, label string, want bool) string {
+	t.Helper()
+	_, raw := reportWire(t, f.svc, f.worker.UserID, f.evalID)
+	wantKey(t, label, raw, awaitingObservationKey, want)
+	return raw
+}
+
+func TestPublicationReportAwaitingObservationLiveDB(t *testing.T) {
+	good := newPublicationCIFixture(t, 5*time.Minute)
+	ambiguous := newPublicationCIFixture(t, 5*time.Minute)
+	ctx := t.Context()
+	awaitingOf(t, good, "before polling", true)
+	if err := good.runtime.pollCI(ctx, good.draft); err != nil {
+		t.Fatal(err)
+	}
+	awaitingOf(t, good, "after a matching run", false)
+
+	run := ambiguous.code.runs[0]
+	run.ID++
+	ambiguous.code.runs = append(ambiguous.code.runs, run)
+	if err := ambiguous.runtime.pollCI(ctx, ambiguous.draft); err != nil {
+		t.Fatal(err)
+	}
+	awaitingOf(t, ambiguous, "ambiguous runs stay ungraded and scheduled", true)
+}
+
+func TestPublicationReportAwaitingObservationDeadlineLiveDB(t *testing.T) {
+	t.Run("expiry inside the grace", func(t *testing.T) {
+		f := newPublicationCIFixture(t, 5*time.Minute)
+		ctx := t.Context()
+		past := time.Now().Add(-2 * time.Second).Truncate(time.Microsecond)
+		f.exec(t, `UPDATE eval_publications SET ci_deadline_at=$2, ci_next_poll_at=$2 WHERE id=$1`, f.draft.ID, past)
+		awaitingOf(t, f, "before the expired pass", true)
+		if !time.Now().Before(past.Add(publicationCIObservationGrace)) {
+			t.Fatal("the test ran longer than the observation grace")
+		}
+		f.runtime.pollDueCI(ctx, nil, true)
+		if row := f.currentDraft(t); row.CiNextPollAt.Valid {
+			t.Fatalf("expired pass left a poll schedule: %+v", row.CiNextPollAt)
+		}
+		if got := f.check(t); got.State != "no_evidence" {
+			t.Fatalf("expired pass state = %s", got.State)
+		}
+		awaitingOf(t, f, "after the expired pass", false)
+	})
+	t.Run("expired beyond the grace", func(t *testing.T) {
+		f := newPublicationCIFixture(t, 2*time.Hour)
+		awaitingOf(t, f, "before the expired pass", false)
+		f.runtime.pollDueCI(t.Context(), nil, true)
+		awaitingOf(t, f, "after the expired pass", false)
+	})
+}
+
+func TestPublicationReportAwaitingObservationRevokedLiveDB(t *testing.T) {
+	t.Run("row revoked", func(t *testing.T) {
+		f := newPublicationCIFixture(t, 5*time.Minute)
+		f.exec(t, `UPDATE eval_publications SET authority_revoked_at=now() WHERE id=$1`, f.draft.ID)
+		awaitingOf(t, f, "revoked row", false)
+	})
+	t.Run("settings cancelled", func(t *testing.T) {
+		f := newPublicationCIFixture(t, 5*time.Minute)
+		f.exec(t, `UPDATE eval_publication_settings SET cancelled_at=now() WHERE eval_id=$1`, f.evalID)
+		awaitingOf(t, f, "cancelled settings", false)
+	})
+	t.Run("authority revoked", func(t *testing.T) {
+		f := newPublicationCIFixture(t, 5*time.Minute)
+		if err := f.q.RevokeEvalPublicationAuthority(t.Context(), store.RevokeEvalPublicationAuthorityParams{
+			EvalID: f.evalID, OwnerUserID: f.worker.UserID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		report, raw := reportWire(t, f.svc, f.worker.UserID, f.evalID)
+		wantKey(t, "revoked authority", raw, awaitingObservationKey, false)
+		if report.PublicationReason != "authority_revoked" {
+			t.Fatalf("reason = %q", report.PublicationReason)
+		}
+	})
+	t.Run("revoked and cleanup pending", func(t *testing.T) {
+		f := newPublicationCIFixture(t, 5*time.Minute)
+		if err := f.q.RevokeEvalPublicationAuthority(t.Context(), store.RevokeEvalPublicationAuthorityParams{
+			EvalID: f.evalID, OwnerUserID: f.worker.UserID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		f.exec(t, `UPDATE eval_publications SET stage=$2 WHERE id=$1`, f.draft.ID, pubCleanup)
+		report, raw := reportWire(t, f.svc, f.worker.UserID, f.evalID)
+		if len(report.Publications) != 1 || report.Publications[0].Stage != pubCleanup {
+			t.Fatalf("publications = %+v", report.Publications)
+		}
+		wantKey(t, "cleanup pending", raw, awaitingObservationKey, false)
+		wantKey(t, "cleanup pending", raw, reservationPendingKey, false)
+	})
+}
+
+func TestPublicationReportAwaitingObservationLegacyLiveDB(t *testing.T) {
+	legacy := func(t *testing.T) publicationCIFixture {
+		t.Helper()
+		f := newPublicationCIFixture(t, 5*time.Minute)
+		f.exec(t, `UPDATE eval_publications SET ci_next_poll_at=NULL, ci_deadline_at=NULL WHERE id=$1`, f.draft.ID)
+		return f
+	}
+	dropChecks := func(t *testing.T, f publicationCIFixture) {
+		t.Helper()
+		f.exec(t, `DELETE FROM eval_trial_checks WHERE publication_id=$1`, f.draft.ID)
+	}
+	dropBase := func(t *testing.T, f publicationCIFixture) {
+		t.Helper()
+		f.exec(t, `UPDATE eval_publications SET published_base_sha=NULL WHERE id=$1`, f.draft.ID)
+	}
+	t.Run("existing pending row", func(t *testing.T) {
+		awaitingOf(t, legacy(t), "legacy pending", true)
+	})
+	t.Run("tick observes the run", func(t *testing.T) {
+		f := legacy(t)
+		awaitingOf(t, f, "before tick", true)
+		f.runtime.tickCI(t.Context())
+		awaitingOf(t, f, "after tick", false)
+	})
+	t.Run("no rows and no base never schedules", func(t *testing.T) {
+		f := legacy(t)
+		dropChecks(t, f)
+		dropBase(t, f)
+		awaitingOf(t, f, "before tick", false)
+		f.runtime.tickCI(t.Context())
+		awaitingOf(t, f, "after tick", false)
+		if row := f.currentDraft(t); row.CiNextPollAt.Valid {
+			t.Fatalf("tick scheduled an unschedulable row: %+v", row.CiNextPollAt)
+		}
+	})
+	t.Run("no rows with a base schedules", func(t *testing.T) {
+		f := legacy(t)
+		dropChecks(t, f)
+		awaitingOf(t, f, "before tick", true)
+		f.runtime.tickCI(t.Context())
+		if row := f.currentDraft(t); !row.CiDeadlineAt.Valid {
+			t.Fatal("tick did not schedule the legacy row")
+		}
+	})
+	t.Run("pending row without a base", func(t *testing.T) {
+		f := legacy(t)
+		dropBase(t, f)
+		awaitingOf(t, f, "pending row", true)
+	})
+	t.Run("beyond the window and grace", func(t *testing.T) {
+		f := legacy(t)
+		f.exec(t, `UPDATE eval_publications SET review_expires_at=now()-interval '2 hours'+make_interval(secs=>review_lifetime_seconds)
+			WHERE id=$1`, f.draft.ID)
+		awaitingOf(t, f, "past the window", false)
+	})
 }

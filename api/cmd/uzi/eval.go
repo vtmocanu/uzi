@@ -541,6 +541,7 @@ func renderEval(p *uzicli.Printer, body []byte, opts renderEvalOptions) error {
 		PreferenceTallies   json.RawMessage `json:"preference_tallies"`
 		Publications        json.RawMessage `json:"publications"`
 		PublicationReason   string          `json:"publication_reason"`
+		ReservationPending  bool            `json:"publication_reservation_pending"`
 		PublicationCINotice string          `json:"publication_ci_notice"`
 		CostNotice          string          `json:"cost_notice"`
 		TimingNotice        string          `json:"timing_notice"`
@@ -610,8 +611,15 @@ func renderEval(p *uzicli.Printer, body []byte, opts renderEvalOptions) error {
 			}
 		}
 	}
+	var publicationRows [][]string
 	if eval.PublicationReason != "" {
-		if err := p.Table(nil, [][]string{{"Publication reason", eval.PublicationReason}}); err != nil {
+		publicationRows = append(publicationRows, []string{"Publication reason", eval.PublicationReason})
+	}
+	if eval.ReservationPending {
+		publicationRows = append(publicationRows, []string{"Publication reservation", "pending"})
+	}
+	if len(publicationRows) > 0 {
+		if err := p.Table(nil, publicationRows); err != nil {
 			return err
 		}
 	}
