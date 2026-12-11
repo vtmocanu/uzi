@@ -288,7 +288,7 @@ uzi token test <label> [--kind anthropic|codex|openai-key]
 uzi provider list
 uzi provider create --name <name> --base-url <url> [--auth-style bearer|x_api_key] --model haiku=<model>[:<window>] [--model <alias>=<model>[:<window>]]
 uzi provider edit <name|id> [--name <name>] [--model <alias>=<model>[:<window>] ...]
-uzi provider test <name|id>
+uzi provider test <name|id> [--effort low|medium|high|xhigh|max]
 uzi provider retire <name|id>
 uzi provider use <name|id> | --none --engine claude|codex
 uzi rate-limits [--provider claude|codex]

@@ -461,11 +461,15 @@ type FakeClient struct {
 	ProviderResult          apitypes.ProviderDTO
 	ProviderProbe           *apitypes.ProviderProbeDTO
 	ProviderKeyShapeWarning string
-	LastProviderCreate      *apitypes.ProviderCreateRequest
-	LastProviderPatch       *apitypes.ProviderPatchRequest
-	LastProviderID          string
-	ProviderRetireCalls     int
-	ProviderTestCalls       int
+	// ProviderEffortCheck is the canned effort_check of the test (nil = a server that predates it);
+	// LastProviderTestEffort is the effort level the last test call was given ("" = none).
+	ProviderEffortCheck    *apitypes.ProviderEffortCheckDTO
+	LastProviderTestEffort string
+	LastProviderCreate     *apitypes.ProviderCreateRequest
+	LastProviderPatch      *apitypes.ProviderPatchRequest
+	LastProviderID         string
+	ProviderRetireCalls    int
+	ProviderTestCalls      int
 	// ProviderSourceCalls counts provider source writes; LastProviderSource is the id it was last
 	// asked to select (nil = clear) and ProviderSourceSet says it was called at all.
 	LastProviderSourceEngine string

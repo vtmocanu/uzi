@@ -110,7 +110,7 @@ type Client interface {
 	CreateProvider(ctx context.Context, req apitypes.ProviderCreateRequest) (apitypes.ProviderDTO, error)
 	EditProvider(ctx context.Context, id string, req apitypes.ProviderPatchRequest) (apitypes.ProviderDTO, error)
 	RetireProvider(ctx context.Context, id string) (apitypes.ProviderDTO, error)
-	TestProvider(ctx context.Context, id string) (apitypes.ProviderTestResultDTO, error)
+	TestProvider(ctx context.Context, id, effort string) (apitypes.ProviderTestResultDTO, error)
 	// SetClaudeProviderSource selects (id non-nil) or clears (nil) the caller's Claude model-provider
 	// source via PUT /api/me/providers/claude-source and returns the id the server now reports (nil
 	// once cleared). An unusable provider (retired, keyless, not allowlisted) is a 409 with reason
@@ -1095,6 +1095,14 @@ func (c *HTTPClient) doJSONRead(ctx context.Context, method, path string, reqBod
 }
 
 func (c *HTTPClient) doJSONReadOwner(ctx context.Context, method, path string, reqBody any, ownerRun bool) (*http.Response, []byte, error) {
+	return c.doJSONReadWith(ctx, c.HTTP, method, path, reqBody, ownerRun)
+}
+
+// doJSONReadWith is doJSONRead over an explicit *http.Client: the request is still built by
+// newRequest (the https and destination guards run before any credential is attached), and only
+// the transport-level client differs. A caller that needs a different Timeout passes a shallow
+// copy of c.HTTP, which keeps Transport and CheckRedirect (refuseRedirect).
+func (c *HTTPClient) doJSONReadWith(ctx context.Context, hc *http.Client, method, path string, reqBody any, ownerRun bool) (*http.Response, []byte, error) {
 	var body io.Reader
 	if reqBody != nil {
 		b, err := json.Marshal(reqBody)
@@ -1110,7 +1118,7 @@ func (c *HTTPClient) doJSONReadOwner(ctx context.Context, method, path string, r
 	if input, ok := reqBody.(apitypes.RunInputRequest); ok && input.SemanticApproval != nil {
 		req.Header.Set(apitypes.SemanticIdentityHeader, apitypes.SemanticIdentityVersion)
 	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := hc.Do(req)
 	if err != nil {
 		// Any error from Do is a transport failure (dial refused, DNS, TLS,
 		// timeout, context deadline): exit ExitUnreachable either way, but

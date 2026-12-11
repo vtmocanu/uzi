@@ -307,7 +307,7 @@ type testFailingProbe struct {
 	err error
 }
 
-func (f *testFailingProbe) TestProvider(_ context.Context, _ string) (apitypes.ProviderTestResultDTO, error) {
+func (f *testFailingProbe) TestProvider(_ context.Context, _, _ string) (apitypes.ProviderTestResultDTO, error) {
 	return apitypes.ProviderTestResultDTO{}, f.err
 }
 
@@ -911,5 +911,151 @@ func TestProviderUseNameNeverReachesTerminalRaw(t *testing.T) {
 	}
 	if strings.ContainsRune(out, 0x1b) || strings.ContainsRune(out, '\u202e') {
 		t.Errorf("raw control or bidi in output: %q", out)
+	}
+}
+
+const providerEffortCaveatLine = "A pass means only that the gateway accepted this one request; it may ignore effort, or behave differently for another model, a run override or a subagent."
+
+func effortTestFake(ec *apitypes.ProviderEffortCheckDTO) *uzicli.FakeClient {
+	return &uzicli.FakeClient{
+		ProviderList:        enabledList(providerFixture("corp")),
+		ProviderProbe:       &apitypes.ProviderProbeDTO{AuthResult: "ok", ToolResult: "passed", ProbedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)},
+		ProviderEffortCheck: ec,
+	}
+}
+
+func TestProviderTestEffortFlagPassesLevel(t *testing.T) {
+	for _, level := range []string{"low", "medium", "high", "xhigh", "max"} {
+		fc := effortTestFake(nil)
+		_, errOut, code := runCLI(t, fakeEnv(fc), "provider", "test", "corp", "--effort", level)
+		if code != uzicli.ExitOK || fc.ProviderTestCalls != 1 || fc.LastProviderTestEffort != level {
+			t.Errorf("--effort %s: code %d calls %d effort %q stderr %q", level, code, fc.ProviderTestCalls, fc.LastProviderTestEffort, errOut)
+		}
+	}
+	fc := effortTestFake(nil)
+	if _, _, code := runCLI(t, fakeEnv(fc), "provider", "test", "corp"); code != uzicli.ExitOK || fc.ProviderTestCalls != 1 || fc.LastProviderTestEffort != "" {
+		t.Errorf("no --effort: code %d calls %d effort %q, want an empty level", code, fc.ProviderTestCalls, fc.LastProviderTestEffort)
+	}
+}
+
+func TestProviderTestEffortFlagInvalidIsUsageError(t *testing.T) {
+	for _, bad := range []string{"runtime", "HIGH", "ultra", "", " high", "high" + hostileANSI + hostileBidi} {
+		fc := effortTestFake(nil)
+		out, errOut, code := runCLI(t, fakeEnv(fc), "provider", "test", "corp", "--effort", bad)
+		if code != uzicli.ExitUsage {
+			t.Errorf("--effort %q: exit %d, want usage (stderr %q)", bad, code, errOut)
+		}
+		if fc.ProviderTestCalls != 0 || fc.LastProviderID != "" {
+			t.Errorf("--effort %q: a request was made (calls %d, id %q)", bad, fc.ProviderTestCalls, fc.LastProviderID)
+		}
+		if !strings.Contains(errOut, "low, medium, high, xhigh, max") {
+			t.Errorf("--effort %q: stderr %q does not name the allowed levels", bad, errOut)
+		}
+		for _, ch := range []string{"\x1b", "‮"} {
+			if strings.Contains(out+errOut, ch) {
+				t.Errorf("--effort %q: raw %q reached the terminal: %q", bad, ch, out+errOut)
+			}
+		}
+	}
+}
+
+func TestProviderTestEffortTextOutput(t *testing.T) {
+	cases := []struct {
+		name string
+		ec   *apitypes.ProviderEffortCheckDTO
+		want string
+	}{
+		{"accepted", &apitypes.ProviderEffortCheckDTO{Outcome: "accepted", Level: "high", Model: "corp-haiku", Source: "requested"}, "effort: accepted (high, model corp-haiku)"},
+		{"rejected", &apitypes.ProviderEffortCheckDTO{Outcome: "rejected", Level: "max", Model: "corp-haiku", Source: "user_default"}, "effort: rejected (max, model corp-haiku)"},
+		{"inconclusive", &apitypes.ProviderEffortCheckDTO{Outcome: "inconclusive", Level: "low", Model: "corp-haiku", Source: "builtin"}, "effort: inconclusive (low, model corp-haiku)"},
+		{"runtime default", &apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "runtime_default"}, "effort: not run — Runtime default (no effort level is sent)"},
+		{"auth not ok", &apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "auth_not_ok"}, "effort: not run — authentication did not succeed"},
+		{"level required", &apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "level_required"}, "effort: not run — this provider is tested only with an explicit level (pass --effort)"},
+		{"no wire value", &apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "no_wire_value", Level: "max"}, "effort: not run — this gateway has no effort value to send for this level"},
+		{"old server", nil, "effort: not reported by this server"},
+		{"unknown outcome", &apitypes.ProviderEffortCheckDTO{Outcome: "zqoutcome", Level: "high", Model: "m"}, "effort: unrecognised"},
+		{"unknown reason", &apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "zqreason"}, "effort: not run — unrecognised reason"},
+		{"unknown level", &apitypes.ProviderEffortCheckDTO{Outcome: "accepted", Level: "zqlevel", Model: "m"}, "effort: accepted (unrecognised level, model m)"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, errOut, code := runCLI(t, fakeEnv(effortTestFake(tc.ec)), "provider", "test", "corp")
+			if code != uzicli.ExitOK || errOut != "" {
+				t.Fatalf("exit %d stderr %q", code, errOut)
+			}
+			lines := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+			wantTail := []string{tc.want, providerEffortCaveatLine, "Neither result certifies full compatibility with its engine."}
+			if len(lines) < 5 || !reflect.DeepEqual(lines[len(lines)-3:], wantTail) {
+				t.Errorf("output tail = %q, want %q (full output %q)", lines[max(0, len(lines)-3):], wantTail, out)
+			}
+			if lines[1] != "auth:  ok" || lines[2] != "tools: passed" {
+				t.Errorf("auth/tools lines moved: %q", lines)
+			}
+			for _, secret := range []string{"zqoutcome", "zqreason", "zqlevel"} {
+				if strings.Contains(out, secret) {
+					t.Errorf("echoed the unknown value %q: %q", secret, out)
+				}
+			}
+		})
+	}
+
+	// The model is cell-sanitised: control sequences never reach the terminal raw.
+	ec := &apitypes.ProviderEffortCheckDTO{Outcome: "accepted", Level: "high", Model: "m" + hostileANSI + hostileBidi}
+	out, _, _ := runCLI(t, fakeEnv(effortTestFake(ec)), "provider", "test", "corp")
+	for _, bad := range []string{"\x1b", "‮"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("model carried raw %q: %q", bad, out)
+		}
+	}
+}
+
+func TestProviderTestEffortQuietPrintsNothing(t *testing.T) {
+	ec := &apitypes.ProviderEffortCheckDTO{Outcome: "accepted", Level: "high", Model: "corp-haiku"}
+	out, errOut, code := runCLI(t, fakeEnv(effortTestFake(ec)), "--quiet", "provider", "test", "corp")
+	if code != uzicli.ExitOK || out != "" || errOut != "" {
+		t.Errorf("quiet: code %d stdout %q stderr %q", code, out, errOut)
+	}
+}
+
+func TestProviderTestEffortJSON(t *testing.T) {
+	effortOf := func(t *testing.T, ec *apitypes.ProviderEffortCheckDTO) (map[string]any, string) {
+		t.Helper()
+		out, errOut, code := runCLI(t, fakeEnv(effortTestFake(ec)), "--json", "provider", "test", "corp")
+		if code != uzicli.ExitOK || errOut != "" {
+			t.Fatalf("exit %d stderr %q", code, errOut)
+		}
+		obj := decodeJSONObject(t, "effort json", out)
+		got, _ := obj["effort_check"].(map[string]any)
+		return got, out
+	}
+
+	got, _ := effortOf(t, &apitypes.ProviderEffortCheckDTO{Outcome: "accepted", Level: "high", Model: "corp-haiku", Source: "user_default"})
+	if want := map[string]any{"outcome": "accepted", "level": "high", "model": "corp-haiku", "source": "user_default"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("accepted: effort_check = %v, want %v", got, want)
+	}
+	got, _ = effortOf(t, &apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "runtime_default"})
+	if want := map[string]any{"outcome": "not_run", "reason": "runtime_default"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("not_run: effort_check = %v, want %v", got, want)
+	}
+
+	// An older server sends no member: the member is absent, not null.
+	_, out := effortOf(t, nil)
+	if _, present := decodeJSONObject(t, "nil", out)["effort_check"]; present {
+		t.Errorf("nil effort check still printed a member: %s", out)
+	}
+
+	// Unknown vocabulary is dropped and never printed raw.
+	_, out = effortOf(t, &apitypes.ProviderEffortCheckDTO{Outcome: "zqoutcome", Level: "high", Reason: "zqreason", Source: "zqsource"})
+	if _, present := decodeJSONObject(t, "unknown outcome", out)["effort_check"]; present {
+		t.Errorf("unknown outcome kept the member: %s", out)
+	}
+	got, out = effortOf(t, &apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "zqreason", Source: "zqsource", Level: "zqlevel"})
+	if want := map[string]any{"outcome": "not_run"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("unknown reason/source/level: effort_check = %v, want %v", got, want)
+	}
+	for _, secret := range []string{"zqoutcome", "zqreason", "zqsource", "zqlevel"} {
+		if strings.Contains(out, secret) {
+			t.Errorf("--json echoed the unknown value %q: %s", secret, out)
+		}
 	}
 }
