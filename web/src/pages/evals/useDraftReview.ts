@@ -171,10 +171,28 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
   // The holdout version the server said must be uploaded again. Keyed by version, like the stale
   // receipt by attempt: a newer version (uploaded here or by another client) is not covered by it.
   const [reuploadVersion, setReuploadVersion] = useState<number | null>(null);
-  const flagReupload = useCallback(() => {
+  // A server refusal names no version or attempt, so what it judged is inferred by bracketing: the
+  // server only creates newer versions, and a plain read names the latest attempt of the latest
+  // version. The coordinate attached when the request was SENT is therefore what the server judged
+  // exactly when the first plain read started after the refusal still shows it. Each candidate
+  // waits for that read (seq >= afterSeq) and is acted on or dropped by it; see settleCandidates.
+  const reuploadCandidateRef = useRef<{ version: number; afterSeq: number } | null>(null);
+  const staleCandidateRef = useRef<{ attemptId: string; version: number; afterSeq: number } | null>(null);
+  const attachedVersion = useCallback(() => {
     const h = holdoutRef.current;
-    setReuploadVersion(h.kind === "attached" ? h.meta.version : null);
+    return h.kind === "attached" ? h.meta.version : null;
   }, []);
+  const raiseReupload = useCallback((startVersion: number | null, afterSeq: number) => {
+    reuploadCandidateRef.current = startVersion === null ? null : { version: startVersion, afterSeq };
+  }, []);
+  // Bumped by every outcome that proves the instance allows holdouts (nextPolicyBlock's clearing
+  // evidence). A confirm sent before one of them cannot speak for the policy after it.
+  const holdoutOkSeqRef = useRef(0);
+  // An upload refused holdouts_disabled while the plain read was still loading: nextPolicyBlock cannot
+  // tell whether a holdout is attached yet, so the first settled read decides (the effect on holdout).
+  const pendingDisabledRef = useRef(false);
+  // The notice that refusal set, so the unattached warning replaces only that one.
+  const pendingNoticeRef = useRef<ReviewNotice | null>(null);
   const [fileInputKey, setFileInputKey] = useState(0);
   const [confirming, setConfirming] = useState(false);
   const [confirmNotice, setConfirmNotice] = useState<ReviewNotice | null>(null);
@@ -198,21 +216,40 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
   const plainSeqRef = useRef(0);
   const evidenceRef = useRef<(revision: number | undefined, invalidate: boolean) => void>(() => {});
 
+  // The first plain read that started after a refusal (seq >= afterSeq) settles the candidates it
+  // raised, even when a newer read has since started: any such read is at least as late as the
+  // judgment. `meta` is null for a 404 or an error, which names nothing, so the candidate is dropped.
+  const settleCandidates = useCallback((seq: number, meta: EvalHoldoutMetadata | null) => {
+    const re = reuploadCandidateRef.current;
+    if (re && seq >= re.afterSeq) {
+      reuploadCandidateRef.current = null;
+      if (meta && meta.version === re.version) setReuploadVersion(re.version);
+    }
+    const stale = staleCandidateRef.current;
+    if (stale && seq >= stale.afterSeq) {
+      staleCandidateRef.current = null;
+      if (meta && meta.version === stale.version && meta.attempt_id === stale.attemptId) setStaleAttempt(stale.attemptId);
+    }
+  }, []);
+
   const refetchPlain = useCallback(() => {
     const seq = ++plainSeqRef.current;
     api.getEvalHoldout(evalId, undefined, ctrlRef.current.signal).then(
       (meta) => {
         if (!liveRef.current) return;
         evidenceRef.current(meta.revision, false);
+        settleCandidates(seq, meta);
         if (seq !== plainSeqRef.current) return;
         setHoldout({ kind: "attached", meta, seq });
       },
       (err: unknown) => {
-        if (!liveRef.current || isAbort(err) || seq !== plainSeqRef.current) return;
+        if (!liveRef.current || isAbort(err)) return;
+        settleCandidates(seq, null);
+        if (seq !== plainSeqRef.current) return;
         setHoldout(err instanceof ApiError && err.status === 404 ? { kind: "none" } : { kind: "error" });
       },
     );
-  }, [evalId]);
+  }, [evalId, settleCandidates]);
 
   // Every revision a response reports goes through here. `invalidate` marks the events that make the
   // rendered summary suspect even at the same revision (the refresh gate).
@@ -264,16 +301,44 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
   }, []);
 
   const setPolicy = useCallback(
-    (op: HoldoutOperation, outcome: { ok: true } | { ok: false; reason?: string }) => {
+    (
+      op: HoldoutOperation,
+      outcome: { ok: true } | { ok: false; reason?: string },
+      // What to do with the red receipt when this answer newly blocks. Upload and verify judge the
+      // receipt on screen; a confirm routes through a candidate (it judged the receipt it SENT).
+      onNewBlock: () => void = markReceiptStale,
+    ) => {
       const attached = holdoutRef.current.kind === "attached";
       const before = gatesRef.current.policyBlocked;
       const blocked = nextPolicyBlock(before, op, outcome, attached);
       dispatch({ type: "policy", blocked });
+      // The same outcomes nextPolicyBlock treats as evidence settle a refusal still waiting on the read.
+      if (
+        outcome.ok ||
+        outcome.reason === "holdouts_disabled" ||
+        (op === "verify" && outcome.reason === "holdout_image_not_allowed")
+      ) {
+        pendingDisabledRef.current = false;
+      }
       // A receipt from before the switch was turned off does not count after it is turned back on.
-      if (blocked && !before) markReceiptStale();
+      if (blocked && !before) onNewBlock();
     },
     [dispatch, markReceiptStale],
   );
+
+  // An upload refused holdouts_disabled before the first read settled: apply it to what the read shows.
+  useEffect(() => {
+    if (!pendingDisabledRef.current || holdout.kind === "loading") return;
+    pendingDisabledRef.current = false;
+    if (holdout.kind === "attached") {
+      // No markReceiptStale: the refusal judged an upload, not the receipt.
+      dispatch({ type: "policy", blocked: true });
+    } else if (holdout.kind === "none") {
+      const refusal = pendingNoticeRef.current;
+      setHoldoutNotice((shown) => (shown === refusal ? { tone: "warning", text: HOLDOUTS_OFF_UNATTACHED } : shown));
+    }
+    pendingNoticeRef.current = null;
+  }, [holdout, dispatch]);
 
   // The first plain read, and a re-read of the draft and its holdout when the owner returns to the
   // tab (they may have changed the holdout from the CLI meanwhile). A draft is a settled view, so
@@ -331,6 +396,7 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
       api.putEvalHoldout(evalId, file).then(
         (meta) => {
           if (!liveRef.current) return;
+          holdoutOkSeqRef.current += 1;
           setPolicy("put", { ok: true });
           // The answer moves the revision and says what was uploaded; what is attached now comes from
           // the plain read this invalidation starts (another client may already have replaced it).
@@ -347,11 +413,16 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
           if (!liveRef.current) return;
           const reason = reasonOf(err);
           setPolicy("put", { ok: false, reason });
-          setHoldoutNotice(
-            reason === "holdouts_disabled" && holdoutRef.current.kind === "none"
+          const kind = holdoutRef.current.kind;
+          const notice: ReviewNotice =
+            reason === "holdouts_disabled" && kind === "none"
               ? { tone: "warning", text: HOLDOUTS_OFF_UNATTACHED }
-              : { tone: "danger", text: line(err) },
-          );
+              : { tone: "danger", text: line(err) };
+          if (reason === "holdouts_disabled" && kind === "loading") {
+            pendingDisabledRef.current = true;
+            pendingNoticeRef.current = notice;
+          }
+          setHoldoutNotice(notice);
         },
       ).finally(() => {
         busyRef.current = false;
@@ -368,9 +439,11 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
     busyRef.current = true;
     setHoldoutBusy("verify");
     setHoldoutNotice(null);
+    const startVersion = attachedVersion();
     api.verifyEvalHoldout(evalId).then(
       (meta) => {
         if (!liveRef.current) return;
+        holdoutOkSeqRef.current += 1;
         setPolicy("verify", { ok: true });
         if (meta.attempt_id) setAttempt({ id: meta.attempt_id, meta, since: plainSeqRef.current });
         setHoldoutNotice({ tone: "info", text: "Verification started. This page follows that attempt until it finishes." });
@@ -379,15 +452,21 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
       (err: unknown) => {
         if (!liveRef.current) return;
         const reason = reasonOf(err);
+        if (reason === "holdout_image_not_allowed") holdoutOkSeqRef.current += 1;
         setPolicy("verify", { ok: false, reason });
-        if (reason === "holdout_reupload_required") flagReupload();
+        if (reason === "holdout_reupload_required") {
+          // The refusal judged the version this verify was sent for; a read started now says whether
+          // that is still the one shown.
+          refetchPlain();
+          raiseReupload(startVersion, plainSeqRef.current);
+        }
         setHoldoutNotice({ tone: "danger", text: line(err) });
       },
     ).finally(() => {
       busyRef.current = false;
       if (liveRef.current) setHoldoutBusy(null);
     });
-  }, [evalId, flagReupload, setPolicy]);
+  }, [evalId, attachedVersion, raiseReupload, refetchPlain, setPolicy]);
 
   const required = requiredConsents(view.admission_summary.grading);
   const status = gateStatus(gatesRef.current, { evalId: view.id, seq: renderedSeq, revision: view.revision }, required);
@@ -406,6 +485,12 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
     setConfirmNotice(null);
     const revision = view.revision;
     const flags = status.consent;
+    // What the server will judge is what was on screen at this moment, whatever shows when it answers.
+    const startVersion = attachedVersion();
+    const okSeqAtSend = holdoutOkSeqRef.current;
+    const sent = shownReceipt();
+    const sentRed =
+      sent?.verification === "red" && sent.attempt_id ? { attemptId: sent.attempt_id, version: sent.version } : null;
     api
       .confirmEval(evalId, {
         revision,
@@ -435,11 +520,19 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
           }
           const reason = reasonOf(err);
           if (err instanceof ApiError && err.status === 409) {
-            setPolicy("confirm", { ok: false, reason });
-            if (reason === "holdout_verification_required") markReceiptStale();
-            if (reason === "holdout_reupload_required") flagReupload();
             setConfirmNotice({ tone: "danger", text: line(err) });
+            // Starts the plain read the candidates below wait for.
             evidenceRef.current(undefined, true);
+            const afterSeq = plainSeqRef.current;
+            const markSentStale = () => {
+              if (sentRed) staleCandidateRef.current = { ...sentRed, afterSeq };
+            };
+            // An accepted verify or upload after this confirm was sent proves the policy allowed
+            // holdouts later than the confirm was judged, so its refusal does not block.
+            if (okSeqAtSend === holdoutOkSeqRef.current) setPolicy("confirm", { ok: false, reason }, markSentStale);
+            else if (reason === "holdouts_disabled") pendingDisabledRef.current = false;
+            if (reason === "holdout_verification_required") markSentStale();
+            if (reason === "holdout_reupload_required") raiseReupload(startVersion, afterSeq);
             return;
           }
           if (err instanceof ApiError && err.status === 404) {
