@@ -1713,6 +1713,81 @@ describe("buildCIFixPlanPrompt", () => {
   });
 });
 
+describe("buildCIFixPlanPrompt empty log tail note", () => {
+  const NOTE = "no usable log tail";
+  const build = (failedJobs: { name: string; stage: string; logTail: string }[]) =>
+    buildCIFixPlanPrompt({ ref: "main", branch: "b", pipelineWebURL: "u", failedJobs, subagentNames: [] });
+  // Fence lines are the standalone open/close tags; the frame paragraph names them inline.
+  const fenceOpenLines = (p: string) => p.split("\n").filter((l) => /^<job_log_[0-9a-f]+>$/.test(l));
+  // Lines from a job's header up to (not including) the next blank line.
+  const jobBlock = (p: string, name: string): string[] => {
+    const ls = p.split("\n");
+    const start = ls.findIndex((l) => l.startsWith(`Failed job \`${name}\``));
+    assert.ok(start >= 0, `header for ${name} present`);
+    const end = ls.indexOf("", start);
+    return ls.slice(start, end < 0 ? ls.length : end);
+  };
+
+  // R1, R2 and R3 are separate tests, each asserting one property first, so each fails
+  // on its own against the pre-change renderer.
+  it("renders the note right after the header for an empty tail (R1)", () => {
+    const block = jobBlock(build([{ name: "lint-repo", stage: "lint", logTail: "" }]), "lint-repo");
+    assert.ok(block[1]?.includes(NOTE), "note follows the header");
+    // Second, so it never masks the note check on the base: nothing but the note,
+    // in particular no raw tail bytes, follows the header.
+    assert.equal(block.length, 2, "header + note, nothing else");
+  });
+
+  it("renders the note right after the header for a whitespace-only tail (R2)", () => {
+    const block = jobBlock(build([{ name: "lint-repo", stage: "lint", logTail: "  \n\t" }]), "lint-repo");
+    assert.ok(block[1]?.includes(NOTE), "note follows the header for a whitespace-only tail");
+    assert.equal(block.length, 2, "header + note, nothing else");
+  });
+
+  for (const [label, tail] of [["an empty", ""], ["a whitespace-only", "  \n\t"]] as const) {
+    it(`emits no job_log fence line for ${label} tail (R3)`, () => {
+      const p = build([{ name: "lint-repo", stage: "lint", logTail: tail }]);
+      assert.equal(fenceOpenLines(p).length, 0, "no fence open line");
+      assert.ok(!p.split("\n").some((l) => /^<\/job_log_[0-9a-f]+>$/.test(l)), "no fence close line");
+    });
+  }
+
+  it("keeps a non-empty job fenced beside an empty one, note outside every fence (R4)", () => {
+    const p = build([
+      { name: "a", stage: "s", logTail: "" },
+      { name: "b", stage: "s", logTail: "boom line" },
+    ]);
+    const opens = fenceOpenLines(p);
+    assert.equal(opens.length, 1, "one fence for the one non-empty job");
+    const open = opens[0]!;
+    const close = `</${open.slice(1)}`;
+    const openIdx = p.indexOf(`\n${open}\n`);
+    const closeIdx = p.indexOf(`\n${close}\n`);
+    const contentIdx = p.indexOf("boom line");
+    assert.ok(openIdx >= 0 && contentIdx > openIdx && contentIdx < closeIdx, "content inside its fence");
+    const noteIdx = p.indexOf(NOTE);
+    assert.ok(noteIdx >= 0 && (noteIdx < openIdx || noteIdx > closeIdx), "note outside the fence");
+    assert.deepEqual(jobBlock(p, "b").slice(1), [open, "boom line", close]);
+  });
+
+  it("states the evidence requirement without changing any verdict (R5)", () => {
+    const p = build([{ name: "a", stage: "s", logTail: "" }]);
+    assert.ok(p.includes("A missing log is not evidence that the failure is not a code problem."));
+    assert.ok(p.includes("Say in your plan that this job's log was unavailable"));
+  });
+
+  it("adds no note when every tail is non-empty (C1)", () => {
+    assert.ok(!build([{ name: "a", stage: "s", logTail: "x" }]).includes(NOTE));
+  });
+
+  it("still offers all three submit_plan outcomes with an empty tail (C2)", () => {
+    const p = build([{ name: "a", stage: "s", logTail: "" }]);
+    assert.match(p, /A root-cause analysis and a concrete plan to fix the CODE/);
+    assert.ok(p.includes(CI_CONFIG_MARKER));
+    assert.ok(p.includes(NOT_CODE_MARKER));
+  });
+});
+
 describe("buildSelfImprovePlanPrompt (PRD #90 write/read symmetry)", () => {
   const base = { branch: "self-improve/main", recommendations: "backlog item", subagentNames: ["coder"] };
 
