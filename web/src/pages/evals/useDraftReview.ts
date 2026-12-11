@@ -325,16 +325,13 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
   }, [evalId]);
 
   // The receipt the panel shows: the followed attempt's answer for the current version, else the
-  // plain read's latest attempt. A plain read started after the verify answered that names another
-  // attempt on the same version means a newer attempt superseded the followed one (the server
-  // reuses an open attempt, so that one was started after ours finished): the plain read decides.
+  // plain read's latest attempt. followTarget has already moved the followed attempt to any newer
+  // attempt that a later plain read names, so no supersession check is needed here.
   const shownReceipt = (): EvalHoldoutMetadata | undefined => {
     const h = holdoutRef.current;
     if (h.kind !== "attached") return undefined;
     const a = attemptRef.current;
-    if (!a || a.meta.version !== h.meta.version) return h.meta;
-    const superseded = h.seq > a.since && h.meta.attempt_id !== a.id;
-    return superseded ? h.meta : a.meta;
+    return !a || a.meta.version !== h.meta.version ? h.meta : a.meta;
   };
   const shownReceiptRef = useRef(shownReceipt);
   shownReceiptRef.current = shownReceipt;
@@ -403,10 +400,10 @@ export function useDraftReview({ evalId, view, renderedSeq, refresh, applyView, 
   }, [refetchPlain]);
 
   // ── The exact verification attempt ────────────────────────────────────────
-  // Writes the derived target into the stored attempt. It writes only when the derived id, since or
-  // terminal-ness differs from the stored one, and never otherwise; followTarget returns a fixed
-  // point of itself for an unchanged read (the stored object, or one whose id, since and
-  // terminal-ness it already carries), so the write cannot trigger another write.
+  // Writes the derived target into the stored attempt so the poll effect follows it. Each derived
+  // target is a fixed point on the next render (followTarget applied to it and the same read returns
+  // it unchanged), so a write cannot start a loop. The id/since/terminal-ness check is defensive and
+  // only avoids redundant writes.
   useEffect(() => {
     if (attempt === storedAttempt) return;
     const same =

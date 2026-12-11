@@ -26,6 +26,25 @@ import {
   storageSnapshot,
 } from "./evals/evalDraft.testkit";
 
+// A minimal React DevTools hook: react-dom calls onCommitFiberRoot after every commit's DOM writes
+// and before that commit's passive effects, which no act()-wrapped assertion can observe. It must
+// exist before react-dom is evaluated, hence vi.hoisted.
+const commitProbe = vi.hoisted(() => {
+  const probe: { onCommit: (() => void) | null } = { onCommit: null };
+  (globalThis as Record<string, unknown>).__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+    supportsFiber: true,
+    isDisabled: false,
+    renderers: new Map(),
+    inject: () => 1,
+    checkDCE: () => {},
+    onScheduleFiberRoot: () => {},
+    onCommitFiberRoot: () => probe.onCommit?.(),
+    onPostCommitFiberRoot: () => {},
+    onCommitFiberUnmount: () => {},
+  };
+  return probe;
+});
+
 vi.mock("../mocks/mockApi/shared", async (original) => ({
   ...(await original<typeof import("../mocks/mockApi/shared")>()),
   requireSession: () => ({ id: "owner" }),
@@ -1114,8 +1133,25 @@ describe("item 6: the attempt the panel shows is the one polled (#5083)", () => 
     expect(verifyBtn().disabled).toBe(false);
 
     const b = await evalsApi.verifyEvalHoldout(draft.id);
-    await visible();
-    // No effect has had to run for this: the read that renders B is the one that locks Verify.
+    // act() flushes passive effects before it returns, and a MutationObserver callback runs only
+    // after that, so neither can see the first committed frame. The React commit hook (installed
+    // before react-dom loads, see commitProbe) runs right after each commit's DOM writes and before
+    // its passive effects, so each sample is exactly one committed frame. Every frame that shows B's
+    // pending receipt must show Verify disabled.
+    const samples: { receipt: string; disabled: boolean }[] = [];
+    commitProbe.onCommit = () => {
+      const panel = screen.queryByTestId("holdout-receipt");
+      const btn = screen.queryByRole("button", { name: /^(Verify holdout|Starting verification…)$/ });
+      if (panel && btn) samples.push({ receipt: panel.textContent ?? "", disabled: (btn as HTMLButtonElement).disabled });
+    };
+    try {
+      await visible();
+    } finally {
+      commitProbe.onCommit = null;
+    }
+    const showsB = samples.filter((s) => /Verifying/.test(s.receipt));
+    expect(showsB.length).toBeGreaterThan(0);
+    expect(showsB.filter((s) => !s.disabled)).toEqual([]);
     expect(receipt()).toMatch(/Verifying/);
     expect(verifyBtn().disabled).toBe(true);
     await advance(3000);
