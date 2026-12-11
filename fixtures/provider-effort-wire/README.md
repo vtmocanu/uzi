@@ -31,20 +31,42 @@ For each level the capture records:
   the request body, found by walking nested objects (arrays are not entered: `messages`, `tools` and `input`
   carry prompt and tool content), whose key contains `effort`. Claude sends `output_config.effort`;
   Codex sends `reasoning.effort`. Both send the level verbatim, so the level names map one to one.
-- **`companion_body`**: Claude records `thinking.type` only (`thinking.display` is a display preference the CLI itself
-  drops when it retries, and `context_management` is not effort-related). Codex records the other members of
-  the `reasoning` object (`context`).
+- **`companion_body`**: Claude records `thinking.type`. `thinking.display` is ignored (a display preference the CLI
+  itself drops when it retries) and `context_management` is not effort-related. Any other `thinking` member,
+  `thinking.budget_tokens` included, fails the capture instead of being dropped, because it would raise the
+  probe's minimum output budget (see Composed budget). Codex records every other member of the `reasoning`
+  object (`context`), so a new member, a budget included, differs from the fixture.
 - **`companion_headers`**: only `anthropic-beta`, projected to the tokens starting with `effort-`. The key is
   present only when the request carries that header. Any other request header whose name contains `effort` or
   `reasoning` fails the capture. Every other transport header is ignored.
 - **`budget`**: the output-budget field the harness sent (`max_tokens` for Claude, `max_output_tokens` for Codex)
-  with its value, or `null` when none is sent.
+  with its value, or `null` when none is sent. Any other top-level body member whose name contains `budget` or
+  `tokens` fails the capture.
+
+## Composed budget
+
+The provider Test effort check composes its own output budget; it does not reuse the harness's `budget` above.
+
+| Protocol | Field | Composed value | Why |
+|---|---|---|---|
+| `anthropic_messages` | `max_tokens` | 16 | no `thinking.budget_tokens` is sent |
+| `openai_responses` | `max_output_tokens` | 64 | no budget field is sent (`budget` is `null`) |
+
+A `thinking.budget_tokens` (Messages) or any budget field (Responses) appearing in a capture means these
+values must be revisited: the Messages minimum output budget rises with `thinking.budget_tokens` (the plan's
+Decision 11). That is why the capture fails on one rather than matching the fixture.
 
 A capture fails, and writes nothing, when:
 
 - an otherwise matching request carries no effort field;
 - an effort field is not a JSON string;
-- the harness raises an error naming effort before it sends;
+- the request carries a budget-bearing member the projection does not record (`thinking.budget_tokens` or any
+  other unknown `thinking` member);
+- the harness raises an error naming effort before it sends: the Claude capture keeps a bounded, sanitised
+  diagnostic of the harness error (message and last 500 characters of stderr, control characters stripped, the
+  key redacted) and, when no request meets the positive control and the diagnostic contains `effort`, fails with
+  "harness refused effort level <level> before sending (decision 9 contingency)"; without `effort` it fails as
+  "no request met the positive control". Either way no fixture entry is produced;
 - an unprojected header carries effort semantics.
 
 Those cases are material changes to what the effort check can send. They are reported, not worked around.

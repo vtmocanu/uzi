@@ -39,7 +39,7 @@ export interface CapturedRequest {
 
 /** The three outcomes the plan treats as a material change, not as something to paper over. */
 class WireContingency extends Error {
-  constructor(readonly kind: "sends_no_effort" | "non_string_effort", message: string) {
+  constructor(readonly kind: "sends_no_effort" | "non_string_effort" | "unprojected_budget_member", message: string) {
     super(`${kind}: ${message}`);
     this.name = "WireContingency";
   }
@@ -72,24 +72,49 @@ function effortProperties(node: Record<string, unknown>, prefix: string, out: Ar
   }
 }
 
+/** The `thinking` members the Claude projection knows: `type` is recorded; `display` is a display
+ *  preference the CLI itself drops on retry. Any other member (notably `budget_tokens`) raises the
+ *  probe's minimum output budget under the plan's Decision 11, so it must fail the capture. */
+const KNOWN_THINKING_MEMBERS: ReadonlySet<string> = new Set(["type", "display"]);
+
+function unprojectedBudget(what: string): WireContingency {
+  return new WireContingency("unprojected_budget_member",
+    `${what} is not a member the projection records; the fixture and the probe's budget rule (Decision 11) need revisiting`);
+}
+
 /** The protocol-specific, non-effort members of the effort-bearing request object. */
 function companionBody(protocol: WireProtocol, body: Record<string, unknown>): Record<string, unknown> {
   if (protocol === "anthropic_messages") {
-    // `thinking.type` only: `display` is a display preference the CLI itself drops on retry, and
-    // `context_management` is not effort-related.
+    // `thinking.type` is recorded and `display` ignored; `context_management` is not effort-related.
+    // Any other thinking member fails rather than being dropped from the projection.
     const thinking = body.thinking;
-    return isRecord(thinking) && typeof thinking.type === "string" ? { thinking: { type: thinking.type } } : {};
+    if (thinking === undefined) return {};
+    if (!isRecord(thinking) || typeof thinking.type !== "string") {
+      throw unprojectedBudget("thinking without a string type");
+    }
+    for (const member of Object.keys(thinking)) {
+      if (!KNOWN_THINKING_MEMBERS.has(member)) throw unprojectedBudget(`thinking.${member}`);
+    }
+    return { thinking: { type: thinking.type } };
   }
+  // Codex: every `reasoning` member other than effort is recorded, so a new member (a budget
+  // included) differs from the fixture instead of being dropped.
   const reasoning = body.reasoning;
   if (!isRecord(reasoning)) return {};
   const { effort: _effort, ...rest } = reasoning;
   return Object.keys(rest).length === 0 ? {} : { reasoning: rest };
 }
 
+/** A top-level body member that names a token budget other than the protocol's recorded field. */
+function strayBudgetKey(protocol: WireProtocol, body: Record<string, unknown>): string | undefined {
+  return Object.keys(body).find((k) => k !== BUDGET_FIELD[protocol] && /budget|tokens/i.test(k));
+}
+
 /**
  * Project one captured request onto the fixture shape. Throws a {@link WireContingency} for a
- * request with no effort field or with a non-string effort value, and a plain assertion error for
- * a header other than anthropic-beta whose name carries effort or reasoning semantics.
+ * request with no effort field, a non-string effort value, or a budget-bearing member the
+ * projection does not record, and a plain assertion error for a header other than anthropic-beta
+ * whose name carries effort or reasoning semantics.
  */
 export function projectRequest(protocol: WireProtocol, req: CapturedRequest): LevelProjection {
   const body = parseBody(req);
@@ -115,6 +140,8 @@ export function projectRequest(protocol: WireProtocol, req: CapturedRequest): Le
     }
   }
 
+  const stray = strayBudgetKey(protocol, body);
+  if (stray !== undefined) throw unprojectedBudget(stray);
   const budgetField = BUDGET_FIELD[protocol];
   const budgetValue = body[budgetField];
   if (budgetValue !== undefined) {
@@ -181,6 +208,46 @@ export function findControlRequest(requests: readonly CapturedRequest[], spec: C
     if (Object.values(c).every(Boolean)) return req;
   }
   throw new Error(`no request met the positive control (${requests.length} recorded; requests meeting each criterion: ${JSON.stringify(tally)})`);
+}
+
+// eslint-disable-next-line no-control-regex -- Strip control bytes from harness output before it reaches a failure message.
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g;
+const DIAGNOSTIC_TAIL_CHARS = 500;
+const REDACTED = "[redacted]";
+
+function redactAll(text: string, redact: readonly string[]): string {
+  let out = text;
+  for (const value of redact) if (value !== "") out = out.split(value).join(REDACTED);
+  return out;
+}
+
+/**
+ * A bounded, sanitised diagnostic of what the harness said while a capture drove it: the caught
+ * error's message (first 500 characters) and the last 500 characters of its stderr. Control
+ * characters become spaces. Every string in `redact` (the key, the per-level marker, temp paths)
+ * is replaced before truncation, so none reaches a failure message.
+ */
+export function harnessDiagnostic(input: { error?: unknown; stderr: string; redact: readonly string[] }): string {
+  const clean = (t: string): string => redactAll(t, input.redact).replace(CONTROL_CHARS, " ");
+  const message = input.error === undefined ? "" : input.error instanceof Error ? input.error.message : String(input.error);
+  return `error: ${clean(message).slice(0, DIAGNOSTIC_TAIL_CHARS)}; stderr tail: ${clean(input.stderr).slice(-DIAGNOSTIC_TAIL_CHARS)}`;
+}
+
+/** Whether a harness diagnostic names an effort refusal (case-insensitive `effort`). */
+export function diagnosticNamesEffort(diagnostic: string): boolean {
+  return /effort/i.test(diagnostic);
+}
+
+/**
+ * The failure for a level whose positive control found no request. A diagnostic that names effort
+ * means the harness refused the level before sending (the plan's Decision 9 contingency); any other
+ * diagnostic is a plain missing request. Either way the capture fails and no fixture entry exists.
+ */
+export function noControlFailure(level: string, diagnostic: string, cause: Error): Error {
+  if (diagnosticNamesEffort(diagnostic)) {
+    return new Error(`harness refused effort level ${level} before sending (decision 9 contingency); ${cause.message}; harness diagnostic: ${diagnostic}`);
+  }
+  return new Error(`${cause.message}; harness diagnostic: ${diagnostic}`);
 }
 
 /** Read the committed fixture; a missing or malformed one is a failure, never a skip. */
