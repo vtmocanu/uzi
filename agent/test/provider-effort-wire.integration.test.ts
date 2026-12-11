@@ -127,7 +127,9 @@ describe("provider effort wire capture: the pinned Claude CLI (issue #5112)", ()
   }
 
   for (const authStyle of ["bearer", "x_api_key"] as const) {
-    it(`${authStyle}: the effort projection of every level equals the fixture`, { timeout: 600_000 }, async (t) => {
+    // Five levels at DRIVE_BUDGET_MS each (300 s worst case) plus slack, kept under the hung-file
+    // window the agent-report timeout guard enforces (DEFAULT_STALL_MS - 120 s).
+    it(`${authStyle}: the effort projection of every level equals the fixture`, { timeout: 7 * 60_000 }, async (t) => {
       observed[authStyle] = {};
       for (const level of LEVELS) {
         const { requests, diagnostic } = await drive(authStyle, level);
