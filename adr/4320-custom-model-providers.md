@@ -3,7 +3,7 @@
 **Status**: Accepted (PRD #4320, issue #4320). Activated 2026-11-19 without the loopback relay, accepting the redirect risk (owner decision, #4505); the 2026-11-18 decision to ship blocked is superseded. See [Known, accepted limit](#known-accepted-limit-the-cli-follows-redirects-activated-without-the-relay).
 **Date**: 2026-11-18 (amended 2026-11-23 for the Codex engine, PRD #4323; D9 amended through 2026-12-05, PRD #4322 M3)
 **Deciders**: the maintainer + agent team; the owner decisions of 2026-11-18 are listed below.
-**Related**: [PRD #4320](../prds/4320-custom-providers-core-anthropic.md) (the Decision Log carries D1-D14 and the per-milestone findings), [ADR-1106](1106-codex-harness.md) (the Codex binding freeze this extends to a destination), [ADR-1732](1732-disable-credentials.md) (disable/enable), [ADR-4201](4201-in-place-credential-switch.md) (the switch machinery providers opt out of), [docs/vault-threat-model.md](../docs/vault-threat-model.md#residual-risks-accepted).
+**Related**: [PRD #4320](../prds/done/4320-custom-providers-core-anthropic.md) (the Decision Log carries D1-D14 and the per-milestone findings), [ADR-1106](1106-codex-harness.md) (the Codex binding freeze this extends to a destination), [ADR-1732](1732-disable-credentials.md) (disable/enable), [ADR-4201](4201-in-place-credential-switch.md) (the switch machinery providers opt out of), [docs/vault-threat-model.md](../docs/vault-threat-model.md#residual-risks-accepted).
 
 ## Decision (summary)
 
@@ -145,7 +145,7 @@ The `CLAUDE_CODE_MAX_CONTEXT_TOKENS` key is process-wide, so it cannot differ be
 - **Process-wide rule.** The smallest configured `context_window` across all mapped models applies to the whole process. A partially specified map uses the smallest explicit window for every model: a documented limitation, not changed.
 - **Measured exceptions (Claude Code 2.1.325).** `claude-corp-custom` and `corp-claude-x` honour a 50000 window (compaction at 20k). `claude-sonnet-4-5` and `us.anthropic.claude-sonnet-4-5` honour neither a configured window nor the 200k fallback (no compaction up to 605k reported tokens); the CLI logged no unrecognized-model warning for them. We record what was seen, not why. The web form and the `uzi provider` CLI warn for any model name containing "claude".
 
-Evidence and history: the Decision Log in [PRD #4320](../prds/4320-custom-providers-core-anthropic.md), the 2026-11-17, 2026-11-18 and 2026-11-22 entries.
+Evidence and history: the Decision Log in [PRD #4320](../prds/done/4320-custom-providers-core-anthropic.md), the 2026-11-17, 2026-11-18 and 2026-11-22 entries.
 
 ## Rollback hazards
 
