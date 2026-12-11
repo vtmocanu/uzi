@@ -420,7 +420,9 @@ gateway on the network, which is separate from any worker egress rule.
   cut a slow Test. With `web.httpRoute.enabled` and `web.httpRoute.rootTimeouts` left at its default
   `{}`, the chart sets no route timeout and the gateway's own default applies (commonly 15 s for
   Envoy-based gateways): set `web.httpRoute.rootTimeouts` (`request` and `backendRequest`) above
-  about 75 s, or accept cut Tests. The chart's default Ingress annotations set 3600 s. Over a limit the route answers 429 `provider_probe_rate_limited` with
+  about 75 s, or accept cut Tests. With `web.httpRoute.timeouts` unset, `rootTimeouts` also bounds
+  input-file uploads (`/api/v1/files`), which need their own larger budget: see the
+  `web.httpRoute.timeouts` example in [OpenShift](openshift.md) (300 s). The chart's default Ingress annotations set 3600 s. Over a limit the route answers 429 `provider_probe_rate_limited` with
   `Retry-After`. The counters are in memory per api process.
 
 Network reach is a separate control. `workers.fqdnEgress.allowFQDNs` is **namespace-wide** (see
