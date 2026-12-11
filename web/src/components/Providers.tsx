@@ -257,8 +257,13 @@ function ProviderRow({
   // lives here until the next Test or a change to the key or definition, and through the list
   // reloads between (the row is keyed by id).
   const [effortLevel, setEffortLevel] = useState("");
-  const [effort, setEffort] = useState<{ check: ProviderEffortCheck; tuple: string } | null>(null);
+  // The Test's own probe is kept with its check: a list reload (another row's action, a source
+  // change) replaces the stored probe, which a Test of the same key elsewhere may have rewritten.
+  // While the card is shown, the authentication and tool lines are this Test's (null: it brought
+  // none, and the card says the lines are from an earlier Test).
+  const [effort, setEffort] = useState<{ check: ProviderEffortCheck; tuple: string; probe: ProviderProbe | null } | null>(null);
   const effortCheck = effort?.tuple === testedTuple(p) ? effort.check : null;
+  const shownProbe = (effortCheck ? effort?.probe : null) ?? p.probe;
   const disclosureId = `${uid}-disclosure`;
   const effortId = `${uid}-effort`;
   const disclosureRef = useRef<HTMLElement>(null);
@@ -349,7 +354,7 @@ function ProviderRow({
         async () => {
           const res = await api.testProvider(p.id, effortLevel || undefined);
           warnFrom(res.key_shape_warning);
-          if (res.effort_check) setEffort({ check: res.effort_check, tuple });
+          if (res.effort_check) setEffort({ check: res.effort_check, tuple, probe: res.probe });
           // A null probe is no new result: the stored one stays on screen.
           if (res.probe) onProbe(p.id, res.probe);
         },
@@ -428,10 +433,10 @@ function ProviderRow({
           <>
             <dt className="text-muted">{shared ? "Latest test of your key" : "Latest test"}</dt>
             <dd>
-              <ProbeResults probe={p.probe} />
+              <ProbeResults probe={shownProbe} />
               {/* Live, so the result a Test brings is read out; it starts empty, so a list load is not. */}
               <div aria-live="polite">
-                {effortCheck && <EffortCheckResult check={effortCheck} testId={`effort-check-${p.id}`} />}
+                {effortCheck && <EffortCheckResult check={effortCheck} testId={`effort-check-${p.id}`} earlierProbe={!effort?.probe} />}
               </div>
             </dd>
           </>

@@ -339,6 +339,44 @@ describe("Providers — Test effort check (issue #5112)", () => {
     expect(block(row)).toBeNull();
   });
 
+  it("keeps the effort result with its own Test's lines when a reload brings another Test's stored result", async () => {
+    mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE, effort_check: CASES[0].check });
+    mockApi.setClaudeProviderSource.mockResolvedValue({ claude_provider_id: "p1" });
+    await renderCard();
+    const row = await screen.findByTestId("provider-p1");
+    await runTest(row);
+    // Meanwhile the same key was tested elsewhere with a different result: the reload carries it
+    // for the same revision, key state and retirement, so the effort result stays on screen.
+    const other = { auth_result: "rejected", tool_result: "not_supported", probed_at: "2026-02-02T00:00:00Z" } as const;
+    mockApi.listProviders.mockResolvedValue(list({ providers: [provider({ probe: other })] }));
+    const loads = mockApi.listProviders.mock.calls.length;
+    fireEvent.click(within(row).getByRole("button", { name: "Use as Claude source" }));
+    await waitFor(() => expect(mockApi.listProviders.mock.calls.length).toBeGreaterThan(loads));
+    await screen.findByText("This provider is now your Claude source.");
+    // The card never sits beside the other Test's lines: they are this Test's.
+    expect(lines(row)[0]).toBe(CASES[0].text);
+    const shown = within(row).getByTestId("probe-results").textContent ?? "";
+    expect(shown).toMatch(/^Authentication workedTool use passed/);
+    expect(shown).not.toMatch(/rejected|not supported/);
+    // Once the card is gone (the next Test starts), the stored result shows again.
+    mockApi.testProvider.mockReturnValue(new Promise(() => {}));
+    fireEvent.click(within(row).getByRole("button", { name: "Test" }));
+    await waitFor(() => expect(block(row)).toBeNull());
+    expect(within(row).getByTestId("probe-results").textContent).toMatch(/^Authentication rejected by the gatewayTool use not supported/);
+  });
+
+  it("says the lines above are from an earlier Test when the Test brought no result of its own", async () => {
+    mockApi.testProvider.mockResolvedValue({ probe: null, effort_check: CASES[0].check });
+    await renderCard(list({ providers: [provider({ probe: { auth_result: "rejected", tool_result: "not_supported", probed_at: "2026-02-02T00:00:00Z" } })] }));
+    const row = await screen.findByTestId("provider-p1");
+    await runTest(row);
+    expect(lines(row)).toEqual([
+      CASES[0].text,
+      CAVEAT,
+      "This Test returned no authentication or tool result; the lines above are from an earlier Test.",
+    ]);
+  });
+
   it("hides the result when a reload shows the provider changed elsewhere", async () => {
     mockApi.testProvider.mockResolvedValue({ probe: OK_PROBE, effort_check: CASES[0].check });
     mockApi.setClaudeProviderSource.mockResolvedValue({ claude_provider_id: "p1" });

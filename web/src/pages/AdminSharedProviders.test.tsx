@@ -1097,6 +1097,46 @@ describe("AdminSharedProviders — organization key effort check (issue #5112)",
     expect(screen.getByTestId("probe-results-o1").textContent).toMatch(/No result certifies full compatibility\./);
   });
 
+  it("keeps the effort result with its own Test's lines when the reload brings another admin's stored result", async () => {
+    await renderPage([operator()]);
+    fireEvent.change(picker(), { target: { value: "high" } });
+    mockApi.adminTestOperatorKey.mockResolvedValue({ probe: OK_PROBE, effort_check: ACCEPTED });
+    // Another admin Tested the same key and revision meanwhile, with a different result.
+    const other = { auth_result: "rejected" as const, tool_result: "not_supported" as const, probed_at: "2026-11-22T00:00:00Z" };
+    mockApi.adminListSharedProviders.mockResolvedValue({
+      providers: [operator({ operator_key: { present: true, enabled: true, set_at: "2026-11-20T10:00:00Z", probe: other } })],
+    });
+    const loads = mockApi.adminListSharedProviders.mock.calls.length;
+    fireEvent.click(testButton());
+    await waitFor(() => expect(mockApi.adminListSharedProviders.mock.calls.length).toBeGreaterThan(loads));
+    await waitFor(() => expect(testButton().disabled).toBe(false));
+    expect(lines()).toEqual([ACCEPTED_TEXT, CAVEAT]);
+    const shown = screen.getByTestId("probe-results-o1").textContent ?? "";
+    expect(shown).toMatch(/^Authentication workedTool use passed/);
+    expect(shown).not.toMatch(/rejected|not supported/);
+    // Once the card is gone (the next Test starts), the stored result shows again.
+    mockApi.adminTestOperatorKey.mockReturnValue(new Promise(() => {}));
+    fireEvent.click(testButton());
+    await waitFor(() => expect(block()).toBeNull());
+    expect(screen.getByTestId("probe-results-o1").textContent).toMatch(/^Authentication rejected by the gatewayTool use not supported/);
+  });
+
+  it("says the lines above are from an earlier Test when the Test brought no result of its own", async () => {
+    mockApi.adminTestOperatorKey.mockResolvedValue({ probe: null, effort_check: ACCEPTED });
+    mockApi.adminListSharedProviders.mockResolvedValue({ providers: [tested()] });
+    await renderPage([tested()]);
+    fireEvent.change(picker(), { target: { value: "high" } });
+    const loads = mockApi.adminListSharedProviders.mock.calls.length;
+    fireEvent.click(testButton());
+    await waitFor(() => expect(mockApi.adminListSharedProviders.mock.calls.length).toBeGreaterThan(loads));
+    await waitFor(() => expect(testButton().disabled).toBe(false));
+    expect(lines()).toEqual([
+      ACCEPTED_TEXT,
+      CAVEAT,
+      "This Test returned no authentication or tool result; the lines above are from an earlier Test.",
+    ]);
+  });
+
   it("shows a rejection with its consequence for runs", async () => {
     await renderPage([operator()]);
     fireEvent.change(picker(), { target: { value: "medium" } });

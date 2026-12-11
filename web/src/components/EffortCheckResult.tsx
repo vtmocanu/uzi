@@ -50,7 +50,9 @@ function headline(check: ProviderEffortCheck): string {
 }
 
 // EffortCheckResult renders one effort check. The caller owns where it sits and when it clears.
-export function EffortCheckResult({ check, testId }: { check: ProviderEffortCheck; testId: string }) {
+// earlierProbe: the Test that produced this check brought no authentication or tool result, so the
+// lines above it are from an earlier Test and the block says so.
+export function EffortCheckResult({ check, testId, earlierProbe = false }: { check: ProviderEffortCheck; testId: string; earlierProbe?: boolean }) {
   const sent = OUTCOME_TEXT.has(check.outcome);
   const rejected = check.outcome === "rejected";
   return (
@@ -62,6 +64,7 @@ export function EffortCheckResult({ check, testId }: { check: ProviderEffortChec
       <p className={cx("[overflow-wrap:anywhere]", rejected && "font-medium text-warn")}>{headline(check)}</p>
       {rejected && <p className="text-muted">Runs that send this level through this provider may fail.</p>}
       {sent && <p className="text-faint">{CAVEAT}</p>}
+      {earlierProbe && <p className="text-faint">This Test returned no authentication or tool result; the lines above are from an earlier Test.</p>}
     </div>
   );
 }

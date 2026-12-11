@@ -30,7 +30,7 @@
 // Test's effort check (issue #5112) is returned, never stored, as on the server. A body level outside
 // the five is the server's fixed 400; with no level the user route checks the demo user's own
 // preference for the engine, and the admin route answers not_run level_required. Which levels pass is
-// a property of the gateway, so it keys on the base URL (see GATEWAY_EFFORT_LEVELS).
+// a property of the gateway, so it keys on the base URL (see GATEWAY_LIMITS).
 
 import type {
   AdminSharedProvider,
@@ -249,13 +249,48 @@ const isEffortLevel = (v: unknown): v is EffortLevel => typeof v === "string" &&
 // What a demo gateway supports, by base URL; a gateway not listed takes tools and all five levels.
 // The internal gateway is the limited one the seeded team-gateway row describes: its stored result
 // reads "Tool use not supported", and a Test keeps saying so. Its effort support is the gateway's in
-// issue #5112: it accepts only low, high and xhigh, and answers any other level with a 400 such as
-// `unsupported reasoning_effort value: 'medium', expected one of ('xhigh','high','low','off')`, which
-// the server classifies as rejected. So a Test at the uzi default (medium) shows a rejection, and
-// high shows a pass. The organization gateway takes every level, so the admin page shows a pass.
+// issue #5112: it accepts only low, high and xhigh, and answers any other level with the 400 body
+// below, which the Test classifies as rejected. So a Test at the uzi default (medium) shows a
+// rejection, and high shows a pass. The organization gateway takes every level, so the admin page
+// shows a pass.
 const GATEWAY_LIMITS: Record<string, { toolUse: boolean; effortLevels: readonly EffortLevel[] }> = {
   "https://llm-gateway.example.internal/anthropic": { toolUse: false, effortLevels: ["low", "high", "xhigh"] },
 };
+
+// The error body the limited gateway answers a refused level with: the shape observed from the real
+// gateway, with the sent level quoted. It is the only place the mock holds gateway text; the Test
+// reads a verdict from it and the response carries none of it.
+const gatewayRefusalBody = (level: string) =>
+  JSON.stringify({
+    error: {
+      message: `OpenAIException - unsupported reasoning_effort value: '${level}', expected one of ('xhigh','high','low','off')`,
+      type: "invalid_request_error",
+      param: null,
+      code: "400",
+    },
+  });
+
+// A narrow mirror of the server's F3 shape check: the whole lower-cased message is `unsupported
+// reasoning_effort value: '<v>', expected one of (...)`, with an optional `<word>exception - `
+// prefix, and the quoted value is the level that was sent. The real classifier, with its other
+// shapes and vetoes, lives in api/internal/providers/effort_classify.go.
+const GATEWAY_REFUSAL_SHAPE =
+  /^(?:[a-z0-9_]+exception - )?unsupported reasoning_effort value: '([a-z0-9_-]+)', expected one of \('[a-z0-9_-]+'(?:,'[a-z0-9_-]+')*\)$/;
+function refusesSentLevel(body: string, sent: string): boolean {
+  try {
+    const message = (JSON.parse(body) as { error?: { message?: unknown } }).error?.message;
+    return typeof message === "string" && GATEWAY_REFUSAL_SHAPE.exec(message.toLowerCase())?.[1] === sent;
+  } catch {
+    return false;
+  }
+}
+
+// The Test's verdict for one gateway answer to the effort request: a 2xx is accepted, a 400 whose
+// body refuses the sent level is rejected, and any other answer says nothing about the level.
+export function mockGatewayEffortOutcome(status: number, body: string, sent: EffortLevel): "accepted" | "rejected" | "inconclusive" {
+  if (status >= 200 && status < 300) return "accepted";
+  return status === 400 && refusesSentLevel(body, sent) ? "rejected" : "inconclusive";
+}
 
 // requestedEffort is the server's decodeProviderTestEffort: absent or "" is no level, anything else
 // outside the five levels (including "runtime") is a 400 with the server's fixed text.
@@ -282,7 +317,10 @@ function effortCheck(
   const base = { ...(model ? { model } : {}), ...(source ? { source } : {}) };
   if (level === "") return { outcome: "not_run", ...base, reason: noLevelReason };
   const accepted = GATEWAY_LIMITS[def.base_url]?.effortLevels ?? EFFORT_LEVELS;
-  return { outcome: accepted.includes(level) ? "accepted" : "rejected", level, ...base };
+  const outcome = accepted.includes(level)
+    ? mockGatewayEffortOutcome(200, "{}", level)
+    : mockGatewayEffortOutcome(400, gatewayRefusalBody(level), level);
+  return { outcome, level, ...base };
 }
 
 // The user route with no level: the demo user's own preference for the engine, resolved as
