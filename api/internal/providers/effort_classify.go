@@ -265,12 +265,21 @@ func effortRejected(body []byte, level, wire string) bool {
 	if !ok {
 		return false
 	}
+	// A param that is present but neither a string nor null is a malformed body: inconclusive, never
+	// read as absent.
+	if raw, present := e["param"]; present && !isNull(raw) {
+		if _, ok := rawString(raw); !ok {
+			return false
+		}
+	}
 	param, _ := rawString(e["param"])
 	code, _ := rawString(e["code"])
 	errType, _ := rawString(e["type"])
 	// An auth, key, quota or permission failure carried in the typed fields is not an effort rejection,
-	// whatever the message says.
-	if hasDisqualifier(strings.ToLower(code)) || hasDisqualifier(strings.ToLower(errType)) {
+	// whatever the message says; neither is a typed model or not-found cause (model_not_found,
+	// not_found_error).
+	if hasDisqualifier(strings.ToLower(code)) || hasDisqualifier(strings.ToLower(errType)) ||
+		hasTypedConflict(strings.ToLower(code)) || hasTypedConflict(strings.ToLower(errType)) {
 		return false
 	}
 	// A typed param that names another field says the error is about that field, whatever the message
@@ -358,6 +367,18 @@ func hasDisqualifier(lower string) bool {
 			return true
 		}
 		if strings.HasPrefix(tok, "auth") || strings.HasPrefix(tok, "credential") || strings.HasPrefix(tok, "permission") {
+			return true
+		}
+	}
+	return false
+}
+
+// hasTypedConflict reports whether a lower-cased typed code or type names a model or not-found cause.
+// It applies to the typed fields only, never the message, where "model" may legitimately name the
+// model that refused the effort.
+func hasTypedConflict(lower string) bool {
+	for _, tok := range strings.FieldsFunc(lower, func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') }) {
+		if tok == "model" || tok == "found" {
 			return true
 		}
 	}

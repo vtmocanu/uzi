@@ -255,6 +255,9 @@ func TestEffortAuthCauseInCodeOrType(t *testing.T) {
 		{"insufficient_quota code", `{"error":{"code":"insufficient_quota","param":null,"message":` + jsonString(msg) + `}}`, EffortInconclusive},
 		{"auth code beside effort evidence", `{"error":{"code":"invalid_api_key","param":"reasoning.effort","message":"unsupported value"}}`, EffortInconclusive},
 		{"auth type with no message", `{"error":{"type":"authentication_error","param":"reasoning.effort","code":"unsupported_value"}}`, EffortInconclusive},
+		{"model_not_found code beside an effort phrase", `{"error":{"code":"model_not_found","param":null,"message":` + jsonString(msg) + `}}`, EffortInconclusive},
+		{"not_found_error type beside an effort phrase", `{"type":"error","error":{"type":"not_found_error","message":` + jsonString(msg) + `}}`, EffortInconclusive},
+		{"model_not_found code beside the observed F3 message", `{"error":{"code":"model_not_found","param":null,"message":` + jsonString(observedEffortError) + `}}`, EffortInconclusive},
 
 		{"invalid_request_error type", `{"type":"error","error":{"type":"invalid_request_error","message":` + jsonString(msg) + `}}`, EffortRejected},
 		{"string 400 code", `{"error":{"code":"400","param":null,"message":` + jsonString(msg) + `}}`, EffortRejected},
@@ -397,6 +400,10 @@ func TestEffortConflictingTypedParam(t *testing.T) {
 		{"param null with the observed F3 message", `null`, `"invalid_value"`, f3, EffortRejected},
 		{"param empty string with the observed F3 message", `""`, `"invalid_value"`, f3, EffortRejected},
 		{"param absent with the observed F3 message", ``, `"invalid_value"`, f3, EffortRejected},
+		{"param an array naming another field", `["max_tokens"]`, `"invalid_value"`, f3, EffortInconclusive},
+		{"param a number", `7`, `"invalid_value"`, f3, EffortInconclusive},
+		{"param an object", `{"name":"max_tokens"}`, `"invalid_value"`, f3, EffortInconclusive},
+		{"param a bool", `true`, `"invalid_value"`, f3, EffortInconclusive},
 		{"alias param is not structured evidence", `"reasoning_effort"`, `"unsupported_value"`, "bad", EffortInconclusive},
 		{"leaf param is not structured evidence", `"effort"`, `"unsupported_value"`, "bad", EffortInconclusive},
 	}
