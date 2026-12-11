@@ -2115,8 +2115,12 @@ into `file`/`dismiss`/`resolve`. `undo` keys on the `disposition_id` field (read
   the id for `use`/`test`); under `--json` it is `{enabled, providers, allowed_base_urls}`, and `enabled:false`
   means the operator has not configured an allowlist. `create` needs `--name`, `--base-url`
   (exactly an allowlisted URL) and `--model haiku=<model>[:<window>]` (repeatable for sonnet,
-  opus, fable). `edit` renames and/or replaces the whole model map. `test` prints the auth and
-  tool-call results separately; neither certifies full compatibility. `retire` is permanent.
+  opus, fable). `edit` renames and/or replaces the whole model map. `test <name|id> [--effort
+  low|medium|high|xhigh|max]` prints the auth, tool-call and effort results separately: the effort
+  check sends one request carrying the effort setting a real run sends, at `--effort` or, without
+  it, your own effort preference for the provider's engine (a Runtime default preference sends
+  none, so the check is not run). A pass means only that the gateway accepted that one request;
+  no result certifies full compatibility. `retire` is permanent.
   `use <name|id>` sets the account source for that provider's engine.
   `use --none --engine claude|codex` clears the corresponding account source.
   Source selection refuses a retired, keyless or not-allowlisted provider

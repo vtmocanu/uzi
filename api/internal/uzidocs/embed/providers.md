@@ -170,7 +170,8 @@ preference for that engine (Settings). A **Runtime default** preference sends no
 level: without one the effort check is `not_run` with the reason `level_required`, and the admin's
 own preference is never used. The other `not_run` reasons are `auth_not_ok` and `no_wire_value`.
 The effort check carries the outcome, level, probe model, where the level came from (`requested`,
-`user_default` or `builtin`) and the reason. It is returned only: it is not stored and not audited.
+`user_default` or `builtin`; with no saved preference, uzi's default `medium` is tested and the
+source is `builtin`) and the reason. It is returned only: it is not stored and not audited.
 The Test response carries this invocation's own auth and tool results, so two overlapping Tests of
 one key never mix their results.
 
@@ -178,10 +179,15 @@ one key never mix their results.
 ignore effort, or behave differently for another model, a run override or a subagent.
 
 - **accepted**: a valid success reply.
-- **rejected**: a 400 or 422 whose error names the effort field, or the effort value that was sent,
-  as unsupported or invalid. Nothing else in the message may point at another cause: it must not
-  mention a key, token, credential, permission, rate or quota, and must not refuse a different field
-  (`max_tokens`, `model`, `stream` and the like).
+- **rejected**: a 400 or 422 whose error message names the effort field as unsupported or invalid.
+  A message that names only the effort value (`'xhigh' is not supported`) is `inconclusive`. In the
+  quoted-list form (`unsupported <field> value: '<level>', expected one of (...)`) the field must be
+  the effort field and the quoted value must equal the value sent. Alternatively, the error's typed
+  `param` names the effort field and its `code` is `unsupported_value`, `unsupported_parameter` or
+  `invalid_value`; that works even when the error has no message. Either way nothing else may point
+  at another cause: the message, `code` and `type` must not mention a key, token, credential,
+  permission, rate or quota, and the message must not refuse a different field (`max_tokens`,
+  `model`, `stream` and the like).
 - **inconclusive**: anything else, including a generic 400, an auth failure, 429, 5xx, a timeout
   and a malformed or oversized reply.
 
@@ -204,10 +210,20 @@ api restarts. Past any of these limits the request fails with the reason `provid
 
 Each request keeps its own 20 second timeout, so a Test can take up to about 60 seconds of gateway
 time, and the api's response deadline is 70 seconds. A Test holds its slot for up to about 70
-seconds. The bundled web proxy (Compose and the Helm chart) gives the two Test routes a 90 second
-read timeout, so it does not cut a Test whose requests each stay within their 20 seconds. An operator-set `web.httpRoute.rootTimeouts`, or an
-external proxy with a read timeout under about 75 seconds, can still cut one. `uzi provider test`
-waits up to 90 seconds.
+seconds, typically, plus the result write described below. The bundled web proxy (Compose and the Helm chart) gives the two Test routes a 90 second
+read timeout, so it does not cut a Test whose requests each stay within their 20 seconds. A proxy in
+front of it can still cut one:
+
+- An external proxy with a read timeout under about 75 seconds.
+- A Gateway API route with a short timeout. With `web.httpRoute.enabled` and `web.httpRoute.rootTimeouts`
+  left at its default `{}`, the chart sets no route timeout, so the gateway's own default applies
+  (commonly 15 seconds for Envoy-based gateways). Set `web.httpRoute.rootTimeouts` (`request` and
+  `backendRequest`, each a Gateway API duration such as `"90s"`) above about 75 seconds, or accept
+  that a Test that reaches the effort step may be cut.
+- The chart's default Ingress (`web.ingress.annotations`) sets 3600 seconds for ingress-nginx, so it
+  does not cut a Test.
+
+`uzi provider test` waits up to 90 seconds.
 
 If a change to the provider or your key is still being saved when the Test stores its result, the
 Test waits for it. When the change finishes in time, the Test re-checks that the provider revision
