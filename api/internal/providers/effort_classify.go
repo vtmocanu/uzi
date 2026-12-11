@@ -599,7 +599,7 @@ func otherFieldAfterInd(toks []string, fills map[string]bool) bool {
 			purpose = purpose || !directFill[toks[j]] && !fills[toks[j]]
 			j++
 		}
-		if j < len(toks) && isOtherField(toks[j]) && !(purpose && strings.Trim(toks[j], "'\"`:") == "model") {
+		if j < len(toks) && isOtherField(toks[j]) && (!purpose || strings.Trim(toks[j], "'\"`:") != "model") {
 			return true
 		}
 	}
