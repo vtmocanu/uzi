@@ -529,21 +529,22 @@ func skipModelTail(toks []string, i int) int {
 
 // isOtherField reports whether tok names a non-effort field. The token is split on every character
 // outside [a-z0-9_.] (quotes, brackets, colons, '=', fullwidth punctuation, digits glued on after a
-// separator); a whole piece in the non-effort list (the dotted reasoning.context) makes it one, and so
-// does any of the piece's '.' segments in that list:
+// separator), each piece on '.', and any run of consecutive segments in the non-effort list makes it
+// one, so a dotted entry counts inside a prefixed path (`body.reasoning.context`) as a single one does:
 // `messages.0.content` is messages, `body.max_tokens` is max_tokens, `max_tokens.` is max_tokens. No
 // effort field has a non-effort segment (asserted by TestEffortFieldsHaveNoNonEffortSegment), so an
-// effort field such as output_config.effort is never reported. It is O(len(tok)).
+// effort field such as output_config.effort is never reported. Runs are at most nonEffortMaxSegs long, so
+// it is O(len(tok)).
 func isOtherField(tok string) bool {
 	for _, piece := range strings.FieldsFunc(tok, func(r rune) bool {
 		return (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' && r != '.'
 	}) {
-		if nonEffortFieldSet[piece] {
-			return true
-		}
-		for _, seg := range strings.Split(piece, ".") {
-			if nonEffortFieldSet[seg] {
-				return true
+		segs := strings.Split(piece, ".")
+		for i := range segs {
+			for j := i + 1; j <= len(segs) && j-i <= nonEffortMaxSegs; j++ {
+				if nonEffortFieldSet[strings.Join(segs[i:j], ".")] {
+					return true
+				}
 			}
 		}
 	}

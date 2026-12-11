@@ -83,6 +83,16 @@ var nonEffortFields = sortedUnique([]string{
 	"reasoning.context",
 })
 
+// nonEffortMaxSegs is the most '.'-separated segments any nonEffortFields entry has: the longest run
+// isOtherField compares.
+var nonEffortMaxSegs = func() int {
+	n := 0
+	for _, f := range nonEffortFields {
+		n = max(n, strings.Count(f, ".")+1)
+	}
+	return n
+}()
+
 // effortPaths are the fixture's effort field paths, one per protocol.
 var effortPaths = func() []string {
 	var out []string

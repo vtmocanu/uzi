@@ -243,6 +243,10 @@ func TestEffortRefusalObjectAndAllowedList(t *testing.T) {
 		{"an allowed list for the field", "allowed values for reasoning_effort", "", EffortInconclusive},
 		{"must be one of stays a refusal", "reasoning_effort must be one of 'low', 'high'", "", EffortRejected},
 		{"a refusal of the companion field", "reasoning.context is invalid for the effort parameter", "", EffortInconclusive},
+		{"a prefixed companion field", "body.reasoning.context: invalid value for the effort parameter", "", EffortInconclusive},
+		{"must be one of holding the submitted level", "reasoning_effort must be one of 'medium', 'high'", "", EffortInconclusive},
+		{"must be one of for the field holding the submitted level", "must be one of 'medium' or 'high' for reasoning_effort", "", EffortInconclusive},
+		{"must be one of for the field without the submitted level", "must be one of 'low' or 'high' for reasoning_effort", "", EffortRejected},
 	}
 	runErrorCases(t, cases, 2)
 }
