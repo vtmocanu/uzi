@@ -183,7 +183,7 @@ func TestCodexOrganizationEvalReplacesStaleWakeLiveDB(t *testing.T) {
 	}
 
 	f.env.exec(`UPDATE workers SET protocol_capabilities=array_remove(protocol_capabilities, $2) WHERE id=$1`,
-		recorded, capability.CodexRuntimeV3, capability.CodexRuntimeV4)
+		recorded, capability.CodexRuntimeV4)
 	checkRecordedWake(false)
 	if got := wakeCandidate(t, f, run); got != replacement {
 		t.Fatalf("demand behind runtime-ineligible recorded wake = %s, want %s", got, replacement)
