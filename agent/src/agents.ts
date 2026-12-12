@@ -47,7 +47,7 @@
 import type { AgentDefinition } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentSource, AgentTemplate } from "./protocol.js";
 import { isHarnessEffort, type HarnessEffort } from "./harness.js";
-import { providerEffortOff, type EffortModelMap } from "./provider-binding.js";
+import { providerEffortOff, sdkEffortDecision, type EffortModelMap, type ProviderEffortNotice } from "./provider-binding.js";
 import { NESTED_AGENT_TOOL, WRITE_PATH_TOOLS } from "./guardrails.js";
 import { SIGNAL_SERVER_NAME } from "./signals.js";
 import { MEMORY_SERVER_NAME } from "./memory-tools.js";
@@ -376,21 +376,43 @@ export function fillSubagentEffort(
   return out;
 }
 
+/** The names of the roster definitions whose template pins an `effort`: an explicit choice that no provider
+ *  model-map level may replace. Read from the roster BEFORE {@link fillSubagentEffort} adds the lead's fill. */
+export function pinnedSubagentEfforts(roster: Record<string, AgentDefinition>): ReadonlySet<string> {
+  return new Set(Object.entries(roster).filter(([, def]) => def.effort !== undefined).map(([name]) => name));
+}
+
 /**
- * Issue #5115: a subagent whose model resolves to a provider model-map entry with effort `off` carries no
- * `effort`, neither its own pin nor the lead's fill. An unset, empty or `inherit` model is the lead's model
- * (`leadModel`, as the SDK receives it). Mutates the definitions in place, so it takes only the copies
- * {@link fillSubagentEffort} returned (after any model override), never `assembled.subagents`.
+ * Issue #5115 (D3): apply the provider model-map effort rule to each subagent of a provider run, against
+ * the subagent's OWN model entry (an unset, empty or `inherit` model is the lead's model, `lead.model`, as
+ * the SDK receives it). A template-pinned effort (`pinned`) is explicit: only `off` removes it. An unpinned
+ * subagent takes the lead's pre-rule request and its built-in flag, so a mapped level replaces a built-in
+ * request and `off` removes any. Mutates the definitions in place, so it takes only the copies
+ * {@link fillSubagentEffort} returned (after any model override), never `assembled.subagents`. Returns the
+ * notices of the changes it made, for the run to report once per model.
  */
-export function omitOffSubagentEffort(
+export function applyProviderSubagentEffort(
   roster: Record<string, AgentDefinition>,
-  leadModel: string | undefined,
+  pinned: ReadonlySet<string>,
+  lead: { readonly model: string | undefined; readonly effort: HarnessEffort | undefined; readonly builtin: boolean },
   modelMap: EffortModelMap,
-): void {
-  for (const def of Object.values(roster)) {
-    const model = def.model === undefined || def.model === "" || def.model === "inherit" ? leadModel : def.model;
-    if (def.effort !== undefined && providerEffortOff(modelMap, model)) delete def.effort;
+): ProviderEffortNotice[] {
+  const notices: ProviderEffortNotice[] = [];
+  for (const [name, def] of Object.entries(roster)) {
+    const model = def.model === undefined || def.model === "" || def.model === "inherit" ? lead.model : def.model;
+    const isPinned = pinned.has(name);
+    const requested = isPinned ? def.effort : lead.effort;
+    if (typeof requested === "number") {
+      // A numeric template pin is explicit and never a mapped level's to replace; only `off` removes it.
+      if (providerEffortOff(modelMap, model)) delete def.effort;
+      continue;
+    }
+    const decision = sdkEffortDecision<HarnessEffort>(modelMap, model, requested, !isPinned && lead.builtin);
+    if (decision.effort === undefined) delete def.effort;
+    else def.effort = decision.effort;
+    if (decision.notice !== undefined) notices.push(decision.notice);
   }
+  return notices;
 }
 
 /** What a planning turn runs with (#203): the write-stripped roster, plus the

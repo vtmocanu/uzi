@@ -126,6 +126,9 @@ export interface IntentSummaryInput {
   /** Issue #3248 M3: called at most once, on the Codex branch only, when the pass failed on a
    *  typed credential-state refusal. The generator still returns null; a throw is swallowed. */
   onSkip?(reason: SummarySkipReason): void;
+  /** Issue #5115: told when a provider model-map entry changed this summary pass's effort (the pass sends no
+   *  effort of its own, so a mapped level applies and `off` suppresses the CLI default). The caller dedups. */
+  onProviderEffortNotice?(notice: { model: string; text: string }): void;
 }
 
 export interface PlanSummaryInput extends IntentSummaryInput {
@@ -172,6 +175,8 @@ export interface DeliverySummaryInput {
   deadlineMs: number;
   /** Issue #2686: as {@link IntentSummaryInput.onUsage}, for the PR-description editor pass. */
   onUsage?(modelUsage: AdviceUsageSnapshot): void;
+  /** Issue #5115: as {@link IntentSummaryInput.onProviderEffortNotice}, for the PR-description editor pass. */
+  onProviderEffortNotice?(notice: { model: string; text: string }): void;
 }
 
 export type DeliveryScopeKind = "added" | "changed" | "dropped" | "deferred";
@@ -336,6 +341,10 @@ export class SummaryRunner {
         denyReason: "the summary runner is read-only and runs no tools",
         log: this.log,
         onUsage: reportUsage.onUsage,
+        // Issue #5115: the editor pass sends no effort of its own: uzi's built-in default, so a provider map
+        // level applies to it and `off` suppresses the CLI default (read by the Claude path only).
+        effortBuiltin: true,
+        ...(input.onProviderEffortNotice ? { onProviderEffortNotice: input.onProviderEffortNotice } : {}),
       });
     } catch (err) {
       reportUsage.finish();
@@ -504,6 +513,9 @@ export class SummaryRunner {
         denyReason: "the summary runner is read-only and runs no tools",
         log: this.log,
         onUsage: reportUsage.onUsage,
+        // Issue #5115: as for the delivery pass: uzi's own built-in (absent) effort.
+        effortBuiltin: true,
+        ...(input.onProviderEffortNotice ? { onProviderEffortNotice: input.onProviderEffortNotice } : {}),
         ...(input.signal ? { signal: input.signal } : {}),
       });
     } catch (err) {

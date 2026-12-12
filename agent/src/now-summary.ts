@@ -212,7 +212,7 @@ export interface NowSummaryDeps {
   /** The model pass. Production passes runReadOnlyModelPass. */
   runPass(opts: ReadOnlyModelPassOpts): Promise<string>;
   /** The pass options the controller does not own: token, homeRoot, queryFn, log. */
-  pass: Pick<ReadOnlyModelPassOpts, "token" | "provider" | "homeRoot" | "queryFn">;
+  pass: Pick<ReadOnlyModelPassOpts, "token" | "provider" | "homeRoot" | "queryFn" | "onProviderEffortNotice">;
   /** Issue #4201: the run's live credential (token + epoch ordinal). Read ONCE at each call's start: the call
    *  uses that token and every frame it emits carries that ordinal, even when an in-place switch lands
    *  while the call is in flight. Absent (a stub, a test) keeps `pass.token` and the base epoch. */
@@ -577,7 +577,7 @@ export class NowSummaryController {
           ...this.deps.pass,
           ...(cred ? { token: cred.token } : {}),
           // The Codex harness ignores the token, so a Codex call never carries the Anthropic one.
-          ...(codex ? { provider: codex.binding.authMode === "provider" ? codex.binding.providerBinding : undefined, token: undefined, model: NOW_MODEL_CODEX, effort: NOW_EFFORT_CODEX, codex: { ...codex, refresh: "deny" as const } } : { model: NOW_MODEL }),
+          ...(codex ? { provider: codex.binding.authMode === "provider" ? codex.binding.providerBinding : undefined, token: undefined, model: NOW_MODEL_CODEX, effort: NOW_EFFORT_CODEX, codex: { ...codex, refresh: "deny" as const } } : { model: NOW_MODEL, effortBuiltin: true }),
           systemPrompt: SYSTEM_PROMPT,
           prompt: buildPrompt(this.redact(title), frames),
           homePrefix: "uzi-now-",

@@ -63,6 +63,13 @@ export interface ReadOnlyModelPassOpts {
   model?: string;
   /** Reasoning effort; applied to the query only when set. */
   effort?: EffortLevel;
+  /** Issue #5115 (Claude path): `effort`, or its absence when the pass sends none, is uzi's own built-in default
+   *  (the claim's `*_builtin` flag, or a pass uzi configures itself), so a provider model-map level may replace
+   *  it and `off` suppresses it. Absent: the effort is an explicit choice and stands. */
+  effortBuiltin?: boolean;
+  /** Issue #5115 (Claude path): told once when the provider model-map rule changed this pass's effort, with
+   *  the gateway model and the notice text. The caller owns where (and how often per model) it is reported. */
+  onProviderEffortNotice?(notice: { model: string; text: string }): void;
   systemPrompt: string;
   prompt: string;
   /** Root under which the per-pass ephemeral SDK HOME is created. */
@@ -540,6 +547,8 @@ export async function runReadOnlyModelPass(opts: ReadOnlyModelPassOpts): Promise
     prompt: opts.prompt,
     model: opts.model,
     effort: opts.effort,
+    ...(opts.effortBuiltin === true ? { effortBuiltin: true } : {}),
+    ...(opts.onProviderEffortNotice ? { onProviderEffortNotice: opts.onProviderEffortNotice } : {}),
     output: { kind: "text" },
     signal: abort.signal,
     timeoutMs: opts.timeoutMs,

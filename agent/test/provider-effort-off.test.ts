@@ -9,7 +9,7 @@ import { buildChatSdkOptions, buildChatSystemPrompt, UZI_SRC_DIR } from "../src/
 import { buildJobResultServer, buildJobSdkOptions, laneJobSurface } from "../src/job-runner.js";
 import { buildClaudeCrossCheckOptions } from "../src/claude-cross-check.js";
 import { ClaudeAdviceHarness } from "../src/claude-advice-harness.js";
-import { fillSubagentEffort, omitOffSubagentEffort } from "../src/agents.js";
+import { applyProviderSubagentEffort, fillSubagentEffort, pinnedSubagentEfforts } from "../src/agents.js";
 import { buildSdkEnv, PROTECTED_ENV_KEYS, type SdkCredential } from "../src/sdk-env.js";
 import { decodeProviderBinding, providerEffortOff, sdkCredentialFromBinding } from "../src/provider-binding.js";
 import { SdkExecutor, type SdkQueryFn } from "../src/sdk-executor.js";
@@ -186,7 +186,7 @@ describe("a subagent on an off entry carries no AgentDefinition effort", () => {
   });
   it("covers a pin, the lead's fill, and inherit/unset resolving to an off lead", () => {
     const filled = fillSubagentEffort(roster(), "high");
-    omitOffSubagentEffort(filled, "opus", providerModelMap);
+    applyProviderSubagentEffort(filled, pinnedSubagentEfforts(roster()), { model: "opus", effort: "high", builtin: false }, providerModelMap);
     assert.equal(filled.inheriting!.effort, undefined, "inherits the off lead");
     assert.equal(filled.inheritKeyword!.effort, undefined);
     assert.equal(filled.pinnedOff!.effort, undefined, "its own pin is dropped too");
@@ -194,7 +194,7 @@ describe("a subagent on an off entry carries no AgentDefinition effort", () => {
   });
   it("an off subagent under a non-off lead is stripped; inheriting ones keep the fill", () => {
     const filled = fillSubagentEffort(roster(), "high");
-    omitOffSubagentEffort(filled, "sonnet", providerModelMap);
+    applyProviderSubagentEffort(filled, pinnedSubagentEfforts(roster()), { model: "sonnet", effort: "high", builtin: false }, providerModelMap);
     assert.equal(filled.inheriting!.effort, "high");
     assert.equal(filled.pinnedOff!.effort, undefined);
   });

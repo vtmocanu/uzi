@@ -37,7 +37,7 @@ import type { ClaimProviderBinding } from "./protocol.js";
 import type { UziToolHandlers } from "./uzi-tools.js";
 import type { Logger } from "./log.js";
 import { buildSdkEnv, type SdkCredential } from "./sdk-env.js";
-import { isGatewayLimitStatus, PROVIDER_GATEWAY_LIMIT, resolveProviderModel, sdkCredentialFromBinding, sdkEffortFor, stripProviderCost, type EffortModelMap } from "./provider-binding.js";
+import { isGatewayLimitStatus, PROVIDER_GATEWAY_LIMIT, resolveProviderModel, sdkCredentialFromBinding, providerEffortNoticeOnce, sdkEffortDecision, stripProviderCost, type EffortModelMap, type SdkEffortDecision } from "./provider-binding.js";
 import { buildPreToolUseHook, buildPathGuardHook, NESTED_AGENT_TOOL, ASYNC_DEFERRAL_TOOLS } from "./guardrails.js";
 import { killProcessGroup, spawnDetached } from "./sdk-spawn.js";
 import {
@@ -166,6 +166,8 @@ export interface ChatContext {
   model?: string;
   /** Per-user default reasoning effort for the chat main thread (PRD #617); omitted if unset. */
   effort?: EffortLevel;
+  /** Issue #5115: `effort` is uzi's own built-in default (the claim's `default_effort_builtin`). */
+  effortBuiltin?: boolean;
   /** Per-run uzi tools MCP server (M3), wired as `mcpServers.uzi`. Built by the
    *  ChatRunner with this run's client + run id so propose_issue targets this run.
    *  Takes precedence over any executor-level default. */
@@ -266,8 +268,11 @@ export function buildChatSdkOptions(input: {
   secretPaths: readonly string[];
   model?: string;
   effort?: EffortLevel;
-  /** Issue #5115: the bound provider's model map; no `options.effort` when `model` resolves to an `off` entry. */
+  /** Issue #5115: the bound provider's model map: `off` sends no `options.effort`, a mapped level replaces a
+   *  built-in `effort` (`effortBuiltin`). */
   providerModelMap?: EffortModelMap;
+  /** Issue #5115: `effort` is uzi's own built-in default (the claim's `default_effort_builtin`). */
+  effortBuiltin?: boolean;
   mcpServers?: SdkOptions["mcpServers"];
   extraTools?: readonly string[];
 }): SdkOptions {
@@ -314,9 +319,14 @@ export function buildChatSdkOptions(input: {
   if (input.model) options.model = input.model;
   // Omit the effort key entirely when unset (never `effort: undefined`), so the SDK
   // default applies — same discipline as model (PRD #617).
-  const effort = sdkEffortFor(input.providerModelMap, input.model, input.effort);
+  const { effort } = chatEffortDecision(input);
   if (effort) options.effort = effort;
   return options;
+}
+
+/** Issue #5115: the effort a chat session sends (and the run notice for it) after the provider model-map rule. */
+function chatEffortDecision(input: Pick<Parameters<typeof buildChatSdkOptions>[0], "model" | "effort" | "providerModelMap" | "effortBuiltin">): SdkEffortDecision<EffortLevel> {
+  return sdkEffortDecision(input.providerModelMap, input.model, input.effort, input.effortBuiltin === true);
 }
 
 export class ChatExecutor {
@@ -365,23 +375,30 @@ export class ChatExecutor {
 
     const credential: SdkCredential = ctx.provider ? sdkCredentialFromBinding(ctx.provider) : { kind: "oauth", token: oauthToken! };
     const env = buildSdkEnv(credential, this.homeDir);
+    const effortInput = {
+      // PRD #4320 module 7: a provider-bound chat resolves its model through the bound map (an unset
+      // model is the sonnet alias); an unmapped one fails the chat with provider_model_unmapped.
+      model: ctx.provider ? resolveProviderModel(ctx.model, ctx.provider.model_map) : ctx.model,
+      effort: ctx.effort,
+      // Issue #5115: the provider effort rule: `off` sends no options.effort, a mapped level replaces a
+      // built-in request.
+      ...(ctx.provider ? { providerModelMap: ctx.provider.model_map } : {}),
+      ...(ctx.effortBuiltin === true ? { effortBuiltin: true } : {}),
+    };
     const baseOptions = buildChatSdkOptions({
       env: env as unknown as Record<string, string | undefined>,
       systemPrompt: buildChatSystemPrompt(this.srcDir),
       cwd: this.srcDir,
       log: this.log,
       secretPaths: this.secretPaths,
-      // PRD #4320 module 7: a provider-bound chat resolves its model through the bound map (an unset
-      // model is the sonnet alias); an unmapped one fails the chat with provider_model_unmapped.
-      model: ctx.provider ? resolveProviderModel(ctx.model, ctx.provider.model_map) : ctx.model,
-      effort: ctx.effort,
-      // Issue #5115: no options.effort when the model resolves to an `off` map entry.
-      ...(ctx.provider ? { providerModelMap: ctx.provider.model_map } : {}),
+      ...effortInput,
       // Per-run (the ChatRunner's uzi-tools server, bound to this run id) wins over
       // any executor-level default.
       mcpServers: ctx.mcpServers ?? this.mcpServers,
       extraTools: ctx.extraTools ?? this.extraTools,
     });
+    // Issue #5115: one `status` run message per model when the rule changed the chat's effort.
+    providerEffortNoticeOnce((text) => ctx.emit({ kind: "status", agent: "worker", payload: { text } }))(chatEffortDecision(effortInput).notice);
 
     let resumeId = ctx.sessionId ?? undefined;
     let reportedSessionId = false;

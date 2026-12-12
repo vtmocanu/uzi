@@ -813,6 +813,12 @@ export interface AdviceRequest {
   model?: string;
   /** Reasoning effort; applied to the SDK query only when set. */
   effort?: HarnessEffort;
+  /** Issue #5115: `effort` (or its absence, for a pass that sends none) is uzi's own built-in default, so a
+   *  provider model-map level may replace it. Read by the Claude adapter only. */
+  effortBuiltin?: boolean;
+  /** Issue #5115: called once, with the gateway model and the notice text, when the provider model-map rule
+   *  changed this pass's effort. Read by the Claude adapter only; the caller owns the once-per-model dedup. */
+  onProviderEffortNotice?(notice: { model: string; text: string }): void;
   /** Output-token cap; applied only when set (PRD #2603: the Now summary passes 256). */
   maxOutputTokens?: number;
   /** "disabled" turns extended thinking off; applied only when set. */

@@ -56,7 +56,7 @@ import {
 } from "./limit.js";
 import { isResumeRefusalResultFrame, sessionTranscriptResolvable } from "./sdk-session.js";
 import { expectedAppliedModel, expectedOmittedEffort } from "./claude-canonical-models.js";
-import { sdkEffortFor, type EffortModelMap } from "./provider-binding.js";
+import { sdkEffortDecision, type EffortModelMap, type SdkEffortDecision } from "./provider-binding.js";
 import { PhaseSwitchUnverifiedError, type PhaseSettings, type PhaseSwitchCause } from "./phase-switch-unverified.js";
 import type { UsageLeg, UsageSink } from "./usage-recorder.js";
 import { ASYNC_DEFERRAL_TOOLS } from "./guardrails.js";
@@ -228,9 +228,13 @@ export interface ClaudeTurnConfig {
   preToolUse: NonNullable<SdkOptions["hooks"]>["PreToolUse"];
   model?: string;
   effort?: SdkOptions["effort"];
-  /** Issue #5115: the bound provider's model map, set on a provider run. `buildSdkOptions` sends no
-   *  `options.effort` when `model` resolves to a map entry whose effort is `off`. */
+  /** Issue #5115: the bound provider's model map, set on a provider run. `buildSdkOptions` applies the
+   *  provider effort rule to `effort` through it: `off` sends no `options.effort`, and a mapped level
+   *  replaces a request that is uzi's built-in default (`effortBuiltin`). */
   providerModelMap?: EffortModelMap;
+  /** Issue #5115: `effort` is uzi's own built-in default (the claim's `*_builtin` flag), so a mapped level may
+   *  replace it. Absent: the effort is an explicit choice (or the Runtime default) and stands. */
+  effortBuiltin?: boolean;
   attributionSettings?: SdkOptions["settings"];
   /** Issue #2471: route native Bash to the guarded in-process command tool (GUARDED_COMMAND_TOOL). */
   guardedCommand?: true;
@@ -241,6 +245,14 @@ export interface ClaudeTurnConfig {
  *  nobody on a headless worker answers it, and run-lane clarification goes through uzi's
  *  MCP `ask_user` (PRD #88), which parks the run at `awaiting_input`. */
 const RUN_LANE_DISALLOWED_TOOLS = [...ASYNC_DEFERRAL_TOOLS, "AskUserQuestion"] as const;
+
+/** Issue #5115: the effort one lead turn sends (and the run notice for it), after the provider model-map
+ *  rule. The single computation `buildSdkOptions`, the phase barrier's expectation and the notice share. */
+export function claudeTurnEffortDecision(
+  config: Pick<ClaudeTurnConfig, "model" | "effort" | "providerModelMap" | "effortBuiltin">,
+): SdkEffortDecision<NonNullable<SdkOptions["effort"]>> {
+  return sdkEffortDecision(config.providerModelMap, config.model, config.effort, config.effortBuiltin === true);
+}
 
 /**
  * Assemble the per-turn `SdkOptions` from the owner-computed ingredients. Existing fields
@@ -277,7 +289,7 @@ export function buildSdkOptions(config: ClaudeTurnConfig): SdkOptions {
     includePartialMessages: true,
   };
   if (config.model) options.model = config.model;
-  const effort = sdkEffortFor(config.providerModelMap, config.model, config.effort);
+  const { effort } = claudeTurnEffortDecision(config);
   if (effort) options.effort = effort;
   if (config.guardedCommand) {
     options.toolAliases = { Bash: GUARDED_COMMAND_TOOL };

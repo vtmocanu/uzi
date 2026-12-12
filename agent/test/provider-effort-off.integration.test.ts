@@ -10,7 +10,7 @@ import path from "node:path";
 import { query } from "@anthropic-ai/claude-agent-sdk";
 import type { SpawnOptions } from "@anthropic-ai/claude-agent-sdk";
 import { ClaudeHarness, type ClaudeTurnConfig } from "../src/claude-harness.js";
-import { fillSubagentEffort, omitOffSubagentEffort } from "../src/agents.js";
+import { applyProviderSubagentEffort, fillSubagentEffort, pinnedSubagentEfforts } from "../src/agents.js";
 import type { RunTurnRequest, RuntimeConfigObservation } from "../src/harness.js";
 import { decodeProviderBinding, resolveProviderModel, sdkCredentialFromBinding } from "../src/provider-binding.js";
 import type { ClaimClaudeProviderBinding } from "../src/protocol.js";
@@ -254,6 +254,10 @@ describe("provider effort off on the wire: the pinned Claude CLI through the pro
    *  turn config as the executor passes it; the harness assembles the SDK options from that. */
   async function turn(rig: Rig, input: {
     model: string; effort?: typeof REQUESTED; prompt: string; resume?: string; agents?: ClaudeTurnConfig["agents"]; verifyOff?: boolean;
+    /** Issue #5115 (M3): the requested effort is uzi's built-in default (the claim's flag), so a mapped level may replace it. */
+    builtin?: boolean;
+    /** Issue #5115 (M3): the effort the phase-switch barrier expects the runtime to apply (what the executor sent). */
+    verifyEffort?: string;
   }): Promise<TurnResult> {
     const model = resolveProviderModel(input.model, rig.binding.model_map);
     const config: ClaudeTurnConfig = {
@@ -261,6 +265,7 @@ describe("provider effort off on the wire: the pinned Claude CLI through the pro
       agents: input.agents ?? {}, mcpServers: {}, preToolUse: [], model,
       ...(input.effort !== undefined ? { effort: input.effort } : {}),
       providerModelMap: rig.binding.model_map,
+      ...(input.builtin ? { effortBuiltin: true } : {}),
     };
     rig.harness.prepareTurn(config, {});
     const abort = new AbortController();
@@ -272,7 +277,9 @@ describe("provider effort off on the wire: the pinned Claude CLI through the pro
       onRuntimeConfig: (o) => { result.observation = o; },
       ...(input.verifyOff
         ? { verifyApplied: { model: rig.env.ANTHROPIC_DEFAULT_OPUS_MODEL!, effortOff: true as const }, onPhaseVerified: () => { result.verified = true; } }
-        : {}),
+        : input.verifyEffort !== undefined
+          ? { verifyApplied: { model: rig.env.ANTHROPIC_DEFAULT_SONNET_MODEL!, effort: input.verifyEffort }, onPhaseVerified: () => { result.verified = true; } }
+          : {}),
     };
     try {
       for await (const ev of rig.harness.startTurn(request).events) {
@@ -418,7 +425,7 @@ describe("provider effort off on the wire: the pinned Claude CLI through the pro
       // definition still carries effort "max" to the CLI, which only the env capability can then suppress.
       const roster = { helper: { description: "does one thing", prompt: `Do what the task says. ${SUB_ID}`, tools: ["Bash"], model: "opus", effort: "max" as const } };
       const agents = fillSubagentEffort(roster, REQUESTED);
-      if (production) omitOffSubagentEffort(agents, resolveProviderModel("sonnet", rig.binding.model_map), rig.binding.model_map);
+      if (production) applyProviderSubagentEffort(agents, pinnedSubagentEfforts(roster), { model: resolveProviderModel("sonnet", rig.binding.model_map), effort: REQUESTED, builtin: false }, rig.binding.model_map);
       assert.equal(agents.helper!.effort, production ? undefined : "max", "the definition the CLI receives");
       const result = await turn(rig, { model: "sonnet", effort: REQUESTED, prompt: `${marker} delegate`, agents });
       assert.equal(result.outcome, "success");
@@ -452,6 +459,60 @@ describe("provider effort off on the wire: the pinned Claude CLI through the pro
     requestsFor(rig.gw, OFF_MODEL, marker);
     assertNoEffortFor(rig.gw, OFF_MODEL, "compaction on the off model");
     console.log(`(d): ${Date.now() - started} ms, ${rig.gw.seen.length} requests`);
+  });
+
+  // ── Issue #5115 (M3): a mapped LEVEL on the wire ────────────────────────────────────────────────────
+  // The same real CLI and production harness, with a level on the sonnet entry. A request that is uzi's
+  // built-in default is replaced by the mapped level; an explicit request keeps its own level.
+
+  /** Every request for `model` carries `output_config.effort` = `level` and no other effort level anywhere. */
+  function assertEffortLevelFor(gw: Gateway, model: string, level: string, what: string): void {
+    const mine = gw.forModel(model);
+    assert.ok(mine.length > 0, `${what}: no request for ${model}\nseen: ${trace(gw)}`);
+    for (const r of mine) {
+      const e = effortEvidence(r.req);
+      assert.equal(e.fields["output_config.effort"], level, `${what}: output_config.effort of a request for ${model}: ${JSON.stringify(e)}\nseen: ${trace(gw)}`);
+      assert.deepEqual(Object.values(e.fields), [level], `${what}: every effort member names ${level}: ${JSON.stringify(e)}`);
+      assert.ok(e.betas.length > 0, `${what}: the effort beta is present`);
+    }
+  }
+  const MAPPED_MAP = { ...MAP, sonnet: { model: LEVEL_MODEL, effort: "low" } };
+
+  for (const barrier of [true, false]) it(`(M3-a) a built-in request on a model with a mapped level sends the mapped level, ${barrier ? "behind the phase-switch barrier expecting it" : "with no barrier"}`, { timeout: 150_000 }, async () => {
+    const started = Date.now();
+    const rig = await makeRig(MAPPED_MAP);
+    const marker = "EFFORT-MAPPED-A-marker";
+    const result = await turn(rig, { model: "sonnet", effort: REQUESTED, builtin: true, prompt: `${marker} say ok`, ...(barrier ? { verifyEffort: "low" } : {}) });
+    assert.equal(result.outcome, "success");
+    assert.equal(result.verified, barrier, barrier ? "the barrier admitted the mapped level it was told to expect" : "no barrier ran");
+    requestsFor(rig.gw, LEVEL_MODEL, marker);
+    assertEffortLevelFor(rig.gw, LEVEL_MODEL, "low", "built-in request, mapped level");
+    assert.equal(result.observation?.effort, "low", "the runtime reports the mapped level");
+    console.log(`(M3-a): ${Date.now() - started} ms, ${rig.gw.seen.length} requests`);
+  });
+
+  it("(M3-b) an explicit request on a model with a mapped level keeps its own level", { timeout: 150_000 }, async () => {
+    const started = Date.now();
+    const rig = await makeRig(MAPPED_MAP);
+    const marker = "EFFORT-MAPPED-B-marker";
+    const result = await turn(rig, { model: "sonnet", effort: REQUESTED, prompt: `${marker} say ok` });
+    assert.equal(result.outcome, "success");
+    requestsFor(rig.gw, LEVEL_MODEL, marker);
+    assertEffortLevelFor(rig.gw, LEVEL_MODEL, REQUESTED, "explicit request, mapped level");
+    assert.equal(result.observation?.effort, REQUESTED);
+    console.log(`(M3-b): ${Date.now() - started} ms, ${rig.gw.seen.length} requests`);
+  });
+
+  it("(M3-c) a built-in request on the off model still sends nothing, beside the mapped level on the other", { timeout: 150_000 }, async () => {
+    const started = Date.now();
+    const rig = await makeRig(MAPPED_MAP);
+    const marker = "EFFORT-MAPPED-C-marker";
+    const off = await turn(rig, { model: "opus", effort: REQUESTED, builtin: true, prompt: `${marker} say ok`, verifyOff: true });
+    assert.equal(off.outcome, "success");
+    assert.equal(off.verified, true);
+    requestsFor(rig.gw, OFF_MODEL, marker);
+    assertNoEffortFor(rig.gw, OFF_MODEL, "built-in request, off model");
+    console.log(`(M3-c): ${Date.now() - started} ms, ${rig.gw.seen.length} requests`);
   });
 
 });
