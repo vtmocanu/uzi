@@ -89,11 +89,6 @@ export async function startGateway(respond: (req: GatewayRequest) => GatewayRepl
   };
 }
 
-/** The responses requests of a gateway (path and bearer already enforced by the gateway). */
-export function responsesRequests(gateway: Gateway): GatewayRequest[] {
-  return gateway.requests.filter(r => r.url === "/v1/responses");
-}
-
 /** `reasoning.effort` as the request body carries it (undefined when absent). */
 export function reasoningEffort(req: GatewayRequest): unknown {
   const reasoning = req.json.reasoning;

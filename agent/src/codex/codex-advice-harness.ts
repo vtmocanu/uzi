@@ -42,7 +42,7 @@
 
 import { createHash } from "node:crypto";
 import type { ClaimCodexProviderBinding } from "../protocol.js";
-import { codexEntryEffortOff, resolveCodexProviderModelSlot } from "../provider-binding.js";
+import { codexModelEffortOff, resolveCodexProviderModelSlot } from "../provider-binding.js";
 import { ownedSummaryHarnesses } from "./summary-ownership.js";
 import { renderCodexAdvice } from "./render.js";
 import {
@@ -705,7 +705,7 @@ export class CodexAdviceHarness implements AdviceHarness {
     // Issue #5115: a pass whose gateway model is mapped with effort `off` sends none (judge, task review, summary,
     // now and eval grading all run through here).
     const effortOff = this.providerBinding !== undefined && model !== undefined &&
-      Object.values(this.providerBinding.model_map).some(entry => entry?.model === model && codexEntryEffortOff(entry));
+      codexModelEffortOff(this.providerBinding.model_map, model);
     if (rendered.modelReasoningEffort !== undefined && !effortOff) params.effort = rendered.modelReasoningEffort;
     const check = (): void => { signal.throwIfAborted(); assertResidueQuarantineOpen("provider_turn"); };
     let permit: (() => boolean | void) | undefined;

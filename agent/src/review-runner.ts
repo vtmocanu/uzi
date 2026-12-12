@@ -34,7 +34,7 @@ import {
 import type { Outbox } from "./outbox.js";
 import type { SdkQueryFn } from "./sdk-executor.js";
 import { extractJsonObject } from "./judge-runner.js";
-import { selectCodexExecutionAuthority } from "./codex/select.js"; // PRD #1429 M3: the pure, fail-closed claim-shape discriminator — NOT a Codex class construction
+import { CodexSelectionError, selectCodexExecutionAuthority } from "./codex/select.js"; // PRD #1429 M3: the pure, fail-closed claim-shape discriminator — NOT a Codex class construction
 import type { CodexExecutionAuthority } from "./codex/select.js";
 import type { CodexAdviceHarnessFactory } from "./codex/codex-executor.js"; // type-only — the injected seam, never constructed here
 import { CODEX_TASK_REVIEW_MODEL } from "./codex/task-review-model.js"; // PRD #1551 M2: leaf value import (no runtime dep on the heavy codex-executor)
@@ -158,9 +158,12 @@ export class ReviewRunner {
     for (const k of providerKeys) this.log.addSecret(k);
     try {
       try { if (claim.secrets.provider) selectCodexExecutionAuthority(claim.secrets); }
-      catch {
+      catch (err) {
+        // Issue #5115: the typed `off` refusal reaches the owner as itself; every other selection error stays unsupported.
+        const reason = err instanceof CodexSelectionError && err.reason === "provider_effort_off_unenforceable"
+          ? err.message : PROVIDER_LANE_UNSUPPORTED;
         await safeReportFailed(this.client, this.log, "review", claim.run_id,
-          PROVIDER_LANE_UNSUPPORTED, undefined, claim.claim_generation, this.terminalDeps);
+          reason, undefined, claim.claim_generation, this.terminalDeps);
         return;
       }
       const scope = claim.secrets.codex?.auth_mode === "subscription"

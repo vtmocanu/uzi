@@ -13,7 +13,10 @@ import { codexBuiltinEffortSlug } from "../src/codex/builtin-effort-slugs.js";
 import {
   codexEffortOffUnenforceableSlug, codexEntryEffortOff, codexTurnEffortFor, PROVIDER_EFFORT_OFF_UNENFORCEABLE,
 } from "../src/provider-binding.js";
-import type { ClaimCodexProviderBinding, ClaimProviderBinding } from "../src/protocol.js";
+import { ReviewRunner } from "../src/review-runner.js";
+import { failOriginForReason } from "../src/runner.js";
+import type { GitCache } from "../src/git.js";
+import type { ClaimCodexProviderBinding, ClaimProviderBinding, ClaimResponse, StateRequest } from "../src/protocol.js";
 
 // Issue #5115 (M2, owner decision O1): a Codex provider binding with an effort-off entry on a gateway model name
 // the pinned runtime resolves to a built-in model is refused at claim admission (the factory that builds the
@@ -83,6 +86,35 @@ describe("claim admission refuses an unenforceable effort off (owner decision O1
     return { log: nullLogger(), client, sdkHomeRoot: SDK_HOME_ROOT, executorKind, stubPlanGate: false, workerTokenFile: undefined,
       dockerWiring: {}, codexCommandSandbox: "required", codexSandboxDegraded: false, codexAdviceHarnessFactory: factory };
   }
+
+  it("the refusal is a pre-start credential_unavailable failure, so the judge skips it (nothing ran)", () => {
+    const reason = new CodexSelectionError("provider_effort_off_unenforceable", BUILTIN).message;
+    assert.equal(failOriginForReason(reason), "credential_unavailable");
+    assert.equal(failOriginForReason(`${PROVIDER_EFFORT_OFF_UNENFORCEABLE} but not the prefix`), undefined);
+    assert.equal(failOriginForReason("some agent failure"), undefined);
+  });
+
+  it("a task review claim reports the typed refusal itself, before any admission, clone or model work", async () => {
+    let calls = 0;
+    const forbidden = () => { calls++; throw new Error("unexpected work"); };
+    const states: StateRequest[] = [];
+    const client = {
+      reportState: async (_id: string, body: StateRequest) => { states.push(body); },
+      postTaskReview: forbidden, retainCodexOperationFlight: forbidden, checkCodexOperationAdmission: forbidden, hasFeature: forbidden,
+    } as unknown as WorkerClient;
+    const claim = { run_id: "review-effort-off", claim_generation: 3, review_target_run_id: "target", branch: "branch",
+      secrets: { forge_pat: "fixture-pat", provider: off(BUILTIN) } } as unknown as ClaimResponse;
+    const runner = new ReviewRunner(client, { ensureClone: forbidden } as unknown as GitCache, nullLogger(), {
+      queryFn: forbidden, codexAdviceHarnessFactory: forbidden, preFetchCheck: forbidden,
+    });
+    await assert.doesNotReject(runner.execute(claim));
+    assert.equal(calls, 0);
+    assert.equal(states.length, 1);
+    assert.equal(states[0]!.status, "failed");
+    assert.equal(states[0]!.claim_generation, 3);
+    const reported = states[0]!.failure_reason ?? "";
+    assert.ok(reported.startsWith(`${PROVIDER_EFFORT_OFF_UNENFORCEABLE}: `) && reported.includes(`"${BUILTIN}"`) && !reported.includes(KEY), reported);
+  });
 
   for (const executorKind of ["sdk", "stub"] as const) {
     it(`${executorKind}: the executor factory returns a fail-closed executor, nothing is launched, and the run fails with the typed reason`, async () => {

@@ -278,7 +278,7 @@ import {
   latchOnUnattributedUnreadable,
   residueQuarantine,
 } from "./residue-quarantine.js";
-import { ProviderLaneUnsupportedError } from "./provider-binding.js";
+import { PROVIDER_EFFORT_OFF_UNENFORCEABLE, ProviderLaneUnsupportedError } from "./provider-binding.js";
 import { makeTextRedactor, providerKeyForms, REDACTION_WITHHELD, redactNonClosingReason, SecretSet } from "./redact.js";
 import { CredentialHolder } from "./credential-holder.js";
 import { coordinateCodexSwitchPreflight, type CodexSwitchAuthority, type CodexSwitchOperation } from "./codex-switch-preflight.js";
@@ -2089,6 +2089,10 @@ export function failOriginForReason(rawReason: string): string | undefined {
   if (rawReason.startsWith(`${REASON_WORKER_RESIDUE_BLOCKED}: `)) return "worker_residue_blocked";
   // issue #1888: sdk-executor trips a skills run whose skills plugin reported load errors.
   if (rawReason.startsWith(`${REASON_SKILLS_PLUGIN_LOAD_FAILED}: `)) return "skills_plugin_load_failed";
+  // issue #5115 (O1): the claim-admission refusal of a Codex provider binding whose `off` entry cannot be
+  // honoured. Nothing started (FailClosedExecutor throws before any model work), so it is a pre-start
+  // infra failure exactly like REASON_NO_TOKEN: the judge skips it.
+  if (rawReason.startsWith(`${PROVIDER_EFFORT_OFF_UNENFORCEABLE}: `)) return "credential_unavailable";
   return undefined;
 }
 

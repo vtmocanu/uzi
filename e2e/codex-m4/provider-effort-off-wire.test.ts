@@ -14,8 +14,9 @@ import { sendsNoEffort } from "../../agent/test/provider-effort-wire-capture.js"
 import { recordEvidence } from "./evidence.js";
 import { PROVIDER_EFFORT_OFF_BUILTIN_CONTROL_TITLE, PROVIDER_EFFORT_OFF_WIRE_TITLE } from "./titles-provider.js";
 import { P_LAYER_SKIP } from "./p-platform.js";
+import type { ExecutorResult } from "../../agent/src/executor.js";
 import {
-  answered, reasoningEffort, responsesRequests, runExecutor, startGateway, threadKey,
+  answered, CREDENTIAL, reasoningEffort, runExecutor, startGateway, threadKey,
   type Gateway, type GatewayReply, type GatewayRequest,
 } from "./provider-effort-off-rig.js";
 import { readFileSync } from "node:fs";
@@ -84,7 +85,23 @@ function withLoopback(t: { after(fn: () => unknown): void }): void {
 const approve = async () => ({ kind: "approve" as const, selection: { status: "ok" as const, selection: { source: "own" as const, exclusions: [] } } });
 
 function describe(requests: readonly GatewayRequest[]): string {
-  return JSON.stringify(requests.map(r => ({ i: r.index, model: r.json.model, effort: reasoningEffort(r), thread: threadKey(r) })));
+  return JSON.stringify(requests.map(r => ({ i: r.index, url: r.url, model: r.json.model, effort: reasoningEffort(r), thread: threadKey(r) })));
+}
+
+/** The FULL request log of a gateway. Every recorded request must be an authenticated POST of /v1/responses: a
+ *  stray path (a model listing, a retry against another route, a 401) fails the proof instead of being filtered out. */
+function fullLog(gw: Gateway): GatewayRequest[] {
+  const stray = gw.requests.filter(r => r.url !== "/v1/responses" || r.headers.authorization !== `Bearer ${CREDENTIAL}`);
+  assert.deepEqual(stray.map(r => r.url), [], `every recorded request is an authenticated /v1/responses request: ${describe(gw.requests)}`);
+  return gw.requests;
+}
+
+/** The run came back as a finished run: its branch is reported and no pause, hold, wall, park or switch is set. */
+function assertReachedDone(result: ExecutorResult, label: string): void {
+  assert.equal(result.branch, "agent/issue-42", `${label}: the run reports its branch`);
+  for (const key of ["pausedAt", "completionHeld", "walled", "phaseSwitchHeld", "iterationParked", "switchReleased"] as const) {
+    assert.equal(result[key], undefined, `${label}: the run ended without ${key}`);
+  }
 }
 
 test(PROVIDER_EFFORT_OFF_WIRE_TITLE, { skip: P_LAYER_SKIP }, async (t) => {
@@ -99,19 +116,25 @@ test(PROVIDER_EFFORT_OFF_WIRE_TITLE, { skip: P_LAYER_SKIP }, async (t) => {
   const gateway = async (respond: (req: GatewayRequest) => GatewayReply): Promise<Gateway> => { const g = await startGateway(respond); open.push(g); return g; };
 
   // (a) the lead on the off slot with an explicit pinned level sends no effort; a level slot sends it.
+  // The level run's gateway and directory are kept: (c) cold-resumes its thread, whose last turn carried an effort.
+  const aLevelDir = path.join(parent, "a-level");
+  let aLevelGateway!: Gateway;
   {
     const off = await gateway(scripted());
-    await runExecutor({ dir: path.join(parent, "a-off"), gateway: off, modelMap, runId: "a-off", ctx: { config: { default_effort: "high" } } });
-    const offRequests = responsesRequests(off);
+    const offRun = await runExecutor({ dir: path.join(parent, "a-off"), gateway: off, modelMap, runId: "a-off", ctx: { config: { default_effort: "high" } } });
+    assertReachedDone(offRun.result, "a-off");
+    const offRequests = fullLog(off);
     assert.ok(offRequests.length >= 2, `the off lead sent its requests: ${describe(offRequests)}`);
     for (const req of offRequests) {
       assert.equal(req.json.model, OFF_MODEL, `an off-slot request names the mapped gateway model: ${describe(offRequests)}`);
       assert.ok(sendsNoEffort(req), `an effort-off lead request carries no effort field: ${describe(offRequests)}`);
     }
     const level = await gateway(scripted());
-    await runExecutor({ dir: path.join(parent, "a-level"), gateway: level, modelMap, runId: "a-level",
+    aLevelGateway = level;
+    const levelRun = await runExecutor({ dir: aLevelDir, gateway: level, modelMap, runId: "a-level",
       ctx: { config: { default_model: "gpt-6-sol", default_effort: "high" } } });
-    const levelRequests = responsesRequests(level);
+    assertReachedDone(levelRun.result, "a-level");
+    const levelRequests = fullLog(level);
     assert.ok(levelRequests.length >= 2, `the level lead sent its requests: ${describe(levelRequests)}`);
     for (const req of levelRequests) {
       assert.equal(req.json.model, LEVEL_MODEL);
@@ -119,20 +142,19 @@ test(PROVIDER_EFFORT_OFF_WIRE_TITLE, { skip: P_LAYER_SKIP }, async (t) => {
     }
   }
 
-  const bDir = path.join(parent, "b-switch");
-  let bGateway!: Gateway;
   // (b) plan on the level slot (effort sent), implement on the off slot: the production approval path recreates
   // the provider epoch and resumes the SAME thread, and no implement request carries an effort.
   {
     const gw = await gateway(scripted());
-    bGateway = gw;
-    const { launches } = await runExecutor({ dir: bDir, gateway: gw, modelMap, runId: "b-switch",
+    const { launches, result } = await runExecutor({ dir: path.join(parent, "b-switch"), gateway: gw, modelMap, runId: "b-switch",
       ctx: { planApproved: false, approvedPlan: undefined, gatePlan: approve,
         config: { default_effort: "high", plan_phase: { model: "gpt-6-sol", effort: "high" } } } });
-    const requests = responsesRequests(gw);
+    assertReachedDone(result, "b-switch");
+    const requests = fullLog(gw);
     const plan = requests.filter(r => r.json.model === LEVEL_MODEL);
     const implement = requests.filter(r => r.json.model === OFF_MODEL);
     assert.ok(plan.length >= 1 && implement.length >= 1, `both phases reached the gateway: ${describe(requests)}`);
+    assert.equal(plan.length + implement.length, requests.length, `every request names the level or the off model: ${describe(requests)}`);
     for (const req of plan) assert.equal(reasoningEffort(req), "high", `the plan turn sent its level (the premise of the sticky-effort hazard): ${describe(requests)}`);
     for (const req of implement) assert.ok(sendsNoEffort(req), `an implement request after the switch carries no effort: ${describe(requests)}`);
     assert.equal(launches, 2, "plan approval recreated the provider epoch (a new app-server process resumed the saved thread)");
@@ -141,15 +163,19 @@ test(PROVIDER_EFFORT_OFF_WIRE_TITLE, { skip: P_LAYER_SKIP }, async (t) => {
     assert.ok(implement.every(r => r.text.includes(PLAN_CALL)), "the resumed thread's history carries the plan turn");
   }
 
-  // (c) a cold resume: a NEW executor (a new app-server process) resumes the thread whose earlier plan turn sent
-  // an effort, on the off slot, over the same credential-free session store.
+  // (c) a cold resume: a NEW executor (a new app-server process) over the same credential-free session store
+  // resumes the LEVEL-slot thread of case (a), whose last turn carried effort "high", onto the off slot.
   {
-    const threadId = threadKey(responsesRequests(bGateway)[0]!);
-    assert.ok(threadId, "the plan thread has an id");
+    const earlier = fullLog(aLevelGateway);
+    const threadId = threadKey(earlier[0]!);
+    assert.ok(threadId, "the level thread has an id");
+    assert.ok(earlier.every(r => threadKey(r) === threadId), `the level run used one thread: ${describe(earlier)}`);
+    assert.equal(reasoningEffort(earlier.at(-1)!), "high", `the thread's last turn before the resume carried its effort: ${describe(earlier)}`);
     const gw = await gateway(scripted({ doneId: "cold-done" }));
-    const { launches } = await runExecutor({ dir: bDir, gateway: gw, modelMap, runId: "c-cold",
+    const { launches, result } = await runExecutor({ dir: aLevelDir, gateway: gw, modelMap, runId: "c-cold",
       ctx: { sessionId: threadId, approvedPlan: "Implement the focused thing", config: { default_effort: "high" } } });
-    const requests = responsesRequests(gw);
+    assertReachedDone(result, "c-cold");
+    const requests = fullLog(gw);
     assert.ok(requests.length >= 2, `the cold resume sent its requests: ${describe(requests)}`);
     assert.equal(launches, 1, "a cold executor launched one new app-server process");
     for (const req of requests) {
@@ -157,15 +183,16 @@ test(PROVIDER_EFFORT_OFF_WIRE_TITLE, { skip: P_LAYER_SKIP }, async (t) => {
       assert.equal(threadKey(req), threadId, `the cold resume continues the saved thread: ${describe(requests)}`);
       assert.ok(sendsNoEffort(req), `a cold resume on the off slot carries no effort: ${describe(requests)}`);
     }
-    assert.ok(requests[0]!.text.includes(PLAN_CALL), "the resumed history carries the earlier plan turn");
+    assert.ok(requests[0]!.text.includes(DONE_CALL), "the resumed history carries the level run's earlier turns");
   }
 
   // (d) a delegated child thread on the off slot sends no effort; a child on a level slot does (control).
   {
     const off = await gateway(scripted({ delegate: true }));
-    await runExecutor({ dir: path.join(parent, "d-off"), gateway: off, modelMap, runId: "d-off",
+    const offRun = await runExecutor({ dir: path.join(parent, "d-off"), gateway: off, modelMap, runId: "d-off",
       ctx: { agents: agentsWithCoderModel(), config: { default_effort: "high" } } });
-    const offRequests = responsesRequests(off);
+    assertReachedDone(offRun.result, "d-off");
+    const offRequests = fullLog(off);
     const offChild = offRequests.filter(r => r.text.includes(CHILD_ROLE_MARKER));
     const offLead = offRequests.filter(r => !r.text.includes(CHILD_ROLE_MARKER));
     assert.ok(offChild.length >= 1, `the child thread was identified on the wire: ${describe(offRequests)}`);
@@ -177,9 +204,11 @@ test(PROVIDER_EFFORT_OFF_WIRE_TITLE, { skip: P_LAYER_SKIP }, async (t) => {
       assert.ok(sendsNoEffort(req), `no request of an off-slot run, child included, carries an effort: ${describe(offRequests)}`);
     }
     const level = await gateway(scripted({ delegate: true }));
-    await runExecutor({ dir: path.join(parent, "d-level"), gateway: level, modelMap, runId: "d-level",
+    const levelRun = await runExecutor({ dir: path.join(parent, "d-level"), gateway: level, modelMap, runId: "d-level",
       ctx: { agents: agentsWithCoderModel("gpt-6-sol"), config: { default_effort: "high" } } });
-    const levelRequests = responsesRequests(level);
+    assertReachedDone(levelRun.result, "d-level");
+    const levelRequests = fullLog(level);
+    assert.ok(levelRequests.every(r => r.json.model === OFF_MODEL || r.json.model === LEVEL_MODEL), `every request names the off or the level model: ${describe(levelRequests)}`);
     const levelChild = levelRequests.filter(r => r.text.includes(CHILD_ROLE_MARKER));
     assert.ok(levelChild.length >= 1, `the level child was identified: ${describe(levelRequests)}`);
     for (const req of levelChild) {
@@ -203,9 +232,10 @@ test(PROVIDER_EFFORT_OFF_BUILTIN_CONTROL_TITLE, { skip: P_LAYER_SKIP }, async (t
   for (const [model, injected] of [[FIXTURE_BUILTIN, true], [OFF_MODEL, false]] as const) {
     const gw = await startGateway(scripted());
     t.after(() => gw.close());
-    await runExecutor({ dir: path.join(parent, model), gateway: gw, runId: `control-${model}`, ctx: {},
+    const run = await runExecutor({ dir: path.join(parent, model), gateway: gw, runId: `control-${model}`, ctx: {},
       modelMap: { default: { model, context_window: 65536 } } });
-    const requests = responsesRequests(gw);
+    assertReachedDone(run.result, `control-${model}`);
+    const requests = fullLog(gw);
     assert.ok(requests.length >= 1);
     for (const req of requests) {
       assert.equal(req.json.model, model);

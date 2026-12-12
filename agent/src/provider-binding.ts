@@ -359,6 +359,15 @@ export function codexEntryEffortOff(entry: { readonly effort?: ProviderModelEffo
   return entry?.effort === "off";
 }
 
+/** Whether any slot of a Codex model map that names gateway model `model` is `off` (the lead turn sink and
+ *  the advice turn sink both ask this). */
+export function codexModelEffortOff(
+  modelMap: Readonly<Partial<Record<string, { readonly model: string; readonly effort?: ProviderModelEffort }>>>,
+  model: string,
+): boolean {
+  return Object.values(modelMap).some(entry => entry?.model === model && codexEntryEffortOff(entry));
+}
+
 /** The typed reason a Codex provider binding is refused at claim admission when an `off` entry cannot be
  *  honoured by the pinned runtime (issue #5115, owner decision O1; fail closed, nothing is sent). */
 export const PROVIDER_EFFORT_OFF_UNENFORCEABLE = "provider_effort_off_unenforceable";

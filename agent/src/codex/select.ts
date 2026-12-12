@@ -126,9 +126,11 @@ export type CodexSelectionErrorReason =
   | "api_key_unexpected_subscription_fields"
   | "provider_effort_off_unenforceable";
 
-/** Static, bounded messages. Deliberately NO interpolation of the offending value:
- *  the access token and capability are secrets, and even the auth_mode is untrusted
- *  attacker-shaped data, so nothing from the block is echoed back. */
+/** Static, bounded messages. Nothing from the claim block is interpolated here: the
+ *  access token and capability are secrets, and even the auth_mode is untrusted
+ *  attacker-shaped data. The one addition is the optional closed-set `detail` the
+ *  {@link CodexSelectionError} constructor appends for `provider_effort_off_unenforceable`:
+ *  a pinned built-in slug the runtime ships, never a value read from the block. */
 const REASON_MESSAGES: Record<CodexSelectionErrorReason, string> = {
   not_an_object: "Codex claim block is present but is not an object",
   invalid_auth_mode: "Codex claim block has a missing or unrecognized auth_mode",
