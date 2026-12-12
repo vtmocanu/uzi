@@ -278,7 +278,7 @@ import {
   latchOnUnattributedUnreadable,
   residueQuarantine,
 } from "./residue-quarantine.js";
-import { PROVIDER_EFFORT_OFF_UNENFORCEABLE, ProviderLaneUnsupportedError, providerEffortNoticeOnce } from "./provider-binding.js";
+import { PROVIDER_EFFORT_OFF_UNENFORCEABLE, ProviderLaneUnsupportedError, providerEffortNoticeOnce, type ProviderEffortNotice } from "./provider-binding.js";
 import { makeTextRedactor, providerKeyForms, REDACTION_WITHHELD, redactNonClosingReason, SecretSet } from "./redact.js";
 import { CredentialHolder } from "./credential-holder.js";
 import { coordinateCodexSwitchPreflight, type CodexSwitchAuthority, type CodexSwitchOperation } from "./codex-switch-preflight.js";
@@ -3224,6 +3224,10 @@ interface RunFlight {
   readonly redact: SecretSet["payload"];
   readonly redactText: SecretSet["text"];
   readonly batcher: MessageBatcher;
+  /** Issue #5115: the run's ONE provider-effort notice sink: every consumer (the executor's lead, subagents and
+   *  summary passes, the Now summary, the PR-description publisher) shares it, so a gateway model is told once
+   *  per run. */
+  readonly providerEffortNotice: (notice: ProviderEffortNotice | undefined) => void;
   readonly cancel: FlightCancel;
   readonly steering: SteeringChannel;
   /** PRD #1247 M5b: the claim-lane generation THIS claim holds (from claim.claim_generation).
@@ -14405,6 +14409,12 @@ export class RunRunner {
       pass: flight.publicationOnly ? null : this.deliverySummaryRunner(),
       log: runLog,
       emit: (text) => batcher.emit({ kind: "status", agent: "worker", payload: { text } }),
+      // Issue #5115: the run's shared notice sink (never a sink of the publisher's own), behind the same claim
+      // fence as the usage below: a fenced (lost) claim says nothing and does not consume the model's once.
+      effortNotice: (notice) => {
+        if (flight.steering.claimFence() !== undefined) return;
+        flight.providerEffortNotice(notice);
+      },
       // Issue #2686: the PR-description editor pass's spend, emitted while the batcher is open
       // (publishing is awaited before it closes); a fenced (lost) claim emits nothing.
       emitUsage: (u) => {
@@ -15070,6 +15080,7 @@ export class RunRunner {
       redact,
       redactText,
       batcher,
+      providerEffortNotice: providerEffortNoticeOnce((text) => batcher.emit({ kind: "status", agent: "worker", payload: { text } })),
       cancel: flightCancel,
       steering,
       claimGeneration,
@@ -18241,7 +18252,7 @@ export class RunRunner {
               ...(claim.secrets.provider ? { provider: claim.secrets.provider } : {}),
               // Issue #5115: the Now pass is uzi's built-in effort, so a provider map level applies to it (only a
               // provider-bound pass ever calls this); one `status` message per model for this run.
-              onProviderEffortNotice: providerEffortNoticeOnce((text) => batcher.emit({ kind: "status", agent: "worker", payload: { text } })),
+              onProviderEffortNotice: flight.providerEffortNotice,
               homeRoot: this.nowSummaryOpts.homeRoot,
               queryFn: this.nowSummaryOpts.queryFn,
             },
@@ -18401,6 +18412,7 @@ export class RunRunner {
       // PRD #3244: the one lead-config reporter of this claim. Executors, harnesses and epochs only
       // call it; inactive unless the claim carries default_effort_source.
       leadConfig,
+      providerEffortNotice: flight.providerEffortNotice,
       ...(codexCatalogReportActive(claim.config?.codex_catalog_context, claim.claim_generation)
         ? {
           // Issue #3251: one catalog-default reporter, only for a well-formed context.

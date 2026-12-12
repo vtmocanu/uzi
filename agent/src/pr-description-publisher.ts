@@ -88,7 +88,7 @@ import type { PrSummaryClaim } from "./signals.js";
 import { diagramEvent, type DiagramReason } from "./diagram-diagnostic.js";
 import { parseDeliveryDiagram, type DeliverySummary, type DeliverySummaryClaimView, type DeliverySummaryInput } from "./summary-runner.js";
 import type { AdviceUsageSnapshot } from "./harness.js";
-import { providerEffortNoticeOnce } from "./provider-binding.js";
+import { providerEffortNoticeOnce, type ProviderEffortNotice } from "./provider-binding.js";
 
 // ── Seams ──────────────────────────────────────────────────────────────────────────────────
 
@@ -114,8 +114,13 @@ export interface PublisherDeps {
   api: PublisherApi;
   pass: DeliveryPass | null;
   log: Pick<Logger, "info" | "warn">;
-  /** A run status message (the runner's batcher, kind "status"). Fixed wording only. */
+  /** A run status message (the runner's batcher, kind "status"). Fixed wording, plus the editor pass's
+   *  provider-effort notice, which names the owner's gateway model (the owner's own run, not a secret). */
   emit: (text: string) => void;
+  /** Issue #5115: the run's shared provider-effort notice sink (one `status` message per gateway model per
+   *  run, across the executor, the Now summary and this pass). The runner passes it behind the same claim
+   *  fence as `emitUsage`. Absent under tests: the publication then keeps a sink of its own over `emit`. */
+  effortNotice?: (notice: ProviderEffortNotice | undefined) => void;
   /** Issue #2686: receives each editor pass's observed model usage (at most once per pass; a
    *  regeneration is a second pass and reports again). Absent under tests/stub executors. */
   emitUsage?: (modelUsage: AdviceUsageSnapshot) => void;
@@ -542,7 +547,7 @@ export class PrDescriptionPublication {
   private readonly memo = new BodyMemo();
   private readonly diagramDecisions = new Set<string>();
   /** Issue #5115: the provider-effort notice of the editor pass, one `status` message per model. */
-  private readonly effortNotice = providerEffortNoticeOnce((text) => this.deps.emit(text));
+  private readonly effortNotice: (notice: ProviderEffortNotice | undefined) => void;
   /** The PR body as last read (or confirmed) from the forge, and the completion block uzi's last
    *  composition expected in it: what `closingRemains` is judged on. */
   private forgeBody: string | undefined;
@@ -552,6 +557,7 @@ export class PrDescriptionPublication {
     private readonly deps: PublisherDeps,
     private readonly spec: PublicationSpec,
   ) {
+    this.effortNotice = deps.effortNotice ?? providerEffortNoticeOnce((text) => deps.emit(text));
     this.state = spec.prior ?? null;
     this.deadline = deps.pass?.deliverySummaryDeadline();
     this.signal = this.budget();

@@ -3064,6 +3064,8 @@ export class WorkerClient {
     if (!isRecord(claim) || !isRecord(claim.config) || !Object.hasOwn(claim.config, "default_effort")) return;
     if (isHarnessEffort(claim.config.default_effort)) return;
     delete claim.config.default_effort;
+    // Issue #5115: the built-in flag describes the level just dropped, so it goes with it.
+    delete claim.config.default_effort_builtin;
     log.warn("claim default_effort outside the closed effort set; dropped", {
       run_id: claim.run_id,
     });

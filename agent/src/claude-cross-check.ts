@@ -27,7 +27,7 @@ import type { ActivitySettle, CheckActivityRecorder } from "./cross-check-activi
 import type { EffortLevel, HookInput, HookJSONOutput, Options as SdkOptions, SpawnOptions, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 
 import type { ClaimResponse } from "./protocol.js";
-import { PROVIDER_LANE_UNSUPPORTED, resolveProviderModel, sdkCredentialFromBinding, sdkEffortDecision, stripProviderCost } from "./provider-binding.js";
+import { PROVIDER_LANE_UNSUPPORTED, resolveProviderModel, sdkCredentialFromBinding, sdkEffortDecision, stripProviderCost, type ProviderEffortNotice } from "./provider-binding.js";
 import { makeTextRedactor, providerKeyForms, redactStrings } from "./redact.js";
 import type { Logger } from "./log.js";
 import type { Readable } from "node:stream";
@@ -169,6 +169,9 @@ export function buildClaudeCrossCheckOptions(input: {
   /** Issue #5115: `effort` is uzi's own built-in default (a checker's `cross-check default`, or a grade claim's
    *  `default_effort_builtin`), so a mapped provider level may replace it. */
   effortBuiltin?: boolean;
+  /** Issue #5115: told once when the provider effort rule changed the checker's effort (the caller dedups per run
+   *  and model and owns the run message sink; it is not the usage callback). */
+  onProviderEffortNotice?: (notice: ProviderEffortNotice) => void;
   spawn?: (opts: SpawnOptions) => SpawnedProcess;
   toolBudgetHook?: (input: HookInput) => Promise<HookJSONOutput>;
   /** JSON Schema of the final verdict; when set the session ends through the SDK's StructuredOutput carrier. */
@@ -215,8 +218,9 @@ export function buildClaudeCrossCheckOptions(input: {
   if (input.model) options.model = input.model;
   // Issue #5115: the provider effort rule through a provider credential's map: `off` sends no options.effort,
   // a mapped level replaces a built-in request.
-  const { effort } = sdkEffortDecision(input.credential?.kind === "provider" ? input.credential.modelMap : undefined, input.model, input.effort, input.effortBuiltin === true);
-  if (effort) options.effort = effort;
+  const decision = sdkEffortDecision(input.credential?.kind === "provider" ? input.credential.modelMap : undefined, input.model, input.effort, input.effortBuiltin === true);
+  if (decision.effort) options.effort = decision.effort;
+  if (decision.notice) input.onProviderEffortNotice?.(decision.notice);
   if (input.outputSchema !== undefined) options.outputFormat = { type: "json_schema", schema: input.outputSchema };
   return options;
 }
@@ -520,8 +524,10 @@ export class ClaudeCrossCheck {
     /** Activity recorder (PRD #3166): fed paths, line ranges and counts from SDK frames, never queries or content. */
     activity?: CheckActivityRecorder,
     /** The logger of THIS claim, in place of the checker's own (PRD #4322 D33: a provider-bound claim hands its guarded one). */
-    log?: Logger): Promise<string> {
-    return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, activity, undefined, undefined, log);
+    log?: Logger,
+    /** Issue #5115: the run's provider-effort notice sink (a run `status` message; never the usage callback). */
+    onProviderEffortNotice?: (notice: ProviderEffortNotice) => void): Promise<string> {
+    return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, activity, undefined, undefined, log, onProviderEffortNotice);
   }
 
   async runGrade(claim: ClaimResponse, prompt: string, checkout: string, home: string, signal: AbortSignal,
@@ -532,7 +538,8 @@ export class ClaudeCrossCheck {
 
   private async runChecker(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
     postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
-    activity?: CheckActivityRecorder, gradePrompt?: string, observeModel?: (model: string) => void, runLog?: Logger): Promise<string> {
+    activity?: CheckActivityRecorder, gradePrompt?: string, observeModel?: (model: string) => void, runLog?: Logger,
+    onProviderEffortNotice?: (notice: ProviderEffortNotice) => void): Promise<string> {
     const log = runLog ?? this.log;
     const grading = gradePrompt !== undefined;
     if (claim.kind !== (grading ? "eval_grade" : "cross_check")) throw new Error("cross-check requires a cross_check claim");
@@ -625,6 +632,7 @@ export class ClaudeCrossCheck {
         // Issue #5115: a checker's own default is built-in by its source token (it carries no flag); a grade
         // claim carries `default_effort_builtin`.
         ...((grading ? claim.config?.default_effort_builtin === true : claim.cross_check?.effort_source === "cross-check default") ? { effortBuiltin: true } : {}),
+        ...(onProviderEffortNotice ? { onProviderEffortNotice } : {}),
         spawn: (spawnOpts) => {
           const proc = this.spawn(spawnOpts);
           // The pid is recorded first, so the stage's own cleanup in `finally` covers this process even when the guard fails to install.

@@ -1,4 +1,5 @@
 import { crossCheckDiagnostic, crossCheckExecutionError } from "./cross-check-diagnostic.js";
+import { providerEffortNoticeOnce } from "./provider-binding.js";
 import { acquireCodexOperationScope, codexOperationAuthorityIdentity } from "./codex-operation-scope.js";
 import fs from "node:fs/promises";
 import { CODE_COVERAGE_LIMITS, collectCodeInventory, normalizeCodeCoverage, type CodeInventory } from "./code-cross-check-coverage.js";
@@ -472,7 +473,10 @@ export class CrossCheckRunner {
         // emit() drops an over-size or second-outstanding optional frame without assigning a seq.
         if (b.currentSeq() > delivered) checkpointSeqs.add(b.currentSeq());
       };
-      const text = await checker!.run(claim, checkout, home, cancel.signal, async (payload) => {
+      // Issue #5115: the Claude checker's provider-effort notice is one `status` message per gateway model for this
+      // check, on the same batcher but apart from the usage callback (it never joins usageSeqs).
+      const noteProviderEffort = providerEffortNoticeOnce((noticeText) => b.emit({ kind: "status", agent: "worker", payload: { text: noticeText } }));
+      const postCheckerUsage = async (payload: Record<string, unknown>): Promise<void> => {
         if (payload.event === CODEX_USAGE_CHECKPOINT_EVENT) {
           // Issue #4842: a checkpoint is best-effort and cumulative, so the latest offer wins. An
           // offer that is not yet eligible (init still in flight, channel busy) is kept pending and
@@ -495,7 +499,13 @@ export class CrossCheckRunner {
         if (sinkRefusals !== refusedBefore) return;
         usageSeqs.push(b.currentSeq());
         if (payload.event === "init") initSeq = b.currentSeq();
-      }, code ?() => { nativeCleanupConfirmed = true; } : undefined, rec, providerBound ? claimLog : undefined).finally(() => { sessionEnded = true; });
+      };
+      const confirmCleanup = code ? () => { nativeCleanupConfirmed = true; } : undefined;
+      // Only the Claude checker takes the notice sink (the Codex checker's `run` has no such parameter yet).
+      const text = await (checker === this.claudeModel
+        ? this.claudeModel.run(claim, checkout, home, cancel.signal, postCheckerUsage, confirmCleanup, rec, providerBound ? claimLog : undefined, noteProviderEffort)
+        : checker!.run(claim, checkout, home, cancel.signal, postCheckerUsage, confirmCleanup, rec, providerBound ? claimLog : undefined)
+      ).finally(() => { sessionEnded = true; });
       cancel.signal.throwIfAborted();
       // Summary, then the one close: every row is delivered (or journaled) before the verdict and the
       // fence. The model timer is paused across the close so a slow post cannot turn a finished

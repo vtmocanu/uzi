@@ -1679,3 +1679,44 @@ describe("publisher: editor-pass usage (issue #2686)", () => {
     assert.deepEqual(r.usage, []);
   });
 });
+
+// ── Issue #5115: the editor pass's provider-effort notice ───────────────────────────────────────
+
+describe("publisher: editor-pass provider-effort notice (issue #5115)", () => {
+  const NOTICE = { model: "corp-haiku", text: 'provider model "corp-haiku" maps effort low: it replaces the engine default' };
+
+  /** A pass that, like SummaryRunner, tells the notice on every call (a regeneration is a second call). */
+  class NoticePass extends FakePass {
+    override async generateDeliverySummary(input: DeliverySummaryInput): Promise<DeliverySummary | null> {
+      const out = await super.generateDeliverySummary(input);
+      input.onProviderEffortNotice?.(NOTICE);
+      return out;
+    }
+  }
+
+  async function run(effortNotice?: (n: { model: string; text: string } | undefined) => void) {
+    const forge = new FakeForge();
+    const emitted: string[] = [];
+    const publisher = new PrDescriptionPublisher({
+      forge, api: client, pass: new NoticePass(SUMMARY), log: nullLogger(), emit: (text) => void emitted.push(text),
+      ...(effortNotice ? { effortNotice } : {}), sleep: async () => {}, headLagRetryMs: 0,
+    });
+    const pub = await publisher.prepare(makeSpec(), { headSha: H1, targetBranch: "main" });
+    forge.pr.description = pub.initialBody(completion(true));
+    forge.pr.head = H2; // a regeneration: the pass runs twice
+    await pub.publish(MR);
+    return emitted;
+  }
+
+  it("the run's shared notice sink (deps.effortNotice) receives every notice and the publisher emits none itself", async () => {
+    const told: string[] = [];
+    const emitted = await run((n) => { if (n) told.push(n.text); });
+    assert.deepEqual(told, [NOTICE.text, NOTICE.text], "both passes tell the shared sink, which owns the once-per-model dedup");
+    assert.deepEqual(emitted.filter((t) => t.startsWith("provider model ")), []);
+  });
+
+  it("with no shared sink the publication keeps its own: one status message per model across a regeneration", async () => {
+    const emitted = await run();
+    assert.deepEqual(emitted.filter((t) => t.startsWith("provider model ")), [NOTICE.text]);
+  });
+});

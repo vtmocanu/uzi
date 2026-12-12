@@ -45,8 +45,8 @@ import { portableTeardownTestDeps, testOwnedPassHomeRoot } from "./teardown-fixt
 //   (a) a mapped level replaces a built-in request,  (b) an explicit request beats the mapped level,
 //   (c) `off` suppresses the effort,                  (d) the run is told once per model.
 // Each rig reads the effort off the SdkOptions the path's own builder produced, and the notice from the
-// run message (or pass callback) the path owns. A path whose notice has no message sink in this unit says
-// so in its rig (`notices: "none"`) and is listed in the unit's report.
+// run message (or pass callback) the path owns. A path whose notice has no message sink says so in its rig
+// (`noNoticeSink`) and the (d) test names the blocker.
 
 const KEY = ["gw", "effort", "precedence", "claude", "fixture"].join("-");
 /** opus is off, sonnet maps a level, haiku carries no effort. */
@@ -85,8 +85,9 @@ interface Rig {
   readonly builtinOnly?: true;
   /** The path cannot be driven with no requested effort (its claim refuses one). */
   readonly requiresRequest?: true;
-  /** "none": the path has no run message sink in this unit; its notice is reported, not asserted. */
-  readonly notices?: "none";
+  /** Set when the path has no run message sink: the (d) test then says why and asserts the path's usage
+   *  channel stays free of the notice text. */
+  readonly noNoticeSink?: string;
   run(s: Scenario): Promise<Observed>;
 }
 
@@ -143,22 +144,23 @@ function runtime(): { queryFn: SdkQueryFn; turns: SdkOptions[] } {
 }
 
 const lead: AgentTemplate = { name: "lead", description: "leads", prompt_body: "LEAD" };
-function ctxFor(config: ClaimConfig, agents: AgentTemplate[], emitted: EmittedMessage[]): RunContext {
+function ctxFor(config: ClaimConfig, agents: AgentTemplate[], emitted: EmittedMessage[], sink?: RunContext["providerEffortNotice"]): RunContext {
   const verdict: PlanVerdict = { kind: "approve", selection: { status: "absent" } };
   return {
     runId: "r-prec", issueIid: 5, issueTitle: "Fix", issueDescription: "do it", worktreePath: nonexistentWorktree(), branch: "agent/issue-5",
     emit: (m) => { emitted.push(m); }, oauthToken: "", provider: binding(), agents, config, sessionId: null,
     gatePlan: async () => verdict, pullFollowUps: () => [], checkpoint: async () => {}, reportIteration: async () => undefined,
+    ...(sink ? { providerEffortNotice: sink } : {}),
   };
 }
-async function driveExecutor(config: ClaimConfig, agents: AgentTemplate[] = [lead]): Promise<{
+async function driveExecutor(config: ClaimConfig, agents: AgentTemplate[] = [lead], sink?: RunContext["providerEffortNotice"]): Promise<{
   turns: SdkOptions[]; emitted: EmittedMessage[]; result: Awaited<ReturnType<SdkExecutor["run"]>>;
 }> {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "uzi-effort-prec-"));
   executorHomes.push(home);
   const rt = runtime();
   const emitted: EmittedMessage[] = [];
-  const result = await new SdkExecutor(nullLogger(), home, { queryFn: rt.queryFn }).run(ctxFor(config, agents, emitted));
+  const result = await new SdkExecutor(nullLogger(), home, { queryFn: rt.queryFn }).run(ctxFor(config, agents, emitted, sink));
   return { turns: rt.turns, emitted, result };
 }
 /** The claim config's effort half: the requested level and the built-in flag, as the api ships them. */
@@ -207,7 +209,7 @@ function jobRig(lane: boolean): Rig {
   return {
     name: lane ? "isolated job (lane)" : "job",
     // The lane mode builds its SDK options through the same buildJobSdkOptions; only the plain job is run end to end.
-    ...(lane ? { notices: "none" as const } : {}),
+    ...(lane ? { noNoticeSink: "the lane's options builder is exercised alone, with no run message stream" } : {}),
     async run(s) {
       if (lane) {
         const rs = buildJobResultServer({});
@@ -410,33 +412,38 @@ function checkerRig(stage: "plan" | "code"): Rig {
   return {
     name: `${stage} cross-check checker`,
     requiresRequest: true,
-    // The checker child's run stream is the worker's batcher, not reachable from ClaudeCrossCheck.run.
-    notices: "none",
     async run(s) {
+      const notices: string[] = [];
       const { queryFn, calls } = capture(() => (async function* () {
         yield initFrameFor(s.model);
         yield { type: "result", subtype: "success", is_error: false, num_turns: 1, result: stage === "plan" ? APPROVE : '{"findings":[]}' };
       })());
+      // The 9th argument is the run's notice sink (the cross-check runner's batcher), never the usage callback.
       await new ClaudeCrossCheck(nullLogger(), { secretPaths: ["/run/secrets/"], queryFn })
-        .run(checkerClaim(stage, s), "/checkout", "/home", new AbortController().signal, async () => {});
-      return { efforts: effortsOf(calls), notices: [] };
+        .run(checkerClaim(stage, s), "/checkout", "/home", new AbortController().signal, async () => {}, undefined, undefined, undefined,
+          (n) => { notices.push(n.text); });
+      return { efforts: effortsOf(calls), notices };
     },
   };
 }
 function gradeRig(): Rig {
   return {
     name: "eval grading (checker)",
-    notices: "none",
+    // The grader's only run-message channel is its usage stream (`status` frames, agent `eval-grader`), and no
+    // surface shows a grade run's messages: the eval report's grade rows carry no run id and a grade run is unlisted.
+    noNoticeSink: "no eval page or run list shows a grade run's messages, so the notice is not wired",
     async run(s) {
+      const usage: Record<string, unknown>[] = [];
       const { queryFn, calls } = capture(() => (async function* () { yield initFrameFor(s.model); yield { type: "result", subtype: "success", is_error: false, num_turns: 1, result: "not a grade" }; })());
       await new ClaudeCrossCheck(nullLogger(), { secretPaths: ["/run/secrets/"], queryFn })
         .runGrade({
           kind: "eval_grade", run_id: "g", claim_generation: 3, last_seq: 0, agents: [], issue_iid: null, issue_title: "", issue_description: "",
           config: { default_model: s.model, ...(s.request ? { default_effort: s.request } : {}), ...(s.builtin ? { default_effort_builtin: true } : {}) },
           secrets: { forge_pat: "", provider: binding() },
-        } as unknown as ClaimResponse, "grade this", "/checkout", "/home", new AbortController().signal, async () => {}, () => {})
+        } as unknown as ClaimResponse, "grade this", "/checkout", "/home", new AbortController().signal, async (payload) => { usage.push(payload); }, () => {})
         .catch(() => undefined);
-      return { efforts: effortsOf(calls), notices: [] };
+      // The usage channel must never carry a notice text.
+      return { efforts: effortsOf(calls), notices: noticesOf(usage.map((payload) => ({ kind: "status", payload }))) };
     },
   };
 }
@@ -531,8 +538,8 @@ describe("per-path census: the provider model-map effort rule on every Claude pa
         }
       });
 
-      if (rig.notices === "none") {
-        it("(d) reported, not asserted: this path has no run message sink here", async () => {
+      if (rig.noNoticeSink !== undefined) {
+        it(`(d) no run message sink (${rig.noNoticeSink}): the path's own channels carry no notice`, async () => {
           const seen = await rig.run(builtin("sonnet"));
           assert.deepEqual(seen.notices, []);
         });
@@ -550,6 +557,13 @@ describe("per-path census: the provider model-map effort rule on every Claude pa
 });
 
 describe("lead paths: precedence details", () => {
+  it("the executor tells the run's own notice sink (RunContext.providerEffortNotice), not a sink of its own", async () => {
+    const told: { model: string; text: string }[] = [];
+    const { emitted } = await driveExecutor(leadConfig({ model: "sonnet", request: "medium", builtin: true }), [lead], (n) => { if (n) told.push(n); });
+    assert.ok(told.length > 0, "the lead's replaced effort reached the shared sink");
+    assert.deepEqual([...new Set(told.map((n) => n.model))], ["corp-sonnet"]);
+    assert.deepEqual(noticesOf(emitted), [], "the executor emitted no notice of its own");
+  });
   it("an eval trial (source run_override, built-in flag true) is replaced: the flag decides, never the source token", async () => {
     const { turns } = await driveExecutor({ default_model: "sonnet", default_effort: "medium", default_effort_source: "run_override", default_effort_builtin: true });
     assert.deepEqual(effortsOf(turns), ["low", "low"]);

@@ -1146,6 +1146,7 @@ export class SdkExecutor implements Executor {
   /** Issue #5115: the run's provider-effort notice sink: ONE `status` run message per gateway model, however
    *  many lead turns, subagents or summary passes the rule changes. */
   private providerEffortNotifier(ctx: RunContext): (notice: ProviderEffortNotice | undefined) => void {
+    if (ctx.providerEffortNotice) return ctx.providerEffortNotice;
     let notify = this.providerEffortNotifiers.get(ctx);
     if (notify === undefined) {
       notify = providerEffortNoticeOnce((text) => ctx.emit({ kind: "status", agent: "worker", payload: { text } }));

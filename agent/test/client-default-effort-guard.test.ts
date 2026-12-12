@@ -62,6 +62,13 @@ for (const [label, kind, claim] of LANES) {
         if (typeof bad === "string" && bad !== "") assert.ok(!JSON.stringify(lines).includes(bad));
       });
     }
+    it("drops default_effort_builtin together with an invalid default_effort, and keeps it beside a valid one", async () => {
+      await client.register("effort-worker");
+      setBody(kind, { default_effort: "ultra", default_effort_builtin: true });
+      assert.equal(Object.hasOwn(cfg((await claim())!), "default_effort_builtin"), false);
+      setBody(kind, { default_effort: "high", default_effort_builtin: true });
+      assert.equal(cfg((await claim())!).default_effort_builtin, true);
+    });
     // The cross-check lane rejects a kind that disagrees with its marker before this guard runs.
     it("does not echo a hostile claim kind", { skip: kind === "cross_check" }, async () => {
       await client.register("effort-worker");
