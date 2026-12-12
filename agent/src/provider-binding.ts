@@ -12,7 +12,7 @@
 import { codexBuiltinEffortSlug } from "./codex/builtin-effort-slugs.js";
 import { CODEX_MODEL_IDS } from "./codex/model-vocabulary.js";
 import type { EmittedMessage } from "./executor.js";
-import { PROVIDER_MODEL_EFFORTS, type ProviderModelEffort } from "./harness.js";
+import { isHarnessEffort, PROVIDER_MODEL_EFFORTS, type HarnessEffort, type ProviderModelEffort } from "./harness.js";
 import type { ClaimProviderBinding, ClaimClaudeProviderBinding, ClaimCodexProviderBinding, ClaimProviderModel } from "./protocol.js";
 import type { SdkCredential } from "./sdk-env.js";
 
@@ -319,6 +319,66 @@ export function providerEffortOff(modelMap: EffortModelMap | undefined, model: s
     const other = modelMap[alias];
     return other !== undefined && other.model.toLowerCase() === wanted && other.effort === "off";
   });
+}
+
+/**
+ * Issue #5115 (D3): what the provider model-map rule did to one model call's effort, for the per-path
+ * run notice. `requested` is the effort as resolved before the rule (undefined: none was requested, so the
+ * engine's own default would have applied).
+ */
+export type ProviderEffortChange =
+  | { readonly kind: "off"; readonly requested: HarnessEffort | undefined }
+  | { readonly kind: "mapped"; readonly requested: HarnessEffort | undefined; readonly mapped: HarnessEffort };
+
+/** The effort one model call sends after the provider rule, plus what changed (absent: nothing did). */
+export interface ProviderEffortDecision<E extends string> {
+  readonly effort: E | HarnessEffort | undefined;
+  readonly change?: ProviderEffortChange;
+}
+
+/**
+ * Issue #5115 (D3): the one precedence rule for a provider model-map entry's `effort`, applied per model call.
+ * - `off`: send nothing. Reported as a change when a level was requested or the request was uzi's built-in
+ *   default (including a pass that sends nothing and lets the engine apply its own default).
+ * - a level: replaces the request only when `requestedIsBuiltin` (the claim's `*_builtin` flag, or a pass
+ *   whose effort uzi chooses itself); an explicit request (run override, schedule, template pin, eval
+ *   candidate pin, explicit reviewer effort, account level, account Runtime default) stands.
+ * - absent (or no entry: a vendor run): no change.
+ * Decide from the `*_builtin` flag only, never from an effort source token.
+ */
+export function resolveProviderEffort<E extends string>(
+  entry: { readonly effort?: ProviderModelEffort } | undefined,
+  requested: E | undefined,
+  requestedIsBuiltin: boolean,
+): ProviderEffortDecision<E> {
+  const mapped = entry?.effort;
+  if (mapped === undefined) return { effort: requested };
+  const before = isHarnessEffort(requested) ? requested : undefined;
+  if (mapped === "off") {
+    return requested !== undefined || requestedIsBuiltin ? { effort: undefined, change: { kind: "off", requested: before } } : { effort: undefined };
+  }
+  if (!requestedIsBuiltin) return { effort: requested };
+  if (requested === mapped) return { effort: requested };
+  return { effort: mapped, change: { kind: "mapped", requested: before, mapped } };
+}
+
+/** The run-notice text for a {@link ProviderEffortChange} on `model` (the gateway model or slot the call used). */
+export function providerEffortNoticeText(model: string, change: ProviderEffortChange): string {
+  const was = change.requested === undefined ? "the engine default" : `${change.requested} (uzi default)`;
+  if (change.kind === "off") {
+    const requested = change.requested === undefined ? "the engine default" : change.requested;
+    return `provider model ${JSON.stringify(model)} is mapped with effort off: no reasoning effort sent (requested ${requested})`;
+  }
+  return `provider model ${JSON.stringify(model)} maps effort ${change.mapped}: it replaces ${was}`;
+}
+
+/** The SDK model-map entry a Claude call routes to, with the same-gateway-model `off` rule folded in: when any
+ *  entry naming the same gateway model is `off`, the returned entry reads as `off`. */
+export function sdkProviderEffortEntry(modelMap: EffortModelMap | undefined, model: string | undefined): { readonly model: string; readonly effort?: ProviderModelEffort } | undefined {
+  if (modelMap === undefined) return undefined;
+  const entry = providerModelEntry(modelMap, model);
+  if (entry === undefined) return undefined;
+  return providerEffortOff(modelMap, model) ? { model: entry.model, effort: "off" } : entry;
 }
 
 /** The effort an SDK `options.effort` may carry for this call: the requested level, or undefined when the
