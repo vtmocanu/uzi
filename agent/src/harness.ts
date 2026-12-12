@@ -449,8 +449,10 @@ export interface RunTurnRequest {
   /** PRD #3252 D8 (Claude only): withhold the prompt until the runtime's applied settings match this
    *  requested pair; a pre-release failure throws PhaseSwitchUnverifiedError without sending a prompt.
    *  A later contradictory init also stops the turn, but a request may already have been admitted.
-   *  Absent = today's behaviour. */
-  verifyApplied?: { model?: string; effort?: string };
+   *  Absent = today's behaviour.
+   *  Issue #5115: `effortOff` (exclusive with `effort`) says the requested model's provider map entry has effort
+   *  `off`, so the runtime must report NO applied effort (`applied.effort` null) and an init frame that names none. */
+  verifyApplied?: { model?: string; effort?: string; effortOff?: true };
   /** Called once when the barrier's verdict admitted the turn (the owner latches "verified" on it). */
   onPhaseVerified?: () => void;
   /** Issue #5065 (Claude only, meaningful with `verifyApplied` and a non-empty `resumeSessionId`): the owner

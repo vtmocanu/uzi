@@ -5,7 +5,7 @@ import { claudeSdkSettings } from "./sdk-plugin-policy.js";
 import type { HookInput, HookJSONOutput, Options as SdkOptions, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 import { spawnDetached } from "./sdk-spawn.js";
 import { buildSdkEnv, type SdkCredential } from "./sdk-env.js";
-import { resolveProviderModel } from "./provider-binding.js";
+import { resolveProviderModel, sdkEffortFor } from "./provider-binding.js";
 import { promptStream, mapSdkMessage, isResult, isErrorResult } from "./sdk-messages.js";
 import { RateLimitObserver, type RateLimitObservation } from "./limit.js";
 import type { Logger } from "./log.js";
@@ -258,7 +258,9 @@ export class ClaudeAdviceHarness implements AdviceHarness {
     };
     if (providerModel !== undefined) options.model = providerModel;
     else if (request.model) options.model = request.model;
-    if (request.effort) options.effort = request.effort;
+    // Issue #5115: no options.effort when the model resolves to an `off` map entry.
+    const effort = sdkEffortFor(credential.kind === "provider" ? credential.modelMap : undefined, options.model, request.effort);
+    if (effort) options.effort = effort;
     if (request.thinking === "disabled") options.thinking = { type: "disabled" };
 
     let text = "";

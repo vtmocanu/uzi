@@ -336,6 +336,7 @@ export const COMMAND_ENV_PROTECTED_KEYS: ReadonlySet<string> = new Set([
   "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
   "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
   "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+  "CLAUDE_CODE_MODEL_CAPABILITIES",
   "AGENT_BROWSER_ARGS",
   // Defence in depth: a provisioned toolEnv can never point a command's Node TLS trust at a
   // file of its choosing. Nothing on the Codex path sets it.

@@ -284,6 +284,38 @@ export function resolveProviderModel(model: string | undefined, modelMap: Readon
   throw new ProviderModelUnmappedError(effective);
 }
 
+/** The slice of a Claude model map the effort rule reads. Both the claim wire type and the SDK credential's map satisfy it. */
+export type EffortModelMap = Readonly<Partial<Record<string, { model: string; effort?: ProviderModelEffort }>>>;
+
+/**
+ * Issue #5115: the model-map entry the SDK will route `model` to. `model` is what the SDK receives: a
+ * Claude alias (`opus`) or a mapped gateway id, as {@link resolveProviderModel} returns it. The alias key
+ * is tried first, then the gateway model compared case-insensitively (the CLI lowercases the name it
+ * applies a capability to). An empty, unset or `inherit` model is the CLI default slot, `sonnet`.
+ * Undefined when the map does not carry it; that is not a refusal here (resolveProviderModel refuses).
+ */
+function providerModelEntry(modelMap: EffortModelMap, model: string | undefined): { model: string; effort?: ProviderModelEffort } | undefined {
+  const effective = model === undefined || model.trim() === "" || model === "inherit" ? "sonnet" : model;
+  if ((ALIASES as readonly string[]).includes(effective)) return modelMap[effective];
+  const wanted = effective.toLowerCase();
+  for (const alias of ALIASES) {
+    const entry = modelMap[alias];
+    if (entry !== undefined && entry.model.toLowerCase() === wanted) return entry;
+  }
+  return undefined;
+}
+
+/** Whether the call's model resolves to a map entry whose effort is `off`: no effort may be sent for it. */
+export function providerEffortOff(modelMap: EffortModelMap | undefined, model: string | undefined): boolean {
+  return modelMap !== undefined && providerModelEntry(modelMap, model)?.effort === "off";
+}
+
+/** The effort an SDK `options.effort` may carry for this call: the requested level, or undefined when the
+ *  model resolves to an `off` entry (the CLI would otherwise send its own default of `high`). */
+export function sdkEffortFor<E extends string>(modelMap: EffortModelMap | undefined, model: string | undefined, requested: E | undefined): E | undefined {
+  return providerEffortOff(modelMap, model) ? undefined : requested;
+}
+
 /**
  * Resolve every explicit model of a subagent roster through a provider's map (PRD #4320 module 7:
  * templates and repo-sourced agents alike). An agent with no `model`, or `model: inherit`, inherits the lead's, which the

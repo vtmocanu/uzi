@@ -56,6 +56,7 @@ import {
 } from "./limit.js";
 import { isResumeRefusalResultFrame, sessionTranscriptResolvable } from "./sdk-session.js";
 import { expectedAppliedModel, expectedOmittedEffort } from "./claude-canonical-models.js";
+import { sdkEffortFor, type EffortModelMap } from "./provider-binding.js";
 import { PhaseSwitchUnverifiedError, type PhaseSettings, type PhaseSwitchCause } from "./phase-switch-unverified.js";
 import type { UsageLeg, UsageSink } from "./usage-recorder.js";
 import { ASYNC_DEFERRAL_TOOLS } from "./guardrails.js";
@@ -227,6 +228,9 @@ export interface ClaudeTurnConfig {
   preToolUse: NonNullable<SdkOptions["hooks"]>["PreToolUse"];
   model?: string;
   effort?: SdkOptions["effort"];
+  /** Issue #5115: the bound provider's model map, set on a provider run. `buildSdkOptions` sends no
+   *  `options.effort` when `model` resolves to a map entry whose effort is `off`. */
+  providerModelMap?: EffortModelMap;
   attributionSettings?: SdkOptions["settings"];
   /** Issue #2471: route native Bash to the guarded in-process command tool (GUARDED_COMMAND_TOOL). */
   guardedCommand?: true;
@@ -273,7 +277,8 @@ export function buildSdkOptions(config: ClaudeTurnConfig): SdkOptions {
     includePartialMessages: true,
   };
   if (config.model) options.model = config.model;
-  if (config.effort) options.effort = config.effort;
+  const effort = sdkEffortFor(config.providerModelMap, config.model, config.effort);
+  if (effort) options.effort = effort;
   if (config.guardedCommand) {
     options.toolAliases = { Bash: GUARDED_COMMAND_TOOL };
     options.disallowedTools = [...RUN_LANE_DISALLOWED_TOOLS, "Bash", "Monitor"];
@@ -684,12 +689,13 @@ export class ClaudeHarness implements RunHarness {
  */
 async function verifyAppliedSettings(
   qi: SdkQueryInstance,
-  requested: PhaseSettings,
+  verify: NonNullable<RunTurnRequest["verifyApplied"]>,
   timeoutMs: number,
   timers: SettingsProbeTimers,
   signal: AbortSignal,
   rejectionProbe = false,
 ): Promise<PhaseSettings | undefined> {
+  const { effortOff, ...requested }: PhaseSettings & { effortOff?: true } = verify;
   const fail = (cause: PhaseSwitchCause, observed: PhaseSettings = {}): never => {
     throw new PhaseSwitchUnverifiedError(cause, requested, observed);
   };
@@ -736,6 +742,12 @@ async function verifyAppliedSettings(
   if (expectation.kind === "id") {
     if (observed.model === undefined) return fail("malformed", observed);
     if (observed.model !== expectation.id) return fail("model_mismatch", observed);
+  }
+  if (effortOff === true) {
+    // Issue #5115: the model's provider map entry has effort `off`; the runtime must report no effort at all.
+    // A level is a mismatch; an absent key proves nothing (malformed), the same as for a level.
+    if (applied["effort"] === null) return observed;
+    return fail(observed.effort !== undefined ? "effort_mismatch" : "malformed", observed);
   }
   let expectedEffort = requested.effort;
   if (expectedEffort === undefined) {
@@ -871,14 +883,20 @@ async function* refusalEvidence(p: {
 
 /** After release: an init frame that names a model or effort other than the admitted pair stops the turn.
  *  A missing optional init field is not a contradiction. */
-function initContradiction(init: Record<string, unknown>, admitted: PhaseSettings, requested: PhaseSettings): PhaseSwitchUnverifiedError | undefined {
+function initContradiction(
+  init: Record<string, unknown>,
+  admitted: PhaseSettings,
+  verify: NonNullable<RunTurnRequest["verifyApplied"]>,
+): PhaseSwitchUnverifiedError | undefined {
+  const { effortOff, ...requested }: PhaseSettings & { effortOff?: true } = verify;
   const model = typeof init["model"] === "string" ? init["model"] : undefined;
   const effort = typeof init["effort"] === "string" ? init["effort"] : undefined;
   const observed: PhaseSettings = { ...(model !== undefined ? { model } : {}), ...(effort !== undefined ? { effort } : {}) };
   if (model !== undefined && admitted.model !== undefined && model !== admitted.model) {
     return new PhaseSwitchUnverifiedError("model_mismatch", requested, observed);
   }
-  if (effort !== undefined && admitted.effort !== undefined && effort !== admitted.effort) {
+  // Issue #5115: an `off` model admitted with no effort is contradicted by an init frame that names one.
+  if (effort !== undefined && (effortOff === true || (admitted.effort !== undefined && effort !== admitted.effort))) {
     return new PhaseSwitchUnverifiedError("effort_mismatch", requested, observed);
   }
   return undefined;

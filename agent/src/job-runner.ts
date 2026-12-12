@@ -107,7 +107,9 @@ import {
   ProviderModelUnmappedError,
   resolveProviderModel,
   sdkCredentialFromBinding,
+  sdkEffortFor,
   stripProviderCost,
+  type EffortModelMap,
 } from "./provider-binding.js";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -592,6 +594,8 @@ export function buildJobSdkOptions(input: {
   toolNames: readonly string[];
   model?: string;
   effort?: EffortLevel;
+  /** Issue #5115: the bound provider's model map; no `options.effort` when `model` resolves to an `off` entry. */
+  providerModelMap?: EffortModelMap;
   /** The product skills this job carries (PRD #1909 D9): the local plugin dir the runner
    *  materialized and the plugin-qualified names to enable. Absent or empty means no skills: the
    *  `Skill` tool is not offered, no plugin is loaded and the SDK's `skills` list is the empty
@@ -640,7 +644,8 @@ export function buildJobSdkOptions(input: {
     includePartialMessages: false,
   };
   if (input.model) options.model = input.model;
-  if (input.effort) options.effort = input.effort;
+  const effort = sdkEffortFor(input.providerModelMap, input.model, input.effort);
+  if (effort) options.effort = effort;
   return options;
 }
 
@@ -682,7 +687,8 @@ function buildLaneJobSdkOptions(
     includePartialMessages: false,
   };
   if (input.model) options.model = input.model;
-  if (input.effort) options.effort = input.effort;
+  const effort = sdkEffortFor(input.providerModelMap, input.model, input.effort);
+  if (effort) options.effort = effort;
   return options;
 }
 
@@ -1124,6 +1130,7 @@ export class JobRunner {
         toolNames: resultTool.toolNames,
         model,
         effort: claim.config?.default_effort,
+        ...(provider ? { providerModelMap: provider.model_map } : {}),
         ...(productSkills ? { productSkills } : {}),
         ...(lane && fetchServer ? { lane: { ...lane, fetchServer } } : {}),
       });

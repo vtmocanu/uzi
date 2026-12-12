@@ -37,7 +37,7 @@ import type { ClaimProviderBinding } from "./protocol.js";
 import type { UziToolHandlers } from "./uzi-tools.js";
 import type { Logger } from "./log.js";
 import { buildSdkEnv, type SdkCredential } from "./sdk-env.js";
-import { isGatewayLimitStatus, PROVIDER_GATEWAY_LIMIT, resolveProviderModel, sdkCredentialFromBinding, stripProviderCost } from "./provider-binding.js";
+import { isGatewayLimitStatus, PROVIDER_GATEWAY_LIMIT, resolveProviderModel, sdkCredentialFromBinding, sdkEffortFor, stripProviderCost, type EffortModelMap } from "./provider-binding.js";
 import { buildPreToolUseHook, buildPathGuardHook, NESTED_AGENT_TOOL, ASYNC_DEFERRAL_TOOLS } from "./guardrails.js";
 import { killProcessGroup, spawnDetached } from "./sdk-spawn.js";
 import {
@@ -266,6 +266,8 @@ export function buildChatSdkOptions(input: {
   secretPaths: readonly string[];
   model?: string;
   effort?: EffortLevel;
+  /** Issue #5115: the bound provider's model map; no `options.effort` when `model` resolves to an `off` entry. */
+  providerModelMap?: EffortModelMap;
   mcpServers?: SdkOptions["mcpServers"];
   extraTools?: readonly string[];
 }): SdkOptions {
@@ -312,7 +314,8 @@ export function buildChatSdkOptions(input: {
   if (input.model) options.model = input.model;
   // Omit the effort key entirely when unset (never `effort: undefined`), so the SDK
   // default applies — same discipline as model (PRD #617).
-  if (input.effort) options.effort = input.effort;
+  const effort = sdkEffortFor(input.providerModelMap, input.model, input.effort);
+  if (effort) options.effort = effort;
   return options;
 }
 
@@ -372,6 +375,8 @@ export class ChatExecutor {
       // model is the sonnet alias); an unmapped one fails the chat with provider_model_unmapped.
       model: ctx.provider ? resolveProviderModel(ctx.model, ctx.provider.model_map) : ctx.model,
       effort: ctx.effort,
+      // Issue #5115: no options.effort when the model resolves to an `off` map entry.
+      ...(ctx.provider ? { providerModelMap: ctx.provider.model_map } : {}),
       // Per-run (the ChatRunner's uzi-tools server, bound to this run id) wins over
       // any executor-level default.
       mcpServers: ctx.mcpServers ?? this.mcpServers,

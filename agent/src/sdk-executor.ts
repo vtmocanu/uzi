@@ -48,7 +48,7 @@ import { toLeadObservation } from "./runtime-observation.js";
 import { assertRunEnvDeliverable, buildSdkEnv, sdkRunEnvInjected, type SdkCredential } from "./sdk-env.js";
 import { runEnvDropText } from "./run-env-inject.js";
 import { buildRunEnvBlock } from "./run-env-prompt.js";
-import { assertAgentModelsMapped, isGatewayLimitStatus, PROVIDER_GATEWAY_LIMIT, resolveProviderModel, sdkCredentialFromBinding, stripProviderCost } from "./provider-binding.js";
+import { assertAgentModelsMapped, isGatewayLimitStatus, PROVIDER_GATEWAY_LIMIT, providerEffortOff, resolveProviderModel, sdkCredentialFromBinding, stripProviderCost } from "./provider-binding.js";
 import { startDepsInstall, reportDepsInstall, safeDirLabel } from "./js-deps-provision.js";
 import { makeProgressObserver } from "./milestone-progress-observer.js";
 import type { DockerWiring } from "./docker-wiring.js";
@@ -63,6 +63,7 @@ import {
 import {
   applySubagentModelOverride,
   fillSubagentEffort,
+  omitOffSubagentEffort,
   assembleAgents,
   planTurnSubagents,
   selectSubagents,
@@ -1997,7 +1998,11 @@ export class SdkExecutor implements Executor {
     }
     // PRD #4320 module 7: every subagent the plan turn can run resolves through the bound map (own and
     // repo-sourced rosters alike); an excluded template is never in this map and is not checked.
-    if (ctx.provider) assertAgentModelsMapped(planAgents, ctx.provider.model_map);
+    if (ctx.provider) {
+      assertAgentModelsMapped(planAgents, ctx.provider.model_map);
+      // Issue #5115: no AgentDefinition effort for a subagent on an `off` map entry (`inherit` is the plan lead).
+      omitOffSubagentEffort(planAgents, spawnModel, ctx.provider.model_map);
+    }
     const planUnavailable: UnavailableRole[] = planShaped ? planShaped.unavailable : [];
     const planSubagentNames = Object.keys(planAgents);
     const subagentCanWrite = subagentWriteCapabilities(planPool);
@@ -2266,6 +2271,8 @@ export class SdkExecutor implements Executor {
       ...(lane ? { guardedCommand: true as const } : {}),
       ...(spawnModel ? { model: spawnModel } : {}),
       ...(effort ? { effort } : {}),
+      // Issue #5115: buildSdkOptions sends no effort for a model whose map entry is `off` (implementConfig spreads this).
+      ...(ctx.provider ? { providerModelMap: ctx.provider.model_map } : {}),
       ...(ctx.config?.attribution_enabled === false
         ? { attributionSettings: { attribution: { commit: "", pr: "" } } }
         : {}),
@@ -3297,7 +3304,11 @@ export class SdkExecutor implements Executor {
       if (ctx.config?.override_subagent_model && leadModel) {
         applySubagentModelOverride(selectedSubagents, leadModel);
       }
-      if (ctx.provider) assertAgentModelsMapped(selectedSubagents, ctx.provider.model_map);
+      if (ctx.provider) {
+        assertAgentModelsMapped(selectedSubagents, ctx.provider.model_map);
+        // Issue #5115: as for the plan roster; `inherit` is the implement lead.
+        omitOffSubagentEffort(selectedSubagents, implementSpawnModel, ctx.provider.model_map);
+      }
       // Issue #2471: a guard-bound run shapes the implement roster the same way as the plan roster.
       const selectedShaped = drive.lane ? shapeGuardedGrants(selectedSubagents) : undefined;
       const implementAgents = selectedShaped ? selectedShaped.agents : selectedSubagents;
@@ -5701,7 +5712,10 @@ export class SdkExecutor implements Executor {
           ? {
               verifyApplied: {
                 ...(turnConfig.model !== undefined ? { model: providerMappedModel(ctx, turnConfig) ?? turnConfig.model } : {}),
-                ...(turnConfig.effort !== undefined ? { effort: turnConfig.effort } : {}),
+                // Issue #5115: an `off` map entry sends no effort, so the barrier expects the runtime to apply none.
+                ...(providerEffortOff(turnConfig.providerModelMap, turnConfig.model)
+                  ? { effortOff: true as const }
+                  : turnConfig.effort !== undefined ? { effort: turnConfig.effort } : {}),
               },
               onPhaseVerified: () => {
                 (state.phaseVerified ??= new Set()).add(phase);

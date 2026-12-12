@@ -47,6 +47,7 @@
 import type { AgentDefinition } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentSource, AgentTemplate } from "./protocol.js";
 import { isHarnessEffort, type HarnessEffort } from "./harness.js";
+import { providerEffortOff, type EffortModelMap } from "./provider-binding.js";
 import { NESTED_AGENT_TOOL, WRITE_PATH_TOOLS } from "./guardrails.js";
 import { SIGNAL_SERVER_NAME } from "./signals.js";
 import { MEMORY_SERVER_NAME } from "./memory-tools.js";
@@ -373,6 +374,23 @@ export function fillSubagentEffort(
     out[name] = effort === undefined ? { ...def } : { ...def, effort };
   }
   return out;
+}
+
+/**
+ * Issue #5115: a subagent whose model resolves to a provider model-map entry with effort `off` carries no
+ * `effort`, neither its own pin nor the lead's fill. An unset, empty or `inherit` model is the lead's model
+ * (`leadModel`, as the SDK receives it). Mutates the definitions in place, so it takes only the copies
+ * {@link fillSubagentEffort} returned (after any model override), never `assembled.subagents`.
+ */
+export function omitOffSubagentEffort(
+  roster: Record<string, AgentDefinition>,
+  leadModel: string | undefined,
+  modelMap: EffortModelMap,
+): void {
+  for (const def of Object.values(roster)) {
+    const model = def.model === undefined || def.model === "" || def.model === "inherit" ? leadModel : def.model;
+    if (def.effort !== undefined && providerEffortOff(modelMap, model)) delete def.effort;
+  }
 }
 
 /** What a planning turn runs with (#203): the write-stripped roster, plus the

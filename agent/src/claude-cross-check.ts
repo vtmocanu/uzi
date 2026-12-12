@@ -27,7 +27,7 @@ import type { ActivitySettle, CheckActivityRecorder } from "./cross-check-activi
 import type { EffortLevel, HookInput, HookJSONOutput, Options as SdkOptions, SpawnOptions, SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
 
 import type { ClaimResponse } from "./protocol.js";
-import { PROVIDER_LANE_UNSUPPORTED, resolveProviderModel, sdkCredentialFromBinding, stripProviderCost } from "./provider-binding.js";
+import { PROVIDER_LANE_UNSUPPORTED, resolveProviderModel, sdkCredentialFromBinding, sdkEffortFor, stripProviderCost } from "./provider-binding.js";
 import { makeTextRedactor, providerKeyForms, redactStrings } from "./redact.js";
 import type { Logger } from "./log.js";
 import type { Readable } from "node:stream";
@@ -210,7 +210,9 @@ export function buildClaudeCrossCheckOptions(input: {
     spawnClaudeCodeProcess: input.spawn ?? ((o) => spawnDetached(o) as unknown as SpawnedProcess),
   };
   if (input.model) options.model = input.model;
-  if (input.effort) options.effort = input.effort;
+  // Issue #5115: no options.effort when the model resolves to an `off` map entry of a provider credential.
+  const effort = sdkEffortFor(input.credential?.kind === "provider" ? input.credential.modelMap : undefined, input.model, input.effort);
+  if (effort) options.effort = effort;
   if (input.outputSchema !== undefined) options.outputFormat = { type: "json_schema", schema: input.outputSchema };
   return options;
 }
