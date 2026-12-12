@@ -2154,12 +2154,17 @@ async function driveExecute(t: any, iid: number, decide: (site: "clone" | "launc
     git.withBareLock(bare, async () => { entered.release(); await until; }));
   const holders: Promise<void>[] = [], releases: Array<() => void> = [], diagnostics: unknown[][] = [];
   const counts = { clone: 0, launch: 0 };
+  // #5130: on the failure path the wall clock stays pinned until withLaunchLockRetry has classified the failure
+  // (its abort diagnostic is the signal), so real elapsed time cannot turn an unfixed classifier into "deadline".
+  let pendingUnfreeze = false;
+  const consumeUnfreeze = () => { if (pendingUnfreeze) { pendingUnfreeze = false; clock.unfreeze(); } };
   let current: { hold?: Hold; injected: boolean; release?: () => void; site: "clone" | "launch"; n: number;
     wall0?: number; mono0?: number; live?: any } | undefined;
   for (const [name, site] of [["cloneRemediationRound", "clone"], ["requireLaunchAuthority", "launch"]] as const) {
     const orig = subject[name].bind(subject);
     t.mock.method(subject, name, async (...args: unknown[]) => {
       const n = ++counts[site];
+      consumeUnfreeze();
       const round = { hold: decide(site, n), injected: false, site, n } as NonNullable<typeof current>;
       current = round;
       if (round.hold) { subject.codexBoundaryDeadlineMs = LAUNCH_MS; clock.arm(); }
@@ -2167,11 +2172,12 @@ async function driveExecute(t: any, iid: number, decide: (site: "clone" | "launc
         round.wall0 = Date.now(); round.mono0 = performance.now(); round.live = args[1];
         clock.freeze(round.wall0); clock.freezeMono(round.mono0);
       }
+      let failed = false;
       try { return await orig(...args); }
-      catch (error) { round.release?.(); throw error; }
+      catch (error) { failed = true; round.release?.(); throw error; }
       finally {
         subject.codexBoundaryDeadlineMs = defaultMs; current = undefined;
-        if (round.hold && opts.near !== undefined) clock.unfreeze();
+        if (round.hold && opts.near !== undefined) { if (failed) pendingUnfreeze = true; else clock.unfreeze(); }
       }
     });
   }
@@ -2209,7 +2215,11 @@ async function driveExecute(t: any, iid: number, decide: (site: "clone" | "launc
     if (flight !== args[0]) {
       flight = args[0];
       const warn = flight.runLog.warn.bind(flight.runLog);
-      t.mock.method(flight.runLog, "warn", (...a: unknown[]) => { diagnostics.push(a); return warn(...a); });
+      t.mock.method(flight.runLog, "warn", (...a: unknown[]) => {
+        diagnostics.push(a);
+        if (a[0] === ABORT_LINE) consumeUnfreeze();
+        return warn(...a);
+      });
     }
     try { return await retry(...args); }
     catch (error) { for (const release of releases) release(); throw error; }
@@ -2224,6 +2234,7 @@ async function driveExecute(t: any, iid: number, decide: (site: "clone" | "launc
   }
   try { await runner.execute(claim); }
   finally {
+    consumeUnfreeze();
     for (const release of releases) release();
     await Promise.allSettled(holders);
     runner.shutdown();

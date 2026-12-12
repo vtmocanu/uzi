@@ -5115,9 +5115,9 @@ export class RunRunner {
         if (!round.lockWait) throw error;
         const stop = this.launchStop(flight);
         // Only a scope that actually aborted with RecoveryDeadlineExhaustedError qualifies. A top-level launch
-        // round's deadline timer (withRecoveryOperation wallClockDeadline) aborts only once Date.now() has
-        // reached the deadline, re-arming within a 50 ms monotonic budget and otherwise failing closed, so a
-        // timer that fires a fraction of a millisecond early still classifies as "deadline" here.
+        // round's deadline timer (withRecoveryOperation wallClockDeadline) re-arms when it is due but fires
+        // before Date.now() reaches the deadline (within a 50 ms monotonic budget); a far-early fire or an
+        // exhausted budget aborts at once and classifies as "unknown" here.
         const cls = stop ?? (round.deadlineAt !== undefined &&
           Date.now() >= round.deadlineAt &&
           round.lockScope?.aborted === true && round.lockScope.reason instanceof RecoveryDeadlineExhaustedError

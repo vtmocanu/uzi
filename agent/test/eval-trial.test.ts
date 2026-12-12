@@ -1027,7 +1027,9 @@ describe("eval worker delivery", () => {
     let frozenWall: number | undefined, frozenMono: number | undefined;
     let capturing = false, firing = false, requestedOptIn: unknown = "unset";
     let round: { callback: () => void; delay: number; wall: number; mono: number } | undefined;
+    let enclosing: AbortSignal | undefined, roundScope: AbortSignal | undefined;
     const rearms: unknown[] = [];
+    let roundAborted: boolean | undefined, roundReason: unknown, enclosingAborted: boolean | undefined;
     let releaseHolder!: () => void;
     const releaseGate = new Promise<void>(resolve => { releaseHolder = resolve; });
     // Bound outside the round's operation scope, so the holder is not itself cut short by the round's deadline.
@@ -1036,7 +1038,7 @@ describe("eval worker delivery", () => {
     t.mock.method(performance, "now", () => frozenMono ?? realPerf());
     t.mock.method(globalThis, "setTimeout", (callback: () => void, delay?: number, ...rest: unknown[]) => {
       if (firing) { rearms.push(delay); return (realSet as any)(noop, 60_000).unref(); }
-      if (capturing) {
+      if (capturing && !round) {
         round = { callback, delay: delay as number, wall: Date.now(), mono: performance.now() };
         return (realSet as any)(noop, 60_000).unref();
       }
@@ -1050,8 +1052,10 @@ describe("eval worker delivery", () => {
       if (round || !opts || !("restrictionProgress" in opts) || opts.restrictionProgress !== undefined)
         return original.call(this, signal, deadline, action, budget, opts);
       requestedOptIn = opts.wallClockDeadline;
+      enclosing = signal;
+      const wrapped = (scope: AbortSignal) => { roundScope = scope; return (action as (s: AbortSignal) => Promise<unknown>)(scope); };
       capturing = true;
-      try { return original.call(this, signal, deadline, action, budget, opts); } finally { capturing = false; }
+      try { return original.call(this, signal, deadline, wrapped, budget, opts); } finally { capturing = false; }
     } as never);
     const orig = git.readRemediationRestrictionFacts.bind(git);
     let holder: Promise<void> | undefined;
@@ -1065,7 +1069,10 @@ describe("eval worker delivery", () => {
           const deadline = round!.wall + round!.delay;
           frozenWall = deadline - 1; frozenMono = round!.mono + round!.delay;
           firing = true;
-          try { round!.callback(); } finally { firing = false; frozenWall = undefined; frozenMono = undefined; }
+          try { round!.callback(); } finally {
+            firing = false; frozenWall = undefined; frozenMono = undefined;
+            roundAborted = roundScope?.aborted; roundReason = roundScope?.reason; enclosingAborted = enclosing?.aborted;
+          }
         });
       }
       return orig(...args);
@@ -1074,6 +1081,9 @@ describe("eval worker delivery", () => {
     finally { releaseHolder(); await holder; }
     assert.ok(round, "the clone round's deadline timer was captured");
     assert.equal(requestedOptIn, true, "the round asks for the wall-clock timer; the parent operation withholds it");
+    assert.equal(roundAborted, true, "the clone round's own scope aborted on the first callback");
+    assert.ok(roundReason instanceof RecoveryDeadlineExhaustedError, "the round scope aborted with RecoveryDeadlineExhaustedError");
+    assert.equal(enclosingAborted, false, "the signal handed to the round (the enclosing eval scope) was still live when it fired");
     assert.deepEqual(rearms, [], "the plain timer aborts on its first callback and never re-arms");
     assert.equal(execute.mock.callCount(), 0);
     const states = api.states.filter(state => state.runId === claim.run_id);

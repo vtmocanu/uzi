@@ -6544,8 +6544,9 @@ export class GitCache {
   /** Local recovery clocks, including queued locks and actual child settlement. */
   async withRecoveryOperation<T>(signal: AbortSignal, deadline: number, action: (signal: AbortSignal) => Promise<T>, budget?: MaintenanceBudget,
     opts?: { closureBudget?: { delivered: number; limit: number }; restrictionProgress?: RemediationRestrictionProgress;
-      /** Top-level operations only (ignored under a parent): the deadline timer aborts only once Date.now() has
-       *  reached the deadline, re-arming within RECOVERY_TIMER_REARM_BUDGET_MS of monotonic time otherwise. */
+      /** Top-level operations only (ignored under a parent): a deadline timer that is due but fires before
+       *  Date.now() reaches the deadline re-arms within RECOVERY_TIMER_REARM_BUDGET_MS of monotonic time; a far-early
+       *  fire or an exhausted budget aborts at once. */
       wallClockDeadline?: boolean }): Promise<T> {
     // A caller-shared decoded-byte account is used by identity, but never above this cache's own ceiling.
     if (opts?.closureBudget) {
