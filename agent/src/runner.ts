@@ -1731,7 +1731,8 @@ type LaunchRound = {
   scope?: AbortSignal;
   /** The signal the labelled lock wait actually ran under: the bootstrap's nested recovery-operation
    *  scope for "restriction_facts" (its own deadline timer can fire before `scope` aborts), or `scope`
-   *  itself for "runtime_restore", which reads directly in the outer operation. */
+   *  itself for "runtime_restore", which reads directly in the outer operation. The outer round timers abort
+   *  only once Date.now() reaches the deadline (50 ms monotonic re-arm budget), else the round fails closed. */
   lockScope?: AbortSignal;
   lockWait?: "restriction_facts" | "runtime_restore";
 };
@@ -5042,7 +5043,7 @@ export class RunRunner {
       for (const root of flight.remediationRestrictions!.roots)
         if (await this.git.ancestry(flight.barePath!, root, record.ownedTip) !== "divergent")
           throw new Error("remediation continuation history restricted");
-      }, deadlineAt);
+      }, deadlineAt, undefined, true);
     }, this.authorityWait(flight, CLONE_AUTHORITY_WAIT_MS));
     if (this.authority && flight.runnerClone)
       await this.authority.assertLaunchable(flight.runnerClone.path, flight.sourceLease, flight.executor.executorIncarnation,
@@ -5063,7 +5064,7 @@ export class RunRunner {
         const negative = await this.bootstrapRemediationRestrictions(flight, undefined, undefined, undefined, undefined, round);
         if (negative.kind === "unavailable") throw new Error("remediation restriction facts unavailable");
         await this.restoreRemediationRestrictions(flight, round);
-      }, deadlineAt);
+      }, deadlineAt, undefined, true);
     }, this.authorityWait(flight, CLONE_AUTHORITY_WAIT_MS));
   }
 
@@ -5090,8 +5091,11 @@ export class RunRunner {
    * through launchControl; only an unknown stop or another failure rethrows the original error. "Its own
    * deadline" means the scope the labelled wait ran under (round.lockScope) aborted with
    * RecoveryDeadlineExhaustedError and Date.now() has reached the round's deadline; an abort before then
-   * (an enclosing deadline, an early notification) is unknown and fails closed. The allowance is shared by
-   * every call site and separate from retainedDiscoveryRetries.
+   * (an enclosing deadline, an early notification) is unknown and fails closed. A top-level round's own
+   * deadline timer that is due on the monotonic clock but fires before Date.now() reaches its deadline
+   * re-arms within a 50 ms monotonic budget; a far-early fire or an exhausted budget still aborts at once
+   * and fails closed here. The allowance is shared by every call site and separate from
+   * retainedDiscoveryRetries.
    */
   private async withLaunchLockRetry<T>(flight: RunFlight, run: (round: LaunchRound) => Promise<T>): Promise<T> {
     // A failed round's catch holds the recovery-clone retention through the launch-retry writer (see
@@ -5110,8 +5114,10 @@ export class RunRunner {
       } catch (error) {
         if (!round.lockWait) throw error;
         const stop = this.launchStop(flight);
-        // Only a scope that actually aborted with RecoveryDeadlineExhaustedError qualifies, and that error is
-        // raised only by the deadline timer and the `Date.now() >= deadline` pre-checks.
+        // Only a scope that actually aborted with RecoveryDeadlineExhaustedError qualifies. A top-level launch
+        // round's deadline timer (withRecoveryOperation wallClockDeadline) re-arms when it is due but fires
+        // before Date.now() reaches the deadline (within a 50 ms monotonic budget); a far-early fire or an
+        // exhausted budget aborts at once and classifies as "unknown" here.
         const cls = stop ?? (round.deadlineAt !== undefined &&
           Date.now() >= round.deadlineAt &&
           round.lockScope?.aborted === true && round.lockScope.reason instanceof RecoveryDeadlineExhaustedError
@@ -5168,12 +5174,13 @@ export class RunRunner {
   }
 
   /** Reuse Git's inherited operation scope; the caller retains A until owned work settles. */
-  private withRemediationLifecycle<T>(signal: AbortSignal | undefined, action: (signal: AbortSignal) => Promise<T>, deadlineAt?: number, progress?: RemediationRestrictionProgress): Promise<T> {
+  private withRemediationLifecycle<T>(signal: AbortSignal | undefined, action: (signal: AbortSignal) => Promise<T>, deadlineAt?: number, progress?: RemediationRestrictionProgress, wallClockDeadline?: boolean): Promise<T> {
     // Explicit cleanup selects its bounded lifecycle; ordinary live work defaults to global shutdown.
     // Selecting a lifecycle does not authenticate a source or grant source-use permission.
     return this.git.withRecoveryOperation(
       signal ?? this.shutdownSignal.signal,
-      Math.min(Date.now() + this.codexBoundaryDeadlineMs, deadlineAt ?? Infinity), action, undefined, { restrictionProgress: progress });
+      Math.min(Date.now() + this.codexBoundaryDeadlineMs, deadlineAt ?? Infinity), action, undefined,
+      { restrictionProgress: progress, ...(wallClockDeadline ? { wallClockDeadline } : {}) });
   }
 
   /**

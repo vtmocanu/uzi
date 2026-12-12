@@ -1014,6 +1014,86 @@ describe("eval worker delivery", () => {
     });
   });
 
+  // Issue #5130: a launch round's wall-clock-honouring deadline timer applies only to a top-level operation. The
+  // clone's remediation round runs inside the eval wall operation (a parent), so it keeps the plain timer: fired
+  // one wall millisecond short at its monotonic due time, it aborts on the first callback and never re-arms.
+  test("an eval clone's remediation round keeps its plain timer under the eval wall operation (#5130)", async t => {
+    const bare = git.barePathFor(fx.originPath);
+    const base = inspectGit(fx.originPath, "rev-parse", "HEAD");
+    const execute = t.mock.fn(async (ctx: { branch: string }) => ({ branch: ctx.branch }));
+    const claim = trialClaim(base);
+    const realNow = Date.now.bind(Date), realPerf = performance.now.bind(performance), realSet = globalThis.setTimeout;
+    const noop = () => {};
+    let frozenWall: number | undefined, frozenMono: number | undefined;
+    let capturing = false, firing = false, requestedOptIn: unknown = "unset";
+    let round: { callback: () => void; delay: number; wall: number; mono: number } | undefined;
+    let enclosing: AbortSignal | undefined, roundScope: AbortSignal | undefined;
+    const rearms: unknown[] = [];
+    let roundAborted: boolean | undefined, roundReason: unknown, enclosingAborted: boolean | undefined;
+    let roundAbortedBeforeFire: boolean | undefined;
+    let releaseHolder!: () => void;
+    const releaseGate = new Promise<void>(resolve => { releaseHolder = resolve; });
+    // Bound outside the round's operation scope, so the holder is not itself cut short by the round's deadline.
+    const hold = AsyncLocalStorage.bind((markHeld: () => void) => git.withBareLock(bare, async () => { markHeld(); await releaseGate; }));
+    t.mock.method(Date, "now", () => frozenWall ?? realNow());
+    t.mock.method(performance, "now", () => frozenMono ?? realPerf());
+    t.mock.method(globalThis, "setTimeout", (callback: () => void, delay?: number, ...rest: unknown[]) => {
+      if (firing) { rearms.push(delay); return (realSet as any)(noop, 60_000).unref(); }
+      if (capturing && !round) {
+        round = { callback, delay: delay as number, wall: Date.now(), mono: performance.now() };
+        return (realSet as any)(noop, 60_000).unref();
+      }
+      return (realSet as any)(callback, delay, ...rest);
+    });
+    // The first operation with an undefined restrictionProgress after the eval clone is the clone's remediation
+    // round (withRemediationLifecycle always passes the option, withRecoveryOperation's other callers do not).
+    const original = git.withRecoveryOperation as (...args: unknown[]) => Promise<unknown>;
+    t.mock.method(git, "withRecoveryOperation", function (this: GitCache, signal: AbortSignal, deadline: number,
+      action: unknown, budget: unknown, opts?: { restrictionProgress?: unknown; wallClockDeadline?: boolean }) {
+      if (round || !opts || !("restrictionProgress" in opts) || opts.restrictionProgress !== undefined)
+        return original.call(this, signal, deadline, action, budget, opts);
+      requestedOptIn = opts.wallClockDeadline;
+      enclosing = signal;
+      const wrapped = (scope: AbortSignal) => { roundScope = scope; return (action as (s: AbortSignal) => Promise<unknown>)(scope); };
+      capturing = true;
+      try { return original.call(this, signal, deadline, wrapped, budget, opts); } finally { capturing = false; }
+    } as never);
+    const orig = git.readRemediationRestrictionFacts.bind(git);
+    let holder: Promise<void> | undefined;
+    t.mock.method(git, "readRemediationRestrictionFacts", async (...args: Parameters<typeof orig>) => {
+      if (!holder && round) {
+        let markHeld!: () => void;
+        const held = new Promise<void>(resolve => { markHeld = resolve; });
+        holder = hold(markHeld);
+        await held;
+        setImmediate(() => {
+          const deadline = round!.wall + round!.delay;
+          frozenWall = deadline - 1; frozenMono = round!.mono + round!.delay;
+          roundAbortedBeforeFire = roundScope?.aborted;
+          firing = true;
+          try { round!.callback(); } finally {
+            firing = false; frozenWall = undefined; frozenMono = undefined;
+            roundAborted = roundScope?.aborted; roundReason = roundScope?.reason; enclosingAborted = enclosing?.aborted;
+          }
+        });
+      }
+      return orig(...args);
+    });
+    try { await runner({ run: execute }, fakeGitlab().gitlab).execute(claim); }
+    finally { releaseHolder(); await holder; }
+    assert.ok(round, "the clone round's deadline timer was captured");
+    assert.equal(requestedOptIn, true, "the round asks for the wall-clock timer; the parent operation withholds it");
+    assert.equal(roundAborted, true, "the clone round's own scope aborted on the first callback");
+    assert.ok(roundReason instanceof RecoveryDeadlineExhaustedError, "the round scope aborted with RecoveryDeadlineExhaustedError");
+    assert.equal(roundAbortedBeforeFire, false, "the round scope was live just before its own timer fired, so that callback aborted it");
+    assert.equal(enclosingAborted, false, "the retained lifecycle signal handed to the round was still live when it fired");
+    assert.deepEqual(rearms, [], "the plain timer aborts on its first callback and never re-arms");
+    assert.equal(execute.mock.callCount(), 0);
+    const states = api.states.filter(state => state.runId === claim.run_id);
+    assert.equal(states.at(-1)?.body.status, "failed");
+    assert.equal(states.at(-1)?.body.failure_reason, "eval_trial_failed");
+  });
+
   test("a nested recovery deadline inside the eval clone still reports eval_trial_failed (#5059 control)", async t => {
     const base = inspectGit(fx.originPath, "rev-parse", "HEAD");
     const execute = t.mock.fn(async (ctx: { branch: string }) => ({ branch: ctx.branch }));
