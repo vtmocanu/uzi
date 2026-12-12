@@ -1030,6 +1030,7 @@ describe("eval worker delivery", () => {
     let enclosing: AbortSignal | undefined, roundScope: AbortSignal | undefined;
     const rearms: unknown[] = [];
     let roundAborted: boolean | undefined, roundReason: unknown, enclosingAborted: boolean | undefined;
+    let roundAbortedBeforeFire: boolean | undefined;
     let releaseHolder!: () => void;
     const releaseGate = new Promise<void>(resolve => { releaseHolder = resolve; });
     // Bound outside the round's operation scope, so the holder is not itself cut short by the round's deadline.
@@ -1068,6 +1069,7 @@ describe("eval worker delivery", () => {
         setImmediate(() => {
           const deadline = round!.wall + round!.delay;
           frozenWall = deadline - 1; frozenMono = round!.mono + round!.delay;
+          roundAbortedBeforeFire = roundScope?.aborted;
           firing = true;
           try { round!.callback(); } finally {
             firing = false; frozenWall = undefined; frozenMono = undefined;
@@ -1083,7 +1085,8 @@ describe("eval worker delivery", () => {
     assert.equal(requestedOptIn, true, "the round asks for the wall-clock timer; the parent operation withholds it");
     assert.equal(roundAborted, true, "the clone round's own scope aborted on the first callback");
     assert.ok(roundReason instanceof RecoveryDeadlineExhaustedError, "the round scope aborted with RecoveryDeadlineExhaustedError");
-    assert.equal(enclosingAborted, false, "the signal handed to the round (the enclosing eval scope) was still live when it fired");
+    assert.equal(roundAbortedBeforeFire, false, "the round scope was live just before its own timer fired, so that callback aborted it");
+    assert.equal(enclosingAborted, false, "the retained lifecycle signal handed to the round was still live when it fired");
     assert.deepEqual(rearms, [], "the plain timer aborts on its first callback and never re-arms");
     assert.equal(execute.mock.callCount(), 0);
     const states = api.states.filter(state => state.runId === claim.run_id);
