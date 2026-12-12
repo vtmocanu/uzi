@@ -6,7 +6,7 @@
 /** Harness versions the lists below were derived from. A bump of either harness must
  *  update the fixture, which test/run-env-names.test.ts enforces. */
 export const RUN_ENV_HARNESS_VERSIONS = {
-  claude_agent_sdk: "0.3.332",
+  claude_agent_sdk: "0.3.337",
   codex: "0.177.3",
 } as const;
 
@@ -119,6 +119,11 @@ export const RUN_ENV_DENIED_NAMES: readonly RunEnvDeniedRule[] = [
   { value: "ENABLE_TOOL_SEARCH", invariant: "harness_control", note: "debug, telemetry or control switch read by the Node runtime or the Claude CLI" },
   { value: "ENABLE_ENHANCED_TELEMETRY_BETA", invariant: "harness_control", note: "debug, telemetry or control switch read by the Node runtime or the Claude CLI" },
   { value: "IS_SANDBOX", invariant: "harness_control", note: "debug, telemetry or control switch read by the Node runtime or the Claude CLI" },
+  { value: "CS_COMPUTE_CONFIG", invariant: "harness_control", note: "Claude CLI compute settings; any of them set makes the CLI skip its GPU containment check" },
+  { value: "CS_COMPUTE_SANDBOX", invariant: "harness_control", note: "Claude CLI compute settings; any of them set makes the CLI skip its GPU containment check" },
+  { value: "CS_COMPUTE_ISOLATION_DEFAULT", invariant: "harness_control", note: "Claude CLI compute settings; any of them set makes the CLI skip its GPU containment check" },
+  { value: "CS_DATA_ROOT", invariant: "harness_control", note: "Claude CLI compute settings; any of them set makes the CLI skip its GPU containment check" },
+  { value: "USER_TYPE", invariant: "harness_control", note: "the Claude CLI copies the value into the environment of its plugin validation and test subprocesses" },
   { value: "COMPUTER_USE_SWIFT_NODE_PATH", invariant: "harness_control", note: "debug, telemetry or control switch read by the Node runtime or the Claude CLI" },
   { value: "DS_CHROMIUM_PATH", invariant: "harness_control", note: "debug, telemetry or control switch read by the Node runtime or the Claude CLI" },
   { value: "NODE_USE_ENV_PROXY", invariant: "network_wiring", note: "TLS or proxy behavior of the Node runtime" },
@@ -130,6 +135,7 @@ export const RUN_ENV_DENIED_NAMES: readonly RunEnvDeniedRule[] = [
   { value: "ENVIRONMENT_SERVICE_KEY", invariant: "provider_auth", note: "CLI environment service credential" },
   { value: "USE_LOCAL_OAUTH", invariant: "provider_auth", note: "switches the CLI to a local OAuth endpoint" },
   { value: "USE_STAGING_OAUTH", invariant: "provider_auth", note: "switches the CLI to a staging OAuth endpoint" },
+  { value: "LOCAL_BRIDGE", invariant: "provider_auth", note: "switches the CLI to a local bridge endpoint, like USE_LOCAL_OAUTH" },
   { value: "AGENT_PROXY_URL", invariant: "network_wiring", note: "routes the CLI traffic through an agent proxy" },
   { value: "VOICE_STREAM_BASE_URL", invariant: "network_wiring", note: "endpoint override of a CLI network service" },
   { value: "CACERT_UPDATES", invariant: "network_wiring", note: "trust root handling of the CLI" },
@@ -185,7 +191,6 @@ export const RUN_ENV_DENIED_NAMES: readonly RunEnvDeniedRule[] = [
   { value: "ENABLE_LSP_TOOL", invariant: "harness_control", note: "debug, telemetry or control switch read by the Node runtime or the Claude CLI" },
   { value: "ENABLE_MCP_LARGE_OUTPUT_FILES", invariant: "harness_control", note: "debug, telemetry or control switch read by the Node runtime or the Claude CLI" },
   { value: "ENABLE_BETA_TRACING_DETAILED", invariant: "harness_control", note: "debug, telemetry or control switch read by the Node runtime or the Claude CLI" },
-  { value: "LOCAL_BRIDGE", invariant: "harness_control", note: "debug, telemetry or control switch read by the Node runtime or the Claude CLI" },
   { value: "ENABLE_LOCKLESS_UPDATES", invariant: "harness_control", note: "debug, telemetry or control switch read by the Node runtime or the Claude CLI" },
   { value: "ENABLE_PID_BASED_VERSION_LOCKING", invariant: "harness_control", note: "debug, telemetry or control switch read by the Node runtime or the Claude CLI" },
   { value: "ENABLE_SESSION_BACKGROUNDING", invariant: "harness_control", note: "debug, telemetry or control switch read by the Node runtime or the Claude CLI" },
