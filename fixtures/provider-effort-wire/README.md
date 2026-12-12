@@ -14,7 +14,7 @@ assert it equals this fixture. Neither rewrites it.
 
 | Protocol | Harness (pinned) | Capture test |
 |---|---|---|
-| `anthropic_messages` | Claude Agent SDK 0.3.332 with CLI 2.1.332, driven through `query()` with the provider-mode env `buildSdkEnv` builds, `options.effort` set to the level, `options.model` the haiku slot | `agent/test/provider-effort-wire.integration.test.ts` (both auth styles; the projection must be identical across them) |
+| `anthropic_messages` | Claude Agent SDK 0.3.337 with CLI 2.1.337, driven through `query()` with the provider-mode env `buildSdkEnv` builds, `options.effort` set to the level, `options.model` the haiku slot | `agent/test/provider-effort-wire.integration.test.ts` (both auth styles; the projection must be identical across them) |
 | `openai_responses` | Codex app-server 0.177.3 (`agent/codex/codex-package.lock`), run through `CodexExecutor` with a provider execution authority; the level enters as the claim's `config.default_effort`, which the executor sends as `turn/start` `effort` | `e2e/codex-m4/provider-effort-wire.test.ts` |
 
 Both tests share the projection and positive-control code in `agent/test/provider-effort-wire-capture.ts`.
@@ -89,7 +89,7 @@ The credential and content-type are checked but never stored.
 
 ## What the capture observed
 
-Claude (CLI 2.1.332), first request at every level:
+Claude (CLI 2.1.337), first request at every level:
 
 - Request body keys: `model`, `messages`, `system`, `tools`, `metadata`, `max_tokens`, `thinking`,
   `context_management`, `output_config`, `stream`.

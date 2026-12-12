@@ -1,8 +1,8 @@
 {
   "schema": 1,
   "captured_with": {
-    "claude_agent_sdk": "0.3.332",
-    "claude_cli": "2.1.332",
+    "claude_agent_sdk": "0.3.337",
+    "claude_cli": "2.1.337",
     "codex": "0.177.3"
   },
   "protocols": {
