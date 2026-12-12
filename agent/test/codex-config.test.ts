@@ -54,6 +54,25 @@ describe("buildCodexProviderConfigToml: trusted provider binding", () => {
     assert.equal(Object.hasOwn(fallback, "model_context_window"), false);
   });
 
+  it("accepts a per-model effort on an entry and renders exactly the same TOML (issue #5115)", () => {
+    const withEffort = (effort: string) => ({ ...opts, binding: { ...binding, model_map: {
+      default: { ...binding.model_map.default, effort },
+      "gpt-6-astra": { ...binding.model_map["gpt-6-astra"], effort },
+      "gpt-6-sol": { ...binding.model_map["gpt-6-sol"], effort },
+    } } });
+    for (const effort of ["low", "medium", "high", "xhigh", "max", "off"]) {
+      for (const model of [undefined, "gpt-6-astra", "gpt-6-sol"] as const) {
+        const got = buildCodexProviderConfigToml({ ...withEffort(effort), ...(model ? { model } : {}) } as never);
+        assert.equal(got, buildCodexProviderConfigToml({ ...opts, ...(model ? { model } : {}) } as never), `${effort} ${model ?? "default"}`);
+        assert.doesNotMatch(got, /effort/i);
+      }
+    }
+    assert.throws(() => buildCodexProviderConfigToml({ ...opts, binding: { ...binding, model_map: {
+      default: { ...binding.model_map.default, effort: "ludicrous" } } } } as never));
+    assert.throws(() => buildCodexProviderConfigToml({ ...opts, binding: { ...binding, model_map: {
+      default: { ...binding.model_map.default, effort: "high", headers: {} } } } } as never), /unsupported option/);
+  });
+
   it("preserves native suppression and explicit untrusted project isolation", () => {
     const config = parse(buildCodexProviderConfigToml(opts));
     const baseline = parse(buildCodexProductionConfigToml({

@@ -10,51 +10,63 @@
   "model_map": {
     "default": {
       "model": "x",
-      "context_window": 1
+      "context_window": 1,
+      "effort": "off"
     },
     "gpt-6-astra": {
       "model": "x",
-      "context_window": 1
+      "context_window": 1,
+      "effort": "off"
     },
     "gpt-5.6-sol": {
       "model": "x",
-      "context_window": 1
+      "context_window": 1,
+      "effort": "off"
     },
     "gpt-6-sol": {
       "model": "x",
-      "context_window": 1
+      "context_window": 1,
+      "effort": "off"
     },
     "gpt-6.1-sol": {
       "model": "x",
-      "context_window": 1
+      "context_window": 1,
+      "effort": "off"
     },
     "gpt-6.2-sol": {
       "model": "x",
-      "context_window": 1
+      "context_window": 1,
+      "effort": "off"
     },
     "gpt-6.2-astra": {
       "model": "x",
-      "context_window": 1
+      "context_window": 1,
+      "effort": "off"
     },
     "gpt-6-luna": {
       "model": "x",
-      "context_window": 1
+      "context_window": 1,
+      "effort": "off"
     },
     "opus": {
       "model": "x",
-      "context_window": 1
+      "context_window": 1,
+      "effort": "off"
     },
     "sonnet": {
       "model": "x",
-      "context_window": 1
+      "context_window": 1,
+      "effort": "off"
     },
     "haiku": {
       "model": "x",
-      "context_window": 1
+      "context_window": 1,
+      "effort": "off"
     },
     "fable": {
       "model": "x",
-      "context_window": 1
+      "context_window": 1,
+      "effort": "off"
     }
   },
   "credential_mode": "x",

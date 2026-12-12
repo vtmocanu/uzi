@@ -19,3 +19,8 @@ export const PROVIDER_ADVICE_SUMMARY_TITLE =
 /** Issue #4574: the provider-bound Codex judge through the production advice factory. */
 export const PROVIDER_ADVICE_JUDGE_TITLE =
   "provider judge runs on the frozen binding through the production factory and settles a gateway 429 and 529 as a provider gateway limit against the pinned app-server";
+
+/** Issue #5115 (O1): the pinned app-server's complete model catalog, enumerated live with no catalog
+ *  file, yields exactly the built-in slugs recorded in fixtures/provider-effort-wire/codex-builtin-slugs.json. */
+export const CODEX_BUILTIN_SLUGS_LIVE_TITLE =
+  "pinned app-server model catalog enumeration equals the committed Codex built-in effort slug fixture";

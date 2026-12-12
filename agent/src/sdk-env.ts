@@ -31,6 +31,7 @@ import { applyGoMemLimitDefault, goConcurrencyEnv } from "./go-concurrency.js";
 import { runnerPath, runnerTmpdir, uidSplitActive } from "./runner-uid.js";
 import { TrustedExecutionRefusal } from "./trusted-execution-refusal.js";
 import type { ClaimRunEnvVar } from "./protocol.js";
+import type { ProviderModelEffort } from "./harness.js";
 import { foldRunEnv, runEnvInjectedSet, type RunEnvInjectedSet, type RunEnvInjection } from "./run-env-inject.js";
 import { RUN_ATTEMPT_ENV, RUN_CLONE_ENV, RUN_CLONE_KEY_ENV, WORKER_SPAWN_ENV } from "./worker-spawn-mark.js";
 
@@ -99,6 +100,7 @@ export interface SdkAttemptEnv {
 export interface SdkProviderModel {
   model: string;
   context_window?: number;
+  effort?: ProviderModelEffort;
 }
 
 /** PRD #4320 module 6: the credential the Claude CLI runs under. `oauth` is the vendor subscription

@@ -12,7 +12,7 @@ import type { EffortLevel } from "@anthropic-ai/claude-agent-sdk";
 // Type-only (erased at runtime): the sanitized-fields class lives beside the decoders that mint it.
 import type { SanitizedPrDescriptionFields } from "./client.js";
 import type { SemanticGateAck } from "./semantic-gate-wire.js";
-import type { HarnessEffort } from "./harness.js";
+import type { HarnessEffort, ProviderModelEffort } from "./harness.js";
 
 /** All worker endpoints live under this prefix and take a Bearer join token. */
 export const WORKER_API_PREFIX = "/api/worker";
@@ -1237,11 +1237,13 @@ export interface RunEnvRedactResponse {
   versions?: ClaimRunEnvRedact[];
 }
 
-/** One mapped gateway model of a provider's model map: the gateway model name and an optional
- *  context window in tokens (api/internal/providers ModelEntry). */
+/** One mapped gateway model of a provider's model map: the gateway model name, an optional
+ *  context window in tokens and an optional per-model reasoning effort (api/internal/providers
+ *  ModelEntry). Absent `effort` means no per-model choice. */
 export interface ClaimProviderModel {
   model: string;
   context_window?: number;
+  effort?: ProviderModelEffort;
 }
 
 /** The provider binding a provider-bound claim carries (api/internal/workersvc ClaimProviderBinding;

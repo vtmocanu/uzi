@@ -11,7 +11,7 @@ import { PRIVATE_CA_TITLE } from "./private-ca-title.js";
 //      the receipts gate (`check:codex-m4-receipts`, the LEAD merge gate) exits non-zero until the
 //      maintainer discharges every O clause with a record in the gitignored candidate manifest.
 
-import { PROVIDER_ADVICE_JUDGE_TITLE, PROVIDER_ADVICE_SUMMARY_TITLE, PROVIDER_EFFORT_WIRE_TITLE, PROVIDER_ROOT_TITLES } from "./titles-provider.js";
+import { CODEX_BUILTIN_SLUGS_LIVE_TITLE, PROVIDER_ADVICE_JUDGE_TITLE, PROVIDER_ADVICE_SUMMARY_TITLE, PROVIDER_EFFORT_WIRE_TITLE, PROVIDER_ROOT_TITLES } from "./titles-provider.js";
 import type { ClauseRow } from "./clause.js";
 import { PHASE_MODEL_TITLES } from "./phase-model-titles.js";
 import { LARGE_RESUME_TITLE } from "./large-resume-title.js";
@@ -104,6 +104,14 @@ export const CODEX_CLAUSES: ClauseRow[] = [
     negativeOracle: "a run without such a request fails and yields no fixture entry; a request with no effort field, a non-string effort value or a request header whose name carries effort or reasoning semantics fails the projection; the fixture is read-only here and is never rewritten",
     intendedOutcome: "the allowlisted projection of the effort fields the pinned app-server sends a provider gateway equals fixtures/provider-effort-wire/wire.json at every level; no claim about any real gateway's acceptance; OS provisioning/supervisor evidence is simulated, with no UID separation, kernel drainage or session-staging proof",
     tests: [PROVIDER_EFFORT_WIRE_TITLE],
+  },
+  {
+    id: "codex-p-builtin-effort-slugs", adapter: "codex", layer: "P", family: "Credential isolation",
+    seam: "pinned app-server model/list (includeHidden, paged to the end, no catalog file) over the packaged runtime",
+    positiveControl: "the enumeration returns at least one catalog row and every page's rows name a model",
+    negativeOracle: "a catalog whose set of slugs carrying a default reasoning level differs from fixtures/provider-effort-wire/codex-builtin-slugs.json, or a runtime pin that differs from the fixture's codex_version, fails and names the fixture to re-capture; the fixture is read-only here and is never rewritten",
+    intendedOutcome: "the built-in Codex slug set the api and agent refuse an effort off entry for equals the pinned runtime's live catalog; no claim about how the runtime matches a gateway model name beyond the fixture's observed names",
+    tests: [CODEX_BUILTIN_SLUGS_LIVE_TITLE],
   },
   {
     id: "codex-p-phase-model-switch", adapter: "codex", layer: "P", family: "Persisted context and usage replay",

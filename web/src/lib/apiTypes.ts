@@ -148,6 +148,8 @@ export type ProviderModelRole = "opus" | "sonnet" | "haiku" | "fable" | "default
 export interface ProviderModelEntry {
   model: string;
   context_window?: number;
+  // Optional per-model reasoning effort (issue #5115); "off" sends no reasoning effort for the model.
+  effort?: "low" | "medium" | "high" | "xhigh" | "max" | "off";
 }
 
 // The engine requires haiku (Claude) or default (Codex); remaining entries are optional.

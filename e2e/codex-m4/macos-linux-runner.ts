@@ -54,6 +54,7 @@ export const STRICT_P_SUITE: readonly string[] = [
   "startup-smoke.test.ts",
   "bound-provider-root.test.ts",
   "provider-effort-wire.test.ts",
+  "codex-builtin-slugs-live.test.ts",
   "provider-advice-summary.test.ts",
   "provider-advice-judge.test.ts",
   "policy-real.test.ts",
@@ -70,7 +71,7 @@ export const STRICT_P_SUITE: readonly string[] = [
  *  package offline (install-codex.sh writes to ${UZI_CODEX_PREFIX}/<version>). */
 const CODEX_PREFIX_MOUNT = "/opt/uzi-codex";
 
-/** Where the provider effort wire fixture is mounted read-only for EXECUTE. */
+/** Where the provider effort wire fixtures (wire.json and codex-builtin-slugs.json) are mounted read-only for EXECUTE. */
 const EFFORT_WIRE_FIXTURE_MOUNT = "/work/fixtures/provider-effort-wire";
 
 export interface MacosLinuxRunOptions {

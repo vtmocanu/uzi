@@ -60,6 +60,11 @@ export type HarnessEffort = (typeof HARNESS_EFFORTS)[number];
 export function isHarnessEffort(value: unknown): value is HarnessEffort {
   return typeof value === "string" && (HARNESS_EFFORTS as readonly string[]).includes(value);
 }
+/** The closed set of a custom-provider model-map entry's optional `effort` (issue #5115): the
+ *  claim effort levels plus `off`, which asks the worker to send no reasoning effort for that
+ *  model. Keep in lockstep with the api `providers.ModelEntry.Effort` validation. */
+export const PROVIDER_MODEL_EFFORTS = [...HARNESS_EFFORTS, "off"] as const;
+export type ProviderModelEffort = (typeof PROVIDER_MODEL_EFFORTS)[number];
 export type SessionPresence = "present" | "absent" | "unknown";
 export type JsonObject = Readonly<Record<string, unknown>>;
 

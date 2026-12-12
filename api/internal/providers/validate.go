@@ -1,10 +1,15 @@
 package providers
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"sort"
+	"strings"
+
+	"github.com/vtmocanu/uzi/api/internal/agenttmpl"
 )
 
 // Bounds on user-supplied provider input (PRD #4320, untrusted input).
@@ -26,10 +31,68 @@ const HaikuAlias = "haiku"
 
 var modelNameRE = regexp.MustCompile(`^[A-Za-z0-9._:/@-]+$`)
 
-// ModelEntry is one mapped gateway model. ContextWindow is optional (tokens).
+// EffortOff is the effort value that sends no reasoning effort for a model-map entry (issue #5115). Every
+// other valid value is a member of agenttmpl.EffortLevels.
+const EffortOff = "off"
+
+// ModelEntry is one mapped gateway model. ContextWindow is optional (tokens). Effort is optional: empty
+// means the run's own effort applies; a level pins it for that model; EffortOff sends none.
+//
+// A present effort key must be a JSON string equal to a level or EffortOff. UnmarshalJSON never fails on
+// a bad effort (the outer decoder would answer a generic message); it records the bad presence in
+// effortInvalid and validateModelMap refuses it with a fixed message.
 type ModelEntry struct {
 	Model         string `json:"model"`
 	ContextWindow *int   `json:"context_window,omitempty"`
+	Effort        string `json:"effort,omitempty"`
+
+	effortInvalid bool
+}
+
+// UnmarshalJSON decodes an entry, tracking whether an effort key was present and valid. Unknown fields
+// are refused, as the strict request-body decoder did before this type owned its decoding.
+func (e *ModelEntry) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
+	var raw struct {
+		Model         string          `json:"model"`
+		ContextWindow *int            `json:"context_window"`
+		Effort        json.RawMessage `json:"effort"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&raw); err != nil {
+		return err
+	}
+	*e = ModelEntry{Model: raw.Model, ContextWindow: raw.ContextWindow}
+	if raw.Effort == nil {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(raw.Effort, &s); err != nil || !validEffort(s) {
+		e.effortInvalid = true
+		return nil
+	}
+	e.Effort = s
+	return nil
+}
+
+// validEffort reports whether s is one of agenttmpl.EffortLevels or EffortOff.
+func validEffort(s string) bool {
+	if s == EffortOff {
+		return true
+	}
+	for _, l := range agenttmpl.EffortLevels {
+		if s == l {
+			return true
+		}
+	}
+	return false
+}
+
+func effortRefusal(key string) error {
+	return fmt.Errorf("effort for %s must be one of %s or %s", key, strings.Join(agenttmpl.EffortLevels, ", "), EffortOff)
 }
 
 // ModelMap maps an engine-specific model key to its gateway model.
@@ -56,7 +119,7 @@ func ValidateKey(key string) error {
 // ModelAliases, haiku present, each model 1..MaxModelLen of [A-Za-z0-9._:/@-], and an optional
 // integer context window within [MinContextWindow, MaxContextWindow].
 func ValidateModelMap(m ModelMap) error {
-	return validateModelMap(m, ModelAliases, HaikuAlias)
+	return validateModelMap(m, ModelAliases, HaikuAlias, false)
 }
 
 // ValidateModelMapForEngine validates the exact model vocabulary of an engine.
@@ -65,13 +128,13 @@ func ValidateModelMapForEngine(engine string, m ModelMap) error {
 	case EngineClaude:
 		return ValidateModelMap(m)
 	case EngineCodex:
-		return validateModelMap(m, []string{"default", "gpt-6-astra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"}, "default")
+		return validateModelMap(m, []string{"default", "gpt-6-astra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"}, "default", true)
 	default:
 		return errors.New("unsupported provider engine")
 	}
 }
 
-func validateModelMap(m ModelMap, aliases []string, required string) error {
+func validateModelMap(m ModelMap, aliases []string, required string, codex bool) error {
 	if len(m) > MaxModelMapEntries {
 		return fmt.Errorf("model map must have at most %d entries", MaxModelMapEntries)
 	}
@@ -105,6 +168,26 @@ func validateModelMap(m ModelMap, aliases []string, required string) error {
 		}
 		if e.ContextWindow != nil && (*e.ContextWindow < MinContextWindow || *e.ContextWindow > MaxContextWindow) {
 			return fmt.Errorf("context_window for %s must be between %d and %d", k, MinContextWindow, MaxContextWindow)
+		}
+		if e.effortInvalid || (e.Effort != "" && !validEffort(e.Effort)) {
+			return effortRefusal(k)
+		}
+		if codex && e.Effort == EffortOff && CodexBuiltinEffortName(e.Model) {
+			return fmt.Errorf("effort off is not supported for gateway model %q: the Codex runtime applies its own default effort to that name", e.Model)
+		}
+	}
+	// Entries sharing a gateway model (case-insensitively) must agree on off: the Claude capability switch
+	// is keyed by the lowercased model name, so one name cannot be both off and not off.
+	seen := make(map[string]string, len(keys))
+	for _, k := range keys {
+		name := strings.ToLower(m[k].Model)
+		first, ok := seen[name]
+		if !ok {
+			seen[name] = k
+			continue
+		}
+		if (m[first].Effort == EffortOff) != (m[k].Effort == EffortOff) {
+			return fmt.Errorf("model map entries %s and %s use the same gateway model, so both or neither must set effort %s", first, k, EffortOff)
 		}
 	}
 	return nil

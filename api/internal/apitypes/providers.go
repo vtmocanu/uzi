@@ -2,10 +2,13 @@ package apitypes
 
 import "time"
 
-// ModelEntryDTO is one mapped gateway model of a provider (PRD #4320).
+// ModelEntryDTO is one mapped gateway model of a provider (PRD #4320). Effort is optional (issue #5115):
+// absent means the run's own effort applies; otherwise one of low, medium, high, xhigh, max or off (off
+// sends no reasoning effort for that model).
 type ModelEntryDTO struct {
 	Model         string `json:"model"`
 	ContextWindow *int   `json:"context_window,omitempty"`
+	Effort        string `json:"effort,omitempty"`
 }
 
 // ModelMapDTO carries the engine-specific model map. Claude requires haiku; Codex requires

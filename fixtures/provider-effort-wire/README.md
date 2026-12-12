@@ -111,3 +111,28 @@ Codex (app-server 0.172.0), first request at every level:
 
 Run both capture tests after a pin bump. A red test prints the projection it observed; review it, edit
 `wire.json` by hand and rerun. Anything that consumes this fixture must be updated with it.
+
+## Codex built-in slugs (issue #5115)
+
+`codex-builtin-slugs.json` pins which gateway model names the pinned Codex runtime (`codex_version`,
+`agent/codex/codex-package.lock`) resolves to a built-in model entry. For such a name Codex injects that
+entry's default `reasoning.effort` into the request when the caller sends no effort, so a custom-provider
+model-map entry that must send no effort (`off`) cannot use one. The Go validator and the agent worker both
+test against this file.
+
+- **`slugs`**: every model the runtime catalog lists. Captured by driving `codex app-server` with no
+  `model_catalog_json` and calling `model/list` with `includeHidden: true`, following `nextCursor` until it is
+  null (page size 5, three pages, 14 models; hidden entries are included). Each entry carries a default
+  reasoning effort. The list equals the catalog extracted from the binary.
+- **`match`**: the name-lookup rule, `slug_prefix_namespaced`. A name resolves to a built-in entry when the
+  name starts with a slug, or when the name has the form `<ns>/<rest>` and `<rest>` starts with a slug. `<ns>`
+  is one or more of `A-Za-z0-9_-`, and `<rest>` contains no `/`. The comparison is case sensitive and no
+  trimming is done (a trailing space or newline still matches, a leading space does not). No slug is a
+  prefix of another, so longest-prefix and any-prefix give the same answer for this catalog.
+- **`observed`**: names sent through a custom provider config (the shape `buildCodexProviderConfigToml` writes),
+  as the thread model with no `turn/start` effort, against a loopback Responses server. `effort_injected` is
+  whether the request carried `reasoning.effort`. An unknown name sends `reasoning: {"summary":"auto"}` only.
+  A matcher built from `slugs` and `match` must agree with every row.
+
+A Codex bump (`agent/codex/codex-package.lock`) requires re-capturing this file: re-list the catalog, re-run
+the wire check for the `observed` names and edit the file by hand.

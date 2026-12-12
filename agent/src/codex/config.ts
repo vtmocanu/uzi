@@ -253,7 +253,8 @@ export function buildCodexProviderConfigToml(opts: CodexProviderConfigOptions): 
     throw new TrustedExecutionRefusal("Codex provider model slot is unmapped");
   }
   const entry = binding.model_map[slot]!;
-  if (Object.keys(opts.binding.model_map[slot]!).some(key => key !== "model" && key !== "context_window")) {
+  // `effort` (issue #5115) is accepted but never rendered: no model_reasoning_effort is ever emitted.
+  if (Object.keys(opts.binding.model_map[slot]!).some(key => key !== "model" && key !== "context_window" && key !== "effort")) {
     throw new TrustedExecutionRefusal("Codex provider model received an unsupported option");
   }
   const providerName = codexCustomProviderName(binding);

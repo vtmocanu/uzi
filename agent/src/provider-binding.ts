@@ -11,6 +11,7 @@
 
 import { CODEX_MODEL_IDS } from "./codex/model-vocabulary.js";
 import type { EmittedMessage } from "./executor.js";
+import { PROVIDER_MODEL_EFFORTS, type ProviderModelEffort } from "./harness.js";
 import type { ClaimProviderBinding, ClaimClaudeProviderBinding, ClaimCodexProviderBinding, ClaimProviderModel } from "./protocol.js";
 import type { SdkCredential } from "./sdk-env.js";
 
@@ -113,17 +114,26 @@ function isLoopbackHost(hostname: string): boolean {
   return h === "localhost" || h === "::1" || /^127(?:\.\d{1,3}){3}$/.test(h);
 }
 
-function decodeModel(v: unknown, what: string): { model: string; context_window?: number } {
+function decodeModel(v: unknown, what: string): { model: string; context_window?: number; effort?: ProviderModelEffort } {
   if (!isRecord(v)) throw new ProviderBindingError(`${what} is not an object`);
   const model = v.model;
   if (typeof model !== "string" || !MODEL_PATTERN.test(model)) throw new ProviderBindingError(`${what} model is outside the allowed form`);
-  const out: { model: string; context_window?: number } = { model };
+  const out: { model: string; context_window?: number; effort?: ProviderModelEffort } = { model };
   if (v.context_window !== undefined) {
     const w = v.context_window;
     if (typeof w !== "number" || !Number.isInteger(w) || w < MIN_CONTEXT_WINDOW || w > MAX_CONTEXT_WINDOW) {
       throw new ProviderBindingError(`${what} context_window is outside ${MIN_CONTEXT_WINDOW}..${MAX_CONTEXT_WINDOW}`);
     }
     out.context_window = w;
+  }
+  // Presence-aware (issue #5115): a present `effort` must be one of the closed values; "", null and
+  // non-strings are refused, and the message never echoes the value. Absent stays absent.
+  if (Object.hasOwn(v, "effort")) {
+    const e = v.effort;
+    if (typeof e !== "string" || !(PROVIDER_MODEL_EFFORTS as readonly string[]).includes(e)) {
+      throw new ProviderBindingError(`${what} effort is outside the allowed values`);
+    }
+    out.effort = e as ProviderModelEffort;
   }
   return out;
 }

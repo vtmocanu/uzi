@@ -284,3 +284,52 @@ describe("Codex provider wire decode", () => {
     });
   }
 });
+
+// Issue #5115: the optional per-model `effort` of a model-map entry.
+describe("provider model-map entry effort decode", () => {
+  const LEVELS = ["low", "medium", "high", "xhigh", "max", "off"] as const;
+  const BAD: ReadonlyArray<readonly [string, unknown]> = [
+    ["empty string", ""], ["null", null], ["number", 3], ["boolean", true], ["object", {}], ["array", ["high"]],
+    ["unknown level", "extreme"], ["wrong case", "High"], ["padded", " high"], ["runtime token", "runtime"],
+  ];
+
+  for (const level of LEVELS) {
+    it(`keeps effort ${level} on Claude aliases and Codex slots`, () => {
+      const claude = decode(binding({ model_map: { haiku: { model: "corp-haiku", effort: level },
+        sonnet: { model: "corp-sonnet", context_window: 200_000, effort: level } } }))!;
+      assert.deepEqual(claude.model_map.haiku, { model: "corp-haiku", effort: level });
+      assert.deepEqual(claude.model_map.sonnet, { model: "corp-sonnet", context_window: 200_000, effort: level });
+      const codex = decodeProviderBinding({ provider: codexBinding({ model_map: {
+        default: { model: "gateway/default", effort: level }, "gpt-6-sol": { model: "gateway/sol", effort: level } } }) }, NOT_LOOPBACK_ENV)!;
+      assert.equal(codex.engine, "codex");
+      assert.deepEqual(codex.model_map.default, { model: "gateway/default", effort: level });
+      assert.deepEqual(codex.model_map["gpt-6-sol"], { model: "gateway/sol", effort: level });
+    });
+  }
+
+  for (const [name, value] of BAD) {
+    it(`refuses a present effort that is ${name} without echoing it`, () => {
+      const check = (e: unknown): boolean => e instanceof ProviderBindingError && /effort is outside the allowed values/.test(e.rule)
+        && (typeof value !== "string" || value === "" || !e.message.includes(value));
+      assert.throws(() => decode(binding({ model_map: { haiku: { model: "corp-haiku", effort: value } } })), check);
+      assert.throws(() => decode(binding({ model_map: { haiku: { model: "corp-haiku" }, opus: { model: "corp-opus", effort: value } } })), check);
+      assert.throws(() => decodeProviderBinding({ provider: codexBinding({ model_map: {
+        default: { model: "gateway/default", effort: value } } }) }, NOT_LOOPBACK_ENV), check);
+      assert.throws(() => decodeProviderBinding({ provider: codexBinding({ model_map: {
+        default: { model: "gateway/default" }, "gpt-6-sol": { model: "gateway/sol", effort: value } } }) }, NOT_LOOPBACK_ENV), check);
+    });
+  }
+
+  it("an absent effort stays absent: the decoded entries carry no effort key", () => {
+    const claude = decode(binding())!;
+    for (const entry of Object.values(claude.model_map)) assert.equal(Object.hasOwn(entry, "effort"), false);
+    const codex = decodeProviderBinding({ provider: codexBinding() }, NOT_LOOPBACK_ENV)!;
+    assert.ok(codex.engine === "codex");
+    for (const entry of Object.values(codex.model_map)) assert.equal(Object.hasOwn(entry, "effort"), false);
+    assert.deepEqual(codex.model_map.default, { model: "gateway/default", context_window: 8192 });
+  });
+
+  it("an explicitly undefined effort counts as present and is refused", () => {
+    assert.throws(() => decode(binding({ model_map: { haiku: { model: "corp-haiku", effort: undefined } } })), ProviderBindingError);
+  });
+});
