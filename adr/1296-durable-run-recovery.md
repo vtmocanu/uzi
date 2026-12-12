@@ -1341,8 +1341,10 @@ honoured only for a top-level operation (no parent recovery operation), and for 
 nested operation whose clamped deadline equals its wall-clock-honouring parent's.
 The runner sets it only on the outer launch rounds (`requireLaunchAuthority`
 and `cloneRemediationRound`). Eval trials (the clone round runs under the eval
-wall operation, a parent), enclosed launch rounds and every other caller keep
-today's plain timer byte for byte.
+wall operation, a parent), enclosed launch rounds and every other top-level
+caller keep today's plain timer byte for byte. Nested operations opened inside a
+launch round inherit the behaviour only when their clamped deadline equals the
+round's.
 
 **Qualification rule.** When the timer fires it reads `Date.now()` and
 `performance.now()` once each. It re-arms only if the wall clock is below the
@@ -1370,8 +1372,15 @@ wall clock reaches the deadline, retries as a fresh round.
 **Residuals.** A deadline that expires before the wait installs (the nested
 operation's pre-check or `withLock` entry) is unchanged. A launch round under an
 enclosing operation keeps the plain timer. A wall-clock step back between the
-deadline computation in `runner.ts` and `withRemediationLifecycle` can leave the
-two deadlines unequal, so the operation then aborts as today.
+outer round's arm and the nested restriction-facts arm leaves the nested raw
+deadline below the round's, so the nested operation keeps the plain timer and an
+early nested fire fails closed as before. A step back between the deadline
+computation in `runner.ts` and `withRemediationLifecycle` leaves the operation
+deadline below `deadlineAt`; the operation still re-arms to its own deadline, and
+the classifier then fails closed against `deadlineAt`. A timer that fires more
+than 1 ms early on the monotonic clock (possible where libuv's loop clock is
+coarser than `performance.now()`) is outside the qualification and aborts and
+fails closed as before.
 
 State is process-local; this amendment adds no storage-loss or power-loss
 durability guarantee.
@@ -1381,6 +1390,8 @@ Tests: the "#5130" cases in
 (direct and execute-level, one and ten milliseconds early, far-early and
 enclosing-parent controls),
 [git-recovery-wall-clock-timer.test.ts](../agent/test/git-recovery-wall-clock-timer.test.ts)
-(the budget arithmetic) and
+(the budget arithmetic and the nested same-deadline inheritance; the runner-level
+cases fire only the outer timer, so the nested-timer-first ordering is pinned by
+that unit only) and
 [eval-trial.test.ts](../agent/test/eval-trial.test.ts) (the eval clone keeps the
 plain timer).

@@ -5091,10 +5091,11 @@ export class RunRunner {
    * through launchControl; only an unknown stop or another failure rethrows the original error. "Its own
    * deadline" means the scope the labelled wait ran under (round.lockScope) aborted with
    * RecoveryDeadlineExhaustedError and Date.now() has reached the round's deadline; an abort before then
-   * (an enclosing deadline, an early notification) is unknown and fails closed. The round's own top-level
-   * deadline timer guarantees it aborts only once Date.now() reaches the deadline, within a 50 ms monotonic
-   * re-arm budget (a timer that fires early re-arms; past the budget it aborts and the round fails closed). The allowance is shared by
-   * every call site and separate from retainedDiscoveryRetries.
+   * (an enclosing deadline, an early notification) is unknown and fails closed. A top-level round's own
+   * deadline timer that is due on the monotonic clock but fires before Date.now() reaches its deadline
+   * re-arms within a 50 ms monotonic budget; a far-early fire or an exhausted budget still aborts at once
+   * and fails closed here. The allowance is shared by every call site and separate from
+   * retainedDiscoveryRetries.
    */
   private async withLaunchLockRetry<T>(flight: RunFlight, run: (round: LaunchRound) => Promise<T>): Promise<T> {
     // A failed round's catch holds the recovery-clone retention through the launch-retry writer (see
