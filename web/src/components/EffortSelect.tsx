@@ -22,6 +22,8 @@ export function EffortSelect({
   defaultLabel,
   runtimeLabel,
   ariaDescribedBy,
+  className,
+  disabled,
 }: {
   value: string;
   onChange: (effort: string) => void;
@@ -29,9 +31,18 @@ export function EffortSelect({
   defaultLabel: string;
   runtimeLabel?: string;
   ariaDescribedBy?: string;
+  className?: string;
+  disabled?: boolean;
 }) {
   return (
-    <Select id={id} aria-describedby={ariaDescribedBy} value={value} onChange={(e) => onChange(e.target.value)}>
+    <Select
+      id={id}
+      aria-describedby={ariaDescribedBy}
+      className={className}
+      disabled={disabled}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+    >
       <option value="">{defaultLabel}</option>
       {runtimeLabel !== undefined && <option value="runtime">{runtimeLabel}</option>}
       {EFFORT_LEVELS.map((lvl) => (

@@ -18,15 +18,15 @@ func TestResponsesProbe(t *testing.T) {
 		auth, tool reply
 		want       ProbeResult
 	}{
-		{"positive", reply{status: 200, body: good}, reply{status: 200, body: tool}, ProbeResult{AuthOK, ToolPassed}},
-		{"badbody", reply{status: 200, body: "{}"}, reply{}, ProbeResult{AuthInconclusive, ToolNotRun}},
-		{"401", reply{status: 401}, reply{}, ProbeResult{AuthRejected, ToolNotRun}},
-		{"403", reply{status: 403}, reply{}, ProbeResult{AuthRejected, ToolNotRun}},
-		{"500", reply{status: 500}, reply{}, ProbeResult{AuthInconclusive, ToolNotRun}},
-		{"oversized", reply{status: 200, body: strings.Repeat("x", MaxProbeResponseBytes+1)}, reply{}, ProbeResult{AuthInconclusive, ToolNotRun}},
-		{"timeout", reply{hang: true}, reply{}, ProbeResult{AuthInconclusive, ToolNotRun}},
-		{"badtool", reply{status: 200, body: good}, reply{status: 200, body: "{}"}, ProbeResult{AuthOK, ToolInconclusive}},
-		{"false", reply{status: 200, body: good}, reply{status: 200, body: strings.Replace(tool, "true", "false", 1)}, ProbeResult{AuthOK, ToolNotSupported}},
+		{"positive", reply{status: 200, body: good}, reply{status: 200, body: tool}, ProbeResult{AuthOK, ToolPassed, EffortNotRun, ""}},
+		{"badbody", reply{status: 200, body: "{}"}, reply{}, ProbeResult{AuthInconclusive, ToolNotRun, EffortNotRun, ""}},
+		{"401", reply{status: 401}, reply{}, ProbeResult{AuthRejected, ToolNotRun, EffortNotRun, ""}},
+		{"403", reply{status: 403}, reply{}, ProbeResult{AuthRejected, ToolNotRun, EffortNotRun, ""}},
+		{"500", reply{status: 500}, reply{}, ProbeResult{AuthInconclusive, ToolNotRun, EffortNotRun, ""}},
+		{"oversized", reply{status: 200, body: strings.Repeat("x", MaxProbeResponseBytes+1)}, reply{}, ProbeResult{AuthInconclusive, ToolNotRun, EffortNotRun, ""}},
+		{"timeout", reply{hang: true}, reply{}, ProbeResult{AuthInconclusive, ToolNotRun, EffortNotRun, ""}},
+		{"badtool", reply{status: 200, body: good}, reply{status: 200, body: "{}"}, ProbeResult{AuthOK, ToolInconclusive, EffortNotRun, ""}},
+		{"false", reply{status: 200, body: good}, reply{status: 200, body: strings.Replace(tool, "true", "false", 1)}, ProbeResult{AuthOK, ToolNotSupported, EffortNotRun, ""}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -106,11 +106,11 @@ func TestResponsesRedirects(t *testing.T) {
 				}
 				redir := reply{status: status, location: receiver.srv.URL}
 				auth, tool := redir, reply{}
-				want := ProbeResult{AuthInconclusive, ToolNotRun}
+				want := ProbeResult{AuthInconclusive, ToolNotRun, EffortNotRun, ""}
 				if step == "tool" {
 					auth = reply{status: 200, body: `{"object":"response","output":[]}`}
 					tool = redir
-					want = ProbeResult{AuthOK, ToolInconclusive}
+					want = ProbeResult{AuthOK, ToolInconclusive, EffortNotRun, ""}
 				}
 				g := newGateway(t, auth, tool)
 				p, _ := testProber(t, g, true, "127.0.0.1")

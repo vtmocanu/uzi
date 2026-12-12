@@ -243,8 +243,9 @@ func TestProviderTestEvidenceLockWaitLiveDB(t *testing.T) {
 				if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), errBusyProviderProbeMessage) {
 					t.Fatalf("%s = %d %s, want 409 %q (a 429 would mean the admission slot was never freed)", label, rec.Code, rec.Body.String(), errBusyProviderProbeMessage)
 				}
-				if n := len(gw.seenAuth()) - gatewayBefore; n != 2*(i+1) {
-					t.Errorf("%s: %d new gateway requests in all, want %d", label, n, 2*(i+1))
+				// A body-less Test sends the auth, tool and (issue #5112) built-in effort request.
+				if n := len(gw.seenAuth()) - gatewayBefore; n != 3*(i+1) {
+					t.Errorf("%s: %d new gateway requests in all, want %d", label, n, 3*(i+1))
 				}
 				if got, _ := providerEvidenceSnapshot(t, f, p.ID); got != e0 {
 					t.Errorf("%s changed the result row:\n got %s\nwant %s", label, got, e0)
@@ -369,8 +370,8 @@ func TestProviderTestEvidenceLockWaitLiveDB(t *testing.T) {
 			if rec.Code != wantCode || (c.commit && !strings.Contains(rec.Body.String(), "edited or removed while it was being tested")) {
 				t.Errorf("test = %d %s, want %d", rec.Code, rec.Body.String(), wantCode)
 			}
-			if n := len(gw.seenAuth()) - gatewayBefore; n != 2 {
-				t.Errorf("new gateway requests = %d, want the probe's two", n)
+			if n := len(gw.seenAuth()) - gatewayBefore; n != 3 {
+				t.Errorf("new gateway requests = %d, want the probe's three (auth, tool, built-in effort)", n)
 			}
 			got, at := providerEvidenceSnapshot(t, f, p.ID)
 			switch {

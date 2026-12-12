@@ -21,12 +21,18 @@ import (
 )
 
 // Admin Test of an organization key (PRD #4540 M1): POST /api/admin/providers/{id}/test dials the
-// definition's own gateway with its organization key (two steps: a bounded request and a forced
-// single-tool request, exactly as the per-user Test) and records the verdict as evidence for that exact
-// key and revision. The key is opened for the call and the opened buffer is zeroed after it; the header
-// strings built by providers.Probe and request copies are Go strings and are not cleared. The response,
-// the audit line and every error carry the two verdicts and nothing from the gateway; the response
-// alone may also carry the fixed key-shape category of the tested key (issue #4948), never the key.
+// definition's own gateway with its organization key (a bounded request, a forced single-tool request,
+// exactly as the per-user Test, and, only when the caller names a level, the effort request of issue
+// #5112) and records the auth and tool verdicts as evidence for that exact key and revision. The key is
+// opened for the call and the opened buffer is zeroed after it; the header strings built by
+// providers.Probe and request copies are Go strings and are not cleared. The response, the audit line
+// and every error carry the verdicts and nothing from the gateway; the response alone may also carry the
+// fixed key-shape category of the tested key (issue #4948), never the key, and the effort check, which
+// is returned only: it is neither stored nor written to the audit line.
+//
+// The optional body {"effort": "<level>"} names the level to check. An organization key has no
+// preference of its own to resolve, so without a level the effort check is not_run with reason
+// level_required (auth and tool still run).
 //
 // Steps: (1) capture the definition and its key's identity in one read; (2) admission (allowlist, profile,
 // then the per-definition limiter; the audit boundary starts here); (3) read and open the sealed key;
@@ -96,6 +102,16 @@ func (h *Handler) AdminTestSharedProvider(w http.ResponseWriter, r *http.Request
 	id, ok := httpx.PathUUID(w, r, "id", "provider")
 	if !ok {
 		return
+	}
+	// A refused body is a 400 before the capture, admission and the audit boundary: no limiter slot is
+	// consumed and no audit line is written.
+	effort, ok := decodeProviderTestEffort(w, r)
+	if !ok {
+		return
+	}
+	effortSource := ""
+	if effort != "" {
+		effortSource = effortSourceRequested
 	}
 
 	// No instance secret box means no key can be opened. Refused before the capture and admission, so no
@@ -215,12 +231,12 @@ func (h *Handler) AdminTestSharedProvider(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// 5. The listener's 15 s WriteTimeout would cut a probe (two steps of up to 20 s) short.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(2*providers.DefaultProbeStepTimeout + providerProbeResponseGrace))
+	// 5. The listener's 15 s WriteTimeout would cut a probe (three steps of up to the step timeout each) short.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(providerProbeWriteDeadline(prober.StepTimeout())))
 
 	// 6. Dial. The probe follows no redirects; it classifies every failure and returns an error only for
-	// a destination that is not allowed, before any I/O.
-	res, err := prober.Probe(r.Context(), providers.ProbeTarget{Protocol: snap.Protocol, BaseURL: entry, AuthStyle: snap.AuthStyle, Model: model, Key: key})
+	// a destination that is not allowed, before any I/O. Without a level it makes no effort request.
+	res, err := prober.Probe(r.Context(), providers.ProbeTarget{Protocol: snap.Protocol, BaseURL: entry, AuthStyle: snap.AuthStyle, Model: model, Key: key, Effort: effort})
 	if errors.Is(err, providers.ErrBaseURLNotAllowed) {
 		outcome = probeOutcomeRefusedNotAllowed
 		writeBaseURLRefusal(w)
@@ -261,6 +277,7 @@ func (h *Handler) AdminTestSharedProvider(w http.ResponseWriter, r *http.Request
 	httpx.JSON(w, http.StatusOK, apitypes.ProviderTestResultDTO{
 		Probe:           &apitypes.ProviderProbeDTO{AuthResult: res.Auth, ToolResult: res.Tool, ProbedAt: time.Now().UTC()},
 		KeyShapeWarning: keyShape,
+		EffortCheck:     providerEffortCheck(res, effort, effortSource, model, providers.EffortReasonLevelRequired),
 	})
 }
 

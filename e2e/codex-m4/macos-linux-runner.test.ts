@@ -23,6 +23,7 @@ const OPTS: MacosLinuxRunOptions = {
   arch: "arm64",
   agentDir: "/Users/dev/uzi/agent",
   e2eDir: "/Users/dev/uzi/e2e",
+  effortWireFixtureDir: "/Users/dev/uzi/fixtures/provider-effort-wire",
   depsVolume: "uzi-codex-m4-deps",
   codexVolume: "uzi-codex-m4-codex",
 };
@@ -137,6 +138,16 @@ describe("buildMacosLinuxRunPlan argv invariants", () => {
       );
     }
   });
+  it("execute mounts the provider effort wire fixture READ-ONLY where the P test reads it", () => {
+    assert.ok(
+      plan.execute.some((a) => a === `${OPTS.effortWireFixtureDir}:/work/fixtures/provider-effort-wire:ro`),
+      "execute mounts fixtures/provider-effort-wire read-only at /work/fixtures/provider-effort-wire",
+    );
+    assert.ok(
+      plan.execute.includes("../e2e/codex-m4/provider-effort-wire.test.ts"),
+      "execute runs provider-effort-wire.test.ts",
+    );
+  });
   it("scratch ownership follows the configured execution uid and gid", () => {
     const custom = buildMacosLinuxRunPlan({ ...OPTS, user: "2000:3000" });
     assert.ok(custom.execute.includes("2000:3000"));
@@ -194,6 +205,7 @@ describe("executeMacosLinuxRun orchestration", () => {
       etcCodexPresent: false,
       agentDir: OPTS.agentDir,
       e2eDir: OPTS.e2eDir,
+      effortWireFixtureDir: OPTS.effortWireFixtureDir,
       runStage: (argv) => {
         argvs.push(argv);
         return 0;

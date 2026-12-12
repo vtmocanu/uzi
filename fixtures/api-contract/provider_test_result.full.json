@@ -4,5 +4,12 @@
     "tool_result": "x",
     "probed_at": "2020-01-02T03:04:05Z"
   },
-  "key_shape_warning": "structural_character"
+  "key_shape_warning": "structural_character",
+  "effort_check": {
+    "outcome": "not_run",
+    "level": "medium",
+    "model": "x",
+    "source": "user_default",
+    "reason": "auth_not_ok"
+  }
 }

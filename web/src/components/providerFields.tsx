@@ -5,7 +5,7 @@
 //
 // Every string here (URLs, model names) is untrusted and rendered as React text only.
 
-import type { ProviderAuthStyle, ProviderDTO, ProviderModelMap, ProviderModelRole } from "../lib/api";
+import type { ProviderAuthStyle, ProviderDTO, ProviderModelMap, ProviderModelRole, ProviderProbe } from "../lib/api";
 import { sanitizeLabel } from "../lib/sanitizeLabel";
 import { Field, Input, Select } from "./ui";
 
@@ -27,6 +27,19 @@ export const rolesFor = (engine: Engine) => engine === "codex" ? CODEX_ROLES : R
 export const AUTH_LABELS: Record<ProviderAuthStyle, string> = {
   bearer: "Authorization: Bearer",
   x_api_key: "x-api-key",
+};
+
+// The words for a stored or fresh Test result, shared by both provider pages and the effort card.
+export const AUTH_RESULT_TEXT: Record<ProviderProbe["auth_result"], string> = {
+  ok: "Authentication worked",
+  rejected: "Authentication rejected by the gateway",
+  inconclusive: "Authentication check inconclusive",
+};
+export const TOOL_RESULT_TEXT: Record<NonNullable<ProviderProbe["tool_result"]>, string> = {
+  passed: "Tool use passed",
+  not_supported: "Tool use not supported by the gateway",
+  inconclusive: "Tool use check inconclusive",
+  not_run: "Tool use check not run",
 };
 
 const MODEL_RE = /^[A-Za-z0-9._:/@-]{1,256}$/;

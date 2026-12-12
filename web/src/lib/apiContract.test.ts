@@ -657,6 +657,7 @@ import type {
   AdminSharedProvider,
   AdminSharedProviderList,
   ProviderDTO,
+  ProviderEffortCheck,
   ProviderKeyShapeWarning,
   ProviderTestResult,
 } from "./apiTypes";
@@ -670,6 +671,9 @@ import type {
   // The Test body (PRD #4322 D38): the populated fixture carries key_shape_warning, the zero one
   // omits it (omitempty) and records the nil probe pointer as null.
   const testResultKeys: never = null as unknown as KeyDifference<ProviderTestResult, typeof providerTestResultFull>;
+  // The nested effort check (issue #5112): the populated fixture carries every member, and a key
+  // either side adds or drops fails here.
+  const effortCheckKeys: never = null as unknown as KeyDifference<ProviderEffortCheck, typeof providerTestResultFull.effort_check>;
 
   const providerEmpty: ZeroOf<ProviderDTO> = providerZero;
   const providerRecorded: Widen<ProviderDTO> = providerFull;
@@ -681,7 +685,7 @@ import type {
   const testResultEmpty: ZeroOf<ProviderTestResult> = providerTestResultZero;
   const testResultRecorded: Widen<ProviderTestResult> = providerTestResultFull;
   void [
-    providerKeys, sharedKeys, listKeys, listRowKeys, testResultKeys,
+    providerKeys, sharedKeys, listKeys, listRowKeys, testResultKeys, effortCheckKeys,
     providerEmpty, providerRecorded, sharedEmpty, sharedRecorded, listEmpty, listRecorded, testResultEmpty, testResultRecorded,
   ];
 }
@@ -693,6 +697,22 @@ describe("provider Test result contract (PRD #4322 D38)", () => {
   it("records a key_shape_warning the client's union names", () => {
     const KNOWN: Record<ProviderKeyShapeWarning, true> = { structural_character: true, number_only: true };
     expect(Object.prototype.hasOwnProperty.call(KNOWN, providerTestResultFull.key_shape_warning)).toBe(true);
+  });
+
+  // Issue #5112: the same literal-pinning for the closed vocabularies of effort_check.
+  it("records an effort_check whose closed members the client's unions name", () => {
+    const check: ProviderEffortCheck = providerTestResultFull.effort_check as ProviderEffortCheck;
+    const OUTCOMES: Record<ProviderEffortCheck["outcome"], true> = { accepted: true, rejected: true, inconclusive: true, not_run: true };
+    const LEVELS: Record<NonNullable<ProviderEffortCheck["level"]>, true> = { low: true, medium: true, high: true, xhigh: true, max: true };
+    const SOURCES: Record<NonNullable<ProviderEffortCheck["source"]>, true> = { requested: true, user_default: true, builtin: true };
+    const REASONS: Record<NonNullable<ProviderEffortCheck["reason"]>, true> = {
+      auth_not_ok: true, runtime_default: true, level_required: true, no_wire_value: true,
+    };
+    expect(Object.prototype.hasOwnProperty.call(OUTCOMES, check.outcome)).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(LEVELS, check.level ?? "")).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(SOURCES, check.source ?? "")).toBe(true);
+    expect(Object.prototype.hasOwnProperty.call(REASONS, check.reason ?? "")).toBe(true);
+    expect(providerTestResultZero.effort_check).toBeNull();
   });
 });
 

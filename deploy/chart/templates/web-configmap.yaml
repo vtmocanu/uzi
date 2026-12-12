@@ -93,6 +93,26 @@ data:
             proxy_set_header X-Forwarded-Proto $scheme;
         }
 
+        # Provider Test (POST /api/me/providers/<id>/test and /api/admin/providers/<id>/test):
+        # up to three 20 s gateway probe steps and a 70 s api write deadline, so the 60 s
+        # proxy_read_timeout default of /api/ could cut a slow Test. 90 s is that deadline plus
+        # grace, for these two routes only. Same headers as /api/ (XFF appended).
+        location ~ "^/api/(me|admin)/providers/[0-9a-fA-F-]{36}/test$" {
+            gzip off;
+            proxy_read_timeout 90s;
+    {{ if .Values.web.nginx.dynamicResolution }}
+            set $api_upstream {{ $svc }}.{{ $ns }}.svc.cluster.local:{{ $port }};
+            proxy_pass http://$api_upstream$request_uri;
+    {{ else }}
+            proxy_pass http://{{ $svc }}:{{ $port }};
+    {{ end }}
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+
         # Exact semantic approval echoes (#1230). The API still applies the
         # ordinary 1 MiB input limit and exact owner/presentation authority.
         location ~ "^/api/runs/[0-9a-fA-F-]{36}/(inputs|completion/decision)$" {

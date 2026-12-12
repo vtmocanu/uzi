@@ -961,8 +961,10 @@ const realApi = {
     request<{ claude_provider_id: string | null }>("PUT", "/me/providers/claude-source", { provider_id: providerId }),
   setCodexProviderSource: (providerId: string | null) =>
     request<{ codex_provider_id: string | null }>("PUT", "/me/providers/codex-source", { provider_id: providerId }),
-  testProvider: (id: string) =>
-    request<ProviderTestResult>("POST", `/me/providers/${id}/test`),
+  // Issue #5112: effort is the level the effort check sends. Without one the request carries no
+  // body and the server checks the caller's own effort preference for the provider's engine.
+  testProvider: (id: string, effort?: string) =>
+    request<ProviderTestResult>("POST", `/me/providers/${id}/test`, effort ? { effort } : undefined),
   testSecret: (kind: "anthropic_token" | "codex_auth" | "openai_api_key", id: string) =>
     request<TestSecretResult>("POST", `/me/secrets/${kind}/${id}/test`),
   // PRD #104 M2 token CRUD. create/rename/set-default/rotate/delete are all
@@ -2462,8 +2464,10 @@ const realApi = {
     request<{ provider: AdminSharedProvider }>("PATCH", `/admin/providers/${encodeURIComponent(id)}/key/enabled`, { enabled }),
   adminDeleteOperatorKey: (id: string) =>
     request<{ provider: AdminSharedProvider }>("DELETE", `/admin/providers/${encodeURIComponent(id)}/key`),
-  adminTestOperatorKey: (id: string) =>
-    request<ProviderTestResult>("POST", `/admin/providers/${encodeURIComponent(id)}/test`),
+  // Issue #5112: an organization key's effort check runs only with an explicit level. Without one
+  // the request carries no body and effort_check comes back not_run, reason level_required.
+  adminTestOperatorKey: (id: string, effort?: string) =>
+    request<ProviderTestResult>("POST", `/admin/providers/${encodeURIComponent(id)}/test`, effort ? { effort } : undefined),
   // Recipient grants of an operator_key definition (PRD #4540 M2). The page read sits in the admin
   // read group; the writes are cookie-only admin routes. PUT/DELETE of a grant and the all-users PUT
   // are idempotent 204s; PUT of an unknown user is a 404 user_not_found, a new grant at the cap a

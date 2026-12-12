@@ -274,6 +274,16 @@ server {
         default_type application/json;
         alias /usr/share/nginx/stub/files.json;
     }
+    # Provider Test routes and the /api/ reference: each answers with the X-Forwarded-For the web
+    # nginx sent it, so the test routes can be compared with what /api/ forwards.
+    location ~ "^/api/(me|admin)/providers/[0-9a-fA-F-]{36}/test$" {
+        default_type text/plain;
+        return 200 'PROVIDER-TEST-STUB xff=[$http_x_forwarded_for]';
+    }
+    location = /api/xff-echo {
+        default_type text/plain;
+        return 200 'XFF-ECHO xff=[$http_x_forwarded_for]';
+    }
 }
 STUBCONF
 # This endpoint proves both cookie directions without echoing either header to output.
@@ -416,7 +426,9 @@ start_ctr() {
   fi
 }
 
-start_ctr "wnginx-$$-up" "$W/stub.conf" "" --network-alias api --network-alias modup --network-alias modup.uzi.svc.cluster.local --dns-option ndots:0
+# api.uzi.svc.cluster.local is the host the chart's dynamic-resolution api upstream expands to
+# (web.nginx.apiServiceName `api` in the release namespace `uzi` rendered above).
+start_ctr "wnginx-$$-up" "$W/stub.conf" "" --network-alias api --network-alias api.uzi.svc.cluster.local --network-alias modup --network-alias modup.uzi.svc.cluster.local --dns-option ndots:0
 # docker cp creates a missing destination directory when the source is a directory.
 docker cp "$STUB/." "wnginx-$$-up:/usr/share/nginx/stub" || broken "docker cp stub fixtures failed"
 docker start "wnginx-$$-up" >/dev/null || { container_logs "wnginx-$$-up"; broken "stub upstream did not start"; }
@@ -513,6 +525,67 @@ has_status() { [ "$STATUS" = "$1" ]; }
 no_ce() { [ "$(hcount "$1" content-encoding)" = 0 ]; }
 not_index() { ! grep -q INDEX-MARKER "$W/$1.b"; }
 cc_not_immutable() { ! hhas "$1" cache-control immutable; }
+
+# Provider Test routes (POST /api/{me,admin}/providers/<uuid>/test). The api's write deadline for
+# them is 70 s, so they carry their own proxy_read_timeout (90 s), and only they do. The block
+# helpers read a rendered conf (compose, chart static or chart dynamic); a missing location
+# yields an empty block and so a failed check, never a broken instrument.
+SPOOF_XFF="203.0.113.9"
+PTEST_UUID="12345678-1234-4123-8123-123456789012"
+PTEST_HEADER='location ~ "^/api/(me|admin)/providers/[0-9a-fA-F-]{36}/test$" {'
+API_HEADER='location /api/ {'
+# loc_block <conf> <exact-location-header>: that location's lines, through its closing brace.
+loc_block() {
+  awk -v hdr="$2" '
+    !inb { l = $0; sub(/^[ \t]+/, "", l); sub(/[ \t]+$/, "", l); if (l == hdr) inb = 1 }
+    inb { print }
+    inb && /^[ \t]*}[ \t]*$/ { exit }
+  ' "$1"
+}
+# loc_xff <conf> <header>: the trimmed X-Forwarded-For proxy_set_header line of that location.
+loc_xff() { loc_block "$1" "$2" | grep -E '^[[:space:]]*proxy_set_header[[:space:]]+X-Forwarded-For[[:space:]]' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' || true; }
+ptest_loc_exists() { [ -n "$(loc_block "$1" "$PTEST_HEADER")" ]; }
+ptest_read_timeout() { loc_block "$1" "$PTEST_HEADER" | grep -Eqx '[[:space:]]*proxy_read_timeout 90s;[[:space:]]*'; }
+api_no_read_timeout() { [ -n "$(loc_block "$1" "$API_HEADER")" ] && ! loc_block "$1" "$API_HEADER" | grep -q 'proxy_read_timeout'; }
+ptest_xff_matches_api() {
+  local t a
+  t=$(loc_xff "$1" "$PTEST_HEADER"); a=$(loc_xff "$1" "$API_HEADER")
+  [ -n "$t" ] && [ "$t" = "$a" ]
+}
+# provider_test_static <variant>: the rendered conf of that variant.
+provider_test_static() {
+  local conf="$W/$1.conf"
+  check "provider Test location exists" ptest_loc_exists "$conf"
+  check "provider Test location sets proxy_read_timeout 90s" ptest_read_timeout "$conf"
+  check "/api/ location keeps the default proxy_read_timeout" api_no_read_timeout "$conf"
+  check "provider Test X-Forwarded-For line equals the /api/ one" ptest_xff_matches_api "$conf"
+}
+# xff_of <tag>: the X-Forwarded-For the stub reports having received.
+xff_of() { sed -n 's/.*xff=\[\(.*\)\].*/\1/p' "$W/$1.b" | head -n 1; }
+xff_equals() { [ -n "$2" ] && [ "$(xff_of "$1")" = "$2" ]; }
+xff_spoof_dropped() { case "$1" in *"$SPOOF_XFF"*) return 1 ;; *) [ -n "$1" ] ;; esac; }
+xff_spoof_kept() { case "$1" in "$SPOOF_XFF, "?*) return 0 ;; *) return 1 ;; esac; }
+# provider_test_routes <variant> <port> <overwrite|append>: both Test routes reach the stub with
+# the same X-Forwarded-For as /api/ forwards for the same request, and that value follows the
+# variant's policy (compose drops a client-supplied XFF, the chart appends to it).
+provider_test_routes() {
+  local v="$1" port="$2" mode="$3" ref scope tag
+  fetch "$v-xffref" "$port" /api/xff-echo -X POST -H "X-Forwarded-For: $SPOOF_XFF" --data '{}'
+  check "/api/ reference: status 200 (got $STATUS)" has_status 200
+  ref=$(xff_of "$v-xffref")
+  if [ "$mode" = overwrite ]; then
+    check "/api/ reference: a client-supplied X-Forwarded-For is overwritten" xff_spoof_dropped "$ref"
+  else
+    check "/api/ reference: a client-supplied X-Forwarded-For is appended to" xff_spoof_kept "$ref"
+  fi
+  for scope in me admin; do
+    tag="$v-ptest-$scope"
+    fetch "$tag" "$port" "/api/$scope/providers/$PTEST_UUID/test" -X POST -H "X-Forwarded-For: $SPOOF_XFF" --data '{}'
+    check "POST /api/$scope/providers/<id>/test: status 200 (got $STATUS)" has_status 200
+    check "POST /api/$scope/providers/<id>/test: reaches the stub's Test location" body_has "$tag" PROVIDER-TEST-STUB
+    check "POST /api/$scope/providers/<id>/test: X-Forwarded-For equals the /api/ one" xff_equals "$tag" "$ref"
+  done
+}
 
 # Runtime web modules helpers. cc_is: exactly one Cache-Control header, with exactly this value.
 cc_is() { [ "$(hcount "$1" cache-control)" = 1 ] && [ "$(hvals "$1" cache-control)" = "$2" ]; }
@@ -693,6 +766,8 @@ for v in $VARIANTS; do
     fetch "$v-apifiles" "$port" /api/v1/files
     check "/api/v1/files: status 200 (got $STATUS)" has_status 200
     check "/api/v1/files: reaches the stub" raw_eq "$v-apifiles" "$STUB/files.json"
+    provider_test_static "$v"
+    if [ "$v" = compose ]; then provider_test_routes "$v" "$port" overwrite; else provider_test_routes "$v" "$port" append; fi
     for owner_path in inputs completion/decision; do
       owner_input=/api/runs/12345678-1234-4123-8123-123456789012/$owner_path
       owner_tag=${owner_path//\//-}
@@ -814,6 +889,9 @@ mod_cell "asset 200" "$V-m-a200" "$port" /modules/example/assets/app-0123abcd.js
 mod_cell "cc module entry" "$V-m-cc200" "$port" /modules/cc/remoteEntry.js 200 no-cache
 mod_cell "unresolvable upstream" "$V-m-dns" "$port" /modules/ghost-dns/x 502 no-store
 mod_cell "refused upstream" "$V-m-conn" "$port" /modules/ghost-conn/x 502 no-store
+# Dynamic resolution: the api upstream is api.uzi.svc.cluster.local, which the stub answers to.
+provider_test_static chartdyn
+provider_test_routes chartdyn "$port" append
 fetch "$V-spa" "$port" /
 check "/ is still served with absent module upstreams (got $STATUS)" has_status 200
 check "/ is the SPA index" raw_eq "$V-spa" "$DOC/index.html"

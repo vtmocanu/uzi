@@ -3144,7 +3144,8 @@ uzi provider create --name corp-gw --base-url https://gw.example.com/anthropic \
 uzi provider create --engine codex --name code-gw --base-url https://gw.example.com/openai \
   --model default=gw-model-a:200000 --model gpt-6-sol=gw-model-b:200000
 uzi provider edit corp-gw --name corp --model haiku=corp-haiku:200000
-uzi provider test corp                         # auth and tool-call results, separately
+uzi provider test corp                         # auth, tool-call and effort results, separately
+uzi provider test corp --effort high           # check a named effort level
 uzi provider retire corp
 uzi provider use corp                          # select as the source of the provider's own engine
 uzi provider use --none --engine claude        # clear one engine's source (or --engine codex)
@@ -3166,12 +3167,28 @@ Codex: `default` (required) plus the optional Codex model ids `gpt-6-astra`, `gp
 source](./providers.md#use-a-provider-as-your-codex-source).
 
 `test` prints an `auth:` line (`ok`, `rejected`, `inconclusive`) and a `tools:` line (`passed`,
-`not_supported`, `inconclusive`, `not_run`), then "Neither result certifies full compatibility
-with its engine." `--json` carries the same fields. When up-to-date workers would refuse
+`not_supported`, `inconclusive`, `not_run`), then an `effort:` line, the caveat "A pass means only
+that the gateway accepted this one request; it may ignore effort, or behave differently for another
+model, a run override or a subagent." and "No result certifies full compatibility with its engine."
+The effort line is `effort: <outcome> (<level>, model <model>)` with the outcome `accepted`,
+`rejected` or `inconclusive`, or `Effort check not run: <reason>` (the web's wording) with one of
+"authentication did not succeed", "Runtime default (no effort level is sent)", "this provider is
+tested only with an explicit level (pass --effort)" or "this gateway has no effort value to send for
+this level"; a reason the CLI does not know prints `Effort check not run: reason not recognised`. A
+server that predates the check prints `effort: not reported by this server`.
+
+`--effort <level>` (`low`, `medium`, `high`, `xhigh` or `max`) picks the level to check; any other
+value is a usage error (exit 2) before anything is sent. Without it, the level is your own effort
+preference for the provider's engine, and a Runtime default preference sends no effort
+(`not run`). `--json` adds `effort_check` with `outcome`, `level`, `model` (the probe model),
+`source` (`requested`, `user_default` or `builtin`) and `reason` (`not_run` only); it is omitted when
+the server predates the check. The
+effort check is returned only, never stored, so it is not in `uzi provider list`. A test can take up
+to 90 seconds and the command waits that long. When up-to-date workers would refuse
 cross-checks with the key, `test` also prints one `warning:` line on stderr in every mode, `--quiet`
 included, and `--json` adds `key_shape_warning` (`structural_character` or `number_only`); the exit
-code is unchanged. See [The key](./providers.md#the-key). Tests are limited to one at a time and 30
-per hour per user.
+code is unchanged. See [The key](./providers.md#the-key) and [Test](./providers.md#test). Tests are
+limited to one at a time and 30 per hour per user.
 
 Web-only, deliberately: the **API key** (add, replace, remove, enable), a **base URL or auth
 style change**, and **deleting** a provider. There is no key verb or flag, so a stolen CLI token

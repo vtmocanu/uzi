@@ -26,12 +26,19 @@
 // definition and the unknown-id 404 otherwise. Selecting one as the source of its own engine applies
 // the usual usability check; an ungranted one, or one of the other engine, is a 404. A revocation
 // keeps the stored selection, which then drops out of the list like a deleted one.
+//
+// Test's effort check (issue #5112) is returned, never stored, as on the server. A body level outside
+// the five is the server's fixed 400; with no level the user route checks the demo user's own
+// preference for the engine, and the admin route answers not_run level_required. Which levels pass is
+// a property of the gateway, so it keys on the base URL (see GATEWAY_LIMITS).
 
 import type {
   AdminSharedProvider,
   AdminSharedProviderCreateInput,
   CreateProviderInput,
   ProviderDTO,
+  ProviderEffortCheck,
+  ProviderModelMap,
   ProviderProbe,
 } from "../../lib/api";
 import { ApiError } from "../../lib/apiError";
@@ -43,6 +50,7 @@ import {
   type MockOperatorProvider,
 } from "../data";
 import { delay, mockScenario, requireAdmin, requireSession, users } from "./shared";
+import { mockOrdinaryEffortPreference } from "./settings";
 
 const SHARED_CAP = 50;
 // The server's maxProviderGrants (api/internal/handler/providers_admin_grants.go).
@@ -233,6 +241,98 @@ function checkUrl(url: string): void {
   }
 }
 
+// ── Test's effort check (issue #5112) ─────────────────────────────────────────
+const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+type EffortLevel = (typeof EFFORT_LEVELS)[number];
+const isEffortLevel = (v: unknown): v is EffortLevel => typeof v === "string" && (EFFORT_LEVELS as readonly string[]).includes(v);
+
+// What a demo gateway supports, by base URL; a gateway not listed takes tools and all five levels.
+// The internal gateway is the limited one the seeded team-gateway row describes: its stored result
+// reads "Tool use not supported", and a Test keeps saying so. Its effort support is the gateway's in
+// issue #5112: it accepts only low, high and xhigh, and answers any other level with the 400 body
+// below, which the Test classifies as rejected. So a Test at the uzi default (medium) shows a
+// rejection, and high shows a pass. The organization gateway takes every level, so the admin page
+// shows a pass.
+const GATEWAY_LIMITS: Record<string, { toolUse: boolean; effortLevels: readonly EffortLevel[] }> = {
+  "https://llm-gateway.example.internal/anthropic": { toolUse: false, effortLevels: ["low", "high", "xhigh"] },
+};
+
+// The error body the limited gateway answers a refused level with: the shape observed from the real
+// gateway, with the sent level quoted. It is the only place the mock holds gateway text; the Test
+// reads a verdict from it and the response carries none of it.
+const gatewayRefusalBody = (level: string) =>
+  JSON.stringify({
+    error: {
+      message: `OpenAIException - unsupported reasoning_effort value: '${level}', expected one of ('xhigh','high','low','off')`,
+      type: "invalid_request_error",
+      param: null,
+      code: "400",
+    },
+  });
+
+// A narrow mirror of the server's F3 shape check: the whole lower-cased message is `unsupported
+// reasoning_effort value: '<v>', expected one of (...)`, with an optional `<word>exception - `
+// prefix, and the quoted value is the level that was sent. The real classifier, with its other
+// shapes and vetoes, lives in api/internal/providers/effort_classify.go.
+const GATEWAY_REFUSAL_SHAPE =
+  /^(?:[a-z0-9_]+exception - )?unsupported reasoning_effort value: '([a-z0-9_-]+)', expected one of \('[a-z0-9_-]+'(?:,'[a-z0-9_-]+')*\)$/;
+function refusesSentLevel(body: string, sent: string): boolean {
+  try {
+    const message = (JSON.parse(body) as { error?: { message?: unknown } }).error?.message;
+    return typeof message === "string" && GATEWAY_REFUSAL_SHAPE.exec(message.toLowerCase())?.[1] === sent;
+  } catch {
+    return false;
+  }
+}
+
+// The Test's verdict for one gateway answer to the effort request: a 2xx is accepted, a 400 whose
+// body refuses the sent level is rejected, and any other answer says nothing about the level.
+export function mockGatewayEffortOutcome(status: number, body: string, sent: EffortLevel): "accepted" | "rejected" | "inconclusive" {
+  if (status >= 200 && status < 300) return "accepted";
+  return status === 400 && refusesSentLevel(body, sent) ? "rejected" : "inconclusive";
+}
+
+// requestedEffort is the server's decodeProviderTestEffort: absent or "" is no level, anything else
+// outside the five levels (including "runtime") is a 400 with the server's fixed text.
+function requestedEffort(effort: string | undefined): EffortLevel | "" {
+  if (effort === undefined || effort === "") return "";
+  if (!isEffortLevel(effort)) failPlain(400, "effort must be one of low, medium, high, xhigh, max");
+  return effort;
+}
+
+// The probe model the effort request names: the Claude haiku slot, or the Codex default.
+function probeModel(engine: ProviderDTO["engine"], map: ProviderModelMap): string | undefined {
+  return (engine === "codex" ? map.default : map.haiku)?.model;
+}
+
+// effortCheck builds the check for a level resolved by the caller; with no level it is not_run with
+// the route's reason. Mock auth always succeeds, so auth_not_ok never appears here.
+function effortCheck(
+  def: Pick<ProviderDTO, "engine" | "base_url" | "model_map">,
+  level: EffortLevel | "",
+  source: NonNullable<ProviderEffortCheck["source"]> | undefined,
+  noLevelReason: NonNullable<ProviderEffortCheck["reason"]>,
+): ProviderEffortCheck {
+  const model = probeModel(def.engine, def.model_map);
+  const base = { ...(model ? { model } : {}), ...(source ? { source } : {}) };
+  if (level === "") return { outcome: "not_run", ...base, reason: noLevelReason };
+  const accepted = GATEWAY_LIMITS[def.base_url]?.effortLevels ?? EFFORT_LEVELS;
+  const outcome = accepted.includes(level)
+    ? mockGatewayEffortOutcome(200, "{}", level)
+    : mockGatewayEffortOutcome(400, gatewayRefusalBody(level), level);
+  return { outcome, level, ...base };
+}
+
+// The user route with no level: the demo user's own preference for the engine, resolved as
+// agenttmpl.ResolveHarnessEffort does (unset → uzi's medium, builtin; runtime → no level).
+function userEffortCheck(p: ProviderDTO, requested: EffortLevel | ""): ProviderEffortCheck {
+  if (requested !== "") return effortCheck(p, requested, "requested", "level_required");
+  const stored = mockOrdinaryEffortPreference(p.engine)?.trim() ?? "";
+  if (stored === "runtime") return effortCheck(p, "", "user_default", "runtime_default");
+  if (isEffortLevel(stored)) return effortCheck(p, stored, "user_default", "runtime_default");
+  return effortCheck(p, "medium", "builtin", "runtime_default");
+}
+
 function noKey(): never {
   throw new ApiError(404, "the provider has no key", { error: "the provider has no key" });
 }
@@ -408,18 +508,19 @@ export const providersApi = {
     codexProviderId = providerId;
     return delay({ codex_provider_id: providerId });
   },
-  testProvider: async (id: string) => {
+  testProvider: async (id: string, effort?: string) => {
     requireSession();
+    const level = requestedEffort(effort);
     refuseOperatorKeyRoute(id);
     const p = live(id);
     if (!p.has_key || !p.key_enabled) noKey();
     const probe: ProviderProbe = {
       auth_result: "ok",
-      tool_result: "passed",
+      tool_result: GATEWAY_LIMITS[p.base_url]?.toolUse === false ? "not_supported" : "passed",
       probed_at: new Date().toISOString(),
     };
     update(id, { probe });
-    return delay({ probe });
+    return delay({ probe, effort_check: userEffortCheck(p, level) });
   },
 
   // ── Admin-shared definitions (PRD #4324) ───────────────────────────────────
@@ -570,8 +671,9 @@ export const providersApi = {
     return delay({ provider: operatorView(next) });
   },
   // Test only looks at operator-mode definitions: a per-user one is a plain 404, as on the server.
-  adminTestOperatorKey: async (id: string) => {
+  adminTestOperatorKey: async (id: string, effort?: string) => {
     requireAdmin();
+    const level = requestedEffort(effort);
     const o = findOperator(id);
     if (!o) return failPlain(404, "provider not found");
     if (o.def.retired) fail(409, "provider_retired", "the provider is retired");
@@ -579,7 +681,8 @@ export const providersApi = {
     if (!o.key.enabled) failPlain(409, "the organization key is disabled; enable it before testing");
     const probe: ProviderProbe = { auth_result: "ok", tool_result: "passed", probed_at: new Date().toISOString() };
     updateOperator(id, (cur) => ({ ...cur, key: { ...cur.key, probe } }));
-    return delay({ probe });
+    // An organization key is checked only at an explicit level: the admin's own preference is never used.
+    return delay({ probe, effort_check: effortCheck(o.def, level, level ? "requested" : undefined, "level_required") });
   },
 
   // ── Recipient grants (PRD #4540 M2) ─────────────────────────────────────────

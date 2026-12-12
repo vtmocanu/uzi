@@ -87,3 +87,25 @@ it("calls the recipient grant routes with the right verbs, paths and bodies (PRD
   await api.adminRevokeProviderRecipients("p1");
   expect(call(5)).toMatchObject({ url: "/api/admin/providers/p1/revoke-recipients", method: "POST" });
 });
+// Issue #5112: Test sends {effort} only when a level is chosen. With none there is no body at all
+// (and no JSON content type), so the user route checks the caller's own preference and the admin
+// route reports level_required.
+it.each([
+  ["testProvider", (effort?: string) => api.testProvider("p 1", effort), "/api/me/providers/p 1/test"],
+  ["adminTestOperatorKey", (effort?: string) => api.adminTestOperatorKey("p 1", effort), "/api/admin/providers/p%201/test"],
+] as const)("%s sends no body without a level and {effort} with one", async (_name, call, url) => {
+  const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
+    new Response(JSON.stringify({ probe: null, effort_check: null }), { status: 200 }));
+  vi.stubGlobal("fetch", fetchMock);
+  const sent = (i: number) => {
+    const [u, init] = fetchMock.mock.calls[i] as unknown as [string, RequestInit];
+    return { url: u, method: init.method, body: init.body, type: new Headers(init.headers).get("Content-Type") };
+  };
+  await call();
+  expect(sent(0)).toEqual({ url, method: "POST", body: undefined, type: null });
+  await call("");
+  expect(sent(1)).toEqual({ url, method: "POST", body: undefined, type: null });
+  await call("xhigh");
+  expect(sent(2)).toMatchObject({ url, method: "POST", type: "application/json" });
+  expect(JSON.parse(sent(2).body as string)).toEqual({ effort: "xhigh" });
+});

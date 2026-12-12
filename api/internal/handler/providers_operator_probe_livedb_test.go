@@ -47,12 +47,15 @@ func TestOperatorTestLiveDB(t *testing.T) {
 	logs := captureProviderAudit(t)
 
 	rec := s.adminDo(t, http.MethodPost, testRoute(s.op.ID), "")
-	var out struct {
-		Probe *apitypes.ProviderProbeDTO `json:"probe"`
-	}
+	var out apitypes.ProviderTestResultDTO
 	if err := strictUnmarshal(rec.Body.Bytes(), &out); rec.Code != http.StatusOK || err != nil || out.Probe == nil ||
 		out.Probe.AuthResult != "ok" || out.Probe.ToolResult != "passed" || out.Probe.ProbedAt.IsZero() {
 		t.Fatalf("test = %d %s", rec.Code, rec.Body.String())
+	}
+	// An organization key is tested with an explicit level only (issue #5112): no body, no effort request.
+	if out.EffortCheck == nil || out.EffortCheck.Outcome != "not_run" || out.EffortCheck.Reason != "level_required" ||
+		out.EffortCheck.Level != "" || out.EffortCheck.Source != "" {
+		t.Errorf("effort_check = %+v, want not_run / level_required with no level or source", out.EffortCheck)
 	}
 	if auths := s.gw.seenAuth(); len(auths) != 2 || auths[0] != "Bearer "+key || auths[1] != "Bearer "+key {
 		t.Errorf("gateway Authorization headers = %d, want two carrying the organization key", len(auths))

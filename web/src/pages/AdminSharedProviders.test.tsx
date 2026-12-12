@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { AdminSharedProviders } from "./AdminSharedProviders";
-import { api, type AdminProviderGrants, type AdminSharedProvider, type User } from "../lib/api";
+import { api, type AdminProviderGrants, type AdminSharedProvider, type ProviderEffortCheck, type ProviderProbe, type User } from "../lib/api";
 import { ApiError } from "../lib/apiError";
 
 vi.mock("../lib/api", async (importOriginal) => {
@@ -667,13 +667,15 @@ describe("AdminSharedProviders — organization key card", () => {
 
   it("runs Test and shows its result, naming that it uses the key", async () => {
     const probe = { auth_result: "rejected" as const, tool_result: "not_run" as const, probed_at: "2026-11-21T00:00:00Z" };
-    mockApi.adminTestOperatorKey.mockResolvedValue({ probe });
+    mockApi.adminTestOperatorKey.mockResolvedValue({ effort_check: null, probe });
     await renderPage([operator()]);
     // The result shown is the server's, read back after the Test.
     mockApi.adminListSharedProviders.mockResolvedValue({ providers: [operator({ operator_key: { present: true, enabled: true, probe } })] });
-    expect(screen.getByTestId("test-effect-o1").textContent).toMatch(/up to two small requests.*authentication check.*single-tool check/i);
+    expect(screen.getByTestId("test-effect-o1").textContent).toBe(
+      "Makes up to three small requests to the gateway with this key: an authentication check, a single-tool check, then an effort check at the level you choose.",
+    );
     fireEvent.click(screen.getByRole("button", { name: "Test organization key for org-gateway" }));
-    await waitFor(() => expect(mockApi.adminTestOperatorKey).toHaveBeenCalledWith("o1"));
+    await waitFor(() => expect(mockApi.adminTestOperatorKey).toHaveBeenCalledWith("o1", undefined));
     await waitFor(() => expect(screen.getByTestId("probe-results-o1").textContent).toMatch(/Authentication rejected/));
   });
 
@@ -683,7 +685,7 @@ describe("AdminSharedProviders — organization key card", () => {
 
   // Renders a card, runs a Test, and leaves the server's reloaded read showing the result.
   async function testedCard() {
-    mockApi.adminTestOperatorKey.mockResolvedValue({ probe: OK_PROBE });
+    mockApi.adminTestOperatorKey.mockResolvedValue({ effort_check: null, probe: OK_PROBE });
     await renderPage([operator()]);
     mockApi.adminListSharedProviders.mockResolvedValue({ providers: [withProbe()] });
     fireEvent.click(screen.getByRole("button", { name: "Test organization key for org-gateway" }));
@@ -755,7 +757,7 @@ describe("AdminSharedProviders — organization key card", () => {
 
   it("shows this Test's result when the refresh after a Test fails", async () => {
     const probe = { auth_result: "rejected" as const, tool_result: "not_run" as const, probed_at: "2026-11-21T00:00:00Z" };
-    mockApi.adminTestOperatorKey.mockResolvedValue({ probe });
+    mockApi.adminTestOperatorKey.mockResolvedValue({ effort_check: null, probe });
     await renderPage([operator()]);
     mockApi.adminListSharedProviders.mockRejectedValue(new Error("network down"));
     fireEvent.click(screen.getByRole("button", { name: "Test organization key for org-gateway" }));
@@ -813,7 +815,7 @@ describe("AdminSharedProviders — organization key card", () => {
         const reply = deferred<Awaited<ReturnType<typeof api.adminTestOperatorKey>>>();
         mockApi.adminTestOperatorKey.mockReturnValue(reply.promise);
         fireEvent.click(screen.getByRole("button", { name: "Test organization key for org-gateway" }));
-        return () => reply.resolve({ probe: OK_PROBE });
+        return () => reply.resolve({ effort_check: null, probe: OK_PROBE });
       },
     },
   ];
@@ -1029,6 +1031,287 @@ describe("AdminSharedProviders — organization key card", () => {
   });
 });
 
+// Issue #5112: the organization key's effort check. It runs only at a level the admin picks and is
+// returned only (never stored), so the panel holds it as a "Your last Test" block with that Test's
+// own authentication and tool lines, through the reload that follows the Test. The stored lines
+// above it always show the stored probe of the list.
+describe("AdminSharedProviders — organization key effort check (issue #5112)", () => {
+  const OK_PROBE = { auth_result: "ok" as const, tool_result: "passed" as const, probed_at: "2026-11-21T00:00:00Z" };
+  const CAVEAT =
+    "A pass means only that the gateway accepted this one request; it may ignore effort, or behave differently for another model, a run override or a subagent.";
+  const ACCEPTED: ProviderEffortCheck = { outcome: "accepted", level: "high", model: "gw-small", source: "requested" };
+  const ACCEPTED_TEXT = "Effort high: accepted by the gateway (model gw-small)";
+  const HEADING = `Your last Test (${new Date(OK_PROBE.probed_at).toLocaleString()})`;
+  const OWN_LINES = [HEADING, "Authentication worked", "Tool use passed"];
+  // Every read builds its own objects, as the API does, so no probe is shared between a Test reply and a reload.
+  const withProbe = (probe?: ProviderProbe) =>
+    operator({ operator_key: { present: true, enabled: true, set_at: "2026-11-20T10:00:00Z", ...(probe && { probe }) } });
+  const tested = () => withProbe({ ...OK_PROBE });
+  const testReturns = (check: ProviderEffortCheck | null, probe: ProviderProbe | null = OK_PROBE) =>
+    mockApi.adminTestOperatorKey.mockImplementation(async () => ({ probe: probe && { ...probe }, effort_check: check && { ...check } }));
+  const picker = () => within(screen.getByTestId("operator-key-o1")).getByLabelText("Effort to check") as HTMLSelectElement;
+  const block = () => screen.queryByTestId("effort-check-o1");
+  // Every line of the block: the heading, the Test's own authentication and tool lines, then the effort lines.
+  const lines = () => Array.from(block()?.querySelectorAll("p") ?? []).map((p) => p.textContent);
+  const effortLines = () => lines().slice(3);
+  const storedText = () => screen.getByTestId("probe-results-o1").textContent ?? "";
+  const testButton = () => screen.getByRole("button", { name: "Test organization key for org-gateway" }) as HTMLButtonElement;
+
+  // Runs a Test whose post-Test reload reads the stored probe back, and waits for that reload to land.
+  async function runTest(effortCheck: ProviderEffortCheck | null, probe: ProviderProbe | null = OK_PROBE) {
+    testReturns(effortCheck, probe);
+    mockApi.adminListSharedProviders.mockImplementation(async () => ({ providers: [tested()] }));
+    const loads = mockApi.adminListSharedProviders.mock.calls.length;
+    const calls = mockApi.adminTestOperatorKey.mock.calls.length;
+    fireEvent.click(testButton());
+    await waitFor(() => expect(mockApi.adminTestOperatorKey).toHaveBeenCalledTimes(calls + 1));
+    await waitFor(() => expect(mockApi.adminListSharedProviders.mock.calls.length).toBeGreaterThan(loads));
+    await waitFor(() => expect(testButton().disabled).toBe(false));
+  }
+
+  // A reload through the All users switch, which reloads the page without touching the key.
+  async function reloadWith(provider: AdminSharedProvider) {
+    mockApi.adminSetProviderAllUsers.mockResolvedValue(null);
+    mockApi.adminListSharedProviders.mockImplementation(async () => ({ providers: [provider] }));
+    const loads = mockApi.adminListSharedProviders.mock.calls.length;
+    fireEvent.click(screen.getByRole("switch", { name: /^All users can use org-gateway/ }));
+    await waitFor(() => expect(mockApi.adminListSharedProviders.mock.calls.length).toBeGreaterThan(loads));
+    await screen.findByText(/^(Every user can now use|All users turned off for) org-gateway/);
+  }
+
+  it("offers No effort check and the five levels, labelled, beside Test key, and says a level is required", async () => {
+    await renderPage([operator()]);
+    const select = picker();
+    expect(select.value).toBe("");
+    expect(Array.from(select.options).map((o) => [o.value, o.textContent])).toEqual([
+      ["", "No effort check"], ["low", "low"], ["medium", "medium (uzi default)"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"],
+    ]);
+    expect(within(screen.getByTestId("test-controls-o1")).getByRole("button", { name: "Test organization key for org-gateway" })).toBeTruthy();
+    const note = screen.getByTestId("effort-note-o1");
+    expect(note.textContent).toBe("An organization key's effort is checked only at a level you choose here; your own effort preference is never used.");
+    expect(select.getAttribute("aria-describedby")).toBe(note.id);
+  });
+
+  it("disables the picker with Test when the key cannot be tested", async () => {
+    await renderPage([operator({ operator_key: { present: true, enabled: false } })]);
+    expect(picker().disabled).toBe(true);
+  });
+
+  it("sends no level by default and shows level_required, without the caveat", async () => {
+    await renderPage([operator()]);
+    await runTest({ outcome: "not_run", model: "gw-small", reason: "level_required" });
+    expect(mockApi.adminTestOperatorKey.mock.calls[0]).toEqual(["o1", undefined]);
+    expect(lines()).toEqual([...OWN_LINES, "Effort check not run: choose a level to test"]);
+  });
+
+  it("sends the chosen level and keeps the card through the reload that follows the Test", async () => {
+    await renderPage([operator()]);
+    fireEvent.change(picker(), { target: { value: "high" } });
+    await runTest(ACCEPTED);
+    expect(mockApi.adminTestOperatorKey.mock.calls[0]).toEqual(["o1", "high"]);
+    // The reload landed (the stored probe is now the server's read) and the card stayed.
+    expect(storedText()).toMatch(/^Authentication worked/);
+    expect(storedText()).toMatch(/No result certifies full compatibility\./);
+    expect(lines()).toEqual([...OWN_LINES, ACCEPTED_TEXT, CAVEAT]);
+    // The card is a block of its own, apart from the stored lines.
+    expect(screen.getByTestId("probe-results-o1").contains(block())).toBe(false);
+  });
+
+  it("shows another admin's stored result in the stored lines, and this Test's own lines in the card", async () => {
+    await renderPage([operator()]);
+    fireEvent.change(picker(), { target: { value: "high" } });
+    // Another admin tested the same key and revision meanwhile, with a different result.
+    const other = { auth_result: "rejected" as const, tool_result: "not_supported" as const, probed_at: "2026-11-22T00:00:00Z" };
+    testReturns(ACCEPTED);
+    mockApi.adminListSharedProviders.mockImplementation(async () => ({ providers: [withProbe({ ...other })] }));
+    const loads = mockApi.adminListSharedProviders.mock.calls.length;
+    fireEvent.click(testButton());
+    await waitFor(() => expect(mockApi.adminListSharedProviders.mock.calls.length).toBeGreaterThan(loads));
+    await waitFor(() => expect(testButton().disabled).toBe(false));
+    expect(storedText()).toMatch(/^Authentication rejected by the gatewayTool use not supported/);
+    expect(lines()).toEqual([...OWN_LINES, ACCEPTED_TEXT, CAVEAT]);
+    // Once the card is gone (the next Test starts), only the stored result remains.
+    mockApi.adminTestOperatorKey.mockReset();
+    mockApi.adminTestOperatorKey.mockReturnValue(new Promise(() => {}));
+    fireEvent.click(testButton());
+    await waitFor(() => expect(block()).toBeNull());
+    expect(storedText()).toMatch(/^Authentication rejected by the gatewayTool use not supported/);
+  });
+
+  it("shows Not tested yet in the stored lines when a reload carries no stored result, and keeps the card", async () => {
+    await renderPage([operator()]);
+    fireEvent.change(picker(), { target: { value: "high" } });
+    await runTest(ACCEPTED);
+    expect(storedText()).toMatch(/^Authentication worked/);
+    // The key was disabled and enabled elsewhere: the tuple is unchanged, but the stored probe,
+    // which belongs to the key it tested, is gone.
+    await reloadWith(withProbe());
+    expect(storedText()).toBe("Not tested yet.");
+    expect(lines()).toEqual([...OWN_LINES, ACCEPTED_TEXT, CAVEAT]);
+  });
+
+  it("shows the stored result after every reload, and the card stays through them", async () => {
+    await renderPage([operator()]);
+    fireEvent.change(picker(), { target: { value: "high" } });
+    await runTest(ACCEPTED);
+    await reloadWith(withProbe({ ...OK_PROBE, tool_result: "not_supported" }));
+    expect(storedText()).toMatch(/^Authentication workedTool use not supported by the gateway/);
+    await reloadWith(withProbe({ auth_result: "rejected", tool_result: "not_run", probed_at: "2026-11-23T00:00:00Z" }));
+    expect(storedText()).toMatch(/^Authentication rejected by the gatewayTool use check not run/);
+    await reloadWith(withProbe({ ...OK_PROBE }));
+    expect(storedText()).toMatch(/^Authentication workedTool use passed/);
+    expect(lines()).toEqual([...OWN_LINES, ACCEPTED_TEXT, CAVEAT]);
+  });
+
+  // A reload that lands while the Test is still running must not cost the card its result.
+  it("keeps the card when a reload lands while the Test is still running", async () => {
+    mockApi.adminSetProviderAllUsers.mockResolvedValue(null);
+    await renderPage([operator()]);
+    fireEvent.change(picker(), { target: { value: "high" } });
+    const reply = deferred<Awaited<ReturnType<typeof api.adminTestOperatorKey>>>();
+    mockApi.adminTestOperatorKey.mockReturnValue(reply.promise);
+    fireEvent.click(testButton());
+    await waitFor(() => expect(testButton().textContent).toBe("Testing…"));
+    // The page reloads meanwhile (a recipients change), and the read carries nothing new.
+    await reloadWith(operator());
+    expect(block()).toBeNull();
+    expect(testButton().textContent).toBe("Testing…");
+    // The Test lands, and the reload after it reads the stored probe back.
+    mockApi.adminListSharedProviders.mockImplementation(async () => ({ providers: [tested()] }));
+    const loads = mockApi.adminListSharedProviders.mock.calls.length;
+    await act(async () => reply.resolve({ probe: { ...OK_PROBE }, effort_check: { ...ACCEPTED } }));
+    await waitFor(() => expect(mockApi.adminListSharedProviders.mock.calls.length).toBeGreaterThan(loads));
+    await waitFor(() => expect(testButton().disabled).toBe(false));
+    expect(lines()).toEqual([...OWN_LINES, ACCEPTED_TEXT, CAVEAT]);
+    expect(storedText()).toMatch(/^Authentication worked/);
+  });
+
+  it("says in the card that the Test returned no authentication or tool result, and leaves the stored lines alone", async () => {
+    mockApi.adminListSharedProviders.mockImplementation(async () => ({ providers: [tested()] }));
+    await renderPage([tested()]);
+    fireEvent.change(picker(), { target: { value: "high" } });
+    await runTest(ACCEPTED, null);
+    const all = lines();
+    expect(all[0]).toMatch(/^Your last Test \(.+\)$/);
+    expect(all.slice(1)).toEqual(["This Test returned no authentication or tool result", ACCEPTED_TEXT, CAVEAT]);
+    expect(storedText()).toMatch(/^Authentication workedTool use passed/);
+  });
+
+  it("shows a rejection with its consequence for runs", async () => {
+    await renderPage([operator()]);
+    fireEvent.change(picker(), { target: { value: "medium" } });
+    await runTest({ outcome: "rejected", level: "medium", model: "gw-small", source: "requested" });
+    expect(effortLines()).toEqual([
+      "Effort medium: rejected by the gateway (model gw-small)",
+      "Runs that send this level through this provider may fail.",
+      CAVEAT,
+    ]);
+  });
+
+  it("clears the card when the next Test starts", async () => {
+    await renderPage([operator()]);
+    fireEvent.change(picker(), { target: { value: "high" } });
+    await runTest(ACCEPTED);
+    const reply = deferred<Awaited<ReturnType<typeof api.adminTestOperatorKey>>>();
+    mockApi.adminTestOperatorKey.mockReset();
+    mockApi.adminTestOperatorKey.mockReturnValue(reply.promise);
+    fireEvent.click(testButton());
+    await waitFor(() => expect(block()).toBeNull());
+    reply.resolve({ probe: { ...OK_PROBE }, effort_check: { outcome: "not_run", model: "gw-small", reason: "level_required" } });
+    await waitFor(() => expect(effortLines()).toEqual(["Effort check not run: choose a level to test"]));
+  });
+
+  const KEY_CHANGES: { name: string; act: () => Promise<void> }[] = [
+    {
+      name: "replace",
+      act: async () => {
+        mockApi.adminPutOperatorKey.mockResolvedValue({ provider: operator({ operator_key: { present: true, enabled: true, set_at: "2026-11-22T10:00:00Z" } }) });
+        fireEvent.change(screen.getByLabelText("Organization key"), { target: { value: "next-key" } });
+        fireEvent.click(screen.getByRole("button", { name: "Replace organization key for org-gateway" }));
+        await waitFor(() => expect(mockApi.adminPutOperatorKey).toHaveBeenCalled());
+      },
+    },
+    {
+      name: "disable",
+      act: async () => {
+        mockApi.adminSetOperatorKeyEnabled.mockResolvedValue({ provider: operator({ operator_key: { present: true, enabled: false } }) });
+        fireEvent.click(screen.getByRole("button", { name: "Disable organization key for org-gateway" }));
+        await waitFor(() => expect(mockApi.adminSetOperatorKeyEnabled).toHaveBeenCalledWith("o1", false));
+      },
+    },
+    {
+      name: "delete",
+      act: async () => {
+        mockApi.adminDeleteOperatorKey.mockResolvedValue({ provider: operator({ operator_key: { present: false, enabled: false } }) });
+        fireEvent.click(screen.getByRole("button", { name: "Delete organization key for org-gateway" }));
+        const group = screen.getByRole("group", { name: "Confirm deleting the organization key of org-gateway" });
+        fireEvent.click(within(group).getByRole("button", { name: "Delete key" }));
+        await waitFor(() => expect(mockApi.adminDeleteOperatorKey).toHaveBeenCalledWith("o1"));
+      },
+    },
+  ];
+
+  it.each(KEY_CHANGES)("clears the card on a key change ($name)", async ({ act }) => {
+    await renderPage([operator()]);
+    fireEvent.change(picker(), { target: { value: "high" } });
+    await runTest(ACCEPTED);
+    expect(block()).not.toBeNull();
+    // The reload after the write keeps the old read, so only the action itself can clear the card.
+    mockApi.adminListSharedProviders.mockImplementation(async () => ({ providers: [tested()] }));
+    await act();
+    await waitFor(() => expect(block()).toBeNull());
+  });
+
+  // Re-enabling restores the exact key state the Test described, so the hide while the key was off
+  // comes from the tuple alone; only the panel's own clear on a key write keeps the card from
+  // coming back once the reload has landed and the panel is idle again.
+  it("does not bring the card back when the key is disabled and enabled again", async () => {
+    await renderPage([operator()]);
+    fireEvent.change(picker(), { target: { value: "high" } });
+    await runTest(ACCEPTED);
+    expect(lines()).toEqual([...OWN_LINES, ACCEPTED_TEXT, CAVEAT]);
+
+    const disabled = () => operator({ operator_key: { present: true, enabled: false, set_at: "2026-11-20T10:00:00Z" } });
+    mockApi.adminSetOperatorKeyEnabled.mockImplementation(async () => ({ provider: disabled() }));
+    mockApi.adminListSharedProviders.mockImplementation(async () => ({ providers: [disabled()] }));
+    fireEvent.click(screen.getByRole("button", { name: "Disable organization key for org-gateway" }));
+    await waitFor(() => expect(mockApi.adminSetOperatorKeyEnabled).toHaveBeenCalledWith("o1", false));
+    await waitFor(() => expect(block()).toBeNull());
+    const enableButton = () => screen.getByRole("button", { name: "Enable organization key for org-gateway" }) as HTMLButtonElement;
+    await waitFor(() => expect(enableButton().disabled).toBe(false));
+
+    mockApi.adminSetOperatorKeyEnabled.mockImplementation(async () => ({ provider: tested() }));
+    mockApi.adminListSharedProviders.mockImplementation(async () => ({ providers: [tested()] }));
+    const loads = mockApi.adminListSharedProviders.mock.calls.length;
+    fireEvent.click(enableButton());
+    await waitFor(() => expect(mockApi.adminSetOperatorKeyEnabled).toHaveBeenLastCalledWith("o1", true));
+    await waitFor(() => expect(mockApi.adminListSharedProviders.mock.calls.length).toBeGreaterThan(loads));
+    await waitFor(() => expect(testButton().disabled).toBe(false));
+    expect(screen.getByTestId("key-status-o1").textContent).toMatch(/^Key set, enabled\./);
+    expect(block()).toBeNull();
+  });
+
+  it("hides the card when a reload shows another admin replaced the key", async () => {
+    await renderPage([operator()]);
+    fireEvent.change(picker(), { target: { value: "high" } });
+    await runTest(ACCEPTED);
+    // A recipients write reloads the page; the read now carries a key set later than the tested one.
+    await reloadWith(operator({ operator_key: { present: true, enabled: true, set_at: "2026-11-23T10:00:00Z" } }));
+    await waitFor(() => expect(block()).toBeNull());
+  });
+
+  it("does not bring the card back after leaving the page", async () => {
+    await renderPage([operator()]);
+    fireEvent.change(picker(), { target: { value: "high" } });
+    await runTest(ACCEPTED);
+    expect(block()).not.toBeNull();
+    cleanup();
+    await renderPage([tested()]);
+    expect(block()).toBeNull();
+    expect(picker().value).toBe("");
+  });
+});
+
 // PRD #4322 D38: an organization key save or Test can answer key_shape_warning when up-to-date
 // workers would refuse cross-checks with that key. The panel shows fixed copy for the two known
 // values, nothing for any other value, and drops the advisory on its next action.
@@ -1076,7 +1359,7 @@ describe("AdminSharedProviders — cross-check key-shape advisory (PRD #4322 D38
   });
 
   it.each(VALUES)("shows the fixed %s copy in the panel after a Test", async (value) => {
-    mockApi.adminTestOperatorKey.mockResolvedValue({ probe: OK_PROBE, key_shape_warning: value });
+    mockApi.adminTestOperatorKey.mockResolvedValue({ effort_check: null, probe: OK_PROBE, key_shape_warning: value });
     await renderPage([operator()]);
     await runTest();
     expect(within(screen.getByTestId("operator-key-o1")).getByTestId("key-shape-warning-o1").textContent).toBe(TEXT[value]);
@@ -1084,7 +1367,7 @@ describe("AdminSharedProviders — cross-check key-shape advisory (PRD #4322 D38
 
   it("shows nothing when the save and Test answers carry no advisory", async () => {
     mockApi.adminPutOperatorKey.mockResolvedValue({ provider: operator() });
-    mockApi.adminTestOperatorKey.mockResolvedValue({ probe: OK_PROBE });
+    mockApi.adminTestOperatorKey.mockResolvedValue({ effort_check: null, probe: OK_PROBE });
     await renderPage([operator()]);
     await saveKey();
     expect(warning()).toBeNull();
@@ -1096,7 +1379,7 @@ describe("AdminSharedProviders — cross-check key-shape advisory (PRD #4322 D38
   it("renders nothing for an unknown value, and the raw value reaches neither the page, the URL nor storage", async () => {
     const unknown = "x-unknown" as never;
     mockApi.adminPutOperatorKey.mockResolvedValue({ provider: operator(), key_shape_warning: unknown });
-    mockApi.adminTestOperatorKey.mockResolvedValue({ probe: OK_PROBE, key_shape_warning: unknown });
+    mockApi.adminTestOperatorKey.mockResolvedValue({ effort_check: null, probe: OK_PROBE, key_shape_warning: unknown });
     await renderPage([operator()]);
     await saveKey();
     expect(warning()).toBeNull();
@@ -1125,7 +1408,7 @@ describe("AdminSharedProviders — cross-check key-shape advisory (PRD #4322 D38
 
   it("shows a null-probe Test's advisory but no new result, even when the refresh fails", async () => {
     const stored = { auth_result: "rejected" as const, tool_result: "not_run" as const, probed_at: "2026-11-21T00:00:00Z" };
-    mockApi.adminTestOperatorKey.mockResolvedValue({ probe: null, key_shape_warning: "structural_character" });
+    mockApi.adminTestOperatorKey.mockResolvedValue({ effort_check: null, probe: null, key_shape_warning: "structural_character" });
     await renderPage([operator({ operator_key: { present: true, enabled: true, probe: stored } })]);
     // A failed refresh leaves only this Test's own answer to change what shows.
     mockApi.adminListSharedProviders.mockRejectedValue(new Error("network down"));
@@ -1245,7 +1528,7 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
     const keyPanel = within(screen.getByTestId("operator-key-c1"));
     expect(keyPanel.getByRole("button", { name: "Replace organization key for codex-org" })).toBeTruthy();
     expect((keyPanel.getByRole("button", { name: "Test organization key for codex-org" }) as HTMLButtonElement).disabled).toBe(false);
-    expect(keyPanel.getByTestId("test-effect-c1").textContent).toMatch(/single-tool check\. Admin Test refuses redirects\.$/);
+    expect(keyPanel.getByTestId("test-effect-c1").textContent).toMatch(/single-tool check, then an effort check at the level you choose\. Admin Test refuses redirects\.$/);
     expect(keyPanel.getByTestId("disable-effect-c1").textContent).toMatch(/^Stops everyone at the next claim/);
     expect(keyPanel.getByTestId("delete-key-effect-c1").textContent).toMatch(/^\s*Stops everyone at the next claim/);
     fireEvent.click(screen.getByRole("button", { name: "Retire codex-org" }));
@@ -1273,7 +1556,7 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
     expect(mockApi.adminListProviderGrants).toHaveBeenCalledTimes(2);
 
     const probe = { auth_result: "ok" as const, tool_result: "passed" as const, probed_at: "2026-11-21T00:00:00Z" };
-    mockApi.adminTestOperatorKey.mockResolvedValueOnce({ probe });
+    mockApi.adminTestOperatorKey.mockResolvedValueOnce({ effort_check: null, probe });
     mockApi.adminListSharedProviders.mockRejectedValueOnce(new Error("Provider list reload after Test failed"));
     const testKey = screen.getByRole<HTMLButtonElement>("button", { name: "Test organization key for codex-org" });
     fireEvent.click(testKey);

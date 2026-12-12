@@ -166,12 +166,26 @@ export interface ProviderProbe {
  *  value it received. */
 export type ProviderKeyShapeWarning = "structural_character" | "number_only";
 
+/** The effort check of a provider Test (issue #5112): returned only, never stored. `level`, `model`,
+ *  `source` and `reason` are omitted when empty; `reason` appears only with outcome "not_run". */
+export interface ProviderEffortCheck {
+  outcome: "accepted" | "rejected" | "inconclusive" | "not_run";
+  level?: "low" | "medium" | "high" | "xhigh" | "max";
+  model?: string;
+  source?: "requested" | "user_default" | "builtin";
+  reason?: "auth_not_ok" | "runtime_default" | "level_required" | "no_wire_value";
+}
+
 /** The 200 body of a provider key Test (POST /me/providers/{id}/test and
  *  /admin/providers/{id}/test). probe mirrors the Go DTO's pointer, so it can be null;
- *  key_shape_warning is omitted for a key cross-check can use. */
+ *  key_shape_warning is omitted for a key cross-check can use. effort_check mirrors the Go DTO's
+ *  pointer: the server sends it on every Test, so the key is required here. During a rollout a
+ *  newer web can read an older API response where the key is absent (undefined at runtime); both
+ *  callers test it for truthiness, so an absent key and a null one both render as no effort result. */
 export interface ProviderTestResult {
   probe: ProviderProbe | null;
   key_shape_warning?: ProviderKeyShapeWarning;
+  effort_check: ProviderEffortCheck | null;
 }
 
 export interface ProviderDTO {

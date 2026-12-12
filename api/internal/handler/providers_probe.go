@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/agenttmpl"
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
@@ -42,9 +44,69 @@ const errBusyProviderProbeMessage = "the provider or your key is being changed; 
 // assigns it.
 var providerProbeEvidenceLockWait = 2 * time.Second
 
-// providerProbeResponseGrace is added to the two probe steps when extending the response write
+// providerProbeResponseGrace is added to the three probe steps when extending the response write
 // deadline: the listener's own WriteTimeout (15 s from the request start) is shorter than a probe.
-const providerProbeResponseGrace = 10 * time.Second
+// It is a variable only so a LiveDB test can lower it, like providerProbeEvidenceLockWait; nothing
+// else assigns it.
+var providerProbeResponseGrace = 10 * time.Second
+
+// providerProbeWriteDeadline is how long the response write may take after the handler starts a Test:
+// the probe's three sequential steps (auth, tool, effort), each bounded by step, plus the grace. The
+// third step runs only when auth passed and a level applies, but the deadline is sized for it always.
+func providerProbeWriteDeadline(step time.Duration) time.Duration {
+	return 3*step + providerProbeResponseGrace
+}
+
+// errProviderTestEffortMessage is the 400 body of a Test whose request body names an effort that is
+// not one of the five levels (or is not a string). It never echoes the submitted value.
+const errProviderTestEffortMessage = "effort must be one of low, medium, high, xhigh, max"
+
+// providerTestEffortBodyLimit bounds the optional Test request body ({"effort": "<level>"}).
+const providerTestEffortBodyLimit = 1024
+
+// decodeProviderTestEffort reads the optional Test body. An empty body, a bare JSON null, {},
+// {"effort": null} and {"effort": ""} all mean no level (""); a level outside agenttmpl.EffortLevels (including "runtime"),
+// a non-string, an unknown field or any other malformed body is a 400 with errProviderTestEffortMessage.
+// It runs before limiter admission, so a refused body consumes no admission and no audit line.
+func decodeProviderTestEffort(w http.ResponseWriter, r *http.Request) (string, bool) {
+	var body struct {
+		Effort *string `json:"effort"`
+	}
+	err := httpx.DecodeJSONStrictBounded(r, &body, providerTestEffortBodyLimit)
+	if errors.Is(err, io.EOF) {
+		return "", true
+	}
+	if err != nil {
+		httpx.Error(w, http.StatusBadRequest, errProviderTestEffortMessage)
+		return "", false
+	}
+	if body.Effort == nil || *body.Effort == "" {
+		return "", true
+	}
+	if !agenttmpl.IsEffortLevel(*body.Effort) {
+		httpx.Error(w, http.StatusBadRequest, errProviderTestEffortMessage)
+		return "", false
+	}
+	return *body.Effort, true
+}
+
+// Sources of the level an effort check carried (apitypes.ProviderEffortCheckDTO.Source).
+const effortSourceRequested = "requested"
+
+// providerEffortCheck is the response's effort check: the probe's outcome for the level the handler
+// asked for. level and source describe that ask (level is empty when no level applied); model is the
+// provider's mapped probe model. When no level was requested the probe reports not_run with no reason
+// and noLevelReason says why. Nothing here comes from the gateway's reply.
+func providerEffortCheck(res providers.ProbeResult, level, source, model, noLevelReason string) *apitypes.ProviderEffortCheckDTO {
+	check := &apitypes.ProviderEffortCheckDTO{Outcome: res.Effort, Level: level, Model: model, Source: source}
+	if res.Effort == providers.EffortNotRun {
+		check.Reason = res.EffortReason
+		if check.Reason == "" {
+			check.Reason = noLevelReason
+		}
+	}
+	return check
+}
 
 // providerProbe returns the probe client and the admission limiter, built on first use from the
 // config. The allowlist is read live from h.cfg on every probe.
@@ -72,16 +134,25 @@ func (h *Handler) providerProbe() (*providers.Prober, *providers.ProbeLimiter) {
 
 // TestMyProvider probes a provider visible to the caller, with the caller's own key (POST /api/me/providers/{id}/test): a bounded
 // request in the profile's protocol and, if it succeeds, a forced single-tool request at its base URL
-// with its key. The key is opened for the call and dropped after it; the response carries the two
-// outcomes, the fixed key-shape category when the key has one up-to-date workers refuse for
-// cross-checks (issue #4948), and nothing from the gateway's bodies. The result is stored for the
-// current revision.
+// with its key, then (issue #5112) a third request carrying the effort fields a real run sends. The key
+// is opened for the call and dropped after it; the response carries the auth and tool outcomes of this
+// invocation, the effort check, the fixed key-shape category when the key has one up-to-date workers
+// refuse for cross-checks (issue #4948), and nothing from the gateway's bodies. The auth and tool
+// results are stored for the current revision; the effort check is returned only.
+//
+// The optional body {"effort": "<level>"} names the level to check; without one the caller's own saved
+// preference for the provider's engine decides (agenttmpl.ResolveHarnessEffort), and a "runtime
+// default" preference sends no effort at all (effort_check not_run, reason runtime_default).
 func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 	user, ok := userForProviderRoute(w, r)
 	if !ok {
 		return
 	}
 	id, ok := httpx.PathUUID(w, r, "id", "provider")
+	if !ok {
+		return
+	}
+	requestedEffort, ok := decodeProviderTestEffort(w, r)
 	if !ok {
 		return
 	}
@@ -127,6 +198,21 @@ func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 	if model == "" {
 		httpx.Error(w, http.StatusConflict, "the provider has no probe model")
 		return
+	}
+
+	// The level this Test checks and where it came from. A requested level wins; otherwise the caller's
+	// own preference for this engine resolves it (the same mapping a run uses).
+	effort, effortSource, noEffortReason := requestedEffort, effortSourceRequested, ""
+	if effort == "" {
+		stored := user.DefaultEffort
+		if row.Engine == providers.EngineCodex {
+			stored = user.DefaultCodexEffort
+		}
+		resolved := agenttmpl.ResolveHarnessEffort(row.Engine, textPtrValue(stored.Valid, stored.String))
+		effort, effortSource = resolved.Level, resolved.Source
+		if resolved.Mode == agenttmpl.EffortModeRuntimeDefault {
+			noEffortReason = providers.EffortReasonRuntimeDefault
+		}
 	}
 
 	prober, limiter := h.providerProbe()
@@ -176,10 +262,10 @@ func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The listener's 15 s WriteTimeout would cut a probe (two steps of up to 20 s) short.
-	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(2*providers.DefaultProbeStepTimeout + providerProbeResponseGrace))
+	// The listener's 15 s WriteTimeout would cut a probe (three steps of up to the step timeout each) short.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(providerProbeWriteDeadline(prober.StepTimeout())))
 
-	res, err := prober.Probe(r.Context(), providers.ProbeTarget{Protocol: row.Protocol, BaseURL: entry, AuthStyle: row.AuthStyle, Model: model, Key: key})
+	res, err := prober.Probe(r.Context(), providers.ProbeTarget{Protocol: row.Protocol, BaseURL: entry, AuthStyle: row.AuthStyle, Model: model, Key: key, Effort: effort})
 	if errors.Is(err, providers.ErrBaseURLNotAllowed) {
 		writeBaseURLRefusal(w)
 		return
@@ -202,6 +288,10 @@ func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusConflict, "the provider was edited or removed while it was being tested; test it again")
 		return
 	}
+	probedAt := time.Now().UTC()
+	if h.providerProbeAfterWrite != nil {
+		h.providerProbeAfterWrite()
+	}
 	fresh, err := h.q.GetVisibleProviderForUse(r.Context(), store.GetVisibleProviderForUseParams{ID: id, UserID: user.ID})
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		internalProviderError(w, "read provider probe result", err)
@@ -217,7 +307,15 @@ func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, http.StatusConflict, "the provider was edited or removed while it was being tested; test it again")
 		return
 	}
-	httpx.JSON(w, http.StatusOK, apitypes.ProviderTestResultDTO{Probe: providerDTO(fresh).Probe, KeyShapeWarning: keyShape})
+	// The response carries this invocation's own results, not the reread row: a concurrent Test of the
+	// same tuple may have overwritten the stored evidence since this write, and mixing its auth/tool with
+	// this invocation's effort check would describe two probes. probed_at is the handler's clock at the
+	// write (the stored value is the database's now()), as on the admin route.
+	httpx.JSON(w, http.StatusOK, apitypes.ProviderTestResultDTO{
+		Probe:           &apitypes.ProviderProbeDTO{AuthResult: res.Auth, ToolResult: res.Tool, ProbedAt: probedAt},
+		KeyShapeWarning: keyShape,
+		EffortCheck:     providerEffortCheck(res, effort, effortSource, model, noEffortReason),
+	})
 }
 
 // recordProviderProbeResult stores a Test result for the exact tuple the probe ran against: the

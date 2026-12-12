@@ -34,14 +34,45 @@ type ProviderProbeDTO struct {
 }
 
 // ProviderTestResultDTO is the 200 body of a provider Test (POST /api/me/providers/{id}/test and
-// POST /api/admin/providers/{id}/test): the stored probe result plus KeyShapeWarning, set only when
+// POST /api/admin/providers/{id}/test): this invocation's probe result (on the user route it can
+// differ from the stored row if two Tests of the same key overlap) plus KeyShapeWarning, set only when
 // up-to-date workers refuse cross-checks with the tested key (issue #4948, PRD #4322 D38):
 // "structural_character" or "number_only". It never carries the key or any part or preview of it
 // (prefix, suffix, length, hash); KeyShapeWarning, one of two fixed words, is the only value
 // computed from the key's characters.
+//
+// EffortCheck is the third, separate check of a Test (issue #5112): whether the gateway accepted a
+// request carrying the effort fields a real run sends. It is present in every Test response
+// (an older server omits the key rather than sending null), and it is returned only: never stored
+// and never written to the admin audit line.
 type ProviderTestResultDTO struct {
-	Probe           *ProviderProbeDTO `json:"probe"`
-	KeyShapeWarning string            `json:"key_shape_warning,omitempty"`
+	Probe           *ProviderProbeDTO       `json:"probe"`
+	KeyShapeWarning string                  `json:"key_shape_warning,omitempty"`
+	EffortCheck     *ProviderEffortCheckDTO `json:"effort_check"`
+}
+
+// ProviderEffortCheckDTO is the outcome of the effort step of a provider Test (issue #5112). Every
+// string is a closed vocabulary or a value the caller or the provider definition already holds; none
+// comes from the gateway's reply.
+//
+//   - Outcome: "accepted", "rejected", "inconclusive" or "not_run". A pass means only that the gateway
+//     accepted this one request; it may ignore effort.
+//   - Level: the effort level the request carried (low, medium, high, xhigh or max); empty when no
+//     request was made because no level applied.
+//   - Model: the provider's mapped probe model the request named, from the provider's own model map.
+//   - Source: where Level came from: "requested" (the caller named it), "user_default" (the caller's
+//     saved preference) or "builtin" (the product default); empty when no level was resolved. A
+//     runtime_default not_run carries source "user_default" with no level; on the admin route
+//     no level means no source.
+//   - Reason: set only with Outcome "not_run": "auth_not_ok", "runtime_default" (the caller's
+//     preference is to leave effort to the runtime, so none is sent), "level_required" (an
+//     organization key is tested only with an explicit level) or "no_wire_value".
+type ProviderEffortCheckDTO struct {
+	Outcome string `json:"outcome"`
+	Level   string `json:"level,omitempty"`
+	Model   string `json:"model,omitempty"`
+	Source  string `json:"source,omitempty"`
+	Reason  string `json:"reason,omitempty"`
 }
 
 // ProviderDTO is one user-defined model provider with its current revision. It never carries the

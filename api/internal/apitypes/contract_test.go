@@ -129,9 +129,16 @@ func contractCases() []contractCase {
 		newContractCase[ProviderDTO]("provider"),
 		// Issue #4948: the 200 body of a provider Test. Its key_shape_warning is a closed vocabulary
 		// ("structural_character" or "number_only"), so the populated "x" is replaced by a real word;
-		// the zero.json carries only the present-as-null probe.
+		// the zero.json carries only the present-as-null probe. Issue #5112: effort_check is likewise a
+		// closed vocabulary, so every populated string of it is a real word; the zero.json carries it
+		// as null (it is not omitempty).
 		newContractCaseWith[ProviderTestResultDTO]("provider_test_result", func(v *ProviderTestResultDTO) {
 			v.KeyShapeWarning = "structural_character"
+			v.EffortCheck.Outcome = "not_run"
+			v.EffortCheck.Level = "medium"
+			v.EffortCheck.Model = "x"
+			v.EffortCheck.Source = "user_default"
+			v.EffortCheck.Reason = "auth_not_ok"
 		}),
 		newContractCase[AdminSharedProviderDTO]("admin_shared_provider"),
 		newContractCase[AdminSharedProviderListDTO]("admin_shared_provider_list"),

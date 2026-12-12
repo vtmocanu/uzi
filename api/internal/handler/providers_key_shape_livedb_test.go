@@ -332,6 +332,13 @@ func ksCheckBody(c ksChecker, route ksRoute, d ksDef, rec *httptest.ResponseReco
 			if json.Unmarshal(val, &got) != nil || (got != ksStructural && got != ksNumberOnly) {
 				c.errorf("category: %s is not one of the two fixed categories", ksWarnMember)
 			}
+		case "effort_check":
+			// Issue #5112: every Test answer carries the effort check, and only a Test answer does.
+			if !route.isTest() {
+				c.errorf("presence: top-level member %q is not expected", name)
+				break
+			}
+			ksObject(c, "effort_check", val, []string{"outcome"}, []string{"level", "model", "source", "reason"})
 		default:
 			c.errorf("presence: top-level member %q is not expected", name)
 		}
@@ -453,6 +460,19 @@ func ksCheckBody(c ksChecker, route ksRoute, d ksDef, rec *httptest.ResponseReco
 		c.eq("probe.tool_result", out.Probe.ToolResult, "passed")
 		c.inWindow("probe.probed_at", out.Probe.ProbedAt, start, end)
 		c.eq("key_shape_warning", out.KeyShapeWarning, wantWarn)
+		// Issue #5112: the user route (no body, no saved preference) checks the built-in level, the
+		// admin route (no body) runs no effort request. The fake's plain reply is not a full envelope,
+		// so the user route's outcome is not pinned here (the effort tests own outcomes).
+		if out.EffortCheck == nil {
+			c.errorf("value: effort_check is null")
+			break
+		}
+		if route == ksAdminTest {
+			c.eq("effort_check", *out.EffortCheck, apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Model: d.req.ModelMap.Haiku.Model, Reason: "level_required"})
+		} else {
+			c.eq("effort_check.level", out.EffortCheck.Level, "medium")
+			c.eq("effort_check.source", out.EffortCheck.Source, "builtin")
+		}
 	}
 }
 
@@ -912,14 +932,23 @@ func (s *ksSide) knownLogValues(t *testing.T, d ksDef) map[string]string {
 	return known
 }
 
+// ksTestRequests is how many gateway requests one body-less Test sends: the user route also checks
+// the caller's resolved effort (issue #5112), the admin route needs an explicit level and sends none.
+func ksTestRequests(route ksRoute) int {
+	if route.admin() {
+		return 2
+	}
+	return 3
+}
+
 // checkGateway pins what reached the fake gateway since before: nothing for a PUT, and for a Test
-// exactly its two probe requests, both carrying the stored key.
+// exactly its probe requests (ksTestRequests), all carrying the stored key.
 func (s *ksSide) checkGateway(c ksChecker, route ksRoute, key string, before int) {
 	c.t.Helper()
 	seen := s.gw.seenAuth()[before:]
 	want := 0
 	if route.isTest() {
-		want = 2
+		want = ksTestRequests(route)
 	}
 	if len(seen) != want {
 		c.errorf("gateway: %d request(s) reached the gateway, want %d", len(seen), want)
@@ -1033,14 +1062,18 @@ func TestProviderKeyShapeWarningPaddedPutLiveDB(t *testing.T) {
 			ksScanResponse(c, rec, header)
 			ksScanLogs(c, logs)
 
-			// The stored key is the trimmed one: both probe requests of a Test carry exactly it.
+			// The stored key is the trimmed one: every probe request of a Test carries exactly it.
 			before = len(side.gw.seenAuth())
 			if tr := side.test(t, d); tr.Code != http.StatusOK {
 				c.fatalf("setup: the follow-up Test answered %d: %s", tr.Code, tr.Body.String())
 			}
 			seen := side.gw.seenAuth()[before:]
-			if len(seen) != 2 {
-				c.fatalf("stored key: the follow-up Test sent %d gateway request(s), want 2", len(seen))
+			testRoute := ksUserTest
+			if route.admin() {
+				testRoute = ksAdminTest
+			}
+			if want := ksTestRequests(testRoute); len(seen) != want {
+				c.fatalf("stored key: the follow-up Test sent %d gateway request(s), want %d", len(seen), want)
 			}
 			for _, a := range seen {
 				if a != "Bearer "+key {
@@ -1355,8 +1388,8 @@ func TestProviderTestBindsWarningToProbedTupleLiveDB(t *testing.T) {
 				c.fatalf("setup: the Test never reached its third GetVisibleProviderForUse read")
 			}
 			seen := side.gw.seenAuth()[before:]
-			if len(seen) != 2 {
-				c.errorf("gateway: the probed Test sent %d gateway request(s), want 2", len(seen))
+			if want := ksTestRequests(ksUserTest); len(seen) != want {
+				c.errorf("gateway: the probed Test sent %d gateway request(s), want %d", len(seen), want)
 			}
 			for _, a := range seen {
 				if a != "Bearer "+probed {

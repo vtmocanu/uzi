@@ -397,10 +397,11 @@ lane](./isolated-research-lane.md#listing-gateway-hosts)).
 
 ### The Test probe
 
-**Test** on a provider sends two small requests from the **api** to `<base_url>/v1/messages` (a Codex
+**Test** on a provider sends up to three small requests from the **api** to `<base_url>/v1/messages` (a Codex
 provider: `<base_url>/responses`) with the provider's key: a one-token request (does the key authenticate and the endpoint speak the Messages
 protocol) and, only if that succeeds, a forced single-tool request (does the gateway return a
-`tool_use` block). Neither certifies full compatibility. The api must therefore be able to reach the
+`tool_use` block). After that same successful auth step, whatever the tool result, a third request
+carries the effort setting a real run sends (see [Test](./providers.md#test)). No result certifies full compatibility. The api must therefore be able to reach the
 gateway on the network, which is separate from any worker egress rule.
 
 - **Direct connections.** The probe ignores `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`: it resolves the
@@ -410,10 +411,18 @@ gateway on the network, which is separate from any worker egress rule.
   (`0.0.0.0/8`, `::`), link-local (`169.254/16`, `fe80::/10`, which includes cloud metadata
   `169.254.169.254`), `fd00:ec2::254`, multicast and broadcast. Loopback is refused unless
   `UZI_PROVIDER_ALLOW_LOOPBACK=true`. If any answer for a host is refused, the whole host is refused.
-- **Bounds.** No redirects are followed (a redirect is "inconclusive"); 20 s per request; request body at
+- **Bounds.** No redirects are followed (a redirect is "inconclusive"); 20 s per request, so a Test
+  can take about 60 s and the api's response deadline is 70 s; request body at
   most 4 KiB; at most 64 KiB of the response is read; nothing from a response body is logged or
   returned. Per user: one probe in flight and 30 per hour (create and retire do not reset it); four in
-  flight instance-wide. Over a limit the route answers 429 `provider_probe_rate_limited` with
+  flight instance-wide. A slot is held for at most about 60 s of probing, plus the result write. The bundled web proxy (Compose and the chart)
+  gives the two Test routes a 90 s read timeout; an external proxy shorter than about 75 s can still
+  cut a slow Test. With `web.httpRoute.enabled` and `web.httpRoute.rootTimeouts` left at its default
+  `{}`, the chart sets no route timeout and the gateway's own default applies (commonly 15 s for
+  Envoy-based gateways): set `web.httpRoute.rootTimeouts` (`request` and `backendRequest`) above
+  about 75 s, or accept cut Tests. With `web.httpRoute.timeouts` unset, `rootTimeouts` also bounds
+  input-file uploads (`/api/v1/files`), which need their own larger budget: see the
+  `web.httpRoute.timeouts` example in [OpenShift](openshift.md) (300 s). The chart's default Ingress annotations set 3600 s. Over a limit the route answers 429 `provider_probe_rate_limited` with
   `Retry-After`. The counters are in memory per api process.
 
 Network reach is a separate control. `workers.fqdnEgress.allowFQDNs` is **namespace-wide** (see

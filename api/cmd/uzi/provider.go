@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -225,16 +226,27 @@ func newProviderCmd(env Env, gf *globalFlags) *cobra.Command {
 	_ = edit.Flags().MarkHidden("base-url")
 	_ = edit.Flags().MarkHidden("auth-style")
 
+	var tEffort string
 	test := &cobra.Command{
-		Use:   "test <name|id>",
-		Short: "Probe a provider's gateway (auth and tool calls); neither result certifies compatibility",
-		Long: "Send a small probe to the provider's gateway from the api and print two separate results:\n" +
-			"auth (ok, rejected, inconclusive) and tool calls (passed, not_supported, inconclusive, not_run).\n" +
-			"Neither result certifies that the gateway is fully compatible with its engine. The provider needs its\n" +
-			"key (added in the web Settings) to be tested. Tests are rate limited per user.\n" +
+		Use:   "test <name|id> [--effort <level>]",
+		Short: "Probe a provider's gateway (auth, tool calls and effort); no result certifies compatibility",
+		Long: "Send small probes to the provider's gateway from the api and print three separate results:\n" +
+			"auth (ok, rejected, inconclusive), tool calls (passed, not_supported, inconclusive, not_run) and\n" +
+			"an effort check (accepted, rejected, inconclusive, not run).\n" +
+			"The effort check sends one request carrying the effort setting a real run sends, to the provider's\n" +
+			"mapped probe model, and reports whether the gateway accepted it. Pass --effort " + strings.Join(crossCheckEffortLevels, ", ") + "\n" +
+			"to choose the level. Without --effort the level is your own effort preference for this provider's\n" +
+			"engine; when that preference is Runtime default, no effort level is sent and the check is not run.\n" +
+			"A pass means only that the gateway accepted this one request; it may ignore effort, or behave\n" +
+			"differently for another model, a run override or a subagent. No result certifies that the gateway\n" +
+			"is fully compatible with its engine. The provider needs its key (added in the web Settings) to be\n" +
+			"tested. Tests are rate limited per user, and a test can take up to 90 seconds.\n" +
 			"Test may also print a warning when up-to-date workers would refuse cross-checks with the key.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("effort") && !slices.Contains(crossCheckEffortLevels, tEffort) {
+				return uzicli.Exitf(uzicli.ExitUsage, "invalid effort %q; use %s", cellText(tEffort), strings.Join(crossCheckEffortLevels, ", "))
+			}
 			c, err := env.client(gf)
 			if err != nil {
 				return err
@@ -243,7 +255,7 @@ func newProviderCmd(env Env, gf *globalFlags) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := c.TestProvider(cmd.Context(), target.ID)
+			res, err := c.TestProvider(cmd.Context(), target.ID, tEffort)
 			if err != nil {
 				return providerErr(err)
 			}
@@ -262,7 +274,8 @@ func newProviderCmd(env Env, gf *globalFlags) *cobra.Command {
 					Name            string                     `json:"name"`
 					Probe           *apitypes.ProviderProbeDTO `json:"probe"`
 					KeyShapeWarning string                     `json:"key_shape_warning,omitempty"`
-				}{ID: target.ID, Name: target.Name, Probe: probe}
+					EffortCheck     *providerEffortCheckOut    `json:"effort_check,omitempty"`
+				}{ID: target.ID, Name: target.Name, Probe: probe, EffortCheck: providerEffortCheckJSON(res.EffortCheck)}
 				if known {
 					out.KeyShapeWarning = res.KeyShapeWarning
 				}
@@ -279,11 +292,14 @@ func newProviderCmd(env Env, gf *globalFlags) *cobra.Command {
 						p.Printf("%s\n", hint)
 					}
 				}
-				p.Printf("Neither result certifies full compatibility with its engine.\n")
+				p.Printf("%s\n", providerEffortCheckLine(res.EffortCheck))
+				p.Printf("%s\n", providerEffortCaveat)
+				p.Printf("No result certifies full compatibility with its engine.\n")
 			}
 			return nil
 		},
 	}
+	test.Flags().StringVar(&tEffort, "effort", "", "effort level to check: "+strings.Join(crossCheckEffortLevels, ", ")+" (default: your effort preference for the provider's engine)")
 
 	retire := &cobra.Command{
 		Use:   "retire <name|id>",
@@ -633,6 +649,85 @@ func providerKeyShapeWarningLine(v string) (line string, known bool) {
 		return head + "is made only of number characters (digits, ., e, E, + or -)." + tail, true
 	}
 	return "", false
+}
+
+// providerEffortCaveat is the fixed line printed under the effort result: what a pass does not show.
+const providerEffortCaveat = "A pass means only that the gateway accepted this one request; it may ignore effort, or behave differently for another model, a run override or a subagent."
+
+// The closed vocabularies of the effort_check member of a provider Test result (issue #5112). A
+// value the server sends outside them is never echoed: text prints a fixed word, --json drops it.
+var (
+	providerEffortOutcomes = []string{"accepted", "rejected", "inconclusive", "not_run"}
+	providerEffortSources  = []string{"requested", "user_default", "builtin"}
+	// providerEffortNotRunLabels maps a not_run reason to its fixed text.
+	providerEffortNotRunLabels = map[string]string{
+		"auth_not_ok":     "authentication did not succeed",
+		"runtime_default": "Runtime default (no effort level is sent)",
+		"level_required":  "this provider is tested only with an explicit level (pass --effort)",
+		"no_wire_value":   "this gateway has no effort value to send for this level",
+	}
+)
+
+// providerEffortCheckLine is the one text line for the effort check, built only from the known
+// vocabulary: an outcome or level outside it prints the word "unrecognised", a not_run reason outside
+// it prints "reason not recognised", and the one free-form field, the model, passes through
+// cellText. A nil check is a server that predates it.
+func providerEffortCheckLine(ec *apitypes.ProviderEffortCheckDTO) string {
+	if ec == nil {
+		return "effort: not reported by this server"
+	}
+	if !slices.Contains(providerEffortOutcomes, ec.Outcome) {
+		return "effort: unrecognised"
+	}
+	if ec.Outcome == "not_run" {
+		// The same fixed wording as the web: "Effort check not run: <label>".
+		label, ok := providerEffortNotRunLabels[ec.Reason]
+		switch {
+		case ec.Reason == "":
+			return "Effort check not run"
+		case !ok:
+			return "Effort check not run: reason not recognised"
+		}
+		return "Effort check not run: " + label
+	}
+	level := "unrecognised level"
+	if slices.Contains(crossCheckEffortLevels, ec.Level) {
+		level = ec.Level
+	}
+	detail := level
+	if model := cellText(ec.Model); model != "" {
+		detail += ", model " + model
+	}
+	return "effort: " + ec.Outcome + " (" + detail + ")"
+}
+
+// providerEffortCheckOut is the --json form of the effort check: only values from the known
+// vocabulary, plus the level and the cell-sanitised model.
+type providerEffortCheckOut struct {
+	Outcome string `json:"outcome"`
+	Level   string `json:"level,omitempty"`
+	Model   string `json:"model,omitempty"`
+	Source  string `json:"source,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+// providerEffortCheckJSON whitelists an effort check for --json. An unknown outcome drops the whole
+// member; an unknown reason, source or level drops just that field. Nil in, nil out.
+func providerEffortCheckJSON(ec *apitypes.ProviderEffortCheckDTO) *providerEffortCheckOut {
+	if ec == nil || !slices.Contains(providerEffortOutcomes, ec.Outcome) {
+		return nil
+	}
+	out := &providerEffortCheckOut{Outcome: ec.Outcome, Model: cellText(ec.Model)}
+	if slices.Contains(crossCheckEffortLevels, ec.Level) {
+		out.Level = ec.Level
+	}
+	if slices.Contains(providerEffortSources, ec.Source) {
+		out.Source = ec.Source
+	}
+	if _, ok := providerEffortNotRunLabels[ec.Reason]; ok && ec.Outcome == "not_run" {
+		out.Reason = ec.Reason
+	}
+	return out
 }
 
 func isAllDigits(s string) bool {

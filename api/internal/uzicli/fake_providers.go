@@ -8,7 +8,7 @@ import (
 
 // fake_providers.go holds the FakeClient model-provider methods (PRD #4320). Providers drives
 // the list; the write methods record what they were asked for and answer the canned
-// ProviderResult, or Err; the test answers ProviderProbe plus ProviderKeyShapeWarning.
+// ProviderResult, or Err; the test answers ProviderProbe, ProviderKeyShapeWarning and ProviderEffortCheck.
 
 func (f *FakeClient) ListProviders(context.Context) (apitypes.ProviderListDTO, error) {
 	if f.Err != nil {
@@ -64,13 +64,14 @@ func (f *FakeClient) RetireProvider(_ context.Context, id string) (apitypes.Prov
 	return f.ProviderResult, nil
 }
 
-func (f *FakeClient) TestProvider(_ context.Context, id string) (apitypes.ProviderTestResultDTO, error) {
+func (f *FakeClient) TestProvider(_ context.Context, id, effort string) (apitypes.ProviderTestResultDTO, error) {
 	f.LastProviderID = id
+	f.LastProviderTestEffort = effort
 	f.ProviderTestCalls++
 	if f.Err != nil {
 		return apitypes.ProviderTestResultDTO{}, f.Err
 	}
-	return apitypes.ProviderTestResultDTO{Probe: f.ProviderProbe, KeyShapeWarning: f.ProviderKeyShapeWarning}, nil
+	return apitypes.ProviderTestResultDTO{Probe: f.ProviderProbe, KeyShapeWarning: f.ProviderKeyShapeWarning, EffortCheck: f.ProviderEffortCheck}, nil
 }
 
 func (f *FakeClient) SetClaudeProviderSource(_ context.Context, id *string) (*string, error) {

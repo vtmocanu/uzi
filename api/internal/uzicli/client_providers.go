@@ -2,7 +2,9 @@ package uzicli
 
 import (
 	"context"
+	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 )
@@ -49,13 +51,37 @@ func (c *HTTPClient) RetireProvider(ctx context.Context, id string) (apitypes.Pr
 	return env.Provider, nil
 }
 
-// TestProvider runs the connectivity probe and returns the 200 body: the stored probe result
-// (never nil from a current server; nil when the server sent none) and KeyShapeWarning, which is
-// empty when an older server omits it. The value is returned as the server sent it; the command
-// decides what it may print.
-func (c *HTTPClient) TestProvider(ctx context.Context, id string) (apitypes.ProviderTestResultDTO, error) {
+// providerTestTimeout bounds one provider Test call. The probe is up to three sequential upstream
+// requests on the server (auth, tool and effort, each up to 20 s, under a 70 s server write
+// deadline), which can outlast the shared client's 30 second Timeout; TestProvider alone uses this longer bound. A package var so a test can lower it.
+var providerTestTimeout = 90 * time.Second
+
+// TestProvider runs the gateway checks and returns the 200 body: this invocation's probe result
+// (which can differ from the stored row if two Tests overlap; never nil from a current server;
+// nil when the server sent none), KeyShapeWarning (empty when an older
+// server omits it) and EffortCheck (nil from a server that predates it). The value is returned as
+// the server sent it; the command decides what it may print.
+//
+// A non-empty effort is sent as the JSON body {"effort": "<level>"}; an empty one sends no body,
+// so the server resolves the caller's own preference. The call runs on a shallow copy of the
+// shared client with Timeout = providerTestTimeout: Transport and CheckRedirect (refuseRedirect)
+// are kept, so a redirect is still refused, and the shared client is not modified.
+func (c *HTTPClient) TestProvider(ctx context.Context, id, effort string) (apitypes.ProviderTestResultDTO, error) {
+	var reqBody any
+	if effort != "" {
+		reqBody = struct {
+			Effort string `json:"effort"`
+		}{effort}
+	}
+	path := "/api/me/providers/" + url.PathEscape(id) + "/test"
+	hc := *c.HTTP
+	hc.Timeout = providerTestTimeout
+	resp, body, err := c.doJSONReadWith(ctx, &hc, http.MethodPost, path, reqBody, false)
+	if err != nil {
+		return apitypes.ProviderTestResultDTO{}, err
+	}
 	var out apitypes.ProviderTestResultDTO
-	if err := c.postJSON(ctx, "/api/me/providers/"+url.PathEscape(id)+"/test", nil, &out); err != nil {
+	if err := decode2xx(resp, body, path, &out); err != nil {
 		return apitypes.ProviderTestResultDTO{}, err
 	}
 	return out, nil

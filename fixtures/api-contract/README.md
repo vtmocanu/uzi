@@ -33,7 +33,11 @@ a silent zero would drop a key and pass the key-set check for the wrong reason.
 The one exception to "`full.json` is the populated value as is" is `provider_test_result`
 (issue #4948): its `key_shape_warning` is a closed vocabulary the `"x"` sentinel would sit
 outside, so the Go test sets it to `"structural_character"` after `populate`
-(`newContractCaseWith`).
+(`newContractCaseWith`). Issue #5112 adds `effort_check` (`ProviderEffortCheckDTO`, returned only,
+never stored) to the same exception: its `outcome`, `level`, `source` and `reason` are closed
+vocabularies, so the same hook sets them to real words (`not_run`, `medium`, `user_default`,
+`auth_not_ok`; `model` keeps the `"x"` sentinel). The key is not `omitempty`, so `zero.json`
+records `"effort_check": null` and `full.json` carries the populated object.
 
 `eval_view` (PRD #4814, `evalsvc.View`) is the second exception: every `Trials[i].cost_usd`
 is a `*json.Number`, which the populator fills with the string `"x"` and `json.Number("x")`
@@ -432,5 +436,5 @@ does not know the tiers, `ceilingsDTO` at `handler/admin_worker_sizes.go:159-177
 
 Every populated string is the `"x"` sentinel, so no fixture value is token-shaped
 (the P12/#954 push-protection lesson), with one exception: `provider_test_result`'s
-`key_shape_warning` is `"structural_character"`, a fixed vocabulary word and not
-token-shaped. `task scan:secrets` confirms it.
+`key_shape_warning` is `"structural_character"` and its `effort_check` fields are fixed
+vocabulary words, none of them token-shaped. `task scan:secrets` confirms it.
