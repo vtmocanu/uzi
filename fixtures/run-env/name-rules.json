@@ -480,6 +480,11 @@
       "note": "Claude CLI compute settings; any of them set makes the CLI skip its GPU containment check"
     },
     {
+      "value": "USER_TYPE",
+      "invariant": "harness_control",
+      "note": "the Claude CLI copies the value into the environment of its plugin validation and test subprocesses"
+    },
+    {
       "value": "COMPUTER_USE_SWIFT_NODE_PATH",
       "invariant": "harness_control",
       "note": "debug, telemetry or control switch read by the Node runtime or the Claude CLI"
@@ -811,11 +816,6 @@
     },
     {
       "value": "ENABLE_BETA_TRACING_DETAILED",
-      "invariant": "harness_control",
-      "note": "debug, telemetry or control switch read by the Node runtime or the Claude CLI"
-    },
-    {
-      "value": "LOCAL_BRIDGE",
       "invariant": "harness_control",
       "note": "debug, telemetry or control switch read by the Node runtime or the Claude CLI"
     },
@@ -2825,8 +2825,8 @@
     {
       "name": "USER_TYPE",
       "harness": "claude",
-      "decision": "allowed",
-      "reason": "the bundled CLI fixes its user type at build time and reports it as external; the runtime value is not read as a control"
+      "decision": "denied",
+      "reason": "the direct lookup reports external, but the Claude CLI copies the supplied value into the environment of its plugin validation and test subprocesses"
     },
     {
       "name": "CS_DATA_ROOT",
@@ -2838,7 +2838,7 @@
       "name": "LOCAL_BRIDGE",
       "harness": "claude",
       "decision": "denied",
-      "reason": "dev endpoint switch the CLI groups with USE_LOCAL_OAUTH and USE_STAGING_OAUTH"
+      "reason": "reclassified from harness_control: a dev endpoint switch the CLI groups with USE_LOCAL_OAUTH and USE_STAGING_OAUTH"
     }
   ]
 }
