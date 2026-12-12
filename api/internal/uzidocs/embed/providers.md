@@ -492,6 +492,8 @@ Hosted acceptance with a real gateway is pending and not verified here (#4473).
 
 A **Codex provider** (engine `codex`, protocol `openai_responses`) is a gateway that speaks the
 OpenAI Responses protocol, at an operator-allowlisted exact base URL, with **Bearer auth only**.
+The gateway may receive an occasional `GET /models` at startup and does not need to support it.
+
 Your **Codex source** decides which credential your Codex runs use. It is separate from your
 Claude source: each engine has its own selection. Unset (the default), Codex runs use your Codex
 login or OpenAI key exactly as before. Set to a provider, they use that gateway and key only. No
@@ -517,7 +519,7 @@ picks the source from the provider's engine; clearing needs the engine named
 `PUT /api/me/providers/codex-source` or `.../claude-source` and accept a Bearer token.
 
 - **Model map.** `default` is required. The optional keys are the Codex model ids uzi can send:
-  `gpt-6-astra`, `gpt-5.6-sol`, `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6-luna`. Each entry is
+  `gpt-6-astra`, `gpt-5.6-sol`, `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.3-astra` and `gpt-6-luna`. Each entry is
   `model[:context_window]` as for Claude (8,192 to 10,000,000 tokens).
   - **An explicit model you pick** (`--model` on a run, or a model pinned on a schedule) resolves
     only through its own key. If the map has no such key the run is refused with
@@ -648,15 +650,15 @@ unavailable with no verdict (`provider_source_unusable` internally; no new publi
   [Use an organization-funded provider](./evals.md#use-an-organization-funded-provider).
 - **Capability.** Workers advertise `codex_provider_v1` together with the Codex harness
   capabilities. The api admits a Codex provider claim only to a worker advertising
-  `codex_provider_v1`, `codex_harness_v1`, `codex_runtime_v2` and `codex_runtime_v3` on the same
+  `codex_provider_v1`, `codex_harness_v1`, `codex_runtime_v2`, `codex_runtime_v3` and `codex_runtime_v4` on the same
   worker; otherwise the run stays queued and its health reads "no worker that supports model
-  providers is online" (it counts only workers with all four). Deploy the api before the workers.
+  providers is online" (it counts only workers with all five). Deploy the api before the workers.
   Update worker image overrides and separately managed workers to the current runtime too.
-- **Old ephemeral workers.** A registered worker missing v3 can be reaped and replaced when its
-  bound Codex provider run is queued and has never been claimed. Missing v3 alone does not
+- **Old ephemeral workers.** A registered worker missing the current runtime capability can be reaped and replaced when its
+  bound Codex provider run is queued and has never been claimed. Missing the current runtime capability alone does not
   authorize reaping a previously claimed run's worker; active assignments and open custody also
   prevent reaping. Provision/reap ticks and per-user caps bound rate and concurrency, but
-  replacement cycles can continue indefinitely until the provisioned image advertises v3.
+  replacement cycles can continue indefinitely until the provisioned image advertises the current runtime capability.
 - **Credential delivery.** A Codex provider claim carries the gateway key only in its provider
   object, with no vendor Codex credential block, so there is no vendor release or refresh for it
   (`/codex/release` and `/codex/refresh` refuse provider runs).

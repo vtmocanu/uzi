@@ -78,7 +78,7 @@ func TestHealthCrossCheckPinsWorkerReason(t *testing.T) {
 				}
 				caps := []string{capability.CodexHarnessV1, capability.CodexRuntimeV2}
 				if tc.runtimeV3 {
-					caps = append(caps, capability.CodexRuntimeV3)
+					caps = append(caps, capability.CodexRuntimeV3, capability.CodexRuntimeV4)
 				}
 				if tc.checkAware {
 					caps = append(caps, capability.CrossCheckV1, capability.CrossCheckCodexLeadV1)

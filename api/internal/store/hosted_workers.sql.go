@@ -581,7 +581,7 @@ WHERE w.id = ANY($1::uuid[])
                       AND r.status = 'queued'
                       AND r.claim_generation = 0))
       OR (w.online_since IS NOT NULL
-          AND NOT ('codex_runtime_v3' = ANY(w.protocol_capabilities))
+          AND NOT ('codex_runtime_v3' = ANY(w.protocol_capabilities) AND 'codex_runtime_v4' = ANY(w.protocol_capabilities))
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
                       AND r.model_provider_key_mode IS NOT NULL
                       AND r.harness = 'codex'
@@ -1106,7 +1106,7 @@ WHERE w.ephemeral
                       AND r.status = 'queued'
                       AND r.claim_generation = 0))
       OR (w.online_since IS NOT NULL
-          AND NOT ('codex_runtime_v3' = ANY(w.protocol_capabilities))
+          AND NOT ('codex_runtime_v3' = ANY(w.protocol_capabilities) AND 'codex_runtime_v4' = ANY(w.protocol_capabilities))
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
                       AND r.model_provider_key_mode IS NOT NULL
                       AND r.harness = 'codex'

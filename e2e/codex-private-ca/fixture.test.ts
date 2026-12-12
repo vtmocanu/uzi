@@ -87,6 +87,10 @@ for (const kind of ["missing", "unreadable", "malformed", "oversized", "65certs"
   });
 }
 
+const runtimeVersion = process.env.FIXTURE_CODEX_VERSION;
+assert.match(runtimeVersion ?? "", /^\d+\.\d+\.\d+$/);
+const catalogPath = `/v1/models?client_version=${runtimeVersion}`;
+
 for (const row of ["stalled", "trusted", "no-extra", "unrelated"] as const) {
   const trusted = row === "stalled" || row === "trusted";
   const caFile = row === "unrelated" ? "/run/cdr-private-ca/unrelated.pem" : source;
@@ -147,6 +151,7 @@ for (const row of ["stalled", "trusted", "no-extra", "unrelated"] as const) {
     let ownedRoots: string[] = [];
     let resumeSessionId: string | undefined;
     let executionPhase = 1, phaseReceipts = 0;
+    const catalogFetches = new Set<number>();
     const firstController = new AbortController();
     let heldResponse: ServerResponse | undefined;
     let continuationReady!: () => void;
@@ -249,6 +254,13 @@ for (const row of ["stalled", "trusted", "no-extra", "unrelated"] as const) {
         const receipt = { method: req.method, url: req.url, authorization: req.headers.authorization,
           body: Buffer.concat(chunks).toString() };
         console.log("cdr-private-ca-receipt", req.method, req.url?.split("?")[0]?.slice(0, 128), receipts.length + 1);
+        if (row === "trusted" && req.method === "GET" && req.url === catalogPath
+            && receipt.body === "" && !catalogFetches.has(executionPhase)
+            && (receipt.authorization === undefined || receipt.authorization === `Bearer ${credential}`)) {
+          catalogFetches.add(executionPhase);
+          res.writeHead(404).end();
+          return;
+        }
         if (req.method !== "POST" || req.url !== "/v1/responses" || req.headers.authorization !== `Bearer ${credential}`) {
           unexpected.push(receipt);
           res.writeHead(401).end();
@@ -560,6 +572,7 @@ for (const row of ["checker-trusted", "checker-no-extra"] as const) {
     const verdict = JSON.stringify({ verdict: "approve", summary: "private CA checker complete", items: [] });
     const receipts: { url?: string; model?: string }[] = [], unexpected: unknown[] = [], apiRequests: string[] = [];
     let tlsErrors = 0, httpRequests = 0;
+    let catalogFetched = false;
     const api = httpServer((req, res) => { apiRequests.push(req.url ?? ""); res.writeHead(500).end("unexpected worker API request"); });
     const server = httpsServer({
       key: await fs.readFile("/fixture/server.key"), cert: await fs.readFile("/fixture/server.pem"),
@@ -569,6 +582,12 @@ for (const row of ["checker-trusted", "checker-no-extra"] as const) {
       const chunks: Buffer[] = [];
       req.on("data", (c: Buffer) => { if (chunks.reduce((n, b) => n + b.length, 0) < 4 * 1024 * 1024) chunks.push(c); });
       req.on("end", () => {
+        if (trusted && !catalogFetched && req.method === "GET" && req.url === catalogPath && chunks.length === 0
+            && (req.headers.authorization === undefined || req.headers.authorization === `Bearer ${credential}`)) {
+          catalogFetched = true;
+          res.writeHead(404).end();
+          return;
+        }
         if (req.method !== "POST" || req.url !== "/v1/responses" || req.headers.authorization !== `Bearer ${credential}`) {
           unexpected.push({ method: req.method, url: req.url });
           res.writeHead(401).end();

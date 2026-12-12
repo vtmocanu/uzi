@@ -149,7 +149,7 @@ choice is stored on the run and shown with the source **this run**
   override); otherwise 400.
 - **Checked against the run's harness at create.** Claude accepts a Claude
   alias or custom model ID but not a Codex model ID; Codex accepts only the
-  curated models (`gpt-6-astra`, `gpt-5.6-sol`, `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.2-sol`, `gpt-6.2-astra`).
+  curated models (`gpt-6-astra`, `gpt-5.6-sol`, `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.3-astra`).
   An incompatible pair returns 422 with `code: model_incompatible_with_harness`
   and the resolved `harness`, and creates no run. With an explicit harness the
   check runs before the forge is read. uzi never substitutes another model.
@@ -321,7 +321,7 @@ fails with the original error.
 
 Saving the Claude worker lane (`default_claude_model`, or legacy
 `default_model` when resolved to Claude) rejects these known Codex role IDs:
-`gpt-5.6-sol`, `gpt-6-astra`, `gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.2-sol` and `gpt-6.2-astra`.
+`gpt-5.6-sol`, `gpt-6-astra`, `gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra`.
 This is a closed list, not model-family guessing: valid custom Claude IDs
 outside it remain accepted. The Codex lane's accepted models are unchanged.
 
@@ -343,7 +343,7 @@ preference until you save a change; there is no new CLI command.
 ## Custom Codex model
 
 Codex's dropdown offers the curated `gpt-6-astra`, `gpt-5.6-sol`,
-`gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.2-sol` and `gpt-6.2-astra`, plus **Other (custom model ID)**, the same escape hatch
+`gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra`, plus **Other (custom model ID)**, the same escape hatch
 Claude has always had. uzi validates the string for length and unsafe
 characters but makes no provider call at save time; an unavailable or
 unsupported ID only fails visibly on your first run, exactly like an
@@ -545,7 +545,7 @@ Where to see it:
 
 ## Current Codex worker baseline
 
-The current Codex worker uses runtime 0.172.0 and defaults to `gpt-6.2-sol`
+The current Codex worker uses runtime 0.177.3 and defaults to `gpt-6.2-sol`
 when no schedule model, worker-model override or lead Codex pin is set.
 Explicit model preferences remain unchanged. Both harnesses inherit medium
 reasoning effort; Claude and Codex keep separate overrides, and each can
@@ -553,13 +553,13 @@ instead be set to **Runtime default**, which sends no effort level. See
 [Reasoning effort](worker-effort.md).
 
 Every Codex-indicating claim (harness `codex`, a material revision, or a secret
-binding) requires `codex_harness_v1`, `codex_runtime_v2` and `codex_runtime_v3`.
+binding) requires `codex_harness_v1`, `codex_runtime_v2`, `codex_runtime_v3` and `codex_runtime_v4`.
 This gate is independent of `required_capabilities`, the capability-aware
 switch and `fn_worker_can_claim`; clearing optional requirements cannot bypass it.
 Codex runs wait for a compatible worker on hosted workers and compose alike.
 
 With an API-first rollout, old workers leave Codex runs waiting until the worker
-roll. Worker-first retains v1/v2 compatibility with the older API. Rolling back
-the v3 migration with Down reopens the weaker baseline; operators must account
+roll. Worker-first retains v1, v2 and v3 compatibility with the older API. Rolling back
+the v4 migration with Down reopens the weaker baseline; operators must account
 for that admission change. This is not a zero-downtime guarantee.
 See [ADR-1106](../adr/1106-codex-harness.md) for the runtime audit.

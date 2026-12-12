@@ -28,7 +28,7 @@ func TestEvalCrossGradesLiveDB(t *testing.T) {
 			f := gradeLifecycleFixture(t)
 			ctx, owner := t.Context(), f.worker.UserID
 			gradeLifecycleExec(t, f, `UPDATE workers SET protocol_capabilities=ARRAY['eval_grade_v1','eval_grade_provider_v1',
-				'claude_provider_v1','claude_provider_judge_v1','codex_harness_v1','codex_runtime_v2','codex_runtime_v3',
+				'claude_provider_v1','claude_provider_judge_v1','codex_harness_v1','codex_runtime_v2','codex_runtime_v3','codex_runtime_v4',
 				'codex_provider_v1','codex_provider_checker_v1'] WHERE id=$1`, f.worker.ID)
 			row, err := f.q.GetEvalForOwner(ctx, store.GetEvalForOwnerParams{ID: f.evalID, OwnerUserID: owner})
 			if err != nil {

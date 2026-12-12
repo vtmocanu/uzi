@@ -167,6 +167,8 @@ test(PROVIDER_EFFORT_WIRE_TITLE, { skip: P_LAYER_SKIP }, async (t) => {
 
   for (const level of LEVELS) {
     const requests = await captureLevel(level);
+    assert.deepEqual(requests.map(request => request.url), ["/v1/responses", "/v1/responses"],
+      `${level}: the HTTP loopback gateway sees only the turn and its continuation`);
     const request = findControlRequest(requests, {
       pathname: "/v1/responses", authStyle: "bearer", key: CREDENTIAL, model: MODEL,
       marker: marker(level), promptField: "input",

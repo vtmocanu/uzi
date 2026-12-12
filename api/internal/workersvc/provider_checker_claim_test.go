@@ -12,7 +12,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-var codexProviderTrio = []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3}
+var codexProviderTrio = []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4}
 
 // A Codex provider cross_check checker needs codex_provider_checker_v1 on top of the Codex provider
 // trio (PRD #4574 M2); the judge term is unchanged and neither term leaks into the other kind.

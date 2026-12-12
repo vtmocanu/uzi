@@ -73,6 +73,7 @@ var codexModels = map[string]bool{
 	"gpt-6.1-sol":   true,
 	"gpt-6.2-sol":   true,
 	"gpt-6.2-astra": true,
+	"gpt-6.3-astra": true,
 }
 
 // codexCuratedModelsSlice returns the curated Codex model ids (codexModels) as a sorted slice,

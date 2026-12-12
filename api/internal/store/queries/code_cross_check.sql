@@ -52,7 +52,7 @@ WHERE lead.id = @lead_run_id AND lead.user_id = @user_id AND lead.worker_id = @w
       CASE @child_harness::text
        WHEN 'codex' THEN
         ('codex_provider_v1' = ANY(w.protocol_capabilities) AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
-         AND 'codex_runtime_v2' = ANY(w.protocol_capabilities) AND 'codex_runtime_v3' = ANY(w.protocol_capabilities)
+         AND 'codex_runtime_v2' = ANY(w.protocol_capabilities) AND 'codex_runtime_v3' = ANY(w.protocol_capabilities) AND 'codex_runtime_v4' = ANY(w.protocol_capabilities)
          AND 'codex_provider_checker_v1' = ANY(w.protocol_capabilities)
          AND (sqlc.narg('model_provider_key_mode')::text IS DISTINCT FROM 'operator_key' OR 'codex_provider_operator_v1' = ANY(w.protocol_capabilities)))
        WHEN 'claude' THEN

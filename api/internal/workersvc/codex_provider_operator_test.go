@@ -22,7 +22,7 @@ import (
 // codexRC29to33Caps is the Codex capability set of those workers: every Codex provider capability and
 // none of the operator one.
 var codexRC29to33Caps = []string{
-	capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3,
+	capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4,
 	capability.CodexProviderJudgeV1, capability.CodexProviderCheckerV1,
 }
 
@@ -48,9 +48,9 @@ func TestWorkerSupportsProviderCodexOperator(t *testing.T) {
 		{"codex operator cross_check, upgraded set", withOperatorCap(codexRC29to33Caps), harnessCodex, runkind.CrossCheck, providerKeyModeOperator, true},
 		// The capability refines the Codex provider set; it never replaces a member of it.
 		{"operator capability alone", []string{capability.CodexProviderOperatorV1}, harnessCodex, runkind.Issue, providerKeyModeOperator, false},
-		{"operator capability without codex_provider_v1", []string{capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexProviderOperatorV1}, harnessCodex, runkind.Issue, providerKeyModeOperator, false},
-		{"operator capability without the judge capability, judge", []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexProviderOperatorV1}, harnessCodex, runkind.Judge, providerKeyModeOperator, false},
-		{"operator capability without the checker capability, cross_check", []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexProviderOperatorV1}, harnessCodex, runkind.CrossCheck, providerKeyModeOperator, false},
+		{"operator capability without codex_provider_v1", []string{capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4, capability.CodexProviderOperatorV1}, harnessCodex, runkind.Issue, providerKeyModeOperator, false},
+		{"operator capability without the judge capability, judge", []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4, capability.CodexProviderOperatorV1}, harnessCodex, runkind.Judge, providerKeyModeOperator, false},
+		{"operator capability without the checker capability, cross_check", []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4, capability.CodexProviderOperatorV1}, harnessCodex, runkind.CrossCheck, providerKeyModeOperator, false},
 		// A Codex user_key run (and a caller with no frozen mode) keeps today's predicate.
 		{"codex user_key issue, old set", codexRC29to33Caps, harnessCodex, runkind.Issue, providerKeyModeUser, true},
 		{"codex user_key judge, old set", codexRC29to33Caps, harnessCodex, runkind.Judge, providerKeyModeUser, true},
@@ -101,7 +101,7 @@ func TestWorkerSupportsRunProviderReadsTheModeFromTheRun(t *testing.T) {
 	judge := providerBoundRow(runkind.Judge)
 	judge.Harness = harnessCodex
 	judge.ModelProviderKeyMode = pgtype.Text{String: providerKeyModeOperator, Valid: true}
-	noJudge := store.Worker{ProtocolCapabilities: []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexProviderOperatorV1}}
+	noJudge := store.Worker{ProtocolCapabilities: []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4, capability.CodexProviderOperatorV1}}
 	if workerSupportsRunProvider(noJudge, judge, false) {
 		t.Error("an operator-capable worker without the judge capability was admitted for an operator_key judge")
 	}
@@ -160,7 +160,7 @@ func TestAssembleClaimCodexOperatorWorkerFloor(t *testing.T) {
 		t.Fatalf("operator_key Claude issue on a worker without the Codex capability err = %v, want errClaimBodyReached", err)
 	}
 	// The capability alone admits nothing: no Codex provider set, no Claude provider capability.
-	operatorOnly := store.Worker{ProtocolCapabilities: []string{capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexProviderOperatorV1}}
+	operatorOnly := store.Worker{ProtocolCapabilities: []string{capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4, capability.CodexProviderOperatorV1}}
 	for _, run := range []store.Run{providerBoundRowOn(harnessCodex), codexOperatorRunRow(runkind.Issue, harnessClaude)} {
 		if _, err := (&Service{q: &claimBodySentinelStore{t: t, want: run.ID}}).assembleClaim(context.Background(), operatorOnly, run); !errors.Is(err, errProviderLaneClaimRefused) {
 			t.Fatalf("%s run on a worker with only the operator capability err = %v, want errProviderLaneClaimRefused", run.Harness, err)

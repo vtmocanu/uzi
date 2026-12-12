@@ -69,7 +69,7 @@ func TestCodexOperatorEvalEligibilityLiveDB(t *testing.T) {
 				}
 			}
 
-			for _, missing := range []string{codexOperatorEvalCap, codexProviderOperatorCap, "codex_runtime_v3"} {
+			for _, missing := range []string{codexOperatorEvalCap, codexProviderOperatorCap, "codex_runtime_v3", "codex_runtime_v4"} {
 				t.Run("missing "+missing, func(t *testing.T) {
 					caps := withoutEvalCap(full, missing)
 					setCaps(caps)

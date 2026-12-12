@@ -260,7 +260,7 @@ it("picks a level by keyboard and keeps the Your last Test card through the post
   expect(select.value).toBe("");
   expect(select.selectedOptions[0].textContent).toBe("No effort check");
   select.focus();
-  await userEvent.keyboard("{ArrowDown}{ArrowDown}{ArrowDown}{ArrowDown}");
+  await userEvent.keyboard("x");
   expect(select.value).toBe("xhigh");
   const loads = mock.adminListSharedProviders.mock.calls.length;
   mock.adminListSharedProviders.mockResolvedValue({ providers: [{ ...row, operator_key: { ...row.operator_key!, probe } }] });

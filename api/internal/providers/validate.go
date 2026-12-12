@@ -56,7 +56,7 @@ func ValidateKey(key string) error {
 // ModelAliases, haiku present, each model 1..MaxModelLen of [A-Za-z0-9._:/@-], and an optional
 // integer context window within [MinContextWindow, MaxContextWindow].
 func ValidateModelMap(m ModelMap) error {
-	return validateModelMap(m, ModelAliases, HaikuAlias)
+	return validateModelMap(m, ModelAliases, HaikuAlias, MaxModelMapEntries)
 }
 
 // ValidateModelMapForEngine validates the exact model vocabulary of an engine.
@@ -65,15 +65,15 @@ func ValidateModelMapForEngine(engine string, m ModelMap) error {
 	case EngineClaude:
 		return ValidateModelMap(m)
 	case EngineCodex:
-		return validateModelMap(m, []string{"default", "gpt-6-astra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"}, "default")
+		return validateModelMap(m, []string{"default", "gpt-6-astra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6-luna"}, "default", 9)
 	default:
 		return errors.New("unsupported provider engine")
 	}
 }
 
-func validateModelMap(m ModelMap, aliases []string, required string) error {
-	if len(m) > MaxModelMapEntries {
-		return fmt.Errorf("model map must have at most %d entries", MaxModelMapEntries)
+func validateModelMap(m ModelMap, aliases []string, required string, maxEntries int) error {
+	if len(m) > maxEntries {
+		return fmt.Errorf("model map must have at most %d entries", maxEntries)
 	}
 	if _, ok := m[required]; !ok {
 		return fmt.Errorf("model map must define %s", required)

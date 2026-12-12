@@ -53,7 +53,7 @@ const (
 // opGradeCaps is every capability a worker needs for the grades of these scenarios, Claude and Codex, single and
 // pairwise.
 var opGradeCaps = []string{"eval_grade_v1", "eval_grade_provider_v1", "eval_grade_pairwise_v1",
-	"claude_provider_v1", "claude_provider_judge_v1", "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3",
+	"claude_provider_v1", "claude_provider_judge_v1", "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_runtime_v4",
 	"codex_provider_v1", "codex_provider_checker_v1"}
 
 // opCustodyLimit is the custody hold limit reader of the claim service.
