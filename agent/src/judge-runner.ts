@@ -27,6 +27,7 @@ import {
   PROVIDER_GATEWAY_LIMIT,
   PROVIDER_LANE_UNSUPPORTED,
   ProviderModelUnmappedError,
+  providerEffortNoticeOnce,
   resolveProviderModel,
   stripProviderCost,
 } from "./provider-binding.js";
@@ -335,6 +336,8 @@ export class JudgeRunner {
     // successful terminal result; Codex preserves observed evidence even when the pass
     // fails. A fallback without usage evidence posts no accounting frame.
     let usageMessage: EmittedMessage | undefined;
+    // Issue #5115: the Claude provider judge's effort notices, posted before the accounting frame.
+    let effortNotices: string[] = [];
     try {
       // Report `running` so the judge run's started_at is stamped (PRD #69 M6). A judge
       // never enters awaiting_approval, so claimed→running stamps cleanly through
@@ -400,6 +403,7 @@ export class JudgeRunner {
         const judged = await this.judgeProvider(claim, trace, claim.secrets.provider);
         review = judged.review;
         usageMessage = judged.usageMessage;
+        effortNotices = judged.effortNotices ?? [];
       } else {
         const token = claim.secrets?.anthropic_oauth_token?.trim();
         if (!token) {
@@ -465,14 +469,18 @@ export class JudgeRunner {
       // Post the judge's own usage frame BEFORE the review + completion so the run_usage
       // row exists (PRD #69 M6). Continue after any claim-time notes, such as a model
       // fallback, so the accounting frame is not deduplicated against an existing seq.
-      if (usageMessage) {
+      // Issue #5115: a provider-effort notice (a `status` text message) precedes the accounting frame in the same post.
+      const posted: Parameters<WorkerClient["postMessages"]>[1] = effortNotices.map((text, i) =>
+        ({ seq: claim.last_seq + 1 + i, kind: "status", agent: JUDGE_AGENT, payload: { text } }));
+      if (usageMessage) posted.push({ seq: claim.last_seq + 1 + posted.length, kind: usageMessage.kind, agent: JUDGE_AGENT, payload: usageMessage.payload });
+      if (posted.length > 0) {
         // PRD #1247 M2 fix round: pass the claim's generation so the usage batch rides the m3
         // send-gate (postMessages applies includeClaimGeneration internally, gating on
         // generation > 0 && capability/feature) rather than being refused for a capability worker.
         try {
           await this.client.postMessages(
             judgeRunId,
-            [{ seq: claim.last_seq + 1, kind: usageMessage.kind, agent: JUDGE_AGENT, payload: usageMessage.payload }],
+            posted,
             claim.claim_generation,
           );
         } catch (err) {
@@ -648,8 +656,11 @@ export class JudgeRunner {
     claim: ClaimResponse,
     trace: ReducedJudgeTrace,
     binding: ClaimProviderBinding,
-  ): Promise<{ review: ReviewRequest; usageMessage?: EmittedMessage }> {
+  ): Promise<{ review: ReviewRequest; usageMessage?: EmittedMessage; effortNotices?: string[] }> {
     if (binding.engine !== "claude") throw new ProviderJudgeTerminalError(PROVIDER_LANE_UNSUPPORTED);
+    // Issue #5115: the provider-effort notice (one per model), posted with the accounting frame by execute().
+    const effortNotices: string[] = [];
+    const noteProviderEffort = providerEffortNoticeOnce((text) => { effortNotices.push(text); });
     const model = (claim.judge_model ?? "").trim();
     const scrub = makeTextRedactor(providerKeyForms(binding.credential));
     let mapped: string;
@@ -707,6 +718,9 @@ export class JudgeRunner {
         provider: binding,
         model: mapped,
         effort: claim.config?.default_effort,
+        // Issue #5115: only the claim's flag says the effort is uzi's own default, which a mapped level replaces.
+        ...(claim.config?.default_effort_builtin === true ? { effortBuiltin: true } : {}),
+        onProviderEffortNotice: noteProviderEffort,
         systemPrompt: JUDGE_SYSTEM_PROMPT,
         prompt,
         homeRoot: this.homeRoot,
@@ -732,7 +746,7 @@ export class JudgeRunner {
         this.log.warn("provider judge model returned a non-limit error status; using deterministic fallback", { run_id: claim.run_id });
         const fb = redactStrings(fallbackReview(claim.judge_signal, scrub), scrub);
         fb.model = scrub(model);
-        return { review: fb };
+        return { review: fb, effortNotices };
       }
       const message = scrub(errMessage(err));
       this.log.warn("provider judge model call failed", { run_id: claim.run_id, error: message });
@@ -740,12 +754,12 @@ export class JudgeRunner {
     }
     try {
       const review = calibrateReview(parseReview(scrub(text), model), claim.failure_class ?? null);
-      return { review: redactStrings(review, scrub), usageMessage };
+      return { review: redactStrings(review, scrub), usageMessage, effortNotices };
     } catch (err) {
       this.log.warn("judge model output unusable; using deterministic fallback", { run_id: claim.run_id, error: scrub(errMessage(err)) });
       const fb = redactStrings(fallbackReview(claim.judge_signal, scrub), scrub);
       fb.model = scrub(model);
-      return { review: fb, usageMessage };
+      return { review: fb, usageMessage, effortNotices };
     }
   }
 

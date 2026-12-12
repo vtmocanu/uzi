@@ -88,6 +88,7 @@ import type { PrSummaryClaim } from "./signals.js";
 import { diagramEvent, type DiagramReason } from "./diagram-diagnostic.js";
 import { parseDeliveryDiagram, type DeliverySummary, type DeliverySummaryClaimView, type DeliverySummaryInput } from "./summary-runner.js";
 import type { AdviceUsageSnapshot } from "./harness.js";
+import { providerEffortNoticeOnce } from "./provider-binding.js";
 
 // ── Seams ──────────────────────────────────────────────────────────────────────────────────
 
@@ -540,6 +541,8 @@ export class PrDescriptionPublication {
   private apiUnreachable = false;
   private readonly memo = new BodyMemo();
   private readonly diagramDecisions = new Set<string>();
+  /** Issue #5115: the provider-effort notice of the editor pass, one `status` message per model. */
+  private readonly effortNotice = providerEffortNoticeOnce((text) => this.deps.emit(text));
   /** The PR body as last read (or confirmed) from the forge, and the completion block uzi's last
    *  composition expected in it: what `closingRemains` is judged on. */
   private forgeBody: string | undefined;
@@ -713,7 +716,9 @@ export class PrDescriptionPublication {
     try {
       const previous = this.state?.published_version?.fields ?? null;
       const context = await this.spec.context(snapshot, this.deadline, previous);
-      return await pass.generateDeliverySummary({ claim: this.spec.claim, claimGeneration: this.spec.claimGeneration, context, deadlineMs: this.deadline, signal: this.signal, onUsage: this.deps.emitUsage });
+      return await pass.generateDeliverySummary({ claim: this.spec.claim, claimGeneration: this.spec.claimGeneration, context, deadlineMs: this.deadline, signal: this.signal, onUsage: this.deps.emitUsage,
+        // Issue #5115: a provider map level that changed the editor pass's effort, told once per model per publication.
+        onProviderEffortNotice: this.effortNotice });
     } catch {
       diagramEvent(log, this.spec.claim, "editor", "omitted", "pass_failed", { claim_generation: this.spec.claimGeneration }, [this.spec.pat]);
       log.warn("PR description: the editor pass failed", { run_id: this.spec.runId, reason: "pass_failed" });

@@ -278,7 +278,7 @@ import {
   latchOnUnattributedUnreadable,
   residueQuarantine,
 } from "./residue-quarantine.js";
-import { PROVIDER_EFFORT_OFF_UNENFORCEABLE, ProviderLaneUnsupportedError } from "./provider-binding.js";
+import { PROVIDER_EFFORT_OFF_UNENFORCEABLE, ProviderLaneUnsupportedError, providerEffortNoticeOnce } from "./provider-binding.js";
 import { makeTextRedactor, providerKeyForms, REDACTION_WITHHELD, redactNonClosingReason, SecretSet } from "./redact.js";
 import { CredentialHolder } from "./credential-holder.js";
 import { coordinateCodexSwitchPreflight, type CodexSwitchAuthority, type CodexSwitchOperation } from "./codex-switch-preflight.js";
@@ -18239,6 +18239,9 @@ export class RunRunner {
               // Placeholder only: every call overrides it with the credential snapshot (deps.credential).
               token: flight.credential?.current().token ?? "",
               ...(claim.secrets.provider ? { provider: claim.secrets.provider } : {}),
+              // Issue #5115: the Now pass is uzi's built-in effort, so a provider map level applies to it (only a
+              // provider-bound pass ever calls this); one `status` message per model for this run.
+              onProviderEffortNotice: providerEffortNoticeOnce((text) => batcher.emit({ kind: "status", agent: "worker", payload: { text } })),
               homeRoot: this.nowSummaryOpts.homeRoot,
               queryFn: this.nowSummaryOpts.queryFn,
             },

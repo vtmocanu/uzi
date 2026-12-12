@@ -43,12 +43,12 @@ import type {
 import { buildCIEvidenceServer, CI_EVIDENCE_SERVER, ciEvidencePrompt, withCIEvidenceAgents } from "./ci-evidence-tools.js";
 import type { Executor, ExecutorResult, InPlaceSwitchSite, RunContext, SecretRemediationDecision, WallParkOutcome } from "./executor.js";
 import type { Logger } from "./log.js";
-import { resolveLeadRequest, type LeadRequest, type PhaseEntry } from "./lead-config-report.js";
+import { leadEffortIsBuiltin, resolveLeadRequest, type LeadRequest, type PhaseEntry } from "./lead-config-report.js";
 import { toLeadObservation } from "./runtime-observation.js";
 import { assertRunEnvDeliverable, buildSdkEnv, sdkRunEnvInjected, type SdkCredential } from "./sdk-env.js";
 import { runEnvDropText } from "./run-env-inject.js";
 import { buildRunEnvBlock } from "./run-env-prompt.js";
-import { assertAgentModelsMapped, isGatewayLimitStatus, PROVIDER_GATEWAY_LIMIT, providerEffortOff, resolveProviderModel, sdkCredentialFromBinding, stripProviderCost } from "./provider-binding.js";
+import { assertAgentModelsMapped, isGatewayLimitStatus, PROVIDER_GATEWAY_LIMIT, providerEffortNoticeOnce, providerEffortOff, resolveProviderModel, sdkCredentialFromBinding, stripProviderCost, type ProviderEffortNotice } from "./provider-binding.js";
 import { startDepsInstall, reportDepsInstall, safeDirLabel } from "./js-deps-provision.js";
 import { makeProgressObserver } from "./milestone-progress-observer.js";
 import type { DockerWiring } from "./docker-wiring.js";
@@ -62,8 +62,9 @@ import {
 } from "./js-deps.js";
 import {
   applySubagentModelOverride,
+  applyProviderSubagentEffort,
   fillSubagentEffort,
-  omitOffSubagentEffort,
+  pinnedSubagentEfforts,
   assembleAgents,
   planTurnSubagents,
   selectSubagents,
@@ -131,7 +132,7 @@ import { describeSkillDrop, qualifiedSkillName, type SkillDrop } from "./skills-
 import { prepareSkillPlugin, resolveSkillCaps } from "./skills-run.js";
 import { killProcessGroup, killProcessGroupOnly, processGroupPresent, spawnDetached } from "./sdk-spawn.js";
 import { defaultQueryFn, providerErrorMessage } from "./sdk-messages.js";
-import { ClaudeHarness, type ClaudeTurnConfig } from "./claude-harness.js";
+import { ClaudeHarness, claudeTurnEffortDecision, type ClaudeTurnConfig } from "./claude-harness.js";
 import { RunTurnReducerImpl } from "./harness-reducer.js";
 import { describePluginErrors, REASON_SKILLS_PLUGIN_LOAD_FAILED, type PluginLoadError } from "./plugin-errors.js";
 import type {
@@ -892,6 +893,9 @@ interface RunDrive {
    *  claim carries `plan_phase`. */
   planRequest: LeadRequest;
   implementRequest: LeadRequest;
+  /** Issue #5115: reports a provider-effort notice as ONE `status` run message per model for the whole run
+   *  (lead phases and subagents alike). */
+  noteProviderEffort: (notice: ProviderEffortNotice | undefined) => void;
   /** PRD #3244 M2: the phase entries whose first turn already carried the runtime-config callback
    *  ("phase:entry"); a later turn of the same entry (revise round, re-drive) does not get one. */
   observedEntries?: Set<string>;
@@ -1114,6 +1118,9 @@ export class SdkExecutor implements Executor {
    *  shared provisioning HOME, a writable data-volume path — never the clone); tests
    *  inject a fake. Only used by the advisory summary hooks. */
   private readonly summaryRunner: SummaryRunner;
+  /** Issue #5115: one provider-effort notice sink per run (keyed by its context), so the lead phases, the
+   *  subagents and the run's summary passes tell each model once between them. */
+  private readonly providerEffortNotifiers = new WeakMap<RunContext, (notice: ProviderEffortNotice | undefined) => void>();
   /** Issue #2686: the bound for {@link waitIntentSummary} and {@link settleIntentSummary}. */
   private readonly intentSettleBoundMs: number;
   /** Issue #2686: this run's in-flight intent-summary pass, undefined when none started. */
@@ -1135,6 +1142,17 @@ export class SdkExecutor implements Executor {
    *  refused, with no interrupt dropped this run; it is never un-aborted, so later turns' guarded
    *  commands must not treat it as a live cancel. Cleared (re-fenced) once any interrupt drops. */
   private consumedPauseSignal?: AbortSignal;
+
+  /** Issue #5115: the run's provider-effort notice sink: ONE `status` run message per gateway model, however
+   *  many lead turns, subagents or summary passes the rule changes. */
+  private providerEffortNotifier(ctx: RunContext): (notice: ProviderEffortNotice | undefined) => void {
+    let notify = this.providerEffortNotifiers.get(ctx);
+    if (notify === undefined) {
+      notify = providerEffortNoticeOnce((text) => ctx.emit({ kind: "status", agent: "worker", payload: { text } }));
+      this.providerEffortNotifiers.set(ctx, notify);
+    }
+    return notify;
+  }
 
   /** Close admission before yielding. Intent and all owned plan flights drain concurrently
    * within one short bound; an ignored abort is abandoned and cannot publish or emit usage. */
@@ -1591,6 +1609,8 @@ export class SdkExecutor implements Executor {
           candidate.generated = true;
           const result = await this.summaryRunner.generatePlanSummary({
             token, ...(ctx.provider ? { provider: ctx.provider } : {}), model: ctx.summaryModel ?? "", issueTitle: ctx.issueTitle,
+            // Issue #5115: told only by a provider-bound pass; once per model for the run.
+            onProviderEffortNotice: this.providerEffortNotifier(ctx),
             issueBody: ctx.issueDescription, prdText: prd.prdText, planMd,
             signal: AbortSignal.any([owned.ctrl.signal,
               ...(liveSignal ? [liveSignal] : []),
@@ -1991,8 +2011,11 @@ export class SdkExecutor implements Executor {
     // keys feed the Agent guard's allow set and the delegation lines below.
     const guarded = ctx.capturedMemory !== undefined;
     const planShaped = guarded ? shapeGuardedGrants(planTurn.subagents) : undefined;
+    // Issue #5115: one provider-effort notice per model for the whole run (lead phases and subagents).
+    const noteProviderEffort = this.providerEffortNotifier(ctx);
     // Fill a copy from this phase; explicit effort pins remain unchanged.
-    const planAgents = fillSubagentEffort(planShaped ? planShaped.agents : planTurn.subagents, planRequest.effort);
+    const planRoster = planShaped ? planShaped.agents : planTurn.subagents;
+    const planAgents = fillSubagentEffort(planRoster, planRequest.effort);
     if (ctx.config?.override_subagent_model && planLeadModel) {
       applySubagentModelOverride(planAgents, planLeadModel);
     }
@@ -2000,8 +2023,11 @@ export class SdkExecutor implements Executor {
     // repo-sourced rosters alike); an excluded template is never in this map and is not checked.
     if (ctx.provider) {
       assertAgentModelsMapped(planAgents, ctx.provider.model_map);
-      // Issue #5115: no AgentDefinition effort for a subagent on an `off` map entry (`inherit` is the plan lead).
-      omitOffSubagentEffort(planAgents, spawnModel, ctx.provider.model_map);
+      // Issue #5115: the provider effort rule per subagent, against its own entry (`inherit` is the plan
+      // lead); a template-pinned effort is explicit, an unpinned one follows the plan request.
+      for (const notice of applyProviderSubagentEffort(planAgents, pinnedSubagentEfforts(planRoster),
+        { model: spawnModel, effort: planRequest.effort, builtin: leadEffortIsBuiltin(ctx.config, "plan") },
+        ctx.provider.model_map)) noteProviderEffort(notice);
     }
     const planUnavailable: UnavailableRole[] = planShaped ? planShaped.unavailable : [];
     const planSubagentNames = Object.keys(planAgents);
@@ -2271,8 +2297,10 @@ export class SdkExecutor implements Executor {
       ...(lane ? { guardedCommand: true as const } : {}),
       ...(spawnModel ? { model: spawnModel } : {}),
       ...(effort ? { effort } : {}),
-      // Issue #5115: buildSdkOptions sends no effort for a model whose map entry is `off` (implementConfig spreads this).
+      // Issue #5115: buildSdkOptions applies the provider effort rule through the map (implementConfig spreads
+      // this): `off` sends no effort, a mapped level replaces a built-in request.
       ...(ctx.provider ? { providerModelMap: ctx.provider.model_map } : {}),
+      ...(leadEffortIsBuiltin(ctx.config, "plan") ? { effortBuiltin: true } : {}),
       ...(ctx.config?.attribution_enabled === false
         ? { attributionSettings: { attribution: { commit: "", pr: "" } } }
         : {}),
@@ -2295,6 +2323,7 @@ export class SdkExecutor implements Executor {
     const state: RunDrive = {
       planRequest,
       implementRequest,
+      noteProviderEffort,
       currentChild: {},
       wallRemainingMs: initialWallMs,
       ...(ctx.codeCrossCheckGate && ctx.codeCrossCheckRepairActive && ctx.codeCrossCheckRepair && ctx.reportCrossCheckDispositions && ctx.claimGeneration ? {
@@ -2666,6 +2695,8 @@ export class SdkExecutor implements Executor {
             const summary = await this.summaryRunner.generateIntentSummary({
               token: cred.token,
               ...(ctx.provider ? { provider: ctx.provider } : {}),
+              // Issue #5115: told only by a provider-bound pass; once per model for the run.
+              onProviderEffortNotice: this.providerEffortNotifier(ctx),
               model: ctx.summaryModel ?? "",
               issueTitle: ctx.issueTitle,
               issueBody: ctx.issueDescription,
@@ -3287,18 +3318,16 @@ export class SdkExecutor implements Executor {
       // the cap or a collision is unreachable either way.
       // Template effort (N2/N5): fill from the lead's resolved effort on a copy; the
       // `assembled.subagents` entries selectSubagents may return by reference stay untouched.
-      const selectedSubagents = fillSubagentEffort(
-        selectSubagents(
-          selection.source,
-          assembled.subagents,
-          ctx.repoAgents ?? [],
-          selection.exclusions,
-          survivorNames,
-          prepared.repoSurvivorNames,
-          buildRunEnvBlock(ctx.injectedRunEnv),
-        ),
-        state.implementRequest.effort,
+      const selectedRoster = selectSubagents(
+        selection.source,
+        assembled.subagents,
+        ctx.repoAgents ?? [],
+        selection.exclusions,
+        survivorNames,
+        prepared.repoSurvivorNames,
+        buildRunEnvBlock(ctx.injectedRunEnv),
       );
+      const selectedSubagents = fillSubagentEffort(selectedRoster, state.implementRequest.effort);
       // PRD #305: apply the implementation model override to either source's copied roster.
       // The plan roster used its own copy; effort pins and this phase's effort are preserved.
       if (ctx.config?.override_subagent_model && leadModel) {
@@ -3306,8 +3335,11 @@ export class SdkExecutor implements Executor {
       }
       if (ctx.provider) {
         assertAgentModelsMapped(selectedSubagents, ctx.provider.model_map);
-        // Issue #5115: as for the plan roster; `inherit` is the implement lead.
-        omitOffSubagentEffort(selectedSubagents, implementSpawnModel, ctx.provider.model_map);
+        // Issue #5115: as for the plan roster; `inherit` is the implement lead and an unpinned effort follows
+        // the implement request.
+        for (const notice of applyProviderSubagentEffort(selectedSubagents, pinnedSubagentEfforts(selectedRoster),
+          { model: implementSpawnModel, effort: state.implementRequest.effort, builtin: leadEffortIsBuiltin(ctx.config, "implement") },
+          ctx.provider.model_map)) state.noteProviderEffort(notice);
       }
       // Issue #2471: a guard-bound run shapes the implement roster the same way as the plan roster.
       const selectedShaped = drive.lane ? shapeGuardedGrants(selectedSubagents) : undefined;
@@ -3357,6 +3389,9 @@ export class SdkExecutor implements Executor {
       else delete implementConfig.model;
       if (state.implementRequest.effort) implementConfig.effort = state.implementRequest.effort;
       else delete implementConfig.effort;
+      // Issue #5115: the built-in flag follows the implement request, never the plan pair baseConfig carries.
+      if (leadEffortIsBuiltin(ctx.config, "implement")) implementConfig.effortBuiltin = true;
+      else delete implementConfig.effortBuiltin;
       ctx.emit({
         kind: "status",
         agent: "worker",
@@ -5673,6 +5708,10 @@ export class SdkExecutor implements Executor {
         throw new TrustedExecutionRefusal("guard-bound run built a turn config without the guarded command routing");
       }
       this.harness.prepareTurn({ ...turnConfig, agents: withCIEvidenceAgents(turnConfig.agents ?? {}, ctx.ciEvidence) }, state.currentChild);
+      // Issue #5115: the effort this turn actually sends, after the provider model-map rule. The barrier below
+      // expects it (never the pre-rule request the lead-config row reports), and a change is told once per model.
+      const sentEffort = claudeTurnEffortDecision(turnConfig);
+      state.noteProviderEffort(sentEffort.notice);
       prompt += ciEvidencePrompt(ctx.ciEvidence);
       if (parkRunEnabled(ctx, phase)) {
         // buildImplementPrompt's later-turn opening must also allow dependency waiting.
@@ -5715,7 +5754,7 @@ export class SdkExecutor implements Executor {
                 // Issue #5115: an `off` map entry sends no effort, so the barrier expects the runtime to apply none.
                 ...(providerEffortOff(turnConfig.providerModelMap, turnConfig.model)
                   ? { effortOff: true as const }
-                  : turnConfig.effort !== undefined ? { effort: turnConfig.effort } : {}),
+                  : sentEffort.effort !== undefined ? { effort: sentEffort.effort } : {}),
               },
               onPhaseVerified: () => {
                 (state.phaseVerified ??= new Set()).add(phase);

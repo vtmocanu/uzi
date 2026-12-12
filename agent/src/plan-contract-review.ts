@@ -30,7 +30,7 @@ export interface CoverageBudget {
    * Must be idempotent by reservation id. Failure blocks further review calls. */
   settle(reservation: CoverageReservation, usage: { tokens: number; conservative: boolean; invoked: boolean; status: "success" | "schema_error" | "transport_error" | "unknown" }): Promise<void>;
 }
-type PassInputs = Pick<ReadOnlyModelPassOpts, "token" | "model" | "homeRoot" | "queryFn" | "codex" | "log" | "teardownTestDeps">;
+type PassInputs = Pick<ReadOnlyModelPassOpts, "token" | "provider" | "model" | "homeRoot" | "queryFn" | "codex" | "log" | "teardownTestDeps" | "onProviderEffortNotice">;
 
 export interface BoundedCoverageTestTransport {
   /** Explicit dormant test seam only. Neither shipped live harness has a whole-call
@@ -197,6 +197,9 @@ export async function reviewPlanContract(input: PlanContractReviewInput): Promis
         systemPrompt, prompt, timeoutMs: reservation.deadlineMs - clock.now(),
         maxOutputTokens: Math.min(16384, reservation.tokens - inputBound),
         thinking: "disabled", signal: abort.signal, graceMs: 0,
+        // Issue #5115: the coverage pass sends no effort of its own (uzi's built-in default), so a provider
+        // map level applies to it and `off` suppresses the CLI default (read by the Claude path only).
+        effortBuiltin: true,
         denyReason: "Coverage reviewer has no tool authority",
         ...(transport.pass.codex ? { codex: { ...transport.pass.codex, refresh: "deny" } } : {}),
         onUsage: snapshot => { usage = snapshot; },

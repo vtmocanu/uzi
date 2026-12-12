@@ -381,10 +381,52 @@ export function sdkProviderEffortEntry(modelMap: EffortModelMap | undefined, mod
   return providerEffortOff(modelMap, model) ? { model: entry.model, effort: "off" } : entry;
 }
 
-/** The effort an SDK `options.effort` may carry for this call: the requested level, or undefined when the
- *  model resolves to an `off` entry (the CLI would otherwise send its own default of `high`). */
-export function sdkEffortFor<E extends string>(modelMap: EffortModelMap | undefined, model: string | undefined, requested: E | undefined): E | undefined {
-  return providerEffortOff(modelMap, model) ? undefined : requested;
+/** One run-notice a Claude model call's provider effort decision asks for: the gateway model the call
+ *  routed to (the per-run dedup key) and the exact `status` text. */
+export interface ProviderEffortNotice {
+  readonly model: string;
+  readonly text: string;
+}
+
+/** A {@link ProviderEffortDecision} plus the run notice its `change` asks for. */
+export interface SdkEffortDecision<E extends string> extends ProviderEffortDecision<E> {
+  readonly notice?: ProviderEffortNotice;
+}
+
+/**
+ * Issue #5115 (D3, Claude): the one place a Claude SDK call turns its effort request into the effort it
+ * sends. `requested` is the effort as resolved before the provider rule and `requestedIsBuiltin` says
+ * whether uzi chose it itself (the claim's `*_builtin` flag, or a pass whose effort uzi picks). The
+ * model's map entry (same-gateway-model `off` rule included) then decides per
+ * {@link resolveProviderEffort}; a `change` also carries the notice text for the run. No map (a vendor
+ * run) or no entry for the model: the request stands.
+ */
+export function sdkEffortDecision<E extends string>(
+  modelMap: EffortModelMap | undefined,
+  model: string | undefined,
+  requested: E | undefined,
+  requestedIsBuiltin: boolean,
+): SdkEffortDecision<E> {
+  const entry = sdkProviderEffortEntry(modelMap, model);
+  const decision = resolveProviderEffort(entry, requested, requestedIsBuiltin);
+  if (decision.change === undefined || entry === undefined) return decision;
+  return { ...decision, notice: { model: entry.model, text: providerEffortNoticeText(entry.model, decision.change) } };
+}
+
+/**
+ * Issue #5115: a per-run sink for provider-effort notices. The returned function emits `text` the first time
+ * it sees a model (case-insensitively) and ignores every later notice for it, so a run says it once per model
+ * however many turns, phases or subagents call it.
+ */
+export function providerEffortNoticeOnce(emit: (text: string) => void): (notice: ProviderEffortNotice | undefined) => void {
+  const seen = new Set<string>();
+  return (notice) => {
+    if (notice === undefined) return;
+    const key = notice.model.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    emit(notice.text);
+  };
 }
 
 /**

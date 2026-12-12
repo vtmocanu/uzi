@@ -259,6 +259,8 @@ async function compareVerifiedPair(claim: EvalGradeClaim, options: EvalGradeOpti
     assertResidueQuarantineOpen("provider_turn");
     const result = await runReadOnlyModelPass({
       token, provider, model, effort: claim.config?.default_effort, codex,
+      // Issue #5115: only the grade claim's flag (the selected reviewer's frozen pin) makes the effort uzi's own default.
+      ...(claim.config?.default_effort_builtin === true ? { effortBuiltin: true } : {}),
       systemPrompt: EVAL_PAIRWISE_BRIEF, prompt, homeRoot: options.homeRoot, homePrefix: "uzi-review-",
       label: "eval_grade", timeoutMs: Math.max(1, deadline - Date.now()), maxOutputTokens: 512, signal,
       denyReason: "Pairwise eval grading uses no tools", log: options.log, queryFn,

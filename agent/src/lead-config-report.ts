@@ -89,6 +89,18 @@ export function resolveLeadRequest(input: LeadRequestInput): LeadRequest {
   };
 }
 
+/**
+ * Issue #5115: whether a lead phase's requested effort is uzi's own built-in default, so a provider model-map
+ * level may replace it. Read from the claim's `*_builtin` flags only, never from an effort source token (an
+ * eval trial carries `run_override` next to `default_effort_builtin: true`). A claim `plan_phase` effort
+ * brings its own flag; a phase without one keeps the implement result and its flag. Absent flag: explicit.
+ */
+export function leadEffortIsBuiltin(config: ClaimConfig | null | undefined, phase: LeadPhase): boolean {
+  const planPhase = phase === "plan" ? config?.plan_phase : undefined;
+  if (planPhase?.effort) return planPhase.effort_builtin === true;
+  return config?.default_effort_builtin === true;
+}
+
 /** Reporting is active only when the claim carries `default_effort_source` (an upgraded API on a
  *  lead-lane claim). An older API, or a non-lead lane, never ships it. */
 export function leadConfigActive(config: ClaimConfig | null | undefined): boolean {
