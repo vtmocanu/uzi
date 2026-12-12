@@ -464,6 +464,9 @@ export type ScratchPublicationKind =
 export type ScratchPublicationStep =
   | "resolve_tip" | "shallow_check" | "object_walk" | "scratch_walk" | "floor_refresh" | "checkpoint_floor";
 
+/** Monotonic budget (ms past a wall-clock-honouring timer's original due time) within which it may re-arm. */
+const RECOVERY_TIMER_REARM_BUDGET_MS = 50;
+
 /** An intrinsic recovery-operation deadline (the withRecoveryOperation clock or the per-process remaining budget).
  *  The message is load-bearing for existing text matchers; the type lets the retained loop classify without text. */
 export class RecoveryDeadlineExhaustedError extends Error {
@@ -5041,6 +5044,8 @@ export class GitCache {
   private readonly recoveryOperations = new AsyncLocalStorage<{
     signal: AbortSignal; deadline: number; budget?: MaintenanceBudget; closureBudget: ClosureBudget;
     closureCache: { identities: Map<string, Map<string, ClosureObject>>; entries: number };
+    /** The operation's deadline when its timer is wall-clock-honouring (see withRecoveryOperation). */
+    wallClockDeadline?: number;
   }>();
 
   // Diagnostic-only work sink for the active public retained call (undefined when the caller passed none).
@@ -6538,7 +6543,10 @@ export class GitCache {
 
   /** Local recovery clocks, including queued locks and actual child settlement. */
   async withRecoveryOperation<T>(signal: AbortSignal, deadline: number, action: (signal: AbortSignal) => Promise<T>, budget?: MaintenanceBudget,
-    opts?: { closureBudget?: { delivered: number; limit: number }; restrictionProgress?: RemediationRestrictionProgress }): Promise<T> {
+    opts?: { closureBudget?: { delivered: number; limit: number }; restrictionProgress?: RemediationRestrictionProgress;
+      /** Top-level operations only (ignored under a parent): the deadline timer aborts only once Date.now() has
+       *  reached the deadline, re-arming within RECOVERY_TIMER_REARM_BUDGET_MS of monotonic time otherwise. */
+      wallClockDeadline?: boolean }): Promise<T> {
     // A caller-shared decoded-byte account is used by identity, but never above this cache's own ceiling.
     if (opts?.closureBudget) {
       // A NaN or negative limit is a refusal (0 admits nothing); anything else is capped at the ceiling.
@@ -6552,9 +6560,33 @@ export class GitCache {
     const pending = MaintenanceBudget.signal();
     const combined = AbortSignal.any([signal, timeout.signal, ...(parent ? [parent.signal] : []),
       ...(budget ? [budget.signal] : []), ...(pending ? [pending] : [])]);
-    const timer = Number.isFinite(deadline)
-      ? setTimeout(() => timeout.abort(new RecoveryDeadlineExhaustedError()), Math.max(0, deadline - Date.now()))
-      : undefined;
+    // Wall-clock honouring applies to a top-level opt-in, or a nested operation whose clamped deadline equals its
+    // wall-clock-honouring parent's. Every other operation keeps the plain timer.
+    const wallClock = Number.isFinite(deadline) && (parent === undefined
+      ? opts?.wallClockDeadline === true
+      : parent.wallClockDeadline !== undefined && parent.wallClockDeadline === deadline);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (!Number.isFinite(deadline)) timer = undefined;
+    else if (!wallClock) timer = setTimeout(() => timeout.abort(new RecoveryDeadlineExhaustedError()), Math.max(0, deadline - Date.now()));
+    else {
+      // The libuv timer runs on a monotonic ms clock and can fire while Date.now() still reads deadline-1.
+      // monoDue is fixed at the original arm and never reset, so re-arms stay within one bounded budget.
+      const delay = Math.max(0, deadline - Date.now());
+      const monoDue = performance.now() + delay;
+      const fire = (): void => {
+        const wall = Date.now();
+        const now = performance.now();
+        if (wall < deadline && now >= monoDue - 1) {
+          const budgetLeft = monoDue + RECOVERY_TIMER_REARM_BUDGET_MS - now;
+          if (budgetLeft >= 1) {
+            timer = setTimeout(fire, Math.floor(Math.min(Math.ceil(deadline - wall), budgetLeft)));
+            return;
+          }
+        }
+        timeout.abort(new RecoveryDeadlineExhaustedError());
+      };
+      timer = setTimeout(fire, delay);
+    }
     if (Date.now() >= deadline) timeout.abort(new RecoveryDeadlineExhaustedError());
     const run = async (): Promise<T> => {
       try {
@@ -6570,6 +6602,7 @@ export class GitCache {
         // account across several operations, independent of the ambient parent's.
         closureBudget: opts?.closureBudget ?? parent?.closureBudget ?? { delivered: 0, limit: this.recoveryDecodedLimitBytes },
         closureCache: parent?.closureCache ?? { identities: new Map(), entries: 0 },
+        ...(wallClock ? { wallClockDeadline: deadline } : {}),
       }, async () => {
         const result = await action(combined);
         try { this.checkRecoveryInterruption(); }

@@ -2039,26 +2039,45 @@ type LockMethod = "readRemediationRestrictionFacts" | "readRuntimeRemediationRec
 const LAUNCH_MS = 4321; // distinctive, so the clock hook recognises the round's own operation timer
 const ABORT_LINE = "launch round lock wait aborted";
 
-/** Skews Date.now and captures the first matching operation timer so a test expires a round without waiting. */
-function launchClock(t: any) {
+/**
+ * Skews Date.now and captures the first matching operation timer so a test expires a round without waiting.
+ * `exclusive` (#5130) additionally makes every captured timer inert (a real handle with a no-op callback), also
+ * captures any timer armed while a captured callback is firing (a re-arm), and replaces performance.now with a
+ * test-controlled monotonic value, so the test alone decides when and under which clocks a callback runs.
+ */
+function launchClock(t: any, opts: { exclusive?: boolean } = {}) {
   const realNow = Date.now.bind(Date);
+  const realPerf = performance.now.bind(performance);
   const realTimer = globalThis.setTimeout;
+  const noop = () => {};
   let skew = 0, armed = false, expires: Array<() => void> = [];
-  let frozen: number | undefined;
+  let frozen: number | undefined, monoFrozen: number | undefined, firing = false;
+  let rearms: Array<{ callback: () => void; delay: unknown }> = [];
   const dateMock = t.mock.method(Date, "now", () => frozen ?? realNow() + skew);
+  const perfMock = opts.exclusive ? t.mock.method(performance, "now", () => monoFrozen ?? realPerf()) : undefined;
   const timerMock = t.mock.method(globalThis, "setTimeout", (callback: () => void, delay?: number, ...rest: unknown[]) => {
+    if (opts.exclusive && firing) { rearms.push({ callback, delay }); return (realTimer as any)(noop, 60_000).unref(); }
     // Every deadline-window timer is captured in arm order: index 0 is the round's outer operation, index 1
     // the nested recovery operation the restriction-facts bootstrap opens for the same deadline.
-    if (armed && typeof delay === "number" && delay > LAUNCH_MS - 1000 && delay <= LAUNCH_MS) expires.push(callback);
+    if (armed && typeof delay === "number" && delay > LAUNCH_MS - 1000 && delay <= LAUNCH_MS) {
+      expires.push(callback);
+      if (opts.exclusive) return (realTimer as any)(noop, 60_000).unref();
+    }
     return (realTimer as any)(callback, delay, ...rest);
   });
   return {
     /** node:test restores mocks FIFO at test end, which would leave a first wrapper installed under a second
      *  one; a caller that builds more than one clock in a test restores LIFO here instead. */
-    restore: () => { timerMock.mock.restore(); dateMock.mock.restore(); },
-    arm: () => { armed = true; expires = []; },
+    restore: () => { timerMock.mock.restore(); perfMock?.mock.restore(); dateMock.mock.restore(); },
+    arm: () => { armed = true; expires = []; rearms = []; },
     /** Pins Date.now to an absolute value (until restore), so real elapsed time cannot move it. */
     freeze: (at: number) => { frozen = at; },
+    /** Exclusive only: pins performance.now to an absolute value. */
+    freezeMono: (at: number) => { monoFrozen = at; },
+    /** Releases both pins; Date.now then continues running from the value it was pinned at. */
+    unfreeze: () => { if (frozen !== undefined) skew = frozen - realNow(); frozen = undefined; monoFrozen = undefined; },
+    /** Exclusive only: the timers armed while a captured callback was firing. */
+    rearms: () => rearms,
     /** elapsed=true advances the clock past the deadline first (a real expiry); false is an early notification.
      *  `nth` picks the captured timer: 0 the outer operation (default), 1 the nested one. */
     fire: (elapsed: boolean, nth = 0) => {
@@ -2066,7 +2085,15 @@ function launchClock(t: any) {
       assert.ok(callback, "the round's operation timer #" + nth + " was installed (captured " + expires.length + ")");
       expires = []; armed = false;
       if (elapsed) skew += LAUNCH_MS;
-      callback();
+      firing = !!opts.exclusive;
+      try { callback(); } finally { firing = false; }
+    },
+    /** Exclusive only: runs the nth re-arm captured by the last fire. */
+    fireRearm: (nth = 0) => {
+      const entry = rearms[nth];
+      assert.ok(entry, "re-arm #" + nth + " was captured (" + rearms.length + ")");
+      rearms = [];
+      entry.callback();
     },
   };
 }
@@ -2075,6 +2102,27 @@ const failedReports = (runId: string) => api.states.filter(s => s.runId === runI
 const abortLines = (calls: unknown[][]) => calls.filter(c => c[0] === ABORT_LINE).map(c => c[1] as any);
 
 type Hold = { method: LockMethod; mode: "new_release_on_abort" | "new_until_end" | "existing" };
+
+/**
+ * #5130: fires a round's own outer timer `offset` ms before its wall-clock deadline, with the monotonic clock at the
+ * timer's original due time (what the real timer sees when libuv fires it a fraction of a millisecond early). A
+ * wall-clock-honouring timer re-arms; that re-arm is then fired with both clocks past the deadline.
+ */
+function fireNear(clock: ReturnType<typeof launchClock>, round: any, wall0: number, mono0: number, offset: number): number[] {
+  assert.equal(round.scope?.aborted, false, "the round's scope is live before its timer fires");
+  assert.equal(round.deadlineAt, wall0 + LAUNCH_MS, "the round's deadline is the frozen start plus the boundary");
+  const monoDue = mono0 + LAUNCH_MS;
+  clock.freeze(round.deadlineAt - offset);
+  clock.freezeMono(monoDue);
+  clock.fire(false, 0);
+  const delays = clock.rearms().map(r => r.delay as number);
+  if (delays.length) {
+    clock.freeze(round.deadlineAt);
+    clock.freezeMono(monoDue + 1);
+    clock.fireRearm(0);
+  }
+  return delays;
+}
 
 /** Full runner.execute with an independent holder of the real bare lock injected at chosen launch rounds. */
 async function driveExecute(t: any, iid: number, decide: (site: "clone" | "launch", round: number) => Hold | undefined, opts: {
@@ -2087,6 +2135,9 @@ async function driveExecute(t: any, iid: number, decide: (site: "clone" | "launc
   /** Expire the NESTED operation's timer (the second deadline-window timer) instead of the outer one, so the
    *  read's wait rejects while the round's outer scope is still unaborted. */
   nestedTimer?: boolean;
+  /** #5130: exclusive clocks; the round's own outer timer fires `near` ms before its deadline (monotonic due),
+   *  then, if it re-armed, the re-arm fires at the deadline. */
+  near?: number;
 } = {}) {
   const claim = gitlabClaim(iid);
   const stub = new StubExecutor(nullLogger());
@@ -2098,12 +2149,13 @@ async function driveExecute(t: any, iid: number, decide: (site: "clone" | "launc
   const runner = runnerFor(stub, fakeGitlab().gitlab, undefined, { recoveryRetryMs: 1, ...opts.extra });
   const subject = runner as any;
   const defaultMs = subject.codexBoundaryDeadlineMs;
-  const clock = launchClock(t);
+  const clock = launchClock(t, { exclusive: opts.near !== undefined });
   const hold = AsyncLocalStorage.bind((bare: string, entered: { release: () => void }, until: Promise<void>) =>
     git.withBareLock(bare, async () => { entered.release(); await until; }));
   const holders: Promise<void>[] = [], releases: Array<() => void> = [], diagnostics: unknown[][] = [];
   const counts = { clone: 0, launch: 0 };
-  let current: { hold?: Hold; injected: boolean; release?: () => void; site: "clone" | "launch"; n: number } | undefined;
+  let current: { hold?: Hold; injected: boolean; release?: () => void; site: "clone" | "launch"; n: number;
+    wall0?: number; mono0?: number; live?: any } | undefined;
   for (const [name, site] of [["cloneRemediationRound", "clone"], ["requireLaunchAuthority", "launch"]] as const) {
     const orig = subject[name].bind(subject);
     t.mock.method(subject, name, async (...args: unknown[]) => {
@@ -2111,9 +2163,16 @@ async function driveExecute(t: any, iid: number, decide: (site: "clone" | "launc
       const round = { hold: decide(site, n), injected: false, site, n } as NonNullable<typeof current>;
       current = round;
       if (round.hold) { subject.codexBoundaryDeadlineMs = LAUNCH_MS; clock.arm(); }
+      if (round.hold && opts.near !== undefined) {
+        round.wall0 = Date.now(); round.mono0 = performance.now(); round.live = args[1];
+        clock.freeze(round.wall0); clock.freezeMono(round.mono0);
+      }
       try { return await orig(...args); }
       catch (error) { round.release?.(); throw error; }
-      finally { subject.codexBoundaryDeadlineMs = defaultMs; current = undefined; }
+      finally {
+        subject.codexBoundaryDeadlineMs = defaultMs; current = undefined;
+        if (round.hold && opts.near !== undefined) clock.unfreeze();
+      }
     });
   }
   const gitMocks: Array<{ mock: { restore(): void } }> = [];
@@ -2130,7 +2189,10 @@ async function driveExecute(t: any, iid: number, decide: (site: "clone" | "launc
           await entered.promise;
           if (round.hold.mode === "new_release_on_abort") round.release = until.release; else releases.push(until.release);
         }
-        setImmediate(() => clock.fire(true, opts.nestedTimer ? 1 : 0));
+        if (opts.near !== undefined) {
+          const { wall0, mono0, live } = round;
+          setImmediate(() => fireNear(clock, live, wall0!, mono0!, opts.near!));
+        } else setImmediate(() => clock.fire(true, opts.nestedTimer ? 1 : 0));
       }
       return orig(...args);
     }));
@@ -2186,6 +2248,17 @@ for (const [method, label] of [["readRemediationRestrictionFacts", "restriction_
     assert.equal(r.diagnostics[0].abort, "deadline");
     assert.equal(typeof r.diagnostics[0].elapsed_ms, "number");
     assert.deepEqual(Object.keys(r.diagnostics[0]).sort(), ["abort", "elapsed_ms", "label"]);
+  });
+}
+
+for (const [method, label, iid] of [["readRemediationRestrictionFacts", "restriction_facts", 5130], ["readRuntimeRemediationRecovery", "runtime_restore", 5131]] as const) {
+  test("#5130 a launch round whose timer fires 1 ms before its wall deadline is retried, not failed: " + label, async t => {
+    const r = await driveExecute(t, iid,
+      (site, round) => site === "launch" && round === 1 ? { method, mode: "new_release_on_abort" } : undefined, { near: 1 });
+    assert.deepEqual(r.failed.map(f => f.failure_reason), [], "no failed report");
+    assert.equal(r.counts.launch, 2, "one expired round, then one fresh round");
+    assert.equal(r.runs, 1, "the executor ran exactly once");
+    assert.deepEqual(r.diagnostics.map(d => [d.label, d.abort]), [[label, "deadline"]]);
   });
 }
 
@@ -2294,9 +2367,16 @@ function applyStop(runner: RunRunner, flight: any, stop: DirectStop): void {
  */
 async function directLaunch(t: any, f: Awaited<ReturnType<typeof fixture>>, opts: {
   at: "facts" | "restore";
-  /** "just-before" freezes Date.now at the live round's deadlineAt - 10 (inside the former 20 ms slack
-   *  window, before the deadline) and then fires the round's own operation timer. */
-  expiry?: "elapsed" | "early" | "just-before" | "none";
+  expiry?: "elapsed" | "early" | "none";
+  /** #5130, exclusive clocks: fire the round's own outer timer this many ms before its deadline, with the
+   *  monotonic clock at the timer's due time; a re-arm, if any, then fires at the deadline. */
+  near?: number;
+  /** #5130, exclusive clocks: fire the round's own outer timer far before its deadline (wall and monotonic +1 ms). */
+  far?: boolean;
+  /** #5130, exclusive clocks: run the retry inside an enclosing recovery operation of the same cache whose
+   *  deadline (the returned `enclosing`) clamps the round's; its clamped timer fires just before that deadline,
+   *  at its monotonic due time. */
+  wrap?: boolean;
   during?: (flight: any, runner: RunRunner) => void;
   afterFirstFailure?: (flight: any, runner: RunRunner) => void;
   preset?: (flight: any) => void;
@@ -2313,7 +2393,9 @@ async function directLaunch(t: any, f: Awaited<ReturnType<typeof fixture>>, opts
   opts.preset?.(flight);
   if (opts.retryMs !== undefined) subject.recoveryRetryMs = opts.retryMs;
   subject.codexBoundaryDeadlineMs = LAUNCH_MS;
-  const clock = launchClock(t);
+  const exclusive = opts.near !== undefined || opts.far === true || opts.wrap === true;
+  const clock = launchClock(t, { exclusive });
+  let wall0 = 0, mono0 = 0, enclosing = 0, rearmDelays: number[] = [], scopeAborted: boolean | undefined;
   const diagnostics: unknown[][] = [];
   t.mock.method(flight.runLog, "warn", (...a: unknown[]) => { diagnostics.push(a); });
   const entered = latch(), release = latch();
@@ -2322,7 +2404,7 @@ async function directLaunch(t: any, f: Awaited<ReturnType<typeof fixture>>, opts
   const budget = new MaintenanceBudget(1000, () => wall);
   const method = opts.at === "facts" ? "readRemediationRestrictionFacts" : "readRuntimeRemediationRecovery";
   const orig = (cache[method] as (...args: any[]) => Promise<any>).bind(cache);
-  let captured: any, liveRound: any, frozenAt: number | undefined;
+  let captured: any, liveRound: any;
   if (opts.lateUnavailable) {
     const withProgress = (cache as any).withRemediationRestrictionProgress.bind(cache);
     t.mock.method(cache as any, "withRemediationRestrictionProgress", (progress: any, action: any) => {
@@ -2342,11 +2424,19 @@ async function directLaunch(t: any, f: Awaited<ReturnType<typeof fixture>>, opts
       setImmediate(() => {
         opts.during?.(flight, runner);
         if (opts.budget) { wall = 5000; try { budget.check(); } catch { /* the abort is the point */ } }
-        if (opts.expiry === "just-before") {
+        if (exclusive) {
           assert.equal(typeof liveRound?.deadlineAt, "number", "the live round recorded its deadline");
-          frozenAt = liveRound.deadlineAt - 10;
-          clock.freeze(frozenAt!);
-          clock.fire(false);
+          scopeAborted = liveRound.scope?.aborted;
+          if (opts.near !== undefined) rearmDelays = fireNear(clock, liveRound, wall0, mono0, opts.near);
+          else if (opts.far) {
+            clock.freeze(wall0 + 1); clock.freezeMono(mono0 + 1);
+            clock.fire(false, 0);
+            rearmDelays = clock.rearms().map(r => r.delay as number);
+          } else {
+            clock.freeze(enclosing - 1); clock.freezeMono(mono0 + (enclosing - wall0));
+            clock.fire(false, 0);
+            rearmDelays = clock.rearms().map(r => r.delay as number);
+          }
         } else if (opts.expiry !== "none" && !opts.budget) clock.fire((opts.expiry ?? "elapsed") === "elapsed");
       });
     }
@@ -2358,6 +2448,10 @@ async function directLaunch(t: any, f: Awaited<ReturnType<typeof fixture>>, opts
   t.mock.method(subject, "requireLaunchAuthority", async (...args: unknown[]) => {
     rounds++; clock.arm();
     if (rounds === 1) liveRound = args[1];
+    if (exclusive && rounds === 1) {
+      wall0 = Date.now(); mono0 = performance.now();
+      clock.freeze(wall0); clock.freezeMono(mono0);
+    }
     try { return await round(...args); }
     catch (error) {
       if (rounds === 1) {
@@ -2370,12 +2464,17 @@ async function directLaunch(t: any, f: Awaited<ReturnType<typeof fixture>>, opts
   });
   let error: any;
   try {
-    const run = () => subject.withLaunchLockRetry(flight, (r: unknown) => subject.requireLaunchAuthority(flight, r));
+    let run = () => subject.withLaunchLockRetry(flight, (r: unknown) => subject.requireLaunchAuthority(flight, r));
+    if (opts.wrap) {
+      const inner = run;
+      enclosing = Date.now() + 4000;
+      run = () => cache.withRecoveryOperation(new AbortController().signal, enclosing, () => inner());
+    }
     await (opts.budget ? MaintenanceBudget.run(budget, run) : run());
   } catch (e) { error = e; }
   finally { release.release(); await holder; subject.codexBoundaryDeadlineMs = 5000; clock.restore(); }
   return { error, firstError, rounds, flight, runner, subject, cache, diagnostics: abortLines(diagnostics), all: diagnostics,
-    deadlineAt: liveRound?.deadlineAt as number | undefined, frozenAt };
+    deadlineAt: liveRound?.deadlineAt as number | undefined, rearmDelays, scopeAborted, enclosing, wall0 };
 }
 
 const ORIGINAL = { facts: /remediation restriction facts unavailable/, restore: /lock wait aborted/ };
@@ -2582,19 +2681,47 @@ for (const at of ["facts", "restore"] as const) {
     } finally { r.runner.shutdown(); }
   });
 
-  // Pins the exact deadline predicate: an own-timer abort observed 10 ms before the round's deadline (inside
-  // the window a former 20 ms tolerance accepted) is unknown and fails closed, never retried.
-  test("#4246 an abort 10 ms before the round's deadline is unknown and not retried (" + at + ")", async t => {
+  // #5130: libuv's monotonic ms clock can fire a timer while Date.now still reads deadline-1. A top-level launch
+  // round's timer then re-arms (within a 50 ms monotonic budget) instead of aborting, and the abort, once Date.now
+  // has reached the deadline, retries as a fresh round. The exact Date.now predicate itself is unchanged.
+  for (const offset of [1, 10]) {
+    test("#5130 a round timer firing " + offset + " ms before the wall deadline re-arms and the round is retried (" + at + ")", async t => {
+      const f = await fixture(false);
+      const r = await directLaunch(t, f, { at, near: offset, releaseAfterFirstFailure: true });
+      try {
+        assert.equal(r.scopeAborted, false, "the lock scope was live before the timer fired");
+        assert.equal(r.error, undefined, "the fresh round succeeded");
+        assert.deepEqual(r.rearmDelays, [offset], "exactly one re-arm, for the remaining wall milliseconds");
+        assert.equal(r.rounds, 2);
+        assert.equal(r.flight.launchLockRetries, 1);
+        assert.deepEqual(r.diagnostics.map(d => [d.label, d.abort]), [[at === "facts" ? "restriction_facts" : "runtime_restore", "deadline"]]);
+      } finally { r.runner.shutdown(); }
+    });
+  }
+
+  test("#5130 a round timer firing far before the deadline aborts at once and is unknown (" + at + ")", async t => {
     const f = await fixture(false);
-    const r = await directLaunch(t, f, { at, expiry: "just-before" });
+    const r = await directLaunch(t, f, { at, far: true });
     try {
-      assert.equal(typeof r.deadlineAt, "number");
-      assert.equal(r.frozenAt, r.deadlineAt! - 10, "Date.now frozen at the live round's deadline - 10");
-      assert.ok(r.frozenAt! < r.deadlineAt! && r.frozenAt! >= r.deadlineAt! - 20, "inside the former slack window");
+      assert.deepEqual(r.rearmDelays, [], "no re-arm");
       assert.ok(r.error);
       assert.match(String(r.error.message), ORIGINAL[at]);
       assert.equal(r.error, r.firstError, "the original round error is rethrown unchanged");
-      assert.equal(r.rounds, 1, "no fresh round");
+      assert.equal(r.rounds, 1);
+      assert.equal(r.flight.launchLockRetries, undefined);
+      assert.deepEqual(r.diagnostics.map(d => [d.label, d.abort]), [[at === "facts" ? "restriction_facts" : "runtime_restore", "unknown"]]);
+    } finally { r.runner.shutdown(); }
+  });
+
+  test("#5130 a round under an enclosing recovery operation keeps its plain timer and is unknown (" + at + ")", async t => {
+    const f = await fixture(false);
+    const r = await directLaunch(t, f, { at, wrap: true });
+    try {
+      assert.ok(r.enclosing - r.wall0 > LAUNCH_MS - 1000 && r.enclosing - r.wall0 < LAUNCH_MS, "the enclosing deadline clamps the round's timer");
+      assert.deepEqual(r.rearmDelays, [], "no re-arm under a parent operation");
+      assert.ok(r.error);
+      assert.match(String(r.error.message), ORIGINAL[at]);
+      assert.equal(r.rounds, 1);
       assert.equal(r.flight.launchLockRetries, undefined);
       assert.deepEqual(r.diagnostics.map(d => [d.label, d.abort]), [[at === "facts" ? "restriction_facts" : "runtime_restore", "unknown"]]);
     } finally { r.runner.shutdown(); }
