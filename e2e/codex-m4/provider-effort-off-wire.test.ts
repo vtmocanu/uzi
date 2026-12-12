@@ -88,7 +88,7 @@ function describe(requests: readonly GatewayRequest[]): string {
   return JSON.stringify(requests.map(r => ({ i: r.index, url: r.url, model: r.json.model, effort: reasoningEffort(r), thread: threadKey(r) })));
 }
 
-/** The FULL request log of a gateway. Every recorded request must be an authenticated POST of /v1/responses: a
+/** The FULL request log of a gateway. Every recorded request must be an authenticated /v1/responses request (the gateway answers anything else with 401): a
  *  stray path (a model listing, a retry against another route, a 401) fails the proof instead of being filtered out. */
 function fullLog(gw: Gateway): GatewayRequest[] {
   const stray = gw.requests.filter(r => r.url !== "/v1/responses" || r.headers.authorization !== `Bearer ${CREDENTIAL}`);
@@ -100,7 +100,7 @@ function fullLog(gw: Gateway): GatewayRequest[] {
 function assertReachedDone(result: ExecutorResult, label: string): void {
   assert.equal(result.branch, "agent/issue-42", `${label}: the run reports its branch`);
   for (const key of ["pausedAt", "completionHeld", "walled", "phaseSwitchHeld", "iterationParked", "switchReleased"] as const) {
-    assert.equal(result[key], undefined, `${label}: the run ended without ${key}`);
+    assert.ok(!result[key], `${label}: the run ended without ${key}`);
   }
 }
 

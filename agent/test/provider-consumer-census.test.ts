@@ -223,7 +223,7 @@ const HOLDS: Record<string, string[]> = {
   // providerBinding field reads are outside the carrier-name matcher; pin these
   // overrides explicitly: decoded authority supplies identity, endpoint and model.
   "codex/codex-advice-harness.ts": ['this.providerBinding = opts.providerBinding;', 'name: "uzi-provider-" + createHash("sha256").update(JSON.stringify([opts.providerBinding.provider_id, opts.providerBinding.revision])).digest("hex"),', 'baseUrl: opts.providerBinding.base_url, model: opts.providerBinding.model_map.default.model,'],
-  "review-runner.ts": ['const selection = selectCodexExecutionAuthority(claim.secrets);', 'await safeReportFailed(this.client, this.log, "review", claim.run_id,\nPROVIDER_LANE_UNSUPPORTED, undefined, claim.claim_generation, this.terminalDeps);\nreturn;'],
+  "review-runner.ts": ['const selection = selectCodexExecutionAuthority(claim.secrets);', 'await safeReportFailed(this.client, this.log, "review", claim.run_id,\nreason, undefined, claim.claim_generation, this.terminalDeps);\nreturn;'],
   "job-runner.ts": ['if (provider && provider.engine !== "claude") {\nawait this.fail(runId, generation, PROVIDER_LANE_UNSUPPORTED);\nreturn;\n}'],
   "judge-runner.ts": ['if (binding.engine !== "claude") throw new ProviderJudgeTerminalError(PROVIDER_LANE_UNSUPPORTED);', 'selection = selectCodexExecutionAuthority(claim.secrets);'],
   "now-summary.ts": ['...this.deps.pass,', 'const selection = selectCodexExecutionAuthority(secrets ?? { codex: codexBlock });',

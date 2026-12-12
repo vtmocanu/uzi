@@ -2076,9 +2076,10 @@ class DataVolumeWaitShutdown extends Error {
  *  throwers emit (provision-run appends `: <detail>` after REASON_PROVISION_FAILED;
  *  sdk-executor throws REASON_NO_TOKEN verbatim), and, by EXACT match, the static
  *  REASON_PLAN_MISSING both executors throw for a planning turn that stayed prose-only
- *  (issue #1593). Two more `<reason>: ` prefixes map as well: worker_residue_blocked
- *  (issue #1783) and skills_plugin_load_failed (issue #1888, the sdk-executor trip for a
- *  skills run whose plugin failed to load). Ordinary agent failures return undefined, so `fail_origin` is omitted
+ *  (issue #1593). Three more `<reason>: ` prefixes map as well: worker_residue_blocked
+ *  (issue #1783), skills_plugin_load_failed (issue #1888, the sdk-executor trip for a
+ *  skills run whose plugin failed to load) and provider_effort_off_unenforceable (issue
+ *  #5115, the Codex claim refusal before anything is sent). Ordinary agent failures return undefined, so `fail_origin` is omitted
  *  and the server defaults them to 'agent_failure'. Sent unvalidated; the server
  *  allowlists it. */
 export function failOriginForReason(rawReason: string): string | undefined {
