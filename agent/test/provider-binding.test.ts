@@ -226,8 +226,8 @@ function codexBinding(over: Record<string, unknown> = {}): Record<string, unknow
 }
 
 describe("Codex provider wire decode", () => {
-  it("decodes all exact slots and rebuilds every nested entry without unknown fields or references", () => {
-    const map = Object.fromEntries(["default", "gpt-6-astra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"]
+  it("decodes all nine exact slots and rebuilds every nested entry without unknown fields or references", () => {
+    const map = Object.fromEntries(["default", "gpt-6-astra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6-luna"]
       .map(id => [id, { model: "gateway/target", context_window: 10_000_000, extra: "discard" }]));
     const raw = codexBinding({ model_map: map, extra: "discard" });
     const got = decodeProviderBinding({ provider: raw }, NOT_LOOPBACK_ENV)!;
@@ -245,7 +245,7 @@ describe("Codex provider wire decode", () => {
       "reason" in e && e.reason === "provider_lane_unsupported" && e.message === "provider_lane_unsupported");
   });
 
-  for (const slot of ["gpt-6.2-sol", "gpt-6.2-astra"] as const) {
+  for (const slot of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"] as const) {
     it(`${slot} uses its mapping, implicit misses use default, and explicit misses refuse`, () => {
       const fallback = { default: { model: "gateway/default", context_window: 32768 } };
       const mapped = { ...fallback, [slot]: { model: "gateway/" + slot, context_window: 65536 } };

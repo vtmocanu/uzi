@@ -157,7 +157,7 @@ describe("codex U repository trust construction (real config builders + real exe
 
 // Bounded API-key loopback observations through launchCodexRoot. These prove absence
 // on the exercised request path, not subscription routing or all upstream inheritance.
-for (const model of ["gpt-6.2-sol", "gpt-6.2-astra"] as const) {
+for (const model of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"] as const) {
   it(CODEX_P_NO_TTL_TITLES[model],
     { skip: P_LAYER_SKIP, timeout: P_SUITE_DEADLINE_MS }, async (t) => {
       const protocol = await loadProtocolModules();

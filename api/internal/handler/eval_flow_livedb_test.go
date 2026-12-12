@@ -215,7 +215,7 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 		if !claudeProvider {
 			engine, model, protocol = "codex", "gpt-6-sol", "openai_responses"
 			models = `{"default":{"model":"gateway-default"},"gpt-6-sol":{"model":"gateway-reviewer"}}`
-			providerCaps = `,"codex_provider_v1","codex_harness_v1","codex_runtime_v2","codex_runtime_v3","codex_custom_model_v1"`
+			providerCaps = `,"codex_provider_v1","codex_harness_v1","codex_runtime_v2","codex_runtime_v3", "codex_runtime_v4","codex_custom_model_v1"`
 		}
 		var providerID uuid.UUID
 		if operatorGrade {

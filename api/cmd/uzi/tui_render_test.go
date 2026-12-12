@@ -1,13 +1,17 @@
 package main
 
 import (
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 
 	"charm.land/glamour/v2"
 	"charm.land/glamour/v2/ansi"
 	"charm.land/glamour/v2/styles"
+
+	"github.com/vtmocanu/uzi/api/internal/apitypes"
 )
 
 // PRD #325 M6: inline `code` must not render in the error red (glamour's stock 203/#ff5f5f
@@ -222,5 +226,125 @@ func TestRendererPlainFoldsWhitespaceForCells(t *testing.T) {
 	}
 	if n := len([]rune(r.Plain(strings.Repeat("x", 200), 20))); n > 20 {
 		t.Errorf("Plain did not clamp to the requested rune budget: got %d runes", n)
+	}
+}
+
+// Character references must not let untrusted text reach the terminal as control
+// characters. sanitizeTTY runs before Glamour, but Glamour (goldmark, plus its own
+// html.UnescapeString on table links) decodes numeric references such as &#27; and
+// &#7; into the raw runes they name, after the sanitizer has already run. The only
+// escapes allowed in the final output are the ones the renderer emits itself: SGR
+// styling and OSC 8 hyperlink framing, whose payload must itself be free of controls.
+var (
+	tuiSGR  = regexp.MustCompile("\x1b\\[[0-9;:]*m")
+	tuiOSC8 = regexp.MustCompile("\x1b\\]8;([^\x07\x1b]*)\x07")
+)
+
+// terminalUnsafe reports the first rune in out that could act on a terminal, after
+// removing SGR sequences and validated OSC 8 framing; ok is true when there is none.
+func terminalUnsafe(out string) (rune, bool) {
+	unsafeRune := func(c rune) bool {
+		return c != '\n' && c != '\t' && (unicode.IsControl(c) || unicode.In(c, unicode.Cf))
+	}
+	for _, m := range tuiOSC8.FindAllStringSubmatch(out, -1) {
+		for _, c := range m[1] {
+			if unsafeRune(c) {
+				return c, false
+			}
+		}
+	}
+	rest := tuiOSC8.ReplaceAllString(tuiSGR.ReplaceAllString(out, ""), "")
+	for _, c := range rest {
+		if unsafeRune(c) {
+			return c, false
+		}
+	}
+	return 0, true
+}
+
+var referencePayloads = []string{
+	"&#27;]0;PWNED&#7;",        // OSC 0 title set, decimal
+	"&#x1b;[2J&#x1B;]0;T&#x7;", // hex, both cases
+	"&amp;#27;]0;D&amp;#7;",    // double-encoded: one decode leaves &#27;
+	"&#27]0;N&#7",              // no semicolons (html.UnescapeString accepts these)
+	"&#8238;evil",              // bidi override (Trojan Source)
+	"&#155;2J",                 // C1 CSI
+}
+
+func TestTUIMarkdownCharacterReferencesCannotEmitControls(t *testing.T) {
+	positions := map[string]string{
+		"paragraph":  "hello %s x",
+		"heading":    "# head %s",
+		"emphasis":   "**%s**",
+		"inlinecode": "`%s`",
+		"fenced":     "```\n%s\n```",
+		"linktext":   "[%s](https://example.com)",
+		"linkurl":    "[t](https://example.com/%s)",
+		"autolink":   "<https://example.com/%s>",
+		"image":      "![%s](https://example.com/i.png)",
+		"tablecell":  "| a | b |\n|---|---|\n| %s | x |",
+		"tablelink":  "| a |\n|---|\n| [%s](https://example.com/%s) |",
+		"html":       "<span>%s</span>",
+	}
+	for _, dark := range []bool{true, false} {
+		r, err := newTUIRenderer(80, dark)
+		if err != nil {
+			t.Fatalf("newTUIRenderer: %v", err)
+		}
+		for name, tmpl := range positions {
+			for _, p := range referencePayloads {
+				md := strings.ReplaceAll(tmpl, "%s", p)
+				for _, out := range []string{
+					r.Markdown(md),
+					provenanceBox("judge", r.Markdown(md), 60, newPalette(dark)),
+				} {
+					if c, ok := terminalUnsafe(out); !ok {
+						t.Errorf("dark=%v %s %q: output carries %U outside renderer-emitted SGR/OSC 8:\n%q", dark, name, p, c, out)
+					}
+				}
+			}
+		}
+	}
+}
+
+// Hiding '&' must not change what a link points at: the restored destination keeps its
+// query separator, both in the visible text and in the OSC 8 target.
+func TestTUIMarkdownKeepsAmpersandInLinkDestination(t *testing.T) {
+	r, err := newTUIRenderer(80, true)
+	if err != nil {
+		t.Fatalf("newTUIRenderer: %v", err)
+	}
+	const url = "https://example.com/p?a=1&b=2"
+	out := r.Markdown("see [docs](" + url + ") and a & b")
+	targets := tuiOSC8.FindAllStringSubmatch(out, -1)
+	found := false
+	for _, m := range targets {
+		if strings.HasSuffix(m[1], ";"+url) {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no OSC 8 target ends in %q; got %q", url, out)
+	}
+	if plain := tuiOSC8.ReplaceAllString(tuiSGR.ReplaceAllString(out, ""), ""); !strings.Contains(plain, "a & b") {
+		t.Errorf("a literal & in prose did not survive: %q", out)
+	}
+	if strings.Contains(out, ampersandStandIn) {
+		t.Errorf("the stand-in leaked into the output: %q", out)
+	}
+}
+
+// The renderer boundary is not the last step: the detail view composes the rendered
+// transcript with lipgloss chrome and viewport clamping. Drive the assembled frame.
+func TestTUIViewCharacterReferencesCannotEmitControls(t *testing.T) {
+	now := time.Now()
+	for _, p := range referencePayloads {
+		m := loadDetail(t, "c0c0c0c0-0001", "ok", []apitypes.MessageDTO{
+			msgDTO(1, "text", "lead", "", "", "note "+p+" [l](https://example.com/"+p+")", now),
+		})
+		out := m.View().Content
+		if c, ok := terminalUnsafe(out); !ok {
+			t.Errorf("%q: assembled View carries %U outside SGR/OSC 8:\n%q", p, c, out)
+		}
 	}
 }

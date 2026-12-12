@@ -22,7 +22,7 @@ import type { JudgeRunner } from "../src/judge-runner.js";
 import type { JobRunner } from "../src/job-runner.js";
 import type { ReviewRunner } from "../src/review-runner.js";
 import type { ClaimResponse, ChatClaimResponse, WorkerStats } from "../src/protocol.js";
-import { CODEX_COMPLETION_INTERLOCK_CAPABILITY, CODEX_CUSTOM_MODEL_CAPABILITY, CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY, CODEX_RUNTIME_V3_CAPABILITY } from "../src/codex/codex-runtime-probe.js";
+import { CODEX_COMPLETION_INTERLOCK_CAPABILITY, CODEX_CUSTOM_MODEL_CAPABILITY, CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY, CODEX_RUNTIME_V3_CAPABILITY, CODEX_RUNTIME_V4_CAPABILITY } from "../src/codex/codex-runtime-probe.js";
 import { ActiveRunRegistry } from "../src/active-run-registry.js";
 import { StatsCollector } from "../src/stats.js";
 import { recordingLogger } from "./helpers.js";
@@ -1120,7 +1120,7 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
     return captured();
   }
 
-  it("registers v1/v2/v3 together only after receipt and isolation proof", async () => {
+  it("registers v1/v2/v3/v4 together only after receipt and isolation proof", async () => {
     const prefix = fs.mkdtempSync(path.join(os.tmpdir(), "m2-worker-receipt-"));
     try {
       const version = CODEX_PROBE_EXPECTATION.version;
@@ -1157,7 +1157,7 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
           landlock: fault === "landlock" ? "unavailable" : fault === "landlock-error" ? "error" : "available",
         });
         const caps = await advertisedCapabilities(fakeConfig({ codexHarness }));
-        for (const cap of [CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY, CODEX_RUNTIME_V3_CAPABILITY]) {
+        for (const cap of [CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY, CODEX_RUNTIME_V3_CAPABILITY, CODEX_RUNTIME_V4_CAPABILITY]) {
           assert.equal(caps?.includes(cap), fault === "valid", `${fault}: ${cap}`);
         }
       }
@@ -1172,7 +1172,7 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
     );
     assert.deepStrictEqual(
       caps,
-      [...ALWAYS_PRESENT_PROTOCOL_CAPS, CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY, CODEX_RUNTIME_V3_CAPABILITY, CODEX_COMPLETION_INTERLOCK_CAPABILITY, CODEX_CUSTOM_MODEL_CAPABILITY, CODEX_PHASE_MODELS_CAPABILITY, "codex_provider_v1", "codex_provider_judge_v1", "codex_provider_operator_v1", "pending_outcome_scoped_claim_v1"],
+      [...ALWAYS_PRESENT_PROTOCOL_CAPS, CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY, CODEX_RUNTIME_V3_CAPABILITY, CODEX_RUNTIME_V4_CAPABILITY, CODEX_COMPLETION_INTERLOCK_CAPABILITY, CODEX_CUSTOM_MODEL_CAPABILITY, CODEX_PHASE_MODELS_CAPABILITY, "codex_provider_v1", "codex_provider_judge_v1", "codex_provider_operator_v1", "pending_outcome_scoped_claim_v1"],
       "an advertising result appends codex_harness_v1 then codex_custom_model_v1 (PRD #1551 D6) after the always-present protocol caps (v2 by PRD #1349 M1, credential_switch_v1 by PRD #1247 M5b, wall_park_v1 by PRD #1497 M2)",
     );
   });
@@ -1183,6 +1183,7 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
     );
     assert.ok(caps?.includes(CODEX_RUNTIME_V2_CAPABILITY));
     assert.ok(caps?.includes(CODEX_RUNTIME_V3_CAPABILITY));
+    assert.ok(caps?.includes(CODEX_RUNTIME_V4_CAPABILITY));
     assert.ok(
       caps?.includes(CODEX_HARNESS_CAPABILITY),
       "a degraded best-effort worker still advertises codex_harness_v1 (it can run Codex, unconfined)",

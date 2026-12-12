@@ -15,7 +15,7 @@ assert it equals this fixture. Neither rewrites it.
 | Protocol | Harness (pinned) | Capture test |
 |---|---|---|
 | `anthropic_messages` | Claude Agent SDK 0.3.332 with CLI 2.1.332, driven through `query()` with the provider-mode env `buildSdkEnv` builds, `options.effort` set to the level, `options.model` the haiku slot | `agent/test/provider-effort-wire.integration.test.ts` (both auth styles; the projection must be identical across them) |
-| `openai_responses` | Codex app-server 0.172.0 (`agent/codex/codex-package.lock`), run through `CodexExecutor` with a provider execution authority; the level enters as the claim's `config.default_effort`, which the executor sends as `turn/start` `effort` | `e2e/codex-m4/provider-effort-wire.test.ts` |
+| `openai_responses` | Codex app-server 0.177.3 (`agent/codex/codex-package.lock`), run through `CodexExecutor` with a provider execution authority; the level enters as the claim's `config.default_effort`, which the executor sends as `turn/start` `effort` | `e2e/codex-m4/provider-effort-wire.test.ts` |
 
 Both tests share the projection and positive-control code in `agent/test/provider-effort-wire-capture.ts`.
 
@@ -97,8 +97,9 @@ Claude (CLI 2.1.332), first request at every level:
   `thinking.budget_tokens` is sent. After a gateway error the CLI retries without `display`.
 - The `anthropic-beta` list carries `effort-2025-11-24` at every level.
 
-Codex (app-server 0.172.0), first request at every level:
+Codex (app-server 0.177.3), first request at every level:
 
+- The HTTP loopback capture received only `POST /v1/responses` traffic.
 - Request body keys: `model`, `stream`, `input`, `tool_choice`, `parallel_tool_calls`, `reasoning`, `store`,
   `include`, `prompt_cache_key`, `text`, `client_metadata`.
 - `reasoning` is `{"effort":"<level>","context":"all_turns"}`; no `reasoning.summary` is sent.

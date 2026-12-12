@@ -23,7 +23,7 @@ const OPTS: MacosLinuxRunOptions = {
   arch: "arm64",
   agentDir: "/Users/dev/uzi/agent",
   e2eDir: "/Users/dev/uzi/e2e",
-  effortWireFixtureDir: "/Users/dev/uzi/fixtures/provider-effort-wire",
+  fixturesDir: "/Users/dev/uzi/fixtures",
   depsVolume: "uzi-codex-m4-deps",
   codexVolume: "uzi-codex-m4-codex",
 };
@@ -138,11 +138,12 @@ describe("buildMacosLinuxRunPlan argv invariants", () => {
       );
     }
   });
-  it("execute mounts the provider effort wire fixture READ-ONLY where the P test reads it", () => {
+  it("execute mounts the fixture tree READ-ONLY once for both proofs", () => {
     assert.ok(
-      plan.execute.some((a) => a === `${OPTS.effortWireFixtureDir}:/work/fixtures/provider-effort-wire:ro`),
-      "execute mounts fixtures/provider-effort-wire read-only at /work/fixtures/provider-effort-wire",
+      plan.execute.filter((arg) => arg.includes(":/work/fixtures")).join(",") === `${OPTS.fixturesDir}:/work/fixtures:ro`,
+      "execute mounts fixtures read-only once at /work/fixtures",
     );
+    assert.ok(plan.execute.includes("../e2e/codex-m4/native-patch-inert.test.ts"));
     assert.ok(
       plan.execute.includes("../e2e/codex-m4/provider-effort-wire.test.ts"),
       "execute runs provider-effort-wire.test.ts",
@@ -205,7 +206,7 @@ describe("executeMacosLinuxRun orchestration", () => {
       etcCodexPresent: false,
       agentDir: OPTS.agentDir,
       e2eDir: OPTS.e2eDir,
-      effortWireFixtureDir: OPTS.effortWireFixtureDir,
+      fixturesDir: OPTS.fixturesDir,
       runStage: (argv) => {
         argvs.push(argv);
         return 0;

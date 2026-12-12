@@ -1948,3 +1948,73 @@ the selected-environment suffix, and core/src/tools/code_mode/mod.rs renders
 runtime error text with the Script error prefix. These native diagnostics are
 not worker broker error codes. The fresh/cold/nested patch effect and control
 oracles remain intact.
+
+## Amendment 2026-12-12: Codex 0.177.3 and GPT-6.3 Astra
+
+Adopt the release on Linux amd64 and arm64 using the matching package lock.
+GPT-6.3 Astra requires client 0.177.0 or later. Uzi keeps GPT-6.2 Sol as its
+explicit default and exposes the same five fixed effort levels. The Astra
+Standard pricing row uses the whole-request rates above 272,000 input tokens.
+The verified cached-input and 30-minute cache-write rates are each separate
+buckets. See the [pricing table](https://developers.openai.com/api/docs/pricing.md#standard-pricing-data)
+and [Astra model page](https://developers.openai.com/api/docs/models/gpt-6.3-astra).
+
+The runtime probe advertises `codex_runtime_v4` alongside the earlier
+versions. Claim, placement, wake, health, code cross-check and provider and
+eval admission require the current runtime wherever they already require a
+Codex runtime. During the fleet roll all Codex work waits until a capable
+worker is online. This avoids inferring every possible model a queued run
+might select in each of the admission paths.
+
+### Native tools and app-server protocol
+
+[Upstream #65952](https://github.com/openai/codex/pull/65952) moves synchronous
+questions into deferred `message_user` and retains legacy name dispatch. The
+real-binary inventory covers structured, nested and deferred tools on fresh
+and cold-resumed threads. Only `message_user` is deferred. Both synchronous
+call forms return `request_user_input is unavailable in Default mode` on
+fresh, cold-resumed and advice turns, with no pending user request or worker
+effect. The root and advice adapters retain their unsupported-request
+JSON-RPC response `-32601`. The Default-mode tests settle before the RPC.
+
+The native patch refusal now reads `No execution environment is selected for
+this turn.` The [runtime source](https://github.com/openai/codex/blob/rust-v0.177.3/codex-rs/core/src/environment_selection.rs#L1314)
+defines the missing-selection error. The proof still checks for no marker,
+spawn, file operation or worker callback from the native path.
+
+The supported launch still uses fixed `app-server` argv, worker-owned TOML
+and an RPC approval policy of `never`. No native MCP servers are configured.
+Uzi does not supply the optional per-step host restriction callback.
+Structured dynamic tool results are additive to the legacy content-items
+format Uzi sends.
+
+### Custom HTTPS gateways
+
+[Upstream #63807](https://github.com/openai/codex/pull/63807) probes eligible
+HTTPS gateways at `/models`. Uzi sets `api_key_model_discovery = false` on
+custom-provider roots. The startup worker can start one refresh before the
+API-key login is established. The gateway may see that unauthenticated
+request, or the configured gateway key if credential resolution races with
+login. The configured gateway already receives that credential for inference.
+After login, the runtime chooses bundled metadata and declines new discovery.
+The built-in OpenAI configuration remains byte-identical across this change.
+
+The ordered test serves a valid altered catalog before login and verifies that
+the app-server lists its marker before authenticating. Once authenticated,
+the model, instructions, tool inventory and reported metadata match the
+404 control on both fresh and resumed turns. With the opt-out removed,
+gateway metadata reaches those surfaces. The packaged private-CA fixture
+permits one startup probe per root while continuing to require the original
+inference request sequence and the original stalled-provider deadline.
+
+### Run environment review
+
+Compared the adjacent source releases and the digest-verified ARM64 musl
+binaries, including the code-mode host. The new MCP parent socket names
+are under the existing `CODEX_` denial. The terminal resume names
+`OSC7577_TOKEN` and `PROGRAM_RESUME_TOKEN`, terminal display hints and
+PowerShell selection are outside Uzi's Linux stdio setup. The visible
+`OPENAI_IDENTITY_TOKEN_FILE` spelling is covered by the existing
+`OPENAI_` denial. `RUST_MIN_STACK` and `TOKIO_WORKER_THREADS` remain
+outside the sparse worker-owned app-server and code-mode host environments.
+The run-env version markers advance together under [ADR-4416](4416-run-env-vars.md).

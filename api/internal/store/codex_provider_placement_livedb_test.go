@@ -92,9 +92,9 @@ func TestCodexProviderPlacementMatrixLiveDB(t *testing.T) {
 	workers := map[string]uuid.UUID{
 		"legacy":        fx.jobWorker("legacy", capOf(1), false),
 		"claude":        fx.jobWorker("claude", capOf(1), false, claudeProviderCap),
-		"native":        fx.jobWorker("native", capOf(1), false, "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3"),
+		"native":        fx.jobWorker("native", capOf(1), false, "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_runtime_v4"),
 		"native-v2":     fx.jobWorker("native-v2", capOf(1), false, "codex_harness_v1", "codex_runtime_v2"),
-		"codex":         fx.jobWorker("codex", capOf(1), false, "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_provider_v1"),
+		"codex":         fx.jobWorker("codex", capOf(1), false, "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_runtime_v4", "codex_provider_v1"),
 		"codex-v2":      fx.jobWorker("codex-v2", capOf(1), false, "codex_harness_v1", "codex_runtime_v2", "codex_provider_v1"),
 		"provider-only": fx.jobWorker("provider-only", capOf(1), false, "codex_provider_v1"),
 	}
@@ -148,7 +148,8 @@ func TestCodexProviderPlacementMatrixLiveDB(t *testing.T) {
 func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	ctx, dsn := standIsolatedDB(t, "codex_placement_")
 	// The fixtures need the head schema (model_providers columns added after 00523), so the database
-	// is migrated to the head; the test then steps the placement function back: the Codex operator
+	// is migrated to the head; the test then steps the placement function back: the Codex runtime v4
+	// Down lands on the Codex operator migration's definition, the Codex operator
 	// Down (PRD #5028 D4) lands on the Claude checker migration's definition, the Claude checker
 	// Down lands on the user-scope migration's definition, the user-scope Down on the Codex checker
 	// migration's, the Codex checker Down on 00545's definition, the 00545 Down on 00544's, the 00544
@@ -173,7 +174,8 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	const definition = `SELECT pg_get_functiondef('fn_placement_admitting_workers(runs,text,timestamptz,timestamptz,interval,boolean,text[])'::regprocedure)`
-	// operatorHead is the live definition, read before any Down is applied. It is the Codex operator
+	// runtimeV4Head is the live definition, read before any Down is applied: the Codex operator
+	// migration's definition plus the codex_runtime_v4 clause. operatorHead is the Codex operator
 	// migration's definition (PRD #5028 D4: the operator term at the end of the Codex provider arm on the
 	// Claude checker definition). The operator Down lands on liveHead, the Claude checker migration's
 	// definition (the Claude checker clause on the user-scope definition); the Claude checker Down lands
@@ -181,9 +183,27 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	// fn_run_env_capability_ok; the user-scope Down then lands on the Codex checker migration's
 	// definition, which is the head the rest of the chain steps back from. All migrations are looked
 	// up by name, so a renumber on landing does not break the test.
-	var operatorHead string
-	if err := tx.QueryRow(ctx, definition).Scan(&operatorHead); err != nil {
+	var runtimeV4Head string
+	if err := tx.QueryRow(ctx, definition).Scan(&runtimeV4Head); err != nil {
 		t.Fatal(err)
+	}
+	const runtimeV4Clause = " AND 'codex_runtime_v4' = ANY(w.protocol_capabilities)"
+	operatorHead := strings.Replace(runtimeV4Head, runtimeV4Clause, "", 1)
+	if operatorHead == runtimeV4Head {
+		t.Fatal("live head definition carries no codex_runtime_v4 clause")
+	}
+	runtimeV4Migration := migrationFileBySuffix(t, "_codex_runtime_v4.sql")
+	for _, stmt := range migrationDownStatements(t, runtimeV4Migration) {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var afterRuntimeV4Down string
+	if err := tx.QueryRow(ctx, definition).Scan(&afterRuntimeV4Down); err != nil {
+		t.Fatal(err)
+	}
+	if afterRuntimeV4Down != operatorHead {
+		t.Fatal("Codex runtime v4 Down did not restore exactly the Codex operator definition")
 	}
 	const codexOperatorClause = " AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'codex_provider_operator_v1' = ANY(w.protocol_capabilities))"
 	liveHead := strings.Replace(operatorHead, codexOperatorClause, "", 1)
@@ -450,7 +470,18 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	if restored != operatorHead {
-		t.Fatal("Codex operator Up did not restore the exact live head definition")
+		t.Fatal("Codex operator Up did not restore the exact Codex operator definition")
+	}
+	for _, stmt := range migrationUpStatements(t, runtimeV4Migration) {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.QueryRow(ctx, definition).Scan(&restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored != runtimeV4Head {
+		t.Fatal("Codex runtime v4 Up did not restore the exact live head definition")
 	}
 }
 

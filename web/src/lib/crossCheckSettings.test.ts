@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { checkerModelWarning } from "./crossCheckSettings";
 
 describe("checker model family writes", () => {
-  it.each(["gpt-6.2-sol", "gpt-6.2-astra"])("keeps %s in the Codex lane", (model) => {
+  it.each(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"])("keeps %s in the Codex lane", (model) => {
     expect(checkerModelWarning(`  ${model}  `, "codex")).toBe("");
     expect(checkerModelWarning(`  ${model}  `, "claude")).toMatch(/model family/);
   });

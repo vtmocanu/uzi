@@ -1,7 +1,7 @@
 {
   "harness_versions": {
     "claude_agent_sdk": "0.3.332",
-    "codex": "0.172.0"
+    "codex": "0.177.3"
   },
   "invariants": [
     "worker_credentials",

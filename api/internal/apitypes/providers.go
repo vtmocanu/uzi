@@ -18,6 +18,7 @@ type ModelMapDTO struct {
 	GPT61Sol   *ModelEntryDTO `json:"gpt-6.1-sol,omitempty"`
 	GPT62Sol   *ModelEntryDTO `json:"gpt-6.2-sol,omitempty"`
 	GPT62Astra *ModelEntryDTO `json:"gpt-6.2-astra,omitempty"`
+	GPT63Astra *ModelEntryDTO `json:"gpt-6.3-astra,omitempty"`
 	GPT6Luna   *ModelEntryDTO `json:"gpt-6-luna,omitempty"`
 	Opus       *ModelEntryDTO `json:"opus,omitempty"`
 	Sonnet     *ModelEntryDTO `json:"sonnet,omitempty"`

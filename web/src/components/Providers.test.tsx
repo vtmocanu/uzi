@@ -977,7 +977,7 @@ describe("Providers — Claude source (PRD #4320 M7)", () => {
 });
 
 
-it("creates all eight Codex mappings and resets incompatible engine drafts", async () => {
+it("creates all nine Codex mappings and resets incompatible engine drafts", async () => {
   await renderCard(list({ providers: [] }));
   const f = within(screen.getByRole("form", { name: "Add a provider" }));
   fireEvent.change(f.getByLabelText("Haiku model (required)"), { target: { value: "old" } });
@@ -990,7 +990,7 @@ it("creates all eight Codex mappings and resets incompatible engine drafts", asy
   fireEvent.click(f.getByRole("button", { name: "Add provider" }));
   expect((await screen.findByRole("alert")).textContent).toContain("Default model is required");
   const map: Record<string, { model: string; context_window: number }> = {};
-  for (const [role, label] of [["default", "Default"], ...["gpt-6-astra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"].map(r => [r, r])]) {
+  for (const [role, label] of [["default", "Default"], ...["gpt-6-astra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6-luna"].map(r => [r, r])]) {
     fireEvent.change(f.getByLabelText(label + " model" + (role === "default" ? " (required)" : "")), { target: { value: "gw-" + role } });
     if (role === "default") expect(screen.getByTestId("ctx-warning-default").textContent).toContain("runtime fallback");
     fireEvent.change(f.getByLabelText(label + " context window"), { target: { value: "32768" } });

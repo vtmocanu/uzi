@@ -54,10 +54,12 @@ export const STRICT_P_SUITE: readonly string[] = [
   "startup-smoke.test.ts",
   "bound-provider-root.test.ts",
   "provider-effort-wire.test.ts",
+  "provider-catalog.test.ts",
   "provider-advice-summary.test.ts",
   "provider-advice-judge.test.ts",
   "policy-real.test.ts",
   "native-bypass.test.ts",
+  "native-patch-inert.test.ts",
   "native-exceptions.test.ts",
   "trust-construction.test.ts",
   "token-resume.test.ts",
@@ -70,8 +72,8 @@ export const STRICT_P_SUITE: readonly string[] = [
  *  package offline (install-codex.sh writes to ${UZI_CODEX_PREFIX}/<version>). */
 const CODEX_PREFIX_MOUNT = "/opt/uzi-codex";
 
-/** Where the provider effort wire fixture is mounted read-only for EXECUTE. */
-const EFFORT_WIRE_FIXTURE_MOUNT = "/work/fixtures/provider-effort-wire";
+/** Where the test fixture tree is mounted read-only for EXECUTE. */
+const FIXTURES_MOUNT = "/work/fixtures";
 
 export interface MacosLinuxRunOptions {
   /** The native architecture (`amd64` | `arm64`), chosen by the caller after prereq checks. */
@@ -80,9 +82,8 @@ export interface MacosLinuxRunOptions {
   readonly agentDir: string;
   /** Host path to the `e2e/` tree (the M4 test inputs). */
   readonly e2eDir: string;
-  /** Host path to `fixtures/provider-effort-wire` (issue #5112): provider-effort-wire.test.ts reads
-   *  wire.json from it at /work/fixtures/provider-effort-wire, mounted read-only. */
-  readonly effortWireFixtureDir: string;
+  /** Host path to the read-only test fixture tree. */
+  readonly fixturesDir: string;
   /** A docker VOLUME name for the prepared Linux node_modules (disposable/cache). NEVER a
    *  bind mount of the macOS host's node_modules. */
   readonly depsVolume: string;
@@ -176,9 +177,7 @@ export function buildMacosLinuxRunPlan(opts: MacosLinuxRunOptions): MacosLinuxRu
     // Test inputs read-only; the prepared Linux deps volume mounted read-only.
     "-v", `${opts.agentDir}:/work/agent:ro`,
     "-v", `${opts.e2eDir}:/work/e2e:ro`,
-    // The committed provider effort wire fixture (issue #5112), read-only and at the repo-relative
-    // path agent/test/provider-effort-wire-capture.ts resolves from /work/agent/test.
-    "-v", `${opts.effortWireFixtureDir}:${EFFORT_WIRE_FIXTURE_MOUNT}:ro`,
+    "-v", `${opts.fixturesDir}:${FIXTURES_MOUNT}:ro`,
     // A nested READ-WRITE mount over the read-only e2e parent (docker layers the more-specific
     // path as writable) so recordEvidence can append the P evidence to the HOST .evidence file.
     // The host source is the evidence file's OWN directory, so the container writes back to exactly
@@ -232,7 +231,7 @@ export interface MacosLinuxExecDeps {
   readonly etcCodexPresent: boolean;
   readonly agentDir: string;
   readonly e2eDir: string;
-  readonly effortWireFixtureDir: string;
+  readonly fixturesDir: string;
   readonly depsVolume?: string;
   readonly codexVolume?: string;
   readonly user?: string;
@@ -261,7 +260,7 @@ export function executeMacosLinuxRun(deps: MacosLinuxExecDeps): void {
     arch,
     agentDir: deps.agentDir,
     e2eDir: deps.e2eDir,
-    effortWireFixtureDir: deps.effortWireFixtureDir,
+    fixturesDir: deps.fixturesDir,
     depsVolume: deps.depsVolume ?? "uzi-codex-m4-deps",
     codexVolume: deps.codexVolume ?? "uzi-codex-m4-codex",
     evidenceHostFile: deps.evidenceHostFile,

@@ -1702,8 +1702,8 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 				return reasonNoCodexProviderOperatorCapableWorker
 			}
 			if slices.ContainsFunc(workers, func(w store.ListWorkersByUserRow) bool {
-				return !slices.Contains(w.ProtocolCapabilities, capability.CodexRuntimeV3) &&
-					matches(w, capability.CodexRuntimeV3, capability.CodexProviderOperatorEvalV1)
+				return (!slices.Contains(w.ProtocolCapabilities, capability.CodexRuntimeV3) || !slices.Contains(w.ProtocolCapabilities, capability.CodexRuntimeV4)) &&
+					matches(w, capability.CodexRuntimeV3, capability.CodexRuntimeV4, capability.CodexProviderOperatorEvalV1)
 			}) {
 				return reasonNoCurrentCodexRuntime
 			}
@@ -2036,7 +2036,7 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 				// capableIgnoringCodexLead: a worker that would qualify but for
 				// cross_check_codex_lead_v1, which only a Claude checker child needs.
 				capableIgnoringCodexLead := false
-				capableIgnoringRuntimeV3 := false
+				capableIgnoringCurrentRuntime := false
 				claudeChecker := run.Kind == "cross_check" && run.Harness == harnessClaude
 				for _, worker := range workers {
 					if worker.Status == "online" && store.WorkerAcceptsNewIntake(store.Worker{
@@ -2053,9 +2053,9 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 						(!r.PhaseModelsRequired || slices.Contains(worker.ProtocolCapabilities, phaseModelsCapability(Harness(r.Harness)))) &&
 						((run.Harness != harnessCodex && !run.CodexMaterialRevision.Valid && !run.CodexSecretID.Valid) || (slices.Contains(worker.ProtocolCapabilities, capability.CodexHarnessV1) && slices.Contains(worker.ProtocolCapabilities, capability.CodexRuntimeV2))) {
 						requiresRuntime := run.Harness == harnessCodex || run.CodexMaterialRevision.Valid || run.CodexSecretID.Valid
-						if requiresRuntime && !slices.Contains(worker.ProtocolCapabilities, capability.CodexRuntimeV3) {
+						if requiresRuntime && (!slices.Contains(worker.ProtocolCapabilities, capability.CodexRuntimeV3) || !slices.Contains(worker.ProtocolCapabilities, capability.CodexRuntimeV4)) {
 							if !claudeChecker || slices.Contains(worker.ProtocolCapabilities, capability.CrossCheckCodexLeadV1) {
-								capableIgnoringRuntimeV3 = true
+								capableIgnoringCurrentRuntime = true
 							}
 							continue
 						}
@@ -2067,7 +2067,7 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 					}
 				}
 				if !capable {
-					if capableIgnoringRuntimeV3 {
+					if capableIgnoringCurrentRuntime {
 						return reasonNoCurrentCodexRuntime
 					}
 					if capableIgnoringCodexLead {

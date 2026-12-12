@@ -78,7 +78,7 @@ func TestIsolatedProviderHostAdmitted(t *testing.T) {
 func TestWorkerSupportsProviderIsolatedJob(t *testing.T) {
 	base := []string{capability.ClaudeProviderV1, capability.ClaudeProviderJobV1}
 	withIso := append(append([]string{}, base...), capability.ClaudeProviderIsolatedV1)
-	codexCaps := []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3}
+	codexCaps := []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4}
 	for _, tc := range []struct {
 		name     string
 		caps     []string

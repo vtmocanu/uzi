@@ -26,7 +26,7 @@ import (
 var (
 	clBaseCaps = []string{"cross_check_v1", "cross_check_rounds_v1", "cross_check_codex_lead_v1", "cross_check_lane_v1",
 		"cross_check_code_v1", "codex_harness_v1", "codex_runtime_v2", "codex_custom_model_v1"}
-	clProviderCaps = []string{"codex_runtime_v3", "codex_provider_v1"}
+	clProviderCaps = []string{"codex_runtime_v3", "codex_runtime_v4", "codex_provider_v1"}
 	clCheckerCap   = "codex_provider_checker_v1"
 	// clClaudeCaps are the worker capabilities a provider-bound Claude checker needs (PRD #4322 M2).
 	clClaudeCaps = []string{"claude_provider_v1", "claude_provider_checker_v1"}
