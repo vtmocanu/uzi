@@ -90,6 +90,28 @@ func effortRefusal(key string) error {
 // ModelMap maps an engine-specific model key to its gateway model.
 type ModelMap map[string]ModelEntry
 
+// HasEffortLevel reports whether any entry pins a level (a member of agenttmpl.EffortLevels). An entry
+// with effort off or with no effort does not count: only a level can replace uzi's built-in default.
+func (m ModelMap) HasEffortLevel() bool {
+	for _, e := range m {
+		if agenttmpl.IsEffortLevel(e.Effort) {
+			return true
+		}
+	}
+	return false
+}
+
+// ModelMapJSONHasEffortLevel reports whether a stored model_map document has an entry that pins a level.
+// A document that does not decode reports false: callers use it to decide whether to freeze a flag that
+// only matters when a level can apply, and a map the claim path would refuse never reaches a worker.
+func ModelMapJSONHasEffortLevel(raw []byte) bool {
+	var m ModelMap
+	if json.Unmarshal(raw, &m) != nil {
+		return false
+	}
+	return m.HasEffortLevel()
+}
+
 // ValidateKey checks a pasted provider key: 16..4096 characters, each printable ASCII 0x21..0x7E
 // (no whitespace, control or non-ASCII). The error never contains the key.
 func ValidateKey(key string) error {
