@@ -52,8 +52,8 @@ func TestCodexBuiltinEffortNameCoversObservedInjections(t *testing.T) {
 	for _, o := range fx.Observed {
 		if o.EffortInjected {
 			injected++
-			if !CodexBuiltinEffortName(o.Name) {
-				t.Errorf("name %q gets an injected effort at runtime but CodexBuiltinEffortName is false", o.Name)
+			if _, ok := CodexBuiltinEffortSlug(o.Name); !ok {
+				t.Errorf("name %q gets an injected effort at runtime but CodexBuiltinEffortSlug finds no slug", o.Name)
 			}
 		}
 	}
@@ -61,7 +61,7 @@ func TestCodexBuiltinEffortNameCoversObservedInjections(t *testing.T) {
 		t.Fatal("fixture has no injected names")
 	}
 	for _, control := range []string{"gw-model-a", "custom-model"} {
-		if CodexBuiltinEffortName(control) {
+		if _, ok := CodexBuiltinEffortSlug(control); ok {
 			t.Errorf("control %q must not be a built-in name", control)
 		}
 	}

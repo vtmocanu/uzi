@@ -80,15 +80,7 @@ func (e *ModelEntry) UnmarshalJSON(data []byte) error {
 
 // validEffort reports whether s is one of agenttmpl.EffortLevels or EffortOff.
 func validEffort(s string) bool {
-	if s == EffortOff {
-		return true
-	}
-	for _, l := range agenttmpl.EffortLevels {
-		if s == l {
-			return true
-		}
-	}
-	return false
+	return s == EffortOff || agenttmpl.IsEffortLevel(s)
 }
 
 func effortRefusal(key string) error {
@@ -172,8 +164,10 @@ func validateModelMap(m ModelMap, aliases []string, required string, codex bool)
 		if e.effortInvalid || (e.Effort != "" && !validEffort(e.Effort)) {
 			return effortRefusal(k)
 		}
-		if codex && e.Effort == EffortOff && CodexBuiltinEffortName(e.Model) {
-			return fmt.Errorf("effort off is not supported for gateway model %q: the Codex runtime applies its own default effort to that name", e.Model)
+		if codex && e.Effort == EffortOff {
+			if slug, builtin := CodexBuiltinEffortSlug(e.Model); builtin {
+				return fmt.Errorf("effort off is not supported for gateway model %q: the Codex runtime applies its own default effort to built-in model %q", e.Model, slug)
+			}
 		}
 	}
 	// Entries sharing a gateway model (case-insensitively) must agree on off: the Claude capability switch

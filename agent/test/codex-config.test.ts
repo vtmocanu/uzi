@@ -68,7 +68,7 @@ describe("buildCodexProviderConfigToml: trusted provider binding", () => {
       }
     }
     assert.throws(() => buildCodexProviderConfigToml({ ...opts, binding: { ...binding, model_map: {
-      default: { ...binding.model_map.default, effort: "ludicrous" } } } } as never));
+      default: { ...binding.model_map.default, effort: "ludicrous" } } } } as never), /outside the allowed values/);
     assert.throws(() => buildCodexProviderConfigToml({ ...opts, binding: { ...binding, model_map: {
       default: { ...binding.model_map.default, effort: "high", headers: {} } } } } as never), /unsupported option/);
   });

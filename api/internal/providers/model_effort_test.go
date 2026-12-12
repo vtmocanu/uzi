@@ -46,7 +46,7 @@ func TestModelEntryEffortDecode(t *testing.T) {
 		"unknown string": `{"haiku":{"model":"gw-h","effort":"ultra"}}`,
 		"wrong case":     `{"haiku":{"model":"gw-h","effort":"High"}}`,
 		"padded":         `{"haiku":{"model":"gw-h","effort":" low"}}`,
-		"runtime token":  `{"haiku":{"model":"gw-h","effort":"runtime"}}`,
+		"runtime value":  `{"haiku":{"model":"gw-h","effort":"runtime"}}`,
 	} {
 		t.Run("refuses "+name, func(t *testing.T) {
 			m := decodeModelMap(t, raw)
@@ -152,18 +152,24 @@ func TestModelMapSameModelEffortOffAgreement(t *testing.T) {
 }
 
 func TestCodexBuiltinOffRefusal(t *testing.T) {
-	const want = `effort off is not supported for gateway model "gpt-6-astra": the Codex runtime applies its own default effort to that name`
+	const want = `effort off is not supported for gateway model "gpt-6-astra": the Codex runtime applies its own default effort to built-in model "gpt-6-astra"`
 	t.Run("codex refuses off on a built-in name", func(t *testing.T) {
 		err := ValidateModelMapForEngine(EngineCodex, ModelMap{"default": {Model: "gpt-6-astra", Effort: "off"}})
 		if err == nil || err.Error() != want {
 			t.Fatalf("err = %v, want %q", err, want)
 		}
 	})
-	t.Run("codex refuses a namespaced or cased built-in name", func(t *testing.T) {
-		for _, model := range []string{"corp/gpt-6-astra", "Corp/GPT-6-Astra", "gpt-5.5-mini", "openai/gpt-5.5"} {
+	t.Run("codex refuses a namespaced or cased built-in name and names the slug", func(t *testing.T) {
+		for model, slug := range map[string]string{
+			"corp/gpt-6-astra": "gpt-6-astra",
+			"Corp/GPT-6-Astra": "gpt-6-astra",
+			"gpt-5.5-mini":     "gpt-5.5",
+			"openai/gpt-5.5":   "gpt-5.5",
+		} {
 			err := ValidateModelMapForEngine(EngineCodex, ModelMap{"default": {Model: model, Effort: "off"}})
-			if err == nil || !strings.Contains(err.Error(), `gateway model "`+model+`"`) {
-				t.Fatalf("%s: err = %v", model, err)
+			want := `effort off is not supported for gateway model "` + model + `": the Codex runtime applies its own default effort to built-in model "` + slug + `"`
+			if err == nil || err.Error() != want {
+				t.Fatalf("%s: err = %v, want %q", model, err, want)
 			}
 		}
 	})

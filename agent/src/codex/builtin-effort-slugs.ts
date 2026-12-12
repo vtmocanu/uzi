@@ -27,11 +27,15 @@ export const CODEX_BUILTIN_EFFORT_SLUGS: readonly string[] = [
 ];
 
 /**
- * Whether a gateway model name may receive the runtime's built-in default effort. Deliberately
- * conservative (it may over-match the runtime's own namespaced prefix rule): true when, compared
- * case-insensitively, the whole name or any segment after a "/" starts with a pinned slug.
+ * The pinned slug whose built-in default effort a gateway model name may receive, or undefined when
+ * there is none. Deliberately conservative (it may over-match the runtime's own namespaced prefix
+ * rule): matches when, compared case-insensitively, the whole name or any segment after a "/" starts
+ * with a pinned slug.
  */
-export function isCodexBuiltinEffortName(model: string): boolean {
-  const segments = model.toLowerCase().split("/");
-  return segments.some(segment => CODEX_BUILTIN_EFFORT_SLUGS.some(slug => segment.startsWith(slug)));
+export function codexBuiltinEffortSlug(model: string): string | undefined {
+  for (const segment of model.toLowerCase().split("/")) {
+    const slug = CODEX_BUILTIN_EFFORT_SLUGS.find(candidate => segment.startsWith(candidate));
+    if (slug !== undefined) return slug;
+  }
+  return undefined;
 }

@@ -21,7 +21,7 @@ const (
 	effortRefusalHaiku   = "effort for haiku must be one of low, medium, high, xhigh, max or off"
 	effortRefusalDefault = "effort for default must be one of low, medium, high, xhigh, max or off"
 	// The 400 body is JSON, so the quotes of the message sit escaped inside it.
-	effortCodexOffBuiltin = `effort off is not supported for gateway model \"gpt-6-astra\": the Codex runtime applies its own default effort to that name`
+	effortCodexOffBuiltin = `effort off is not supported for gateway model \"gpt-6-astra\": the Codex runtime applies its own default effort to built-in model \"gpt-6-astra\"`
 	effortSameModelHS     = "haiku and sonnet use the same gateway model"
 )
 

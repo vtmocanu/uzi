@@ -24,11 +24,11 @@ import (
 //
 // The populator (apitypestest.Populate) sets every field non-zero so omitempty
 // fields are present, which is what makes the key-set check on the TS side total.
-// One stem, provider_test_result, adjusts the populated value after Populate
-// (newContractCaseWith) because its key_shape_warning is a closed vocabulary the "x"
-// sentinel would sit outside; every other full.json is the populated value as is.
-// The provider, admin_shared_provider and admin_shared_provider_list stems are adjusted the same way
-// for the model-entry effort (issue #5115).
+// A few stems adjust the populated value after Populate (newContractCaseWith) because a field of theirs
+// is a closed vocabulary the "x" sentinel would sit outside: provider_test_result (its
+// key_shape_warning and effort_check), and the provider, admin_shared_provider and
+// admin_shared_provider_list stems (the model-entry effort, issue #5115). Every other full.json is
+// the populated value as is.
 //
 // 🔴 THE FIXTURES ARE RECORDED, NOT AUTHORED, AND THERE IS NO -update FLAG. On a
 // mismatch this test prints the FULL marshaled JSON so a deliberate wire change
@@ -83,7 +83,8 @@ func newContractCaseWith[T any](name string, adjust func(*T)) contractCase {
 	return c
 }
 
-// setContractEfforts replaces the populated "x" effort of every entry of a model map with a real level.
+// setContractEfforts replaces the populated "x" effort of every entry of a model map with "off", a valid
+// member of the closed vocabulary.
 func setContractEfforts(m *ModelMapDTO) {
 	rv := reflect.ValueOf(m).Elem()
 	for i := 0; i < rv.NumField(); i++ {

@@ -27,19 +27,20 @@ var CodexBuiltinEffortSlugs = []string{
 	"gpt-daybreak-red-latest",
 }
 
-// CodexBuiltinEffortName reports whether a gateway model name may resolve to a Codex built-in entry. It is a
-// deliberate superset of the runtime rule recorded in the fixture (slug prefix, optionally behind a single
-// namespace segment): it matches, case-insensitively, when the whole name or any segment after a "/" starts
-// with a pinned slug (the whole name is segment zero, so one loop over the "/"-separated segments covers both). Over-matching only refuses more names; it must never miss one the runtime injects
-// effort for.
-func CodexBuiltinEffortName(model string) bool {
+// CodexBuiltinEffortSlug reports the pinned slug a gateway model name may resolve to a Codex built-in entry
+// for, and whether there is one. It is a deliberate superset of the runtime rule recorded in the fixture
+// (slug prefix, optionally behind a single namespace segment): it matches, case-insensitively, when the whole
+// name or any segment after a "/" starts with a pinned slug (the whole name is segment zero, so one loop over
+// the "/"-separated segments covers both). Over-matching only refuses more names; it must never miss one the
+// runtime injects effort for.
+func CodexBuiltinEffortSlug(model string) (string, bool) {
 	segments := strings.Split(strings.ToLower(model), "/")
 	for _, seg := range segments {
 		for _, slug := range CodexBuiltinEffortSlugs {
 			if strings.HasPrefix(seg, slug) {
-				return true
+				return slug, true
 			}
 		}
 	}
-	return false
+	return "", false
 }

@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import {
   CODEX_BUILTIN_EFFORT_SLUGS,
   CODEX_BUILTIN_EFFORT_SLUGS_RUNTIME,
-  isCodexBuiltinEffortName,
+  codexBuiltinEffortSlug,
 } from "../src/codex/builtin-effort-slugs.js";
 
 const RECAPTURE = "re-capture fixtures/provider-effort-wire/codex-builtin-slugs.json against the new runtime "
@@ -39,22 +39,26 @@ describe("Codex built-in effort slug matcher", () => {
   it("matches every observed name the runtime gave a default effort", () => {
     const injected = fixture.observed.filter(o => o.effort_injected);
     assert.ok(injected.length > 0);
-    const missed = injected.filter(o => !isCodexBuiltinEffortName(o.name)).map(o => JSON.stringify(o.name));
+    const missed = injected.filter(o => codexBuiltinEffortSlug(o.name) === undefined).map(o => JSON.stringify(o.name));
     assert.deepEqual(missed.slice(0, 5), []);
   });
 
   it("does not match the controls", () => {
     for (const name of ["gw-model-a", "custom-model", "gpt", "gpt-5", "gpt-6", "corp-gpt-6-astra", ""]) {
-      assert.equal(isCodexBuiltinEffortName(name), false, JSON.stringify(name));
+      assert.equal(codexBuiltinEffortSlug(name), undefined, JSON.stringify(name));
     }
     for (const o of fixture.observed.filter(o => !o.effort_injected && /^(gw-model-a|custom-model)$/.test(o.name))) {
-      assert.equal(isCodexBuiltinEffortName(o.name), false, o.name);
+      assert.equal(codexBuiltinEffortSlug(o.name), undefined, o.name);
     }
   });
 
-  it("is conservative: case-insensitive, whole name or any segment after a slash", () => {
-    for (const name of ["GPT-6-ASTRA", "Gpt-5.5", "corp/openai/gpt-6-astra", "x/y/z/gpt-5.5", "Corp/GPT-6-astra"]) {
-      assert.equal(isCodexBuiltinEffortName(name), true, name);
+  it("is conservative: case-insensitive, whole name or any segment after a slash; returns the matched slug", () => {
+    const cases: Array<[string, string]> = [
+      ["GPT-6-ASTRA", "gpt-6-astra"], ["Gpt-5.5", "gpt-5.5"], ["gpt-5.5-mini", "gpt-5.5"],
+      ["corp/openai/gpt-6-astra", "gpt-6-astra"], ["x/y/z/gpt-5.5", "gpt-5.5"], ["Corp/GPT-6-astra", "gpt-6-astra"],
+    ];
+    for (const [name, slug] of cases) {
+      assert.equal(codexBuiltinEffortSlug(name), slug, name);
     }
   });
 });
