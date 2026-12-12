@@ -233,7 +233,7 @@ func testEvalVendorBindingClaim(t *testing.T, harness Harness, scenario string) 
 		replacement = fx.env.seedStaticAPIKey(t, fx.userID, "replacement", "eval-replacement-key")
 		makeCodexDefault(t, fx.env, original)
 		mode, model = codexAuthModeAPIKey, "gpt-6-sol"
-		caps = append(caps, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3)
+		caps = append(caps, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4)
 	}
 	trial := admitEvalCandidateForClaim(t, fx, store.CreateEvalCandidateParams{
 		Label: "a", Harness: string(harness), Model: model, Effort: "medium", Trials: 1,

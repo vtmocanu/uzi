@@ -36,6 +36,10 @@
       "model": "x",
       "context_window": 1
     },
+    "gpt-6.3-astra": {
+      "model": "x",
+      "context_window": 1
+    },
     "gpt-6-luna": {
       "model": "x",
       "context_window": 1

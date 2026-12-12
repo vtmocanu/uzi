@@ -66,7 +66,7 @@ func TestCodexRuntimeV3LegacyIndicatorsLiveDB(t *testing.T) {
 						t.Fatalf("%s v2-only ClaimRun err=%v want ErrNoRows", indicator, err)
 					}
 				}
-				current := append(append([]string{}, old...), capability.CodexRuntimeV3)
+				current := append(append([]string{}, old...), capability.CodexRuntimeV3, capability.CodexRuntimeV4)
 				exec("UPDATE workers SET protocol_capabilities=$2 WHERE id=$1", worker, current)
 				if query == "claimable" {
 					if n := e.claimableForRun(t, run); n != 1 {
@@ -91,15 +91,15 @@ func TestCodexRuntimeV3CrossCheckNoExemptionLiveDB(t *testing.T) {
 	w := wkrRow(t, f.env, f.workerID)
 	old := make([]string, 0, len(w.ProtocolCapabilities))
 	for _, protocol := range w.ProtocolCapabilities {
-		if protocol != capability.CodexRuntimeV3 {
+		if protocol != capability.CodexRuntimeV4 {
 			old = append(old, protocol)
 		}
 	}
 	f.env.exec("UPDATE workers SET protocol_capabilities=$2,last_heartbeat_at=now() WHERE id=$1", f.workerID, old)
 	if _, err := e.q.ClaimRun(e.ctx, e.claimParams(f.workerID, old, false)); !errors.Is(err, pgx.ErrNoRows) {
-		t.Fatalf("v2-only cross-check claimed: %v", err)
+		t.Fatalf("v3-only cross-check claimed: %v", err)
 	}
-	current := append(old, capability.CodexRuntimeV3)
+	current := append(old, capability.CodexRuntimeV4)
 	f.env.exec("UPDATE workers SET protocol_capabilities=$2 WHERE id=$1", f.workerID, current)
 	claimed, err := e.q.ClaimRun(e.ctx, e.claimParams(f.workerID, current, false))
 	if err != nil || claimed.ID != f.runID {

@@ -68,7 +68,7 @@ func TestEvalTrialClaimOutputGuardWireLiveDB(t *testing.T) {
 			// All funding controls claim with the same guard-capable worker configuration.
 			const register = `{"version":"test","template":"base","protocol_capabilities":[
 				"eval_trial_v1","eval_trial_reclaim_v1","claude_provider_v1",
-				"codex_harness_v1","codex_runtime_v2","codex_runtime_v3","codex_custom_model_v1",
+				"codex_harness_v1","codex_runtime_v2","codex_runtime_v3", "codex_runtime_v4","codex_custom_model_v1",
 				"codex_provider_v1","codex_provider_operator_v1","codex_provider_operator_eval_v1"]}`
 			if rec := bearerReqBody(fx.router, http.MethodPost, "/api/worker/register", token, register); rec.Code != http.StatusOK {
 				t.Fatalf("register eval worker = %d, body = %s", rec.Code, rec.Body.String())

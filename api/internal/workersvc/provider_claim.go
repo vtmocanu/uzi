@@ -677,6 +677,7 @@ func workerSupportsProvider(w store.Worker, engine, kind, mode string, isolated 
 			slices.Contains(w.ProtocolCapabilities, capability.CodexHarnessV1) &&
 			slices.Contains(w.ProtocolCapabilities, capability.CodexRuntimeV2) &&
 			slices.Contains(w.ProtocolCapabilities, capability.CodexRuntimeV3) &&
+			slices.Contains(w.ProtocolCapabilities, capability.CodexRuntimeV4) &&
 			(kind != runkind.Judge || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderJudgeV1)) &&
 			((kind != runkind.CrossCheck && kind != runkind.EvalGrade) || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderCheckerV1)) &&
 			(mode != providerKeyModeOperator || slices.Contains(w.ProtocolCapabilities, capability.CodexProviderOperatorV1))

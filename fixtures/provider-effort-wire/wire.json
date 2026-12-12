@@ -3,7 +3,7 @@
   "captured_with": {
     "claude_agent_sdk": "0.3.332",
     "claude_cli": "2.1.332",
-    "codex": "0.172.0"
+    "codex": "0.177.3"
   },
   "protocols": {
     "anthropic_messages": {

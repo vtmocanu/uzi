@@ -97,7 +97,7 @@ describe("#2878 M2 priced cumulative monotonicity", () => {
 });
 
 describe("subscription API-equivalent pricing", () => {
-  for (const [model, expectedMicro] of [["gpt-6.2-sol", 1_064_554], ["gpt-6.2-astra", 4_258_216]] as const) {
+  for (const [model, expectedMicro] of [["gpt-6.2-sol", 1_064_554], ["gpt-6.2-astra", 4_258_216], ["gpt-6.3-astra", 4_258_216]] as const) {
     it(`${model}: complete positive writes without TTL keep API-key/subscription parity and per-response tiers`, () => {
       const acct = new CodexUsageAccountant();
       acct.registerThread(ROOT, model, false);

@@ -81,6 +81,7 @@ function nativeDisabledConfigLines(
   providerName: string,
   projectPath: string,
   codeModeHost: boolean,
+  disableApiKeyModelDiscovery = false,
 ): string[] {
   return [
     `model = ${toml(model)}`,
@@ -99,6 +100,7 @@ function nativeDisabledConfigLines(
     `enabled = false`,
     ``,
     `[features]`,
+    ...(disableApiKeyModelDiscovery ? ["api_key_model_discovery = false"] : []),
     `goals = false`,
     `apps = false`,
     `plugins = false`,
@@ -259,7 +261,8 @@ export function buildCodexProviderConfigToml(opts: CodexProviderConfigOptions): 
   const providerName = codexCustomProviderName(binding);
   return [
     ...(entry.context_window === undefined ? [] : [`model_context_window = ${entry.context_window}`]),
-    ...nativeDisabledConfigLines(entry.model, providerName, opts.projectPath, opts.codeModeHost ?? false),
+    // The frozen map and bundled catalog own model selection and tool metadata.
+    ...nativeDisabledConfigLines(entry.model, providerName, opts.projectPath, opts.codeModeHost ?? false, true),
     `[model_providers.${toml(providerName)}]`,
     `name = ${toml(providerName)}`,
     `base_url = ${toml(binding.base_url)}`,

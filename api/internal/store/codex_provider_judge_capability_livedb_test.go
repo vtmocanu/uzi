@@ -22,9 +22,9 @@ const codexProviderJudgeCap = "codex_provider_judge_v1"
 
 var (
 	// cpjBaseCaps is the full Codex provider trio plus codex_provider_v1, without the judge capability.
-	cpjBaseCaps = []string{"codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_provider_v1"}
+	cpjBaseCaps = []string{"codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_runtime_v4", "codex_provider_v1"}
 	// cpjJudgeCaps is cpjBaseCaps plus the judge capability.
-	cpjJudgeCaps = []string{"codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_provider_v1", codexProviderJudgeCap}
+	cpjJudgeCaps = []string{"codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_runtime_v4", "codex_provider_v1", codexProviderJudgeCap}
 )
 
 // boundCodexJudge seeds a Codex provider-bound judge of a fresh cancelled target. age sets

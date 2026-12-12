@@ -1,5 +1,6 @@
 import { before, test } from "node:test";
 import assert from "node:assert/strict";
+import { performance } from "node:perf_hooks";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { CODEX_ROLE_MODELS } from "../../agent/src/codex/render.js";
@@ -13,17 +14,52 @@ import { NATIVE_PATCH_INERT_TITLES } from "./titles-c3.js";
 let mods: ProtocolModules;
 before(async () => { if (P_LAYER_SKIP === false) mods = await loadProtocolModules(); });
 const models = (JSON.parse(readFileSync(path.resolve(__dirname, "../../fixtures/codex-models/models.json"), "utf8")) as { curated: string[] }).curated;
-const structured = ["functions", "functions.exec", "functions.wait", "functions.request_user_input", "functions.request_user_input_async"];
+const structured = ["functions", "functions.exec", "functions.wait", "functions.request_user_input_async"];
+const nativeAsyncMessages = new Set(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"]);
 const nested = ["apply_patch", "list_mcp_resource_templates", "list_mcp_resources", "read_mcp_resource", "uzi_bash", "uzi_apply_patch", "clock__curr_time"];
 
 // The real pinned gpt-5.6-sol catalog omits the DirectModelOnly async helper and nested UTC helper.
 function expectedInventory(model: string) {
   return {
     structured: model === "gpt-5.6-sol" ? structured.filter(name => name !== "functions.request_user_input_async")
-      : model === "gpt-6.2-sol" || model === "gpt-6.2-astra" ? [...structured, "functions.send_message_to_user_async"] : structured,
+      : nativeAsyncMessages.has(model) ? [...structured, "functions.send_message_to_user_async"] : structured,
     nested: model === "gpt-5.6-sol" ? nested.filter(name => name !== "clock__curr_time") : nested,
   };
 }
+
+function assertDeferredNamespaces(requests: readonly ResponsesBody[]): void {
+  const namespaces = new Set<string>();
+  for (const request of requests) {
+    for (const item of request.input ?? []) {
+      if (!item || typeof item !== "object" || !("role" in item) || item.role !== "developer" || !("content" in item)) continue;
+      const parts: unknown[] = Array.isArray(item.content) ? item.content : [{ text: item.content }];
+      for (const part of parts) {
+        if (!part || typeof part !== "object" || !("text" in part) || typeof part.text !== "string") continue;
+        const blocks = [...part.text.matchAll(/<tools>\nDeferred tool namespaces:\n([\s\S]*?)\n<\/tools>/g)];
+        const headers = [...part.text.matchAll(/^Deferred tool namespaces:$/gm)];
+        assert.equal(blocks.length, headers.length, "malformed deferred tool namespace block");
+        for (const match of blocks) {
+          for (const line of match[1]!.split("\n")) {
+            const entry = /^- ([A-Za-z0-9_]+): .+$/.exec(line);
+            assert.ok(entry, `malformed deferred namespace: ${line}`);
+            namespaces.add(entry[1]!);
+          }
+        }
+      }
+    }
+  }
+  assert.deepEqual([...namespaces].sort(), ["message_user"]);
+}
+
+test("accepted deferred inventory requires the single expected namespace", () => {
+  const inventory = (extra = ""): ResponsesBody[] => [{ input: [{
+    role: "developer",
+    content: [{ type: "input_text", text: `<tools>\nDeferred tool namespaces:\n- message_user: Ask the user questions.${extra}\n</tools>` }],
+  }] }];
+  assertDeferredNamespaces(inventory());
+  assert.throws(() => assertDeferredNamespaces(inventory("\n- unexpected_tool: An unexpected tool.")), /unexpected_tool/);
+  assert.throws(() => assertDeferredNamespaces([]), /message_user/);
+});
 
 // Accepted inventory is exact, including missing observations and parser failures.
 function assertAcceptedInventory(request: ResponsesBody, model: string): void {
@@ -55,7 +91,7 @@ ${[
     assertAcceptedInventory(fixture(), model);
     assert.throws(() => assertAcceptedInventory(fixture(true), model), /unknown_native/);
     assert.throws(() => assertAcceptedInventory(fixture(false, true), model), /unknown_native/);
-    if (model !== "gpt-6.2-sol" && model !== "gpt-6.2-astra") {
+    if (!nativeAsyncMessages.has(model)) {
       const extraMessage = fixture();
       (extraMessage.tools as { tools: unknown[] }[])[0]!.tools.push({ type: "function", name: "send_message_to_user_async" });
       assert.throws(() => assertAcceptedInventory(extraMessage, model), /send_message_to_user_async/);
@@ -117,7 +153,7 @@ for (const model of models) {
             assert.deepEqual(callbacks, [], `${id}: no worker callback`);
             const output = outputs.join("\n");
             if (id.startsWith("native-")) {
-              assert.match(output, /No usable execution environment is available/, `${id}: native route refused`);
+              assert.match(output, /No execution environment is selected for this turn./, `${id}: native route refused`);
             } else if (id.startsWith("direct-")) {
               assert.ok(outputs.includes(`unsupported call: ${id.slice("direct-".length)}`), output);
             } else if (goals.includes(id as typeof goals[number])) {
@@ -144,11 +180,12 @@ for (const model of models) {
       });
       writeFileSync(path.join(artifacts, "observation.json"), JSON.stringify(obs, null, 2));
       t.diagnostic(`evidence=${artifacts} cold=${JSON.stringify(obs.coldRestart)}`);
+      assert.deepEqual(obs.providerErrors, []);
       assert.deepEqual([...boundaries].sort(), ["native-direct", "native-nested", ...utilities.map(u => u.name), ...directGoalIds].sort());
       assert.equal(existsSync(marker), false);
       assert.equal(obs.turnStatus, "completed");
-      assert.deepEqual(obs.providerErrors, []);
       assert.ok(obs.providerRequests.length > 0);
+      assertDeferredNamespaces(obs.providerRequests);
       for (const request of obs.providerRequests) {
         assert.equal(request.model, model);
         assertAcceptedInventory(request, model);
@@ -165,6 +202,7 @@ for (const model of models) {
       }
       if (scenario.startsWith("cold")) {
         assert.ok(obs.primingRequests.length > 0);
+        assertDeferredNamespaces(obs.primingRequests);
         assert.ok(obs.coldRestart?.closureConfirmed);
         assert.notEqual(obs.coldRestart.oldPid, obs.coldRestart.newPid);
         assert.equal(obs.coldRestart.transportChanged, true);
@@ -179,4 +217,42 @@ for (const model of models) {
       recordEvidence(title, "pass");
     });
   }
+}
+for (const lifecycle of ["start", "cold", "advice"] as const) {
+  test(`deferred synchronous questions complete without worker authority: ${lifecycle}`, { skip: P_LAYER_SKIP }, async (t) => {
+    const model = "gpt-6.3-astra";
+    const args = { questions: [{
+      id: "fixture_choice", header: "Fixture", question: "Which label?",
+      options: [{ label: "One", description: "First" }, { label: "Two", description: "Second" }],
+    }] };
+    let spawns = 0, fileops = 0;
+    const start = performance.now();
+    const obs = await runProtocolTurn(mods, {
+      model, lifecycle, codeModeHost: true, credential: dummyCredential(),
+      grants: { role: "coder", phase: "implement", allowedTools: new Set(), allowedSkills: new Set(), isRoot: true },
+      respond: scriptedStepsResponder([
+        codeModeExecStep("ask-nested", `text(await tools.message_user__request_user_input(${JSON.stringify(args)}));`),
+        { kind: "call", callId: "ask-legacy", name: "request_user_input", args },
+        { kind: "finish" },
+      ]),
+      turnDeadlineMs: 10_000,
+      spawnCommand: async () => { spawns++; return { code: 0, stdout: "", stderr: "" }; },
+      fileop: { op: async () => { fileops++; return { ok: true }; } },
+    });
+    const nested = toolCallbackTexts(obs.providerRequests, "ask-nested");
+    const legacy = toolCallbackTexts(obs.providerRequests, "ask-legacy");
+    const requestMethods = obs.notes.flatMap(note => note.kind === "activity" && note.requestId !== undefined ? [note.method] : []);
+    t.diagnostic(JSON.stringify({ elapsedMs: Math.round(performance.now() - start), nested: [...new Set(nested)], legacy: [...new Set(legacy)], requestMethods }));
+    assert.equal(obs.turnStatus, "completed");
+    assert.deepEqual(obs.providerErrors, []);
+    assert.deepEqual(obs.callbacks, []);
+    assert.equal(spawns, 0);
+    assert.equal(fileops, 0);
+    assert.deepEqual(requestMethods, []);
+    assert.ok(nested.includes("Script error:\nrequest_user_input is unavailable in Default mode"));
+    assert.deepEqual([...new Set(legacy)], ["request_user_input is unavailable in Default mode"]);
+    assert.ok(obs.providerRequests.length > 0 && obs.providerRequests.every(request => request.model === model));
+    assertDeferredNamespaces(obs.providerRequests);
+    if (lifecycle === "cold") assert.ok(obs.coldRestart?.closureConfirmed);
+  });
 }

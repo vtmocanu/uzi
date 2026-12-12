@@ -29,6 +29,7 @@ describe("buildCodexProviderConfigToml: trusted provider binding", () => {
     model_map: {
       default: { model: "gateway/default", context_window: 32768 },
       "gpt-6-astra": { model: "gateway/astra", context_window: 65536 },
+      "gpt-6.3-astra": { model: "gateway/new-astra" },
       "gpt-6-sol": { model: "gateway/sol" },
     },
   };
@@ -59,7 +60,9 @@ describe("buildCodexProviderConfigToml: trusted provider binding", () => {
     const baseline = parse(buildCodexProductionConfigToml({
       model: "gateway/default", projectPath: opts.projectPath, authMode: "api_key",
     }));
-    for (const key of ["features", "projects", "analytics", "feedback", "agents",
+    assert.equal((baseline.features as Record<string, unknown>).api_key_model_discovery, undefined);
+    assert.deepEqual({ ...(config.features as object) }, { ...(baseline.features as object), api_key_model_discovery: false });
+    for (const key of ["projects", "analytics", "feedback", "agents",
       "project_doc_max_bytes", "check_for_update_on_startup", "web_search"]) {
       assert.deepEqual(config[key], baseline[key], key);
     }

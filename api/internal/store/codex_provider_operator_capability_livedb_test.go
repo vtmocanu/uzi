@@ -27,13 +27,13 @@ const codexProviderOperatorCap = "codex_provider_operator_v1"
 var (
 	// cpoOldCaps is the capability set of a v0.87.0-rc.29 to rc.33 Codex worker: the Codex provider set with
 	// the judge and checker capabilities (and the plan-checker protocol), without the operator capability.
-	cpoOldCaps = []string{"cross_check_v1", "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_provider_v1", "codex_provider_judge_v1", "codex_provider_checker_v1"}
+	cpoOldCaps = []string{"cross_check_v1", "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_runtime_v4", "codex_provider_v1", "codex_provider_judge_v1", "codex_provider_checker_v1"}
 	// cpoNewCaps is cpoOldCaps plus the operator capability.
-	cpoNewCaps = []string{"cross_check_v1", "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_provider_v1", "codex_provider_judge_v1", "codex_provider_checker_v1", codexProviderOperatorCap}
+	cpoNewCaps = []string{"cross_check_v1", "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_runtime_v4", "codex_provider_v1", "codex_provider_judge_v1", "codex_provider_checker_v1", codexProviderOperatorCap}
 	// cpoOperatorOnlyCaps carries the operator capability and the Codex harness and runtime but neither
 	// provider capability (codex_provider_v1, claude_provider_v1): the capability is a refinement, not a
 	// substitute.
-	cpoOperatorOnlyCaps = []string{"codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", codexProviderOperatorCap}
+	cpoOperatorOnlyCaps = []string{"codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_runtime_v4", codexProviderOperatorCap}
 )
 
 // cpoKind is one run kind the operator term must gate. seed returns a queued Codex run of that kind bound to

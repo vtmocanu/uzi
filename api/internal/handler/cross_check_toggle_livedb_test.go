@@ -81,7 +81,7 @@ func TestSetCrossCheckWarnsPerCheckerDirectionLiveDB(t *testing.T) {
 // Exercise the HTTP response, including the SQL availability query, for each
 // additive baseline requirement. A single worker supplies every unrelated feature.
 func TestSetCrossCheckCodeRequiresCurrentRuntimeLiveDB(t *testing.T) {
-	for _, missing := range []string{capability.CodexRuntimeV3, capability.CodexRuntimeV2, capability.CodexHarnessV1, ""} {
+	for _, missing := range []string{capability.CodexRuntimeV4, capability.CodexRuntimeV3, capability.CodexRuntimeV2, capability.CodexHarnessV1, ""} {
 		t.Run("missing-"+missing, func(t *testing.T) {
 			h, pool := secretsCRUDHandler(t)
 			h.wsvc = workersvc.New(h.q, nil, workersvc.Params{CustodyHoldLimit: defaultCustodyLimit()})
@@ -101,7 +101,7 @@ func TestSetCrossCheckCodeRequiresCurrentRuntimeLiveDB(t *testing.T) {
 				t.Fatal(err)
 			}
 			caps := []string{"cross_check_code_v1", "cross_check_lane_v1"}
-			for _, c := range []string{capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3} {
+			for _, c := range []string{capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4} {
 				if c != missing {
 					caps = append(caps, c)
 				}

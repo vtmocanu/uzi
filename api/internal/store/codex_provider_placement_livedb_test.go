@@ -92,9 +92,9 @@ func TestCodexProviderPlacementMatrixLiveDB(t *testing.T) {
 	workers := map[string]uuid.UUID{
 		"legacy":        fx.jobWorker("legacy", capOf(1), false),
 		"claude":        fx.jobWorker("claude", capOf(1), false, claudeProviderCap),
-		"native":        fx.jobWorker("native", capOf(1), false, "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3"),
+		"native":        fx.jobWorker("native", capOf(1), false, "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_runtime_v4"),
 		"native-v2":     fx.jobWorker("native-v2", capOf(1), false, "codex_harness_v1", "codex_runtime_v2"),
-		"codex":         fx.jobWorker("codex", capOf(1), false, "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_provider_v1"),
+		"codex":         fx.jobWorker("codex", capOf(1), false, "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_runtime_v4", "codex_provider_v1"),
 		"codex-v2":      fx.jobWorker("codex-v2", capOf(1), false, "codex_harness_v1", "codex_runtime_v2", "codex_provider_v1"),
 		"provider-only": fx.jobWorker("provider-only", capOf(1), false, "codex_provider_v1"),
 	}

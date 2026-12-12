@@ -368,12 +368,12 @@ A provider judge sends the judged trace to the gateway, including the trace of a
 the Codex engine (engine `codex`, Bearer auth only); put the exact base URL in the list like any
 other. Workers advertise `codex_provider_v1` together with the Codex harness capabilities, and the
 api admits a Codex provider claim only to a worker advertising `codex_provider_v1`,
-`codex_harness_v1`, `codex_runtime_v2` and `codex_runtime_v3` on the same worker, so
+`codex_harness_v1`, `codex_runtime_v2`, `codex_runtime_v3` and `codex_runtime_v4` on the same worker, so
 **deploy the api before the workers**; until a
 capable worker is online such a run queues with the same "no worker that supports model providers
 is online" reason. Update worker image overrides and separately managed workers too. A registered
-ephemeral worker missing v3 may be reaped and replaced only while its bound Codex provider run is
-queued and never claimed; missing v3 alone does not authorize reaping a previously claimed run's
+ephemeral worker missing the current runtime capability may be reaped and replaced only while its bound Codex provider run is
+queued and never claimed; missing the current runtime capability alone does not authorize reaping a previously claimed run's
 worker, and busy/custody guards remain in force. Replacement cycles can continue until the image
 is updated (see [Operator rollout and keys](./providers.md#operators-rollout-and-keys)).
 The pinned Codex runtime follows redirects and can forward request bodies and the
@@ -2288,20 +2288,20 @@ the pool only after a false try-lock or a proven unlock.
 
 ## Current Codex worker baseline
 
-The current Codex worker uses runtime 0.172.0 and defaults to `gpt-6.2-sol`
+The current Codex worker uses runtime 0.177.3 and defaults to `gpt-6.2-sol`
 when no worker-model override is set. Explicit model preferences remain
 unchanged. Both harnesses inherit medium reasoning effort; Claude and Codex
 keep separate overrides, and each can instead be set to **Runtime default**,
 which sends no effort level. See [Reasoning effort](worker-effort.md).
 
 Every Codex-indicating claim (harness `codex`, a material revision, or a secret
-binding) requires `codex_harness_v1`, `codex_runtime_v2` and `codex_runtime_v3`.
+binding) requires `codex_harness_v1`, `codex_runtime_v2`, `codex_runtime_v3` and `codex_runtime_v4`.
 This gate is independent of `required_capabilities`, the capability-aware
 switch and `fn_worker_can_claim`; clearing optional requirements cannot bypass it.
 Codex runs wait for a compatible worker on hosted workers and compose alike.
 
 With an API-first rollout, old workers leave Codex runs waiting until the worker
-roll. Worker-first retains v1/v2 compatibility with the older API. Rolling back
-the v3 migration with Down reopens the weaker baseline; operators must account
+roll. Worker-first retains v1, v2 and v3 compatibility with the older API. Rolling back
+the v4 migration with Down reopens the weaker baseline; operators must account
 for that admission change. This is not a zero-downtime guarantee.
 See [ADR-1106](../adr/1106-codex-harness.md) for the runtime audit.

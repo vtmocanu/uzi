@@ -247,3 +247,7 @@ Not shipped here: Codex jobs and chat (the Codex judge shipped in #4574 M1 and t
 - Operators can allowlist gateway URLs and users can define, test, retire and select providers (Settings, `uzi provider use`, API).
 - Provider runs start on workers that advertise `claude_provider_v1`, with the redirect risk above accepted (owner, 2026-11-19). Not validated against a real gateway or the hosted tier: owner acceptance is pending in #4473.
 - Docs: [docs/providers.md](../docs/providers.md), [docs/configuration.md](../docs/configuration.md#custom-model-providers-prd-4320), [docs/run-limit-wait.md](../docs/run-limit-wait.md#a-custom-providers-gateway-rate-limit), [docs/cli.md](../docs/cli.md#model-providers-uzi-provider), and [ARCHITECTURE.md](../ARCHITECTURE.md#custom-model-providers-prd-4320).
+
+## Codex gateway startup discovery
+
+See the [Codex 0.177.3 amendment](1106-codex-harness.md#custom-https-gateways) for the startup catalog request and the bundled metadata boundary.
