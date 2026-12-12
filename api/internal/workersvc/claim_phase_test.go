@@ -3,6 +3,7 @@ package workersvc
 import (
 	"encoding/json"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -45,7 +46,7 @@ func TestResolvePlanPhase(t *testing.T) {
 			&ClaimPhaseSettings{Model: strp("opus"), ModelSource: planSrc, Effort: strp("low"), EffortSource: "run_override"}},
 		{"empty lane: the planning model is always shipped, the implement side ships none (example 2)",
 			LeadSettingsInput{Harness: HarnessClaude, PlanningModel: txt("fable")},
-			&ClaimPhaseSettings{Model: strp("fable"), ModelSource: planSrc, Effort: strp("medium"), EffortSource: "builtin"}},
+			&ClaimPhaseSettings{Model: strp("fable"), ModelSource: planSrc, Effort: strp("medium"), EffortSource: "builtin", EffortBuiltin: true}},
 		{"planning values are trimmed",
 			LeadSettingsInput{Harness: HarnessClaude, PlanningModel: txt("  opus "), PlanningEffort: txt(" high ")},
 			&ClaimPhaseSettings{Model: strp("opus"), ModelSource: planSrc, Effort: strp("high"), EffortSource: planSrc}},
@@ -55,9 +56,18 @@ func TestResolvePlanPhase(t *testing.T) {
 		{"a Codex role id planning model does not hide a planning effort",
 			LeadSettingsInput{Harness: HarnessClaude, LaneModel: txt("sonnet"), PlanningModel: txt("gpt-6-sol"), PlanningEffort: txt("high")},
 			&ClaimPhaseSettings{Model: strp("sonnet"), ModelSource: "user_default", Effort: strp("high"), EffortSource: planSrc}},
+		{"a lead template effort pin carried into the plan pair is explicit, never built-in (issue #5115)",
+			LeadSettingsInput{Harness: HarnessClaude, LaneModel: txt("sonnet"), TemplateEffort: txt("low"), PlanningModel: txt("opus")},
+			&ClaimPhaseSettings{Model: strp("opus"), ModelSource: planSrc, Effort: strp("low"), EffortSource: "template"}},
+		{"a planning default over the built-in implement effort is explicit, never built-in (issue #5115)",
+			LeadSettingsInput{Harness: HarnessClaude, LaneModel: txt("sonnet"), PlanningEffort: txt("medium")},
+			&ClaimPhaseSettings{Model: strp("sonnet"), ModelSource: "user_default", Effort: strp("medium"), EffortSource: planSrc}},
+		{"a Runtime default implement effort copied into the plan pair ships no level and no built-in flag (issue #5115)",
+			LeadSettingsInput{Harness: HarnessClaude, LaneModel: txt("sonnet"), UserEffort: txt("runtime"), PlanningModel: txt("opus")},
+			&ClaimPhaseSettings{Model: strp("opus"), ModelSource: planSrc, EffortSource: "user_default"}},
 		{"the preference-only runtime token as the planning effort is treated as unset",
 			LeadSettingsInput{Harness: HarnessClaude, LaneModel: txt("sonnet"), PlanningModel: txt("opus"), PlanningEffort: txt("runtime")},
-			&ClaimPhaseSettings{Model: strp("opus"), ModelSource: planSrc, Effort: strp("medium"), EffortSource: "builtin"}},
+			&ClaimPhaseSettings{Model: strp("opus"), ModelSource: planSrc, Effort: strp("medium"), EffortSource: "builtin", EffortBuiltin: true}},
 		{"a junk planning effort alone ships no plan_phase",
 			LeadSettingsInput{Harness: HarnessClaude, LaneModel: txt("sonnet"), PlanningEffort: txt("bogus")}, nil},
 		{"Codex foreign alias is ignored independently of planning effort",
@@ -109,7 +119,7 @@ func planString(p *ClaimPhaseSettings) string {
 		}
 		return *s
 	}
-	return "{model=" + d(p.Model) + "/" + p.ModelSource + " effort=" + d(p.Effort) + "/" + p.EffortSource + "}"
+	return "{model=" + d(p.Model) + "/" + p.ModelSource + " effort=" + d(p.Effort) + "/" + p.EffortSource + " builtin=" + strconv.FormatBool(p.EffortBuiltin) + "}"
 }
 
 // TestResolvePlanPhaseEmptyImplementModelHasNoSource pins the inherited side: with no planning model

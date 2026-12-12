@@ -16,6 +16,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/agenttmpl"
 	"github.com/vtmocanu/uzi/api/internal/leadcfg"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/providers"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -58,6 +59,11 @@ type EvalCandidateSettings struct {
 	Model        *string      `json:"model"`
 	Effort       *string      `json:"effort"`
 	Agents       []ClaimAgent `json:"agents"`
+	// EffortBuiltin (issue #5115) records that Effort is uzi's built-in default (no candidate pin, no owner
+	// level, an owner who has not chosen), so a provider model-map level may replace it at claim time. It is
+	// written ONLY when the candidate's frozen provider revision maps at least one level: every other snapshot
+	// stays byte-identical to the V1 shape, which older replicas decode exactly (DecodeEvalTrialSettings).
+	EffortBuiltin bool `json:"effort_builtin,omitempty"`
 }
 
 // FreezeEvalTrialSettings projects claim inputs using the same template, skill,
@@ -133,10 +139,23 @@ func (s *Service) FreezeEvalTrialSettings(ctx context.Context, q *store.Queries,
 		if inheritsVendorModel {
 			model = resolveLeadSettings(LeadSettingsInput{Harness: harness, LaneModel: lane}).Model
 		}
-		effort, _, bad := leadEffortFor(harness, pgconv.TextOrNull(c.Effort),
+		effort, effortSource, bad := leadEffortFor(harness, pgconv.TextOrNull(c.Effort),
 			pgconv.Text(string(leadcfg.EffortSourceRunOverride)), ownerEffort)
 		if bad {
 			return out, ErrEvalConfigurationInvalidated
+		}
+		effortBuiltin := false
+		if c.Effort == "" && effortSourceBuiltin(effort, effortSource) && c.ProviderID.Valid && c.ProviderRevision.Valid {
+			rev, err := q.GetModelProviderRevision(ctx, store.GetModelProviderRevisionParams{
+				ProviderID: uuid.UUID(c.ProviderID.Bytes), Revision: c.ProviderRevision.Int32,
+			})
+			if errors.Is(err, pgx.ErrNoRows) {
+				return out, ErrEvalConfigurationInvalidated
+			}
+			if err != nil {
+				return out, err
+			}
+			effortBuiltin = providers.ModelMapJSONHasEffortLevel(rev.ModelMap)
 		}
 		if !model.Valid || model.String == "" || model.String == "inherit" {
 			if inheritsVendorModel {
@@ -146,7 +165,7 @@ func (s *Service) FreezeEvalTrialSettings(ctx context.Context, q *store.Queries,
 		}
 		out.Candidates[c.Label] = EvalCandidateSettings{
 			Harness: c.Harness, PinnedModel: c.Model, PinnedEffort: c.Effort, Model: textPtr(model), Effort: effort,
-			Agents: agentsFromTemplates(templates, skills.perTemplate, c.Harness, true),
+			Agents: agentsFromTemplates(templates, skills.perTemplate, c.Harness, true), EffortBuiltin: effortBuiltin,
 		}
 	}
 	return out, nil
@@ -185,6 +204,10 @@ func DecodeEvalTrialSettings(raw []byte, maxTrials, wallSeconds int32) (*EvalTri
 			return nil, ErrEvalConfigurationInvalidated
 		}
 		if c.PinnedEffort != "" && (c.Effort == nil || *c.Effort != c.PinnedEffort) {
+			return nil, ErrEvalConfigurationInvalidated
+		}
+		// A built-in flag on a pinned candidate or on one that ships no level is a forged or corrupt snapshot.
+		if c.EffortBuiltin && (c.PinnedEffort != "" || c.Effort == nil) {
 			return nil, ErrEvalConfigurationInvalidated
 		}
 	}

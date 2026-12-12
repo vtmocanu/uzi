@@ -13,6 +13,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/agenttmpl"
 	"github.com/vtmocanu/uzi/api/internal/evalgrade"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/providers"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
@@ -57,6 +58,13 @@ type frozenReviewerBinding struct {
 	// check read this JSON key at the top level (the lead pin) and inside
 	// cross_binding.
 	ProviderKeyMode string `json:"provider_key_mode,omitempty"`
+	// EffortBuiltin (issue #5115) records that this reviewer's effort is uzi's built-in grading default
+	// (the request named none) AND that the reviewer's OWN frozen provider revision maps at least one level,
+	// so the grade claim can let that revision's level replace the default. It is frozen per reviewer
+	// (top level for the lead pin, inside cross_binding for the cross pin), never from the candidate map
+	// and never on ReviewerRequest, which is an API input. A pin without the key reads as false, and an
+	// older replica's plain json.Unmarshal ignores the key.
+	EffortBuiltin bool `json:"effort_builtin,omitempty"`
 }
 
 // keyMode returns the pin's frozen provider key mode, user_key for a legacy pin with none.
@@ -115,7 +123,9 @@ func (s *Service) freezeGrading(ctx context.Context, q *store.Queries, ownerID u
 
 func (s *Service) freezeReviewer(ctx context.Context, q *store.Queries, ownerID uuid.UUID, reviewer ReviewerRequest) (ReviewerRequest, string, *int32, frozenReviewerBinding, error) {
 	var pin frozenReviewerBinding
-	if reviewer.Effort == "" {
+	// defaulted records that the request named no effort, so uzi's grading default below is built-in.
+	defaulted := reviewer.Effort == ""
+	if defaulted {
 		reviewer.Effort = agenttmpl.CrossCheckDefaultEffort
 	}
 	if reviewer.ProviderID != nil {
@@ -138,6 +148,7 @@ func (s *Service) freezeReviewer(ctx context.Context, q *store.Queries, ownerID 
 			}
 			baseURL = rev.BaseUrl
 			pin.ProviderKeyMode = evalKeyModeOperator
+			pin.EffortBuiltin = defaulted && providers.ModelMapJSONHasEffortLevel(rev.ModelMap)
 		case evalKeyModeUser:
 			rev, err := q.GetModelProviderRevisionForOwner(ctx, store.GetModelProviderRevisionForOwnerParams{
 				ProviderID: *reviewer.ProviderID, Revision: frozen.ProviderRevision.Int32, OwnerUserID: ownerID,
@@ -147,6 +158,7 @@ func (s *Service) freezeReviewer(ctx context.Context, q *store.Queries, ownerID 
 			}
 			baseURL = rev.BaseUrl
 			pin.ProviderKeyMode = evalKeyModeUser
+			pin.EffortBuiltin = defaulted && providers.ModelMapJSONHasEffortLevel(rev.ModelMap)
 		default:
 			return reviewer, "", nil, pin, ErrCredentialBinding
 		}

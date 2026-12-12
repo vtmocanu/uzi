@@ -370,6 +370,12 @@ type ClaimPayload struct {
 	// effort), and set only on a review claim to a worker advertising capability.TaskReviewSettingsV1.
 	// A run_override effort never changes it, and config.default_effort stays what it was.
 	TaskReviewEffort *string `json:"task_review_effort,omitempty"`
+	// TaskReviewEffortBuiltin is true only when TaskReviewEffort is uzi's own built-in default level
+	// (issue #5115): the review effort column is blank, the effort was inherited from the owner's worker
+	// effort, that worker effort resolved to the built-in default, and no run_override effort is frozen on
+	// the run. The worker lets a provider model-map level replace a built-in default and never an explicit
+	// choice. Omitted when false, so an older worker ignores it.
+	TaskReviewEffortBuiltin bool `json:"task_review_effort_builtin,omitempty"`
 	// SummaryModel is the summary model for this claim's harness (PRD #362 Decision 8,
 	// PRD #3248 D3): the inline run-summary generator's model, resolved user-value-wins
 	// over the instance value and the built-in from the harness's own lane
@@ -811,6 +817,14 @@ type ClaimConfig struct {
 	// run_override, user_default or builtin). PRD #3244: present on every lead-lane claim, which makes
 	// it the worker's activation signal for the lead-config reporter; absent otherwise.
 	DefaultEffortSource *string `json:"default_effort_source,omitempty"`
+	// DefaultEffortBuiltin is true only when the source that actually supplied the shipped DefaultEffort is
+	// uzi's own built-in default (issue #5115), so a provider model-map level may replace it. A run override,
+	// schedule, template pin, eval candidate pin, explicit reviewer effort, the owner's account level and the
+	// owner's Runtime default are all explicit choices and leave it false. Unlike DefaultEffortSource it is
+	// carried on every claim that ships an effort (lead lanes, review, judge, job, eval trial and eval grade;
+	// chat has its own config type), never a cross-check checker (its cross_check.effort_source decides).
+	// Omitted when false, so an older worker ignores it.
+	DefaultEffortBuiltin bool `json:"default_effort_builtin,omitempty"`
 	// PlanPhase is the plan-phase model and effort (PRD #3252): set only on a Claude lead-lane
 	// claim whose owner has a planning value that applies; omitted otherwise so the wire is
 	// byte-identical. A claim carrying it requires the worker capability claude_phase_models_v1.

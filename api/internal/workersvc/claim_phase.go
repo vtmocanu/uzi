@@ -24,6 +24,10 @@ type ClaimPhaseSettings struct {
 	// EffortSource is leadcfg.EffortSourceUserPlanningDefault for a planning-lane value, else the
 	// implement effort's source.
 	EffortSource string `json:"effort_source,omitempty"`
+	// EffortBuiltin is true only when the plan pair's OWN winning effort source is uzi's built-in default
+	// (issue #5115): a copied implement effort carries its built-in-ness, a planning default is an explicit
+	// choice and is never built-in. Omitted when false, so an older worker ignores it.
+	EffortBuiltin bool `json:"effort_builtin,omitempty"`
 }
 
 // resolvePlanPhase is the pure plan-phase rule (PRD #3252 section 2), called from
@@ -83,5 +87,6 @@ func resolvePlanPhase(in LeadSettingsInput, implement LeadSettings) *ClaimPhaseS
 	if !fromPlanning {
 		return nil
 	}
+	plan.EffortBuiltin = effortSourceBuiltin(plan.Effort, leadcfg.EffortSource(plan.EffortSource))
 	return plan
 }

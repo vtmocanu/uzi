@@ -201,8 +201,10 @@ func (s *Service) assembleJobClaim(ctx context.Context, wkr store.Worker, run st
 		QuestionTimeoutSeconds: s.p.QuestionTimeoutSeconds,
 		DefaultModel:           defaultModel,
 		DefaultEffort:          resolveEffortPtr(defaultEffort),
-		ToolPackages:           []string{},
-		DeniedToolPackages:     toolprofile.DenylistNames(),
+		// The same resolution that produced DefaultEffort (issue #5115).
+		DefaultEffortBuiltin: resolveHarnessEffortBuiltin(HarnessClaude, defaultEffort),
+		ToolPackages:         []string{},
+		DeniedToolPackages:   toolprofile.DenylistNames(),
 		// The skill caps the worker re-enforces over the product skills this claim carries.
 		SkillMaxBytes:   s.p.SkillMaxBytes,
 		SkillsMaxPerRun: s.p.SkillsMaxPerRun,

@@ -154,6 +154,10 @@ type ChatClaimConfig struct {
 	// uzi default `medium` when the owner has not chosen (NULL, issue #1157). It is nil
 	// (key omitted) when the owner's preference is Runtime default: no level is sent.
 	DefaultEffort *string `json:"default_effort,omitempty"`
+	// DefaultEffortBuiltin is true only when DefaultEffort is uzi's own built-in default (issue #5115): the
+	// owner's chat effort preference is unset. An explicit level and Runtime default are false. Omitted when
+	// false, so an older worker ignores it.
+	DefaultEffortBuiltin bool `json:"default_effort_builtin,omitempty"`
 }
 
 // -------------------------------------------------------------------------
@@ -549,6 +553,8 @@ func (s *Service) assembleChatClaim(ctx context.Context, wkr store.Worker, run s
 			MaxTurns:           s.p.ChatMaxTurns,
 			DefaultModel:       textPtr(defaultModel),
 			DefaultEffort:      resolveEffortPtr(defaultEffort),
+			// The same resolution that produced DefaultEffort (issue #5115).
+			DefaultEffortBuiltin: resolveHarnessEffortBuiltin(HarnessClaude, defaultEffort),
 		},
 	}, nil
 }

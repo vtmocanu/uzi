@@ -20,6 +20,7 @@
     "idle_timeout_seconds": 3600,
     "turn_timeout_seconds": 600,
     "max_turns": 50,
-    "default_effort": "medium"
+    "default_effort": "medium",
+    "default_effort_builtin": true
   }
 }
