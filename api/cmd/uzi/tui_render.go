@@ -15,6 +15,8 @@ import (
 
 // D7's render layer: every untrusted string the TUI draws passes through sanitizeTTY
 // BEFORE Glamour, and model-authored free text is drawn inside chrome the UI owns.
+// Glamour must also be unable to decode a character reference back into a control rune
+// after the sanitizer ran; Markdown hides every '&' while it renders (hideAmpersands).
 //
 // THE ORDER IS A FUNCTIONAL REQUIREMENT, NOT A CONVENTION. Glamour EMITS the ANSI
 // escapes that make styled output work, so sanitizing after it strips its own styling
@@ -92,11 +94,35 @@ func (r *tuiRenderer) Markdown(s string) string {
 	if r == nil || r.md == nil {
 		return clean
 	}
-	out, err := r.md.Render(clean)
+	out, err := r.md.Render(hideAmpersands(clean))
 	if err != nil {
 		return clean
 	}
-	return strings.TrimRight(out, "\n")
+	return strings.TrimRight(restoreAmpersands(out), "\n")
+}
+
+// ampersandStandIn replaces every '&' while Glamour renders. Glamour decodes character
+// references AFTER sanitizeTTY has run (goldmark decodes &#27; and &#x7; in text, links
+// and headings, and Glamour's table-link pass calls html.UnescapeString on text that a
+// first decode left as a reference, so &amp;#27; survives one round). Any of those can
+// turn sanitized text back into ESC, BEL or a bidi override. With no '&' in its input,
+// Glamour has no reference to decode, so every control rune in its output is styling it
+// emitted itself. The cost: an author's entity shows literally ("&amp;" reads as
+// "&amp;"), which is the honest rendering of untrusted text anyway.
+//
+// U+E000 is a private-use rune: not Unsafe, not markdown syntax, and meaningless to every
+// decoder. Its East Asian width is ambiguous, so word wrap counts it as one column like
+// '&' unless the width library is told to treat ambiguous runes as wide (uzi does not). A literal U+E000 in the input is replaced first, so the
+// restore step can only ever produce the '&' this function hid.
+const ampersandStandIn = "\ue000"
+
+func hideAmpersands(s string) string {
+	s = strings.ReplaceAll(s, ampersandStandIn, "\ufffd")
+	return strings.ReplaceAll(s, "&", ampersandStandIn)
+}
+
+func restoreAmpersands(s string) string {
+	return strings.ReplaceAll(s, ampersandStandIn, "&")
 }
 
 // Plain renders untrusted text that must NOT go through markdown at all — lane labels,
