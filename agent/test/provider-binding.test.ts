@@ -5,6 +5,7 @@ import {
   decodeProviderBinding,
   isGatewayLimitStatus,
   ProviderBindingError,
+  providerEffortOff,
   ProviderModelUnmappedError,
   resolveProviderModel,
   resolveCodexProviderModelSlot,
@@ -331,5 +332,26 @@ describe("provider model-map entry effort decode", () => {
 
   it("an explicitly undefined effort counts as present and is refused", () => {
     assert.throws(() => decode(binding({ model_map: { haiku: { model: "corp-haiku", effort: undefined } } })), ProviderBindingError);
+  });
+});
+
+describe("providerEffortOff when entries share a gateway model (issue #5115)", () => {
+  const map = {
+    opus: { model: "Corp-Shared-X", effort: "high" as const },
+    sonnet: { model: "corp-shared-x", effort: "off" as const },
+    haiku: { model: "corp-haiku" },
+  };
+  it("is off when any entry naming the same lowercased gateway model is off, by alias or by gateway id", () => {
+    assert.equal(providerEffortOff(map, "opus"), true, "the opus alias shares its gateway model with an off entry");
+    assert.equal(providerEffortOff(map, "sonnet"), true);
+    assert.equal(providerEffortOff(map, "Corp-Shared-X"), true);
+    assert.equal(providerEffortOff(map, "CORP-SHARED-X"), true);
+  });
+  it("stays on for a model no off entry shares, and for an absent map or unmapped model", () => {
+    assert.equal(providerEffortOff(map, "haiku"), false);
+    assert.equal(providerEffortOff(map, "corp-haiku"), false);
+    assert.equal(providerEffortOff(undefined, "opus"), false);
+    assert.equal(providerEffortOff(map, "not-mapped"), false);
+    assert.equal(providerEffortOff({ opus: { model: "a", effort: "high" }, sonnet: { model: "b", effort: "off" } }, "opus"), false);
   });
 });

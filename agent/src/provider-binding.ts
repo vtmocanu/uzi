@@ -306,9 +306,19 @@ function providerModelEntry(modelMap: EffortModelMap, model: string | undefined)
   return undefined;
 }
 
-/** Whether the call's model resolves to a map entry whose effort is `off`: no effort may be sent for it. */
+/** Whether the call's model resolves to a map entry whose effort is `off`: no effort may be sent for it.
+ *  The CLI's capability is keyed by the lowercased gateway model, so the model is off when ANY entry that
+ *  names the same gateway model (case-insensitively) is off, not only the first one found. The server
+ *  already requires such entries to agree; this keeps the worker safe if they ever do not. */
 export function providerEffortOff(modelMap: EffortModelMap | undefined, model: string | undefined): boolean {
-  return modelMap !== undefined && providerModelEntry(modelMap, model)?.effort === "off";
+  if (modelMap === undefined) return false;
+  const entry = providerModelEntry(modelMap, model);
+  if (entry === undefined) return false;
+  const wanted = entry.model.toLowerCase();
+  return ALIASES.some((alias) => {
+    const other = modelMap[alias];
+    return other !== undefined && other.model.toLowerCase() === wanted && other.effort === "off";
+  });
 }
 
 /** The effort an SDK `options.effort` may carry for this call: the requested level, or undefined when the

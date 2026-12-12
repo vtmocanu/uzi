@@ -30,9 +30,15 @@ import { effortEvidence, findControlRequests, harnessDiagnostic, type CapturedRe
 //
 // The loopback gateway answers every request with a SUCCESSFUL Anthropic stream, so sessions go on
 // (a refusing gateway would end the run at the first request). EVERY captured request is inspected,
-// retries, compaction and side requests included, for any body member naming effort and any
-// `effort-*` anthropic-beta token. Each case also has a control: a non-off model in the same map
-// still carries effort, so an absent field is the rule at work and not a CLI that never sends one.
+// retries, compaction and side requests included, for any body member naming effort, any
+// `effort-*` anthropic-beta token and any effort/reasoning header. The gateway logs every request it
+// receives on any path (the /v1/messages stream, /v1/messages/count_tokens, and a 404 for anything
+// else): a request whose body names the off model is checked wherever it was sent, and one that names
+// no model (a 404 path, an unparsable body) is checked for an effort body member. Each case also has a
+// control: a non-off model in the same map still carries effort, so an absent field is the rule at
+// work and not a CLI that never sends one. Cases (a) and (b) run twice, with and without the
+// phase-switch barrier: production sets verifyApplied only on a phase switch, so an ordinary lead or
+// resume turn relies on the env capability alone and only the wire assertion can catch a regression.
 //
 // Not covered here: SdkExecutor.run with the real CLI (provider-effort-off.test.ts drives the executor
 // with a fake runtime and asserts the options and subagent definitions it builds).
@@ -67,11 +73,14 @@ interface Recorded {
   isSubagent: boolean;
   isCompaction: boolean;
 }
+interface LoggedRequest { method: string; path: string; model: string | undefined; req: CapturedRequest }
 type Reply = { text: string } | { tool: string; input: Record<string, unknown> };
 
 /** A loopback Messages API that answers each request, whatever it is, with a successful SSE stream. */
 class Gateway {
   readonly seen: Recorded[] = [];
+  /** Every request on any path, before routing (count_tokens, 404 paths and non-JSON bodies included). */
+  readonly all: LoggedRequest[] = [];
   private readonly server: http.Server;
   constructor(private readonly script: (r: Recorded, seen: readonly Recorded[]) => Reply) {
     this.server = http.createServer((req, res) => {
@@ -95,6 +104,13 @@ class Gateway {
 
   private handle(req: http.IncomingMessage, res: http.ServerResponse, raw: string): void {
     const pathname = (req.url ?? "").split("?")[0];
+    let loggedModel: string | undefined;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      const m = typeof parsed === "object" && parsed !== null ? (parsed as { model?: unknown }).model : undefined;
+      if (typeof m === "string") loggedModel = m;
+    } catch { /* an unparsable body names no model */ }
+    this.all.push({ method: req.method ?? "", path: pathname ?? "", model: loggedModel, req: { url: req.url ?? "", headers: req.headers, body: raw } });
     const json = (status: number, body: unknown): void => {
       res.writeHead(status, { "content-type": "application/json" });
       res.end(JSON.stringify(body));
@@ -168,7 +184,7 @@ interface TurnResult {
   verified: boolean;
 }
 
-/** Test-only transport: the SDK child gets exactly the env the worker built plus these. */
+/** Test-only transport variables added to the SDK-provided child env (loopback gateway, no telemetry). */
 const TRANSPORT_ENV = { NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1", DISABLE_TELEMETRY: "1", DISABLE_AUTOUPDATER: "1" } as const;
 
 describe("provider effort off on the wire: the pinned Claude CLI through the production harness (issue #5115)", () => {
@@ -203,8 +219,9 @@ describe("provider effort off on the wire: the pinned Claude CLI through the pro
     let stderr = "";
     const children = new Set<ChildProcess>();
     const spawnChild = (o: SpawnOptions): ChildProcess => {
-      // The child's env is exactly the options env (nothing of this process leaks into it).
-      const child = spawn(o.command, o.args, { cwd: o.cwd, env: { ...env, CLAUDE_CODE_ENTRYPOINT: o.env.CLAUDE_CODE_ENTRYPOINT ?? "sdk-ts" } as NodeJS.ProcessEnv, stdio: ["pipe", "pipe", "pipe"] });
+      // As production spawnDetached does: the child's env is the SDK-provided options env, plus only
+      // the transport-specific variables this fixture needs.
+      const child = spawn(o.command, o.args, { cwd: o.cwd, env: { ...o.env, ...TRANSPORT_ENV } as NodeJS.ProcessEnv, stdio: ["pipe", "pipe", "pipe"] });
       children.add(child);
       child.stderr?.on("data", (d: Buffer) => { stderr = (stderr + d.toString("utf8")).slice(-4_000); });
       child.once("close", () => children.delete(child));
@@ -272,7 +289,7 @@ describe("provider effort off on the wire: the pinned Claude CLI through the pro
   }
 
   const trace = (gw: Gateway): string =>
-    gw.seen.map((r) => `${r.isSubagent ? "sub" : r.isCompaction ? "COMPACT" : "lead"}/${r.model}/${Object.keys(effortEvidence(r.req).fields).join("+") || "no-effort"}`).join(" ");
+    `[${[...new Set(gw.all.map((l) => `${l.method} ${l.path}`))].join(", ")}] ` + gw.seen.map((r) => `${r.isSubagent ? "sub" : r.isCompaction ? "COMPACT" : "lead"}/${r.model}/${Object.keys(effortEvidence(r.req).fields).join("+") || "no-effort"}`).join(" ");
 
   const spec = (model: string, marker: string): ControlSpec => ({
     pathname: `${GATEWAY_PREFIX}/v1/messages`, authStyle: "bearer", key: KEY, model, marker, promptField: "messages",
@@ -297,6 +314,23 @@ describe("provider effort off on the wire: the pinned Claude CLI through the pro
       const e = effortEvidence(r.req);
       assert.deepEqual(e, { fields: {}, betas: [], headers: [] }, `${what}: a request for ${model} (${r.isSubagent ? "subagent" : r.isCompaction ? "compaction" : "lead"}) carries effort\nseen: ${trace(gw)}`);
     }
+    // Every request on every path: one that names the off model carries no effort anywhere; one that
+    // names no model (404 paths, unparsable bodies) carries no effort body member.
+    for (const l of gw.all) {
+      const where = `${l.method} ${l.path}`;
+      if (l.model !== undefined && l.model.toLowerCase() === model.toLowerCase()) {
+        assert.deepEqual(effortEvidence(l.req), { fields: {}, betas: [], headers: [] }, `${what}: ${where} for ${model} carries effort\nseen: ${trace(gw)}`);
+      } else if (l.model === undefined && l.req.body.trim() !== "") {
+        assert.deepEqual(unattributedEffortFields(l.req), [], `${what}: ${where} (names no model) carries an effort member\nseen: ${trace(gw)}`);
+      }
+    }
+  }
+
+  /** Body members naming effort on a request that did not parse as a model-bearing JSON object. */
+  function unattributedEffortFields(req: CapturedRequest): string[] {
+    let parsed: unknown;
+    try { parsed = JSON.parse(req.body); } catch { return /effort/i.test(req.body) ? ["(unparsable body mentions effort)"] : []; }
+    return typeof parsed === "object" && parsed !== null ? Object.keys(parsed).filter((k) => /effort/i.test(k)) : [];
   }
 
   /** The control: every request for `model` carries the requested effort in a body member and the effort beta. */
@@ -316,18 +350,20 @@ describe("provider effort off on the wire: the pinned Claude CLI through the pro
     haiku: { model: SIDE_MODEL },
   };
 
-  it("(a)+(e) an off model with an explicit pinned level sends no effort; the barrier admits it and the runtime reports none", { timeout: 150_000 }, async () => {
+  for (const barrier of [true, false]) it(`(a)+(e) an off model with an explicit pinned level sends no effort, ${barrier ? "behind the phase-switch barrier" : "with no barrier (the env capability alone)"}`, { timeout: 150_000 }, async () => {
     const started = Date.now();
     const rig = await makeRig(MAP);
-    assert.equal(rig.env.CLAUDE_CODE_MODEL_CAPABILITIES, "corp-opus-x=-effort", "the env the worker built lists the off model, lowercased");
     const marker = "EFFORT-OFF-A-marker";
-    const off = await turn(rig, { model: "opus", effort: REQUESTED, prompt: `${marker} say ok`, verifyOff: true });
+    const off = await turn(rig, { model: "opus", effort: REQUESTED, prompt: `${marker} say ok`, verifyOff: barrier });
     assert.equal(off.outcome, "success");
-    assert.equal(off.verified, true, "the phase-switch barrier admitted the effortless model");
-    assert.deepEqual(off.observation && { effort: off.observation.effort, evidence: off.observation.effortEvidence },
-      { effort: null, evidence: "claude_get_settings" }, "(e) getSettings().applied.effort is null");
+    assert.equal(off.verified, barrier, barrier ? "the phase-switch barrier admitted the effortless model" : "no barrier ran");
     requestsFor(rig.gw, OFF_MODEL, marker);
     assertNoEffortFor(rig.gw, OFF_MODEL, "off model, pinned level");
+    // The wire assertion above comes first so it is the gate when the env capability is missing;
+    // these only explain it.
+    assert.equal(rig.env.CLAUDE_CODE_MODEL_CAPABILITIES, "corp-opus-x=-effort", "the env the worker built lists the off model, lowercased");
+    assert.deepEqual(off.observation && { effort: off.observation.effort, evidence: off.observation.effortEvidence },
+      { effort: null, evidence: "claude_get_settings" }, "(e) getSettings().applied.effort is null");
     for (const r of rig.gw.seen) assert.ok([OFF_MODEL, LEVEL_MODEL, SIDE_MODEL].includes(r.model), `an unexpected model ${r.model}`);
 
     // Control, same map and same env: the level model, same requested level, carries effort.
@@ -341,7 +377,7 @@ describe("provider effort off on the wire: the pinned Claude CLI through the pro
     console.log(`(a)+(e): ${Date.now() - started} ms, ${rig.gw.seen.length} requests`);
   });
 
-  it("(b) a session that carried effort on a level model resumes on the off model: same session id, no effort", { timeout: 150_000 }, async () => {
+  for (const barrier of [true, false]) it(`(b) a session that carried effort on a level model resumes on the off model: same session id, no effort, ${barrier ? "behind the barrier" : "with no barrier"}`, { timeout: 150_000 }, async () => {
     const started = Date.now();
     const rig = await makeRig(MAP);
     const first = "EFFORT-OFF-B-first-marker";
@@ -352,15 +388,15 @@ describe("provider effort off on the wire: the pinned Claude CLI through the pro
     assert.equal(rig.gw.forModel(OFF_MODEL).length, 0);
 
     const second = "EFFORT-OFF-B-second-marker";
-    const two = await turn(rig, { model: "opus", effort: REQUESTED, prompt: `${second} say ok again`, resume: one.sessionId, verifyOff: true });
+    const two = await turn(rig, { model: "opus", effort: REQUESTED, prompt: `${second} say ok again`, resume: one.sessionId, verifyOff: barrier });
     assert.equal(two.outcome, "success");
     assert.equal(two.sessionId, one.sessionId, "the same session id continues");
     assert.notEqual(two.freshSession, true, "the harness did not see a fresh session");
-    assert.equal(two.verified, true, "the post-switch barrier admitted the resumed effortless turn");
-    assert.equal(two.observation?.effort, null);
+    assert.equal(two.verified, barrier, barrier ? "the post-switch barrier admitted the resumed effortless turn" : "no barrier ran");
     const resumed = requestsFor(rig.gw, OFF_MODEL, second);
     assert.ok(resumed.some((r) => r.req.body.includes(first)), "a request for the off model carries the first turn's history (the session really resumed)");
     assertNoEffortFor(rig.gw, OFF_MODEL, "resumed on the off model");
+    assert.equal(two.observation?.effort, null);
     console.log(`(b): ${Date.now() - started} ms, ${rig.gw.seen.length} requests`);
   });
 

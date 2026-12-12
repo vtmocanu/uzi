@@ -25,10 +25,10 @@ import (
 // The populator (apitypestest.Populate) sets every field non-zero so omitempty
 // fields are present, which is what makes the key-set check on the TS side total.
 // A few stems adjust the populated value after Populate (newContractCaseWith) because a field of theirs
-// is a closed vocabulary the "x" sentinel would sit outside: provider_test_result (its
-// key_shape_warning and effort_check), and the provider, admin_shared_provider and
-// admin_shared_provider_list stems (the model-entry effort, issue #5115). Every other full.json is
-// the populated value as is.
+// is a closed vocabulary or a format the "x" sentinel would sit outside: slack_notify_prefs (digest_at,
+// an "HH:MM" time), provider_test_result (its key_shape_warning and effort_check), and the provider,
+// admin_shared_provider and admin_shared_provider_list stems (the model-entry effort, issue #5115).
+// Every other full.json is the populated value as is.
 //
 // 🔴 THE FIXTURES ARE RECORDED, NOT AUTHORED, AND THERE IS NO -update FLAG. On a
 // mismatch this test prints the FULL marshaled JSON so a deliberate wire change
@@ -74,7 +74,7 @@ func newContractCase[T any](name string) contractCase {
 }
 
 // newContractCaseWith is newContractCase with the populated full value adjusted after Populate, for a
-// DTO whose populated "x" sentinel would sit outside a closed wire vocabulary.
+// DTO whose populated "x" sentinel would sit outside a closed wire vocabulary or format.
 func newContractCaseWith[T any](name string, adjust func(*T)) contractCase {
 	c := newContractCase[T](name)
 	f := c.full.(T)

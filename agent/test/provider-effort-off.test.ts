@@ -244,7 +244,7 @@ describe("the phase-switch barrier expects no effort for an off model", () => {
     const r = await drive({ model: "corp-opus", effort: "high" });
     const err = assertHold(r, "effort_mismatch");
     assert.equal(r.consumed, 0);
-    assert.deepEqual(err.requested, { model: "corp-opus" }, "effortOff is not part of the recorded requested pair");
+    assert.deepEqual(err.requested, { model: "corp-opus", effortOff: true }, "the recorded requested pair names effortOff, so the hold text can say no effort was expected");
     assert.deepEqual(err.observed, { model: "corp-opus", effort: "high" });
   });
   it("holds as malformed when the runtime reports no effort key at all (absence proves nothing)", async () => {

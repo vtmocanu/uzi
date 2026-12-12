@@ -149,7 +149,8 @@ func TestAssembleProviderBindingCarriesEffortByteForByte(t *testing.T) {
 	}
 }
 
-// A frozen revision carrying a malformed effort fails closed at the claim's revalidation: no binding is
+// A frozen revision carrying a malformed effort fails closed as a stale binding: the earlier
+// providers.ValidateProfile check of the claim refuses it (provider_binding_stale), so no binding is
 // returned and the key is never opened.
 func TestAssembleProviderBindingRefusesMalformedFrozenEffort(t *testing.T) {
 	for _, arm := range []string{effortArmUser, effortArmOperator} {
@@ -166,6 +167,10 @@ func TestAssembleProviderBindingRefusesMalformedFrozenEffort(t *testing.T) {
 				}
 				if opens != 0 {
 					t.Fatalf("key opens = %d, want 0", opens)
+				}
+				refusal, ok := isProviderClaimRefusal(err)
+				if !ok || refusal.Reason != holdProviderBindingStale {
+					t.Fatalf("err = %v, want a %s refusal", err, holdProviderBindingStale)
 				}
 			})
 		}

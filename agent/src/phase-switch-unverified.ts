@@ -13,6 +13,8 @@ export type PhaseSwitchCause =
 export interface PhaseSettings {
   model?: string;
   effort?: string;
+  /** Issue #5115: the requested model's provider map entry has effort `off`, so no effort was expected. */
+  effortOff?: true;
 }
 
 export class PhaseSwitchUnverifiedError extends Error {

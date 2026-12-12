@@ -3770,6 +3770,10 @@ function phaseSwitchHoldText(
       : `Paused: the runtime kept the ${kept} ${noun} ${have} instead of switching back to the planning ${noun} ${want}. ${tail}`;
   };
   if (cause === "model_mismatch") return mismatch("model");
+  if (cause === "effort_mismatch" && requested.effortOff === true) {
+    // Issue #5115: no effort was expected; say so rather than naming an unknown requested value.
+    return `Paused: the runtime kept the ${kept} effort ${clip(observed.effort)} but no effort was expected: the provider maps this model with effort off. ${tail}`;
+  }
   if (cause === "effort_mismatch") return mismatch("effort");
   if (cause === "timeout" || cause === "malformed") {
     return `Paused: the runtime's settings could not be verified before switching models. ${tail}`;

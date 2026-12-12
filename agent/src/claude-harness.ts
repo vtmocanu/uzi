@@ -695,7 +695,9 @@ async function verifyAppliedSettings(
   signal: AbortSignal,
   rejectionProbe = false,
 ): Promise<PhaseSettings | undefined> {
-  const { effortOff, ...requested }: PhaseSettings & { effortOff?: true } = verify;
+  const { effortOff } = verify;
+  // `requested` keeps `effortOff` so a hold names it (phaseSwitchHoldText), not an unknown effort value.
+  const requested: PhaseSettings = verify;
   const fail = (cause: PhaseSwitchCause, observed: PhaseSettings = {}): never => {
     throw new PhaseSwitchUnverifiedError(cause, requested, observed);
   };
@@ -888,7 +890,8 @@ function initContradiction(
   admitted: PhaseSettings,
   verify: NonNullable<RunTurnRequest["verifyApplied"]>,
 ): PhaseSwitchUnverifiedError | undefined {
-  const { effortOff, ...requested }: PhaseSettings & { effortOff?: true } = verify;
+  const { effortOff } = verify;
+  const requested: PhaseSettings = verify;
   const model = typeof init["model"] === "string" ? init["model"] : undefined;
   const effort = typeof init["effort"] === "string" ? init["effort"] : undefined;
   const observed: PhaseSettings = { ...(model !== undefined ? { model } : {}), ...(effort !== undefined ? { effort } : {}) };
