@@ -13,7 +13,7 @@
 // makeExecutor / runner.ts / main.ts is a separate later unit.
 
 import type { ClaimCodexProviderBinding, ClaimProviderModel } from "../protocol.js";
-import { decodeProviderBinding, ProviderBindingError, ProviderLaneUnsupportedError } from "../provider-binding.js";
+import { codexEffortOffUnenforceableSlug, decodeProviderBinding, PROVIDER_EFFORT_OFF_UNENFORCEABLE, ProviderBindingError, ProviderLaneUnsupportedError } from "../provider-binding.js";
 
 // --- Branded validated binding ------------------------------------------------
 // A module-private brand: the ONLY way to obtain a `CodexBinding` is through
@@ -81,6 +81,10 @@ export function createCodexProviderExecutionAuthority(
 ): CodexProviderExecutionAuthority {
   const snapshot = decodeProviderBinding({ provider: binding });
   if (snapshot?.engine !== "codex") throw new ProviderBindingError("expected codex engine");
+  // Issue #5115 (O1): fail closed, before any send, on an `off` entry the runtime cannot honour. Every Codex
+  // consumer mints its authority here; main.ts turns this refusal into a FailClosedExecutor.
+  const unenforceable = codexEffortOffUnenforceableSlug(snapshot.model_map);
+  if (unenforceable !== undefined) throw new CodexSelectionError("provider_effort_off_unenforceable", unenforceable);
   for (const entry of Object.values(snapshot.model_map)) Object.freeze(entry);
   Object.freeze(snapshot.model_map);
   Object.freeze(snapshot);
@@ -119,7 +123,8 @@ export type CodexSelectionErrorReason =
   | "subscription_generation_negative"
   | "subscription_invalid_account_id"
   | "subscription_invalid_plan_type"
-  | "api_key_unexpected_subscription_fields";
+  | "api_key_unexpected_subscription_fields"
+  | "provider_effort_off_unenforceable";
 
 /** Static, bounded messages. Deliberately NO interpolation of the offending value:
  *  the access token and capability are secrets, and even the auth_mode is untrusted
@@ -136,6 +141,8 @@ const REASON_MESSAGES: Record<CodexSelectionErrorReason, string> = {
   subscription_invalid_account_id: "Codex subscription claim is missing its verified account id",
   subscription_invalid_plan_type: "Codex subscription claim plan type must be null",
   api_key_unexpected_subscription_fields: "Codex api_key claim must not carry subscription metadata",
+  // Issue #5115 (O1): a frozen `off` entry on a gateway name the pinned runtime resolves to a built-in model.
+  provider_effort_off_unenforceable: `${PROVIDER_EFFORT_OFF_UNENFORCEABLE}: a mapped model with effort off names a built-in Codex model whose default effort the runtime applies itself`,
 };
 
 /**
@@ -147,8 +154,10 @@ const REASON_MESSAGES: Record<CodexSelectionErrorReason, string> = {
  */
 export class CodexSelectionError extends Error {
   readonly reason: CodexSelectionErrorReason;
-  constructor(reason: CodexSelectionErrorReason) {
-    super(REASON_MESSAGES[reason]);
+  /** `detail` is an optional closed-set name (never a value from the claim block): the pinned slug of
+   *  {@link CodexSelectionErrorReason} `provider_effort_off_unenforceable`. */
+  constructor(reason: CodexSelectionErrorReason, detail?: string) {
+    super(detail === undefined ? REASON_MESSAGES[reason] : `${REASON_MESSAGES[reason]} ("${detail}")`);
     this.name = "CodexSelectionError";
     this.reason = reason;
   }

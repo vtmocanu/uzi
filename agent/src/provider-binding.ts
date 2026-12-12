@@ -9,6 +9,7 @@
 //   - resolveProviderModel: model resolution through the bound map. An unmapped alias or a full
 //     vendor model ID is a typed refusal; nothing is ever rewritten.
 
+import { codexBuiltinEffortSlug } from "./codex/builtin-effort-slugs.js";
 import { CODEX_MODEL_IDS } from "./codex/model-vocabulary.js";
 import type { EmittedMessage } from "./executor.js";
 import { PROVIDER_MODEL_EFFORTS, type ProviderModelEffort } from "./harness.js";
@@ -331,6 +332,41 @@ export function assertAgentModelsMapped(
   }
 }
 
+
+/**
+ * Issue #5115: the Codex turn/start `effort` for a call whose slot resolved to `entry`. An `off` entry
+ * sends nothing (the runtime then carries no `reasoning.effort` for an unknown gateway name); any other
+ * entry, or no entry (a vendor run), keeps the request unchanged. The one rule every Codex turn sink
+ * (lead, child, advice, cross-check) applies; `model_reasoning_effort` is never set, because the runtime
+ * always puts a configured value on the wire.
+ */
+export function codexTurnEffortFor<E extends string>(entry: { readonly effort?: ProviderModelEffort } | undefined, requested: E | undefined): E | undefined {
+  return entry?.effort === "off" ? undefined : requested;
+}
+
+/** Whether a Codex map slot's entry is `off`: nothing is sent for it. */
+export function codexEntryEffortOff(entry: { readonly effort?: ProviderModelEffort } | undefined): boolean {
+  return entry?.effort === "off";
+}
+
+/** The typed reason a Codex provider binding is refused at claim admission when an `off` entry cannot be
+ *  honoured by the pinned runtime (issue #5115, owner decision O1; fail closed, nothing is sent). */
+export const PROVIDER_EFFORT_OFF_UNENFORCEABLE = "provider_effort_off_unenforceable";
+
+/**
+ * Issue #5115 (O1): the pinned built-in slug the first `off` entry of a Codex model map names, or undefined
+ * when every `off` entry names a gateway model the runtime leaves effortless. The runtime injects its own
+ * default effort for a built-in model name even when the worker sends none, so `off` cannot be honoured
+ * there. Checks every slot, used or not: the api refuses the same maps at write time.
+ */
+export function codexEffortOffUnenforceableSlug(modelMap: Readonly<Partial<Record<string, { readonly model: string; readonly effort?: ProviderModelEffort }>>>): string | undefined {
+  for (const entry of Object.values(modelMap)) {
+    if (entry?.effort !== "off") continue;
+    const slug = codexBuiltinEffortSlug(entry.model);
+    if (slug !== undefined) return slug;
+  }
+  return undefined;
+}
 
 /** Internal Codex selections may use default; an explicit owner pin must have its own slot. */
 export function resolveCodexProviderModelSlot(

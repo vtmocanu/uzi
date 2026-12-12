@@ -233,7 +233,7 @@ import {
 import { createCodexTransport } from "./transport.js";
 import type { CodexNotification } from "./transport.js";
 import { createCodexProviderExecutionAuthority, type CodexBinding, type CodexExecutionAuthority } from "./select.js";
-import { resolveCodexProviderModelSlot } from "../provider-binding.js";
+import { codexEntryEffortOff, codexTurnEffortFor, resolveCodexProviderModelSlot } from "../provider-binding.js";
 import { CODEX_M3B_LOOPBACK_PROVIDER_NAME } from "./config.js";
 import { buildCodexDynamicTools } from "./dynamic-tools.js";
 import { assertResidueQuarantineOpen } from "../residue-quarantine.js";
@@ -6232,6 +6232,10 @@ export class CodexExecutor implements Executor {
       };
 
       harness = new CodexHarness({
+        // Issue #5115: a lead whose gateway model is mapped with effort `off` sends and reports no effort.
+        ...(binding.authMode === "provider" && Object.values(binding.providerBinding.model_map).some(codexEntryEffortOff)
+          ? { modelEffortOff: (model: string) => Object.values(binding.providerBinding.model_map)
+              .some(entry => entry?.model === model && codexEntryEffortOff(entry)) } : {}),
         admissionReporter: binding.authMode !== "provider" ? this.opts.client.codexAdmissionReporter?.(ctx.runId, ctx.claimGeneration) : undefined,
         registry,
         launchRoot: async (spec) => {
@@ -7358,7 +7362,10 @@ export class CodexExecutor implements Executor {
           input: [{ type: "text", text: spec.taskInput }],
         };
         if (binding.authMode === "provider" || spec.model !== undefined) turnParams.model = childModel;
-        if (spec.effort !== undefined) turnParams.effort = spec.effort;
+        // Issue #5115: a child whose role slot is mapped with effort `off` sends none (a child thread carries no
+        // sticky effort from the root, so omitting is enough).
+        const childEffort = codexTurnEffortFor(entry, spec.effort);
+        if (childEffort !== undefined) turnParams.effort = childEffort;
         const revision = this.captureRevision;
         const check = (): void => {
           spec.signal?.throwIfAborted();

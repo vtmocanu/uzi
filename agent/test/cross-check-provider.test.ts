@@ -815,3 +815,24 @@ describe("provider-bound Codex checker: the pre-parse verdict guard", () => {
     });
   });
 });
+
+// Issue #5115: the checker's turn/start effort follows the frozen map entry of the slot it resolved: an entry
+// mapped with effort off sends none whatever the claim's pinned level, any other entry sends the claim's level.
+describe("provider checker effort off (issue #5115)", () => {
+  for (const [label, entry, expected] of [
+    ["an off entry", { model: "gw/astra-target", effort: "off" }, undefined],
+    ["a level entry", { model: "gw/astra-target", effort: "high" }, "high"],
+    ["an entry with no effort", { model: "gw/astra-target" }, "high"],
+  ] as const) {
+    for (const stage of ["plan", "code"] as const) {
+      it(`${stage}: ${label}`, async () => {
+        const r = rig(providerClaim(stage, { ...MAP, [ASTRA]: entry } as Map_));
+        await r.run();
+        const turn = r.requests.find(f => f.method === "turn/start")!;
+        assert.equal(turn.params!.model, "gw/astra-target");
+        assert.equal(Object.hasOwn(turn.params!, "effort"), expected !== undefined);
+        if (expected !== undefined) assert.equal(turn.params!.effort, expected);
+      });
+    }
+  }
+});

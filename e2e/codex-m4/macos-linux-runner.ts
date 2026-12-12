@@ -55,6 +55,7 @@ export const STRICT_P_SUITE: readonly string[] = [
   "bound-provider-root.test.ts",
   "provider-effort-wire.test.ts",
   "codex-builtin-slugs-live.test.ts",
+  "provider-effort-off-wire.test.ts",
   "provider-advice-summary.test.ts",
   "provider-advice-judge.test.ts",
   "policy-real.test.ts",

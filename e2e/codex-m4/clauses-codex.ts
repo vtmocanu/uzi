@@ -11,7 +11,7 @@ import { PRIVATE_CA_TITLE } from "./private-ca-title.js";
 //      the receipts gate (`check:codex-m4-receipts`, the LEAD merge gate) exits non-zero until the
 //      maintainer discharges every O clause with a record in the gitignored candidate manifest.
 
-import { CODEX_BUILTIN_SLUGS_LIVE_TITLE, PROVIDER_ADVICE_JUDGE_TITLE, PROVIDER_ADVICE_SUMMARY_TITLE, PROVIDER_EFFORT_WIRE_TITLE, PROVIDER_ROOT_TITLES } from "./titles-provider.js";
+import { CODEX_BUILTIN_SLUGS_LIVE_TITLE, PROVIDER_ADVICE_JUDGE_TITLE, PROVIDER_ADVICE_SUMMARY_TITLE, PROVIDER_EFFORT_OFF_BUILTIN_CONTROL_TITLE, PROVIDER_EFFORT_OFF_WIRE_TITLE, PROVIDER_EFFORT_WIRE_TITLE, PROVIDER_ROOT_TITLES } from "./titles-provider.js";
 import type { ClauseRow } from "./clause.js";
 import { PHASE_MODEL_TITLES } from "./phase-model-titles.js";
 import { LARGE_RESUME_TITLE } from "./large-resume-title.js";
@@ -112,6 +112,22 @@ export const CODEX_CLAUSES: ClauseRow[] = [
     negativeOracle: "a catalog whose set of slugs carrying a default reasoning level differs from fixtures/provider-effort-wire/codex-builtin-slugs.json, or a runtime pin that differs from the fixture's codex_version, fails and names the fixture to re-capture; the fixture is read-only here and is never rewritten",
     intendedOutcome: "the built-in Codex slug set the api and agent refuse an effort off entry for equals the pinned runtime's live catalog; no claim about how the runtime matches a gateway model name beyond the fixture's observed names",
     tests: [CODEX_BUILTIN_SLUGS_LIVE_TITLE],
+  },
+  {
+    id: "codex-p-provider-effort-off-wire", adapter: "codex", layer: "P", family: "Credential isolation",
+    seam: "CodexExecutor with a provider execution authority whose frozen map has an effort-off slot and a level slot, the real credential-free session store, the production launcher/config/auth/transport and pinned app-server HTTP, against a loopback Responses gateway that answers every request with a successful stream",
+    positiveControl: "every request of every case is recorded and identified (model, thread, child role marker): a level slot carries reasoning.effort for the same run override, the plan turn before the approval switch carries it, and a child on a level slot carries it",
+    negativeOracle: "any request of an effort-off slot, on the lead, after the production plan-to-implement epoch recreation and thread resume, on a cold resume of a thread whose earlier turn sent an effort, or on a delegated child thread, that carries an effort field fails; a reasoning object without effort is allowed",
+    intendedOutcome: "a model mapped with effort off sends no effort on the Codex lead, resumed thread and child sends the worker owns; no claim about the Claude engine, advice or cross-check sends (their unit tests cover the turn params), or about a built-in model name (refused at admission)",
+    tests: [PROVIDER_EFFORT_OFF_WIRE_TITLE],
+  },
+  {
+    id: "codex-p-provider-effort-off-builtin-control", adapter: "codex", layer: "P", family: "Credential isolation",
+    seam: "CodexExecutor with a provider execution authority and a loopback Responses gateway, one run for a built-in model name from fixtures/provider-effort-wire/codex-builtin-slugs.json and one for a permitted name",
+    positiveControl: "both runs reach the gateway with the mapped model name and the bound key",
+    negativeOracle: "a built-in name sent with no effort that carries no runtime-injected effort, or a permitted name that carries one, fails",
+    intendedOutcome: "the pinned runtime injects its own default effort for a built-in model name even when the worker sends none, which is why an effort-off entry on such a name is refused at claim admission; a permitted name sends none",
+    tests: [PROVIDER_EFFORT_OFF_BUILTIN_CONTROL_TITLE],
   },
   {
     id: "codex-p-phase-model-switch", adapter: "codex", layer: "P", family: "Persisted context and usage replay",

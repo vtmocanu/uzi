@@ -1386,6 +1386,7 @@ function makeHarness(
     nowMs?: () => number;
     log?: Logger;
     catalogProbe?: import("../src/codex/codex-harness.js").CodexHarnessOptions["catalogProbe"];
+    modelEffortOff?: import("../src/codex/codex-harness.js").CodexHarnessOptions["modelEffortOff"];
   } = {},
 ): HarnessBits {
   const transport = opts.transport ?? new FakeTransport();
@@ -1413,6 +1414,7 @@ function makeHarness(
     idNonce: opts.idNonce,
     nowMs: opts.nowMs,
     catalogProbe: opts.catalogProbe,
+    modelEffortOff: opts.modelEffortOff,
   });
   return { harness, transport, registry };
 }
@@ -7767,5 +7769,68 @@ describe("CodexHarness: provider first-response allowance is separate from local
       assert.ok(!(outcome.error instanceof CodexTransportError && outcome.error.failure.message === deadlineMessage),
         "the abort, not the 120 s provider allowance, ends the turn");
     }
+  });
+});
+
+// Issue #5115: a lead whose latched gateway model is mapped with effort off sends no turn/start effort, reports
+// no effort it did not send, and the phase transition (record and request) stays consistent on the same value.
+describe("CodexHarness effort off (issue #5115)", () => {
+  type Obs = import("../src/harness.js").RuntimeConfigObservation;
+  const GATEWAY = "corp-reasoner";
+  const response = (model: string, reasoningEffort: unknown) => (method: string) => {
+    if (method === "thread/start") return { thread: { id: "th-1" }, model, reasoningEffort };
+    if (method === "thread/resume") return { thread: { id: "th-1" }, model, reasoningEffort };
+    return defaultResponder(method);
+  };
+  async function turn(off: ((model: string) => boolean) | undefined, effort: RunTurnRequest["effort"] = "high"): Promise<{ params: Record<string, unknown>; obs: Obs[] }> {
+    const transport = new FakeTransport(response(GATEWAY, "medium"));
+    const { harness } = makeHarness({ transport, ...(off ? { modelEffortOff: off } : {}) });
+    const obs: Obs[] = [];
+    transport.push(threadStarted("th-1")).push(turnCompleted("completed", undefined, "th-1")).end();
+    try {
+      await collect(harness.startTurn(makeRequest({ model: GATEWAY, modelSource: "worker_default", ...(effort ? { effort } : {}), onRuntimeConfig: o => { obs.push(o); } })).events);
+    } finally { await harness.close(); }
+    return { params: rec(transport.requests.find(r => r.method === "turn/start")!.params), obs };
+  }
+
+  it("an off model sends no effort and reports unknown, never the thread's own level", async () => {
+    const { params, obs } = await turn(model => model === GATEWAY);
+    assert.equal(Object.hasOwn(params, "effort"), false);
+    assert.equal(params.model, GATEWAY);
+    assert.deepEqual(obs, [{ model: GATEWAY, modelEvidence: "codex_thread_response", effortEvidence: "unknown" }]);
+  });
+
+  it("controls: without an off entry, or for another model, the effort is sent and reported as sent", async () => {
+    for (const off of [undefined, (model: string) => model === "another-model"]) {
+      const { params, obs } = await turn(off);
+      assert.equal(params.effort, "high");
+      assert.deepEqual(obs, [{ model: GATEWAY, modelEvidence: "codex_thread_response", effort: "high", effortEvidence: "codex_sent" }]);
+    }
+  });
+
+  it("plan to implement on the same thread: the transition record and the request carry the same effort, so an off implement slot verifies", async () => {
+    const phaseTransition: CodexPhaseTransitionCell = { current: { threadId: "th-1", model: GATEWAY, effort: "high", modelSource: "worker_default", pending: true } };
+    const transport = new FakeTransport(response(GATEWAY, "medium"));
+    const { harness } = makeHarness({ transport, phaseTransition, modelEffortOff: model => model === GATEWAY, authMode: "api_key" });
+    const request = makeRequest({ model: GATEWAY, modelSource: "worker_default", resumeSessionId: "th-1", effort: "high" });
+    try {
+      await harness.prepareRootAndThread(request, { verifyPhaseModel: true });
+      harness.verifyPreparedPhaseModel(request);
+      assert.equal(phaseTransition.current!.verifiedHarness, harness, "the record and the request agree, so the transition verified");
+      assert.ok(transport.requests.some(r => r.method === "thread/resume"), "the saved thread was resumed, not restarted");
+      assert.ok(!transport.requests.some(r => r.method === "thread/start"), "no fresh thread was started");
+    } finally { await harness.close(); }
+  });
+
+  it("the verification still compares the record with the request: a different effort is a model_mismatch", async () => {
+    const phaseTransition: CodexPhaseTransitionCell = { current: { threadId: "th-1", model: GATEWAY, effort: "low", modelSource: "worker_default", pending: true } };
+    const transport = new FakeTransport(response(GATEWAY, "medium"));
+    const { harness } = makeHarness({ transport, phaseTransition, modelEffortOff: model => model === GATEWAY, authMode: "api_key" });
+    const request = makeRequest({ model: GATEWAY, modelSource: "worker_default", resumeSessionId: "th-1", effort: "high" });
+    try {
+      await harness.prepareRootAndThread(request, { verifyPhaseModel: true }).catch(() => undefined);
+      assert.throws(() => harness.verifyPreparedPhaseModel(request),
+        (error: unknown) => error instanceof PhaseSwitchUnverifiedError && error.cause === "model_mismatch");
+    } finally { await harness.close(); }
   });
 });

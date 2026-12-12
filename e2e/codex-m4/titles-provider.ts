@@ -24,3 +24,14 @@ export const PROVIDER_ADVICE_JUDGE_TITLE =
  *  file, yields exactly the built-in slugs recorded in fixtures/provider-effort-wire/codex-builtin-slugs.json. */
 export const CODEX_BUILTIN_SLUGS_LIVE_TITLE =
   "pinned app-server model catalog enumeration equals the committed Codex built-in effort slug fixture";
+
+/** Issue #5115 (M2): a Codex provider map entry with effort off sends no reasoning.effort at every
+ *  production send site the pinned app-server reaches: a pinned lead level, the plan to implement thread
+ *  switch, a cold thread resume and a delegated child thread. */
+export const PROVIDER_EFFORT_OFF_WIRE_TITLE =
+  "provider-bound pinned app-server sends no reasoning effort for an effort-off model on the lead, the resumed phase switch, a cold resume and a child thread";
+
+/** Issue #5115 (M2, owner decision O1): the wire controls that justify refusing effort off for a built-in
+ *  Codex model name: the runtime injects its own default effort for such a name even when none is sent. */
+export const PROVIDER_EFFORT_OFF_BUILTIN_CONTROL_TITLE =
+  "pinned app-server injects its own reasoning effort for a built-in model name sent without effort and none for a permitted gateway name";

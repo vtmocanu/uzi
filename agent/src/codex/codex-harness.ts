@@ -245,6 +245,10 @@ type CodexCatalogProbe = {
 };
 
 export interface CodexHarnessOptions {
+  /** Issue #5115: whether the provider map entry for the lead's gateway model is mapped with effort `off`. The
+   *  harness then sends no turn/start effort for that model and reports no effort level it did not send. Absent
+   *  for a vendor run and for a map with no `off` entry, which keeps every turn byte-identical. */
+  readonly modelEffortOff?: (model: string) => boolean;
   /** One cell per executor claim, shared with the claim's accountant across all epochs.
    *  Mint current only at approval; model is the canonical rendered implementation model.
    *  A later claim creates a new cell and must not inherit pending transition intent. */
@@ -598,6 +602,7 @@ export class CodexHarness implements RunHarness {
     return this.threadId;
   }
   private currentModel?: string;
+  private readonly modelEffortOff?: (model: string) => boolean;
   private readonly phaseTransition?: CodexPhaseTransitionCell;
   private verifiedTransition?: CodexPhaseTransition;
   // A strict resume preparation keeps its admission guard through turn dispatch,
@@ -613,6 +618,11 @@ export class CodexHarness implements RunHarness {
   private assertOpen(): void {
     if (this.closed)
       throw new CodexHarnessError({ category: "transport", message: "codex harness is closed" });
+  }
+
+  /** Issue #5115: the lead's latched gateway model resolves to an `off` map entry, so no effort is sent for it. */
+  private leadEffortOff(): boolean {
+    return this.currentModel !== undefined && this.modelEffortOff?.(this.currentModel) === true;
   }
 
   private latchModel(rendered: RenderedCodexRun): void {
@@ -869,6 +879,7 @@ export class CodexHarness implements RunHarness {
     this.providerFirstResponseMs = opts.providerFirstResponseMs ?? CODEX_PROVIDER_FIRST_RESPONSE_MS;
     this.accountant = opts.accountant ?? new CodexUsageAccountant();
     this.phaseTransition = opts.phaseTransition;
+    this.modelEffortOff = opts.modelEffortOff;
     this.onTokenUsageIncomplete = opts.onTokenUsageIncomplete;
     this.emitClaimInit = opts.emitClaimInit ?? true;
     this.scrubProjected = opts.scrubProjected ?? ((s: string): string => s);
@@ -1969,8 +1980,10 @@ export class CodexHarness implements RunHarness {
     try {
       const response = this.threadResponse;
       const model = decodeObservedModel(response?.model);
-      const sent = rendered.lead.modelReasoningEffort;
-      const reported = mapObservedEffort(response?.reasoningEffort);
+      // An `off` slot sends nothing, so the thread's own configured level is not evidence of what was sent.
+      const off = this.leadEffortOff();
+      const sent = off ? undefined : rendered.lead.modelReasoningEffort;
+      const reported = off ? undefined : mapObservedEffort(response?.reasoningEffort);
       const obs: RuntimeConfigObservation = {
         ...(model !== undefined ? { model } : {}),
         modelEvidence: model !== undefined ? "codex_thread_response" : "unknown",
@@ -2075,7 +2088,8 @@ export class CodexHarness implements RunHarness {
       environments: [],
     };
     if (this.currentModel !== undefined) params.model = this.currentModel;
-    if (rendered.lead.modelReasoningEffort !== undefined) params.effort = rendered.lead.modelReasoningEffort;
+    // Issue #5115: an `off` slot sends no effort; the runtime then adds no reasoning.effort for the gateway name.
+    if (rendered.lead.modelReasoningEffort !== undefined && !this.leadEffortOff()) params.effort = rendered.lead.modelReasoningEffort;
     // Retry only preparation when negotiation invalidates an unsent permit.
     // Cancellation and the run wall bound this wait; no provider attempt is started.
     do {

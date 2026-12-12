@@ -24,7 +24,7 @@ import { CrossCheckCheckerUnavailableError } from "./model-rejection.js";
 import { createCodexAppServerAuth, type CodexAppServerAuthSession } from "./appserver-auth.js";
 import { selectCodexExecutionAuthority } from "./select.js";
 import { codexCustomProviderName } from "./config.js";
-import { ProviderModelUnmappedError, resolveCodexProviderModelSlot } from "../provider-binding.js";
+import { codexTurnEffortFor, ProviderModelUnmappedError, resolveCodexProviderModelSlot } from "../provider-binding.js";
 import { makeTextRedactor, providerKeyForms, redactStrings } from "../redact.js";
 import { guardProviderVerdictText } from "../provider-verdict-guard.js";
 import type { ClaimCodexProviderBinding } from "../protocol.js";
@@ -745,8 +745,10 @@ export class CodexCrossCheck {
    // checker is a non-pass only and must never reach a vendor cooldown, so a provider run opens none.
    const admissionAttempt = grading || providerAuthority ? undefined
     : this.client.codexAdmissionReporter?.(claim.run_id, claim.claim_generation)?.begin(threadId);
+   // Issue #5115: a checker slot mapped with effort `off` sends none.
+   const turnEffort = codexTurnEffortFor(providerEntry, claim.config?.default_effort || undefined);
    const turn = await startupRequest<{ turn?: { id?: string } }>("turn/start", {
-    threadId, model, ...(claim.config?.default_effort ? { effort: claim.config.default_effort } : {}),
+    threadId, model, ...(turnEffort ? { effort: turnEffort } : {}),
     input: [{ type: "text", text: prompt }], environments: [],
     ...(grading ? { outputSchema: EVAL_GRADE_SCHEMA } : claim.cross_check?.stage === "plan" ? { outputSchema: PLAN_VERDICT_SCHEMA } : {}),
    });
