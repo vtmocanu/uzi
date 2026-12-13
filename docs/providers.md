@@ -145,7 +145,8 @@ older runs keep theirs ([What a run keeps](#what-a-run-keeps)).
   and `gpt-6-astra-mini` are both refused. A level on such a name is allowed. The slugs are
   `codex-auto-review`, `gpt-5.5`, `gpt-5.6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-6-astra`,
   `gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6.2-astra`, `gpt-6.2-sol`,
-  `gpt-daybreak-blue-latest` and `gpt-daybreak-red-latest`, pinned to the Codex runtime version in
+  `gpt-6.3-astra`, `gpt-daybreak-blue-latest` and `gpt-daybreak-red-latest`, pinned to the Codex
+  runtime version in
   `agent/codex/codex-package.lock` (0.177.3); a runtime bump re-captures them. A worker also refuses
   a claim whose map holds such an entry (`provider_effort_off_unenforceable`) before sending anything.
 - **Never silent.** When `off` replaced a level that was requested (or uzi's built-in default), or a
