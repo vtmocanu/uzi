@@ -274,8 +274,8 @@ it("picks an effort level by keyboard, tests, and wraps the effort result at 390
 
 // Issue #5115: the per-model effort select beside each model and window input. At 1100px the three
 // controls of a role share one line; at 390px they stack, and nothing overflows the card or the page.
-// Choosing off in the real browser saves a map whose entry carries effort "off", the sibling entry
-// carrying no effort key; the saved row then says so.
+// Choosing off in the real browser saves a map whose entry carries effort "off" while the sibling entry
+// keeps its own effort ("high"); the saved row then says so.
 it("lays out the model effort select at 1100px and 390px, and saves off for one role only", async () => {
   const mock = vi.mocked(api);
   const url = "https://gateway.example.com/v1";

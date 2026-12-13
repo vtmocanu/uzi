@@ -36,7 +36,8 @@ var modelNameRE = regexp.MustCompile(`^[A-Za-z0-9._:/@-]+$`)
 const EffortOff = "off"
 
 // ModelEntry is one mapped gateway model. ContextWindow is optional (tokens). Effort is optional: empty
-// means the run's own effort applies; a level pins it for that model; EffortOff sends none.
+// means the run's own effort applies; a level replaces only uzi's built-in default for that model (an explicit
+// choice still wins); EffortOff sends none, whatever was requested.
 //
 // A present effort key must be a JSON string equal to a level or EffortOff. UnmarshalJSON never fails on
 // a bad effort (the outer decoder would answer a generic message); it records the bad presence in

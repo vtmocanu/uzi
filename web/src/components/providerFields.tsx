@@ -86,6 +86,7 @@ export function buildModelMap(rows: ModelRows, engine: Engine): { map: ProviderM
     if (model === "") {
       if (required) return { error: `${label} model is required.` };
       if (ctx !== "") return { error: `${label} has a context window but no model.` };
+      if (effort !== "") return { error: `${label} has an effort but no model.` };
       continue;
     }
     if (effort !== "" && effort !== EFFORT_OFF && !(EFFORT_LEVELS as readonly string[]).includes(effort)) {

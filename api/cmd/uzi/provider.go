@@ -632,9 +632,10 @@ func parseModelFlags(vals []string) (apitypes.ModelMapDTO, error) {
 
 const (
 	modelEffortFlagUsage = "alias=LEVEL|off, repeatable; LEVEL is low, medium, high, xhigh or max, off sends no effort for that model; the alias must also be given with --model"
-	modelEffortHelp      = "--model-effort alias=LEVEL|off pins the reasoning effort uzi sends for one mapped model and is repeatable; the alias\n" +
-		"must also be given with --model. LEVEL is low, medium, high, xhigh or max; off sends no effort for that model\n" +
-		"(a run's own effort, a run override or a saved preference then no longer reaches it). Without it the run's own effort applies.\n\n"
+	modelEffortHelp      = "--model-effort alias=LEVEL|off sets the reasoning effort for one mapped model and is repeatable; the alias\n" +
+		"must also be given with --model. LEVEL is low, medium, high, xhigh or max and replaces only uzi's built-in default:\n" +
+		"a run override, a schedule or template pin and your saved preference still win over it. off sends no effort for that\n" +
+		"model whatever was requested. Without it the run's own effort applies.\n\n"
 )
 
 // applyModelEfforts sets the effort of the entries parseModelFlags built, from repeated alias=LEVEL|off

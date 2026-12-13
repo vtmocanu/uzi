@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	"github.com/vtmocanu/uzi/api/internal/leadcfg"
@@ -31,7 +33,11 @@ func (h *Handler) overlayLeadConfig(ctx context.Context, run store.Run, dto *api
 		slog.Error("run lead config", "run_id", run.ID, "error", err)
 		return
 	}
-	dto.LeadConfig = leadConfigDTO(run, rows, h.runProviderModelMap(ctx, run))
+	var models providers.ModelMap
+	if len(rows) > 0 { // no rows, no marker to set: skip the revision read
+		models = h.runProviderModelMap(ctx, run)
+	}
+	dto.LeadConfig = leadConfigDTO(run, rows, models)
 }
 
 // runProviderModelMap reads the model map of the run's frozen provider revision, once per request, for
@@ -44,6 +50,11 @@ func (h *Handler) runProviderModelMap(ctx context.Context, run store.Run) provid
 	rev, err := h.q.GetModelProviderRevision(ctx, store.GetModelProviderRevisionParams{
 		ProviderID: run.ModelProviderID.Bytes, Revision: run.ModelProviderRevision.Int32,
 	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		// The frozen revision is gone: deleting a provider cascades its revisions while runs keep their
+		// binding (no FK, migration 00481). Not an error; the marker stays unset.
+		return nil
+	}
 	if err != nil {
 		slog.Error("run lead config: provider revision", "run_id", run.ID, "error", err)
 		return nil
