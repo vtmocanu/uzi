@@ -591,6 +591,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Evals draft review keeps Verify and Confirm available through out-of-order answers ([#5083](https://github.com/vtmocanu/uzi/pull/5083), [#5116](https://github.com/vtmocanu/uzi/pull/5116)).**
   The draft page follows the verification attempt it shows, including a pending one started elsewhere, and a late `holdouts_disabled` answer to a Confirm no longer blocks the draft once the page has seen newer evidence that holdouts are allowed; server refusals stay authoritative.
 
+- **A startup run whose lock wait expired is no longer failed when the lock timer fires slightly before the wall-clock deadline ([#5130](https://github.com/vtmocanu/uzi/pull/5130), [#5132](https://github.com/vtmocanu/uzi/pull/5132)).**
+  A top-level startup launch round whose timer is due on the monotonic clock but fires before the wall clock reaches the deadline now waits (up to a 50 ms budget) and is retried as a fresh round, instead of failing with "remediation restriction facts unavailable" or "permit-held git lock wait aborted: boundary deadline exceeded"; launch rounds under an enclosing operation such as an eval, and far-early timers, fail as before.
+
 ### Added
 
 - **A preview of the new Overview at /overview/next, decisions first ([#3878](https://github.com/vtmocanu/uzi/pull/3878), [#3952](https://github.com/vtmocanu/uzi/pull/3952)).**
@@ -1347,6 +1350,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **Plan cross-check checkers now see the lead's issue-comment snapshot ([#3168](https://github.com/vtmocanu/uzi/pull/3168), [#5088](https://github.com/vtmocanu/uzi/pull/5088)).**
   Both checker families receive the creation-time, bot-filtered snapshot as fenced untrusted data, `not supplied` when absent, isolated or over the envelope limit; comments never waive an issue or PRD requirement, change the safety defect rule, or count as owner steering, and code-stage checkers are unchanged.
+
+- **Run environment variables refuse the new Claude CLI controls (Claude Agent SDK 0.3.337) ([#5135](https://github.com/vtmocanu/uzi/pull/5135)).**
+  `USER_TYPE`, `CS_COMPUTE_CONFIG`, `CS_COMPUTE_SANDBOX`, `CS_COMPUTE_ISOLATION_DEFAULT` and `CS_DATA_ROOT` are denied, because the updated CLI reads them as controls.
 
 ### Security
 
