@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -85,6 +86,14 @@ func TestProviderEffortHelperAgreesWithGoLiveDB(t *testing.T) {
 		if got := providers.ModelMapJSONHasEffort([]byte(tc.raw)); got != tc.required {
 			t.Errorf("%s: providers.ModelMapJSONHasEffort = %v, want %v", tc.name, got, tc.required)
 		}
+		// The production gate: the claim path decodes the stored map into providers.ModelMap and asks HasEffortKey.
+		var decoded providers.ModelMap
+		if err := json.Unmarshal([]byte(tc.raw), &decoded); err != nil {
+			t.Fatalf("%s: decode the stored map as the claim path does: %v", tc.name, err)
+		}
+		if got := decoded.HasEffortKey(); got != tc.required {
+			t.Errorf("%s: providers.ModelMap.HasEffortKey = %v, want %v", tc.name, got, tc.required)
+		}
 		if got := helperAdmits(fx, nil, provider, rev); got != !tc.required {
 			t.Errorf("%s: a worker with no capabilities is admitted = %v, want %v", tc.name, got, !tc.required)
 		}
@@ -94,6 +103,21 @@ func TestProviderEffortHelperAgreesWithGoLiveDB(t *testing.T) {
 		if !helperAdmits(fx, withCap, provider, rev) {
 			t.Errorf("%s: a worker advertising %s is refused", tc.name, providerModelEffortCap)
 		}
+	}
+	// A key spelled differently from "effort" is invisible to the case-sensitive SQL presence test, so SQL admits an
+	// incapable worker; the production decode counts it as an INVALID effort, which the claim path's validation
+	// refuses for every worker (TestMisspelledEffortKeyIsRefused), so the two never disagree into a requeue loop.
+	misspelled := `{"haiku":{"model":"m","Effort":"high"}}`
+	insertRawRevision(fx, p.ID, 100, misspelled)
+	if !helperAdmits(fx, nil, provider, pgtype.Int4{Int32: 100, Valid: true}) {
+		t.Error("misspelled key: the SQL helper requires the capability, want it admitted (case-sensitive presence)")
+	}
+	var misdecoded providers.ModelMap
+	if err := json.Unmarshal([]byte(misspelled), &misdecoded); err != nil {
+		t.Fatal(err)
+	}
+	if providers.ValidateModelMapForEngine("claude", misdecoded) == nil {
+		t.Error("misspelled key: the claim path's validation accepts the stored map, want it refused for every worker")
 	}
 	if !helperAdmits(fx, nil, pgtype.UUID{}, pgtype.Int4{}) {
 		t.Error("an unbound run (NULL provider) is refused")

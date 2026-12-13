@@ -60,3 +60,39 @@ func TestModelMapHasEffortKeyAgreesWithTheDocumentTwin(t *testing.T) {
 		})
 	}
 }
+
+// encoding/json matches keys case-insensitively while the SQL presence test ($.*.effort) does not. A key spelled
+// differently from "effort" must therefore never decode as a valid effort: it is an invalid effort, which the
+// validator refuses on every engine, so a stored map carrying one fails closed at assembly for every worker
+// instead of passing SQL placement on an incapable worker and being requeued forever by the Go capability check.
+func TestMisspelledEffortKeyIsRefused(t *testing.T) {
+	for engine, slot := range map[string]string{"claude": "haiku", "codex": "default"} {
+		doc := func(entry string) string { return `{"` + slot + `":` + entry + `}` }
+		control := ModelMap{}
+		if err := json.Unmarshal([]byte(doc(`{"model":"m","effort":"high"}`)), &control); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateModelMapForEngine(engine, control); err != nil {
+			t.Fatalf("%s control: a correctly spelled effort is refused: %v", engine, err)
+		}
+		for _, raw := range []string{
+			doc(`{"model":"m","Effort":"high"}`),
+			doc(`{"model":"m","EFFORT":"low"}`),
+			doc(`{"model":"m","effort":"high","Effort":"low"}`),
+		} {
+			var m ModelMap
+			if err := json.Unmarshal([]byte(raw), &m); err != nil {
+				t.Fatalf("decode %s: %v", raw, err)
+			}
+			if m[slot].Effort != "" {
+				t.Errorf("%s: a misspelled key decoded as effort %q", raw, m[slot].Effort)
+			}
+			if !m.HasEffortKey() {
+				t.Errorf("%s: HasEffortKey = false, want true (an invalid effort counts as present)", raw)
+			}
+			if err := ValidateModelMapForEngine(engine, m); err == nil {
+				t.Errorf("%s on %s: validation accepted a misspelled effort key", raw, engine)
+			}
+		}
+	}
+}

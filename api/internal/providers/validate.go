@@ -66,6 +66,14 @@ func (e *ModelEntry) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*e = ModelEntry{Model: raw.Model, ContextWindow: raw.ContextWindow}
+	// encoding/json matches keys case-insensitively, but the SQL presence test (fn_provider_effort_protocol_admits,
+	// jsonpath $.*.effort) is case-sensitive. A key spelled differently from "effort" (e.g. "Effort") is therefore
+	// an invalid effort, never a valid one: validation refuses it at write time and the claim path refuses the
+	// stored map for every worker, so Go and SQL can never disagree into a claim/requeue loop.
+	if effortKeyMisspelled(data) {
+		e.effortInvalid = true
+		return nil
+	}
 	if raw.Effort == nil {
 		return nil
 	}
@@ -76,6 +84,21 @@ func (e *ModelEntry) UnmarshalJSON(data []byte) error {
 	}
 	e.Effort = s
 	return nil
+}
+
+// effortKeyMisspelled reports whether an entry object carries a key equal to "effort" case-insensitively but
+// not byte-for-byte. data has already decoded as an object.
+func effortKeyMisspelled(data []byte) bool {
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(data, &keys) != nil {
+		return false
+	}
+	for k := range keys {
+		if k != "effort" && strings.EqualFold(k, "effort") {
+			return true
+		}
+	}
+	return false
 }
 
 // validEffort reports whether s is one of agenttmpl.EffortLevels or EffortOff.

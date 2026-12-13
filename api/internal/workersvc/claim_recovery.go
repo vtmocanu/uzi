@@ -769,8 +769,9 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 	// Issue #5115 D5/R1, the ACT half of the effort fence: the binding passed lockedProviderRefusal (so the
 	// payload's map is the locked run's frozen revision), and the claimant's capabilities were read under the
 	// worker-row lock above. A worker without provider_model_effort_v1 is refused before commit and no payload
-	// is delivered, exactly the run-environment capability precedent below: a transient requeue (a fresh claim
-	// goes to refuseFreshAtAssembly, an eval trial to finishEvalClaimRefusal).
+	// is delivered, exactly the run-environment capability precedent below: a run lane requeues it as transient,
+	// a fresh claim goes to refuseFreshAtAssembly, and an eval trial settles through its existing
+	// finishEvalClaimRefusal, which ends the trial rather than requeuing it (the approved plan's settlement).
 	if effortBearing && haveWorkerCaps && providerRefusal == nil && assemblyErr == nil && payload != nil &&
 		!workerAdvertisesProviderEffort(workerCaps) {
 		payload, assemblyErr, transient = nil, errProviderEffortCapabilityMissing, true
