@@ -272,7 +272,7 @@ func TestEffectiveSettingsLeadClaimEquivalenceLiveDB(t *testing.T) {
 			setup: func(fx *effFix) { fx.anthropic(); fx.lane("planning_claude_model", "opus") },
 			want: leadWant{harness: HarnessClaude, model: "", modelSource: "builtin", effort: "medium", effortSource: "builtin",
 				plan: &ClaimPhaseSettings{Model: strp("opus"), Effort: strp("medium"),
-					ModelSource: "user_planning_default", EffortSource: "builtin"}},
+					ModelSource: "user_planning_default", EffortSource: "builtin", EffortBuiltin: true}},
 		},
 		{
 			name: "claude planning effort alone inherits the template model",

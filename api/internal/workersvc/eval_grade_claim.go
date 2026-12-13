@@ -67,6 +67,22 @@ func verifyGradeVendor(ctx context.Context, q evalVendorCredentialReader, row st
 	return nil
 }
 
+// gradeEffortBuiltin reads the per-reviewer built-in effort flag (issue #5115) off the pin GetClaimedEvalGrade
+// projected for this grade's reviewer: the top-level grade_config for the lead reviewer, its cross_binding for
+// the cross reviewer. The freeze writes it only for a defaulted reviewer effort whose own frozen provider
+// revision maps a level, so an explicit reviewer effort, a revision without levels, a legacy pin and a pin that
+// does not decode all read false. It never consults the candidate's map. A grade that ships no level has
+// nothing to replace.
+func gradeEffortBuiltin(gradeConfig []byte, effort pgtype.Text) bool {
+	if !effort.Valid || effort.String == "" {
+		return false
+	}
+	var pin struct {
+		EffortBuiltin bool `json:"effort_builtin"`
+	}
+	return json.Unmarshal(gradeConfig, &pin) == nil && pin.EffortBuiltin
+}
+
 var ErrEvalGradeProviderBusy = errors.New("eval grade provider binding is busy")
 
 // RetryEvalGradeProviderFence retries an entire fenced transaction after a
@@ -176,7 +192,8 @@ func (s *Service) readGradePayload(ctx context.Context, worker store.Worker, run
 		EvalGrade:                       &ClaimEvalGrade{Mode: row.Mode, Harness: run.Harness, WallDeadlineAt: row.DeadlineAt.Time.UTC()},
 		Repo:                            ClaimRepo{ID: uuid.UUID(run.RepoID.Bytes).String(), CloneURL: rc.RepoWebUrl + ".git"},
 		Secrets:                         ClaimSecrets{ForgeFetchPAT: string(botPAT), ForgeUsername: rc.BotUsername},
-		Config:                          ClaimConfig{DefaultModel: textPtr(run.Model), DefaultEffort: textPtr(run.Effort)},
+		Config: ClaimConfig{DefaultModel: textPtr(run.Model), DefaultEffort: textPtr(run.Effort),
+			DefaultEffortBuiltin: gradeEffortBuiltin(row.GradeConfig, run.Effort)},
 	}
 	if providerBoundRun(run) {
 		binding, err := s.gradeProviderBinding(ctx, worker, run, row)
@@ -277,6 +294,13 @@ func (s *Service) fenceGradeProviderDelivery(ctx context.Context, worker store.W
 	if reason != "" {
 		return &providerClaimRefusal{Reason: reason}
 	}
+	// Issue #5115 D5/R1: the effort fence reuses the worker-row FOR UPDATE above (no new statement). The
+	// binding passed lockedProviderRefusal, so its map is the locked run's frozen revision; a registration that
+	// dropped provider_model_effort_v1 after assembly is refused before commit and settles as
+	// reviewer_unavailable, no payload delivered.
+	if bindingNeedsProviderEffort(payload.Secrets.Provider) && !workerAdvertisesProviderEffort(current.ProtocolCapabilities) {
+		return ErrProviderLaneUnsupported
+	}
 	if _, err := readGradeClaim(ctx, q, worker, run.ID); err != nil {
 		return err
 	}
@@ -302,6 +326,12 @@ func (s *Service) gradeProviderBinding(ctx context.Context, worker store.Worker,
 		return nil, ErrProviderBindingStale
 	}
 	binding, err := s.assembleProviderBinding(ctx, worker, run)
+	if errors.Is(err, errProviderEffortCapabilityMissing) {
+		// Issue #5115 D5: settles as reviewer_unavailable (assembleGradeClaim) like every lane refusal. A
+		// requeue is not available to a grade: readGradePayload requires ClaimGeneration == 1, so a requeued
+		// grade could never be claimed again.
+		return nil, ErrProviderLaneUnsupported
+	}
 	if err != nil {
 		return nil, err
 	}

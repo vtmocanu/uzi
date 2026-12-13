@@ -5,7 +5,7 @@ import type { RunRunner } from "../src/runner.js";
 import type { ChatRunner } from "../src/chat-runner.js";
 import type { JudgeRunner } from "../src/judge-runner.js";
 import type { ReviewRunner } from "../src/review-runner.js";
-import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_ISOLATED_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_OPERATOR_CAPABILITY } from "../src/provider-binding.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_ISOLATED_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_OPERATOR_CAPABILITY, PROVIDER_MODEL_EFFORT_CAPABILITY } from "../src/provider-binding.js";
 
 // PRD #4320 / #4505: the pinned Claude CLI follows gateway redirects (see the PRD Decision Log), and
 // that risk was accepted on 2026-11-19 (ADR-4320), so the worker advertises claude_provider_v1 on
@@ -71,6 +71,19 @@ it("the worker advertises claude_provider_judge_v1 on registration", async () =>
     const caps = await registeredCaps(advertise);
     assert.equal(caps.includes(CLAUDE_PROVIDER_JUDGE_CAPABILITY), true);
     assert.equal(caps.includes("claude_provider_judge_v1"), true);
+  }
+});
+
+// Issue #5115: this image resolves a provider claim's per-model effort; the api offers a provider-bound run whose
+// pinned revision has any `effort` key only to a worker advertising provider_model_effort_v1. Advertised
+// unconditionally: with or without the Codex harness, with or without a cross-check slot.
+it("the worker advertises provider_model_effort_v1 on registration", async () => {
+  assert.equal(PROVIDER_MODEL_EFFORT_CAPABILITY, "provider_model_effort_v1");
+  for (const advertise of [false, true]) {
+    for (const slots of [0, 1]) {
+      const caps = await registeredCaps(advertise, { slots, runner: slots > 0 });
+      assert.equal(caps.includes("provider_model_effort_v1"), true, `advertise=${advertise} slots=${slots}`);
+    }
   }
 });
 

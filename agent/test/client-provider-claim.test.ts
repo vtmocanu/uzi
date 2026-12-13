@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import { WorkerClient } from "../src/client.js";
-import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_ISOLATED_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY } from "../src/provider-binding.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_ISOLATED_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY, PROVIDER_MODEL_EFFORT_CAPABILITY } from "../src/provider-binding.js";
 import { makeClaim, recordingLogger } from "./helpers.js";
 
 // PRD #4320 module 5: the claim decoder is fail-closed on a provider binding, on the run lane
@@ -462,3 +462,56 @@ for (const [label, kind, claim] of LANES) {
     });
   }
 }
+
+// Issue #5115: a provider claim whose binding model map carries an `effort` on ANY entry needs
+// provider_model_effort_v1 on this registration, on every lane and both engines: the api offers such a run only
+// to a worker advertising it, and an older image would drop the key and run the engine at its own default. A
+// binding without an effort key needs nothing beyond its engine's provider capabilities, and the value does not
+// matter (off counts), mirroring the api's presence test.
+describe("a provider claim with a per-model effort requires provider_model_effort_v1", () => {
+  const effortMap = { sonnet: { model: "corp-sonnet" }, haiku: { model: "corp-haiku", effort: "high" } };
+  const offMap = { haiku: { model: "corp-haiku", effort: "off" } };
+  for (const [label, kind, claim] of LANES) {
+    const claudeCaps = kind === "job" ? [CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY] : [CLAUDE_PROVIDER_CAPABILITY];
+    for (const [name, map] of [["a level", effortMap], ["off", offMap]] as const) {
+      it(`${label} refuses a Claude binding with ${name} without the capability, accepts it with it`, async () => {
+        await client.register("provider-worker", undefined, undefined, undefined, claudeCaps);
+        setBody(kind, { forge_pat: "p", anthropic_oauth_token: "", provider: provider({ model_map: map }) });
+        await assert.rejects(claim(), (e: Error) => /malformed provider binding on claim: effort capability not advertised/.test(e.message) && !e.message.includes(KEY));
+        await client.register("provider-worker", undefined, undefined, undefined, [...claudeCaps, PROVIDER_MODEL_EFFORT_CAPABILITY]);
+        setBody(kind, { forge_pat: "p", anthropic_oauth_token: "", provider: provider({ model_map: map }) });
+        const decoded = await claim();
+        assert.equal((decoded!.secrets as Secrets).provider?.credential, KEY);
+      });
+    }
+    it(`${label} accepts a binding with no effort key on a registration without the capability`, async () => {
+      await client.register("provider-worker", undefined, undefined, undefined, claudeCaps);
+      setBody(kind, { forge_pat: "p", anthropic_oauth_token: "", provider: provider() });
+      assert.ok(await claim());
+    });
+    it(`${label} refuses a Codex binding with an effort without the capability, accepts it with it`, async () => {
+      const codexEffort = codexProvider();
+      (codexEffort.model_map as Record<string, unknown>).default = { model: "corp-default", effort: "high" };
+      await client.register("provider-worker", undefined, undefined, undefined, CODEX_CAPS);
+      setBody(kind, { provider: codexEffort });
+      await assert.rejects(claim(), (e: Error) => /malformed provider binding on claim: effort capability not advertised/.test(e.message) && !e.message.includes(KEY));
+      await client.register("provider-worker", undefined, undefined, undefined, [...CODEX_CAPS, PROVIDER_MODEL_EFFORT_CAPABILITY]);
+      setBody(kind, { provider: codexEffort });
+      assert.equal(((await claim())!.secrets as { provider?: { engine: string } }).provider?.engine, "codex");
+    });
+  }
+
+  it("does not let the capability stand in for the engine's provider capability", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined, [PROVIDER_MODEL_EFFORT_CAPABILITY]);
+    setBody("issue", { forge_pat: "p", anthropic_oauth_token: "", provider: provider({ model_map: effortMap }) });
+    await assert.rejects(client.claimRun(), /capability not advertised/);
+  });
+
+  it("forgets the capability when a re-register no longer advertises it", async () => {
+    await client.register("provider-worker", undefined, undefined, undefined, [CLAUDE_PROVIDER_CAPABILITY, PROVIDER_MODEL_EFFORT_CAPABILITY]);
+    setBody("issue", { forge_pat: "p", anthropic_oauth_token: "", provider: provider({ model_map: effortMap }) });
+    assert.ok(await client.claimRun());
+    await client.register("provider-worker", undefined, undefined, undefined, [CLAUDE_PROVIDER_CAPABILITY]);
+    await assert.rejects(client.claimRun(), /effort capability not advertised/);
+  });
+});

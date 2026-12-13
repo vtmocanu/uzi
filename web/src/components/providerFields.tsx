@@ -5,8 +5,9 @@
 //
 // Every string here (URLs, model names) is untrusted and rendered as React text only.
 
-import type { ProviderAuthStyle, ProviderDTO, ProviderModelMap, ProviderModelRole, ProviderProbe } from "../lib/api";
+import type { ProviderAuthStyle, ProviderDTO, ProviderModelEntry, ProviderModelMap, ProviderModelRole, ProviderProbe } from "../lib/api";
 import { sanitizeLabel } from "../lib/sanitizeLabel";
+import { EFFORT_LEVELS } from "./EffortSelect";
 import { Field, Input, Select } from "./ui";
 
 type Engine = ProviderDTO["engine"];
@@ -42,6 +43,9 @@ export const TOOL_RESULT_TEXT: Record<NonNullable<ProviderProbe["tool_result"]>,
   not_run: "Tool use check not run",
 };
 
+// A model-map entry's effort of "off" sends no reasoning effort for that model (issue #5115).
+const EFFORT_OFF = "off";
+
 const MODEL_RE = /^[A-Za-z0-9._:/@-]{1,256}$/;
 const CTX_MIN = 8192;
 const CTX_MAX = 10_000_000;
@@ -52,19 +56,21 @@ const NO_CONTEXT_WARNING =
 const CATALOG_CONTEXT_WARNING =
   "The Claude CLI may apply its own window to model names it recognizes as Anthropic models (for example claude-sonnet-4-5), ignoring both a configured window and uzi's 200k default (measured at Claude Code 2.1.325).";
 
+// "" is Not set (the key is omitted from the saved map); otherwise one of EFFORT_LEVELS or "off".
 interface ModelRow {
   model: string;
   ctx: string;
+  effort: string;
 }
 export type ModelRows = Record<ProviderModelRole, ModelRow>;
 
-export const emptyRows = (): ModelRows => Object.fromEntries([...ROLES, ...CODEX_ROLES].map(({ role }) => [role, { model: "", ctx: "" }])) as ModelRows;
+export const emptyRows = (): ModelRows => Object.fromEntries([...ROLES, ...CODEX_ROLES].map(({ role }) => [role, { model: "", ctx: "", effort: "" }])) as ModelRows;
 
 export function rowsFromMap(map: ProviderModelMap): ModelRows {
   const rows = emptyRows();
   for (const { role } of [...ROLES, ...CODEX_ROLES]) {
     const e = map[role];
-    if (e) rows[role] = { model: e.model, ctx: e.context_window ? String(e.context_window) : "" };
+    if (e) rows[role] = { model: e.model, ctx: e.context_window ? String(e.context_window) : "", effort: e.effort ?? "" };
   }
   return rows;
 }
@@ -72,19 +78,24 @@ export function rowsFromMap(map: ProviderModelMap): ModelRows {
 // buildModelMap validates the rows the way the server does (the server stays
 // authoritative) and returns either the map or the first problem found.
 export function buildModelMap(rows: ModelRows, engine: Engine): { map: ProviderModelMap } | { error: string } {
-  const out: Partial<Record<ProviderModelRole, { model: string; context_window?: number }>> = {};
+  const out: Partial<Record<ProviderModelRole, ProviderModelEntry>> = {};
   for (const { role, label, required } of rolesFor(engine)) {
     const model = rows[role].model.trim();
     const ctx = rows[role].ctx.trim();
+    const effort = rows[role].effort;
     if (model === "") {
       if (required) return { error: `${label} model is required.` };
       if (ctx !== "") return { error: `${label} has a context window but no model.` };
+      if (effort !== "") return { error: `${label} has an effort but no model.` };
       continue;
+    }
+    if (effort !== "" && effort !== EFFORT_OFF && !(EFFORT_LEVELS as readonly string[]).includes(effort)) {
+      return { error: `${label} effort must be one of ${EFFORT_LEVELS.join(", ")} or ${EFFORT_OFF}.` };
     }
     if (!MODEL_RE.test(model)) {
       return { error: `${label} model must be 1-256 characters from letters, digits and . _ : / @ -` };
     }
-    const entry: { model: string; context_window?: number } = { model };
+    const entry: ProviderModelEntry = { model };
     if (ctx !== "") {
       const n = Number(ctx);
       if (!/^\d+$/.test(ctx) || n < CTX_MIN || n > CTX_MAX) {
@@ -92,7 +103,22 @@ export function buildModelMap(rows: ModelRows, engine: Engine): { map: ProviderM
       }
       entry.context_window = n;
     }
+    if (effort !== "") entry.effort = effort as ProviderModelEntry["effort"];
     out[role] = entry;
+  }
+  // The same gateway model (case-insensitively) cannot be both off and not off: the server refuses it.
+  const seen = new Map<string, string>();
+  for (const { role, label } of rolesFor(engine)) {
+    const entry = out[role];
+    if (!entry) continue;
+    const key = entry.model.toLowerCase();
+    const first = seen.get(key);
+    if (first === undefined) {
+      seen.set(key, role);
+    } else if ((out[first as ProviderModelRole]!.effort === EFFORT_OFF) !== (entry.effort === EFFORT_OFF)) {
+      const firstLabel = rolesFor(engine).find((r) => r.role === first)!.label;
+      return { error: `${firstLabel} and ${label} use the same gateway model, so both or neither must set effort ${EFFORT_OFF}.` };
+    }
   }
   return { map: out as ProviderModelMap };
 }
@@ -102,7 +128,7 @@ export function sameModelMap(a: ProviderModelMap, b: ProviderModelMap): boolean 
     const x = a[role];
     const y = b[role];
     if (!x || !y) return !x && !y;
-    return x.model === y.model && (x.context_window ?? null) === (y.context_window ?? null);
+    return x.model === y.model && (x.context_window ?? null) === (y.context_window ?? null) && (x.effort ?? "") === (y.effort ?? "");
   });
 }
 
@@ -122,6 +148,11 @@ export function MappedModels({ engine, map, blankLabel }: { engine: Engine; map:
           <li key={role}>
             {label}: <code>{sanitizeLabel(e.model)}</code>
             {e.context_window ? ` (${e.context_window.toLocaleString()} tokens)` : blankLabel}
+            {e.effort === EFFORT_OFF
+              ? ", effort off (no effort level is sent)"
+              : e.effort && (EFFORT_LEVELS as readonly string[]).includes(e.effort)
+                ? `, effort ${e.effort}`
+                : ""}
           </li>
         );
       })}
@@ -149,7 +180,7 @@ export function ModelMapFields({
         const row = rows[role];
         return (
           <div key={role} className="space-y-1">
-            <div className="grid gap-2 sm:grid-cols-[1fr_12rem]">
+            <div className="grid gap-2 sm:grid-cols-[1fr_12rem_10rem]">
               <Input
                 id={`${idPrefix}-${role}-model`}
                 aria-label={`${label} model${required ? " (required)" : ""}`}
@@ -167,6 +198,20 @@ export function ModelMapFields({
                 value={row.ctx}
                 onChange={(e) => set(role, { ctx: e.target.value })}
               />
+              <Select
+                id={`${idPrefix}-${role}-effort`}
+                aria-label={`${label} effort`}
+                value={row.effort}
+                onChange={(e) => set(role, { effort: e.target.value })}
+              >
+                <option value="">Not set</option>
+                {EFFORT_LEVELS.map((lvl) => (
+                  <option key={lvl} value={lvl}>
+                    {lvl}
+                  </option>
+                ))}
+                <option value={EFFORT_OFF}>off (send no effort)</option>
+              </Select>
             </div>
             {row.model.trim() !== "" && row.ctx.trim() === "" && (
               <p className="text-xs text-warn" data-testid={`ctx-warning-${role}`}>

@@ -9,7 +9,7 @@ vi.mock("../lib/api", async original => {
   const actual = await original<typeof import("../lib/api")>();
   return { ...actual, api: {
     listProviders: vi.fn(), getMySettings: vi.fn(), createProvider: vi.fn(),
-    putProviderKey: vi.fn(), testProvider: vi.fn(), setCodexProviderSource: vi.fn(), setClaudeProviderSource: vi.fn(),
+    putProviderKey: vi.fn(), patchProvider: vi.fn(), testProvider: vi.fn(), setCodexProviderSource: vi.fn(), setClaudeProviderSource: vi.fn(),
   } };
 });
 afterEach(cleanup);
@@ -270,4 +270,63 @@ it("picks an effort level by keyboard, tests, and wraps the effort result at 390
   }
   expect(result.getBoundingClientRect().right).toBeLessThanOrEqual(rowEl.getBoundingClientRect().right + 1);
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+});
+
+// Issue #5115: the per-model effort select beside each model and window input. At 1100px the three
+// controls of a role share one line; at 390px they stack, and nothing overflows the card or the page.
+// Choosing off in the real browser saves a map whose entry carries effort "off" while the sibling entry
+// keeps its own effort ("high"); the saved row then says so.
+it("lays out the model effort select at 1100px and 390px, and saves off for one role only", async () => {
+  const mock = vi.mocked(api);
+  const url = "https://gateway.example.com/v1";
+  let row: ProviderDTO = {
+    id: "ef", name: "effort-gateway", engine: "claude", retired: false, current_revision: 1,
+    protocol: "anthropic_messages", base_url: url, auth_style: "bearer",
+    model_map: { haiku: { model: "gw-small", context_window: 65536 }, sonnet: { model: "gw-large", context_window: 65536, effort: "high" } },
+    credential_mode: null, has_key: true, key_enabled: true, probe: null,
+  };
+  mock.listProviders.mockImplementation(async () => ({ enabled: true, allowed_base_urls: [url], providers: [row] }));
+  mock.getMySettings.mockImplementation(async () => ({ settings: { claude_provider_id: null, codex_provider_id: null } }) as never);
+  mock.patchProvider.mockImplementation(async (_id, body) => { row = { ...row, model_map: body.model_map! }; return { provider: row }; });
+
+  await page.viewport(1100, 900);
+  render(<div className="px-4"><Providers /></div>);
+  const r = within(await screen.findByTestId("provider-ef"));
+  await userEvent.click(r.getByRole("button", { name: "Edit name and models" }));
+  const haikuModel = r.getByLabelText("Haiku model (required)");
+  const haikuCtx = r.getByLabelText("Haiku context window");
+  const haikuEffort = r.getByLabelText("Haiku effort") as HTMLSelectElement;
+  const sonnetEffort = r.getByLabelText("Sonnet effort") as HTMLSelectElement;
+  expect(haikuEffort.value).toBe("");
+  expect(sonnetEffort.value).toBe("high");
+  // Desktop: model, window and effort sit on one line, in that order.
+  const wide = [haikuModel, haikuCtx, haikuEffort].map(el => el.getBoundingClientRect());
+  expect(Math.abs(wide[0].top - wide[2].top)).toBeLessThan(2);
+  expect(wide[1].left).toBeGreaterThanOrEqual(wide[0].right - 1);
+  expect(wide[2].left).toBeGreaterThanOrEqual(wide[1].right - 1);
+
+  await page.viewport(390, 844);
+  await waitFor(() => {
+    const [m, c, e] = [haikuModel, haikuCtx, haikuEffort].map(el => el.getBoundingClientRect());
+    expect(c.top).toBeGreaterThanOrEqual(m.bottom - 1); // stacked on a phone
+    expect(e.top).toBeGreaterThanOrEqual(c.bottom - 1);
+  });
+  for (const el of [haikuEffort, sonnetEffort]) {
+    const box = el.getBoundingClientRect();
+    expect(box.left).toBeGreaterThanOrEqual(0);
+    expect(box.right).toBeLessThanOrEqual(390);
+    expect(box.width).toBeGreaterThan(40);
+  }
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+
+  await userEvent.selectOptions(haikuEffort, "off");
+  await userEvent.click(r.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(mock.patchProvider).toHaveBeenCalledTimes(1));
+  const sent = mock.patchProvider.mock.calls[0][1].model_map!;
+  expect(sent.haiku).toEqual({ model: "gw-small", context_window: 65536, effort: "off" });
+  expect(sent.sonnet).toEqual({ model: "gw-large", context_window: 65536, effort: "high" });
+  const saved = await screen.findByTestId("provider-ef");
+  await waitFor(() => expect(within(saved).queryByRole("button", { name: "Save changes" })).toBeNull());
+  expect(within(saved).getByText(/Haiku:/).closest("li")!.textContent).toContain("effort off (no effort level is sent)");
+  expect(within(saved).getByText(/Sonnet:/).closest("li")!.textContent).toContain("effort high");
 });

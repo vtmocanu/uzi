@@ -31,6 +31,10 @@
 // the five is the server's fixed 400; with no level the user route checks the demo user's own
 // preference for the engine, and the admin route answers not_run level_required. Which levels pass is
 // a property of the gateway, so it keys on the base URL (see GATEWAY_LIMITS).
+//
+// Model-map effort (issue #5115): an entry may carry effort (a level or "off"); validateEfforts mirrors
+// the server's write rules, and the Test applies the probe model's entry: a pinned level replaces the
+// built-in default (source provider_model) and off is not_run with reason model_effort_off.
 
 import type {
   AdminSharedProvider,
@@ -301,8 +305,11 @@ function requestedEffort(effort: string | undefined): EffortLevel | "" {
 }
 
 // The probe model the effort request names: the Claude haiku slot, or the Codex default.
+function probeEntry(engine: ProviderDTO["engine"], map: ProviderModelMap) {
+  return engine === "codex" ? map.default : map.haiku;
+}
 function probeModel(engine: ProviderDTO["engine"], map: ProviderModelMap): string | undefined {
-  return (engine === "codex" ? map.default : map.haiku)?.model;
+  return probeEntry(engine, map)?.model;
 }
 
 // effortCheck builds the check for a level resolved by the caller; with no level it is not_run with
@@ -314,6 +321,10 @@ function effortCheck(
   noLevelReason: NonNullable<ProviderEffortCheck["reason"]>,
 ): ProviderEffortCheck {
   const model = probeModel(def.engine, def.model_map);
+  // An entry whose effort is off sends none whatever was picked (issue #5115): no level, no source.
+  if (probeEntry(def.engine, def.model_map)?.effort === "off") {
+    return { outcome: "not_run", ...(model ? { model } : {}), reason: "model_effort_off" };
+  }
   const base = { ...(model ? { model } : {}), ...(source ? { source } : {}) };
   if (level === "") return { outcome: "not_run", ...base, reason: noLevelReason };
   const accepted = GATEWAY_LIMITS[def.base_url]?.effortLevels ?? EFFORT_LEVELS;
@@ -330,6 +341,9 @@ function userEffortCheck(p: ProviderDTO, requested: EffortLevel | ""): ProviderE
   const stored = mockOrdinaryEffortPreference(p.engine)?.trim() ?? "";
   if (stored === "runtime") return effortCheck(p, "", "user_default", "runtime_default");
   if (isEffortLevel(stored)) return effortCheck(p, stored, "user_default", "runtime_default");
+  // The built-in default yields to a level the probe model's entry pins, as it does for a run.
+  const pinned = probeEntry(p.engine, p.model_map)?.effort;
+  if (isEffortLevel(pinned)) return effortCheck(p, pinned, "provider_model", "runtime_default");
   return effortCheck(p, "medium", "builtin", "runtime_default");
 }
 
@@ -354,6 +368,71 @@ function update(id: string, patch: Partial<ProviderDTO>): ProviderDTO {
   return { ...next };
 }
 
+// The Codex built-in model slugs for which the runtime injects its own default effort, so a model-map
+// entry naming one cannot set effort off (issue #5115). A verbatim copy of `slugs` in
+// fixtures/provider-effort-wire/codex-builtin-slugs.json (the agent keeps a copy the same way);
+// mockApi.providerEffort.test.ts fails when they drift.
+export const MOCK_CODEX_BUILTIN_EFFORT_SLUGS = [
+  "codex-auto-review",
+  "gpt-5.5",
+  "gpt-5.6-luna",
+  "gpt-5.6-sol",
+  "gpt-5.6-terra",
+  "gpt-6-astra",
+  "gpt-6-luna",
+  "gpt-6-sol",
+  "gpt-6.1-sol",
+  "gpt-6.1-terra",
+  "gpt-6.2-astra",
+  "gpt-6.2-sol",
+  "gpt-6.3-astra",
+  "gpt-daybreak-blue-latest",
+  "gpt-daybreak-red-latest",
+] as const;
+
+// Mirror of the server's CodexBuiltinEffortSlug: case-insensitive, the whole name or any "/"-separated
+// segment starts with a pinned slug.
+function codexBuiltinSlug(model: string): string | undefined {
+  for (const seg of model.toLowerCase().split("/")) {
+    const hit = MOCK_CODEX_BUILTIN_EFFORT_SLUGS.find((slug) => seg.startsWith(slug));
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+// A mirror of the server's model-map effort rules (issue #5115): a present effort key must be a string
+// equal to a level or "off" ("", null and other values are refused), a key spelled "Effort" is an invalid
+// effort, and entries naming the same gateway model (case-insensitively) must agree on off.
+function validateEfforts(engine: ProviderDTO["engine"], map: ProviderDTO["model_map"]) {
+  const refuse = (message: string): never => fail(400, "invalid_provider", message);
+  for (const [role, entry] of Object.entries(map)) {
+    const raw = entry as unknown as Record<string, unknown>;
+    const misspelled = Object.keys(raw).some((k) => k !== "effort" && k.toLowerCase() === "effort");
+    const present = "effort" in raw;
+    const value = raw.effort;
+    const valid = typeof value === "string" && (value === "off" || (EFFORT_LEVELS as readonly string[]).includes(value));
+    if (misspelled || (present && !valid)) {
+      refuse(`effort for ${role} must be one of ${EFFORT_LEVELS.join(", ")} or off`);
+    }
+    if (engine === "codex" && value === "off") {
+      const slug = codexBuiltinSlug(entry.model);
+      if (slug) {
+        refuse(`effort off is not supported for gateway model "${entry.model}": the Codex runtime applies its own default effort to built-in model "${slug}"`);
+      }
+    }
+  }
+  const seen = new Map<string, string>();
+  for (const [role, entry] of Object.entries(map)) {
+    const name = entry.model.toLowerCase();
+    const first = seen.get(name);
+    if (first === undefined) {
+      seen.set(name, role);
+    } else if ((map[first as keyof typeof map]?.effort === "off") !== (entry.effort === "off")) {
+      refuse(`model map entries ${first} and ${role} use the same gateway model, so both or neither must set effort off`);
+    }
+  }
+}
+
 function validate(engine: ProviderDTO["engine"], auth: ProviderDTO["auth_style"], map: ProviderDTO["model_map"]) {
   const roles = engine === "codex" ? ["default", "gpt-6-astra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6-luna"] : ["haiku", "sonnet", "opus", "fable"];
   if (engine === "codex" && auth !== "bearer") fail(400, "invalid_provider", "Codex requires Bearer auth");
@@ -361,6 +440,7 @@ function validate(engine: ProviderDTO["engine"], auth: ProviderDTO["auth_style"]
   for (const [role, entry] of Object.entries(map)) {
     if (!roles.includes(role) || !/^[A-Za-z0-9._:/@-]{1,256}$/.test(entry.model) || (entry.context_window !== undefined && (!Number.isInteger(entry.context_window) || entry.context_window < 8192 || entry.context_window > 10000000))) fail(400, "invalid_provider", "invalid model map");
   }
+  validateEfforts(engine, map);
 }
 
 export function mockIssueProviderCandidates(harness?: string | null, model?: string | null, tokenOverride = false) {

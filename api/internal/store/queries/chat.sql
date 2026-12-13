@@ -132,6 +132,10 @@ WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id
       -- read under the claimant row lock by claimChatRun): an older worker would ignore the unknown
       -- `provider` claim key and start the chat with an empty Anthropic token.
       AND (r.model_provider_key_mode IS NULL OR 'claude_provider_v1' = ANY(@worker_protocol_caps::text[]))
+      -- Issue #5115 D5: the per-model effort claim conjunct, the chat twin of ClaimRun's: a provider-bound chat
+      -- whose pinned revision's model_map carries any effort key is claimable only by a worker reporting
+      -- 'provider_model_effort_v1'.
+      AND (r.model_provider_key_mode IS NULL OR fn_provider_effort_protocol_admits(@worker_protocol_caps::text[], r.model_provider_id, r.model_provider_revision))
       -- PRD #1906 M5: the chat lane never claims a profile-bound run. The schema already forbids a
       -- profile-bound chat (runs_egress_profile_not_chat, 00270); this is the claim-side backstop,
       -- so dropping that CHECK could never hand one to the chat executor's full tool set.

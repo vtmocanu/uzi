@@ -2164,3 +2164,33 @@ describe("provider task review: model resolution and effort (issue #4323)", () =
     });
   }
 });
+
+// Issue #5115: a provider map entry mapped with effort off sends no turn/start effort on the advice sink
+// (judge, task review, summary, now and eval grading all run through it); a level entry still sends it.
+describe("provider advice effort off (issue #5115)", () => {
+  for (const [requested, slot, model, effort] of [
+    ["internal-vendor-default", "default", "corp-off", undefined],
+    ["gpt-6-luna", "gpt-6-luna", "corp-level", "high"],
+  ] as const) {
+    it(`the ${slot} slot sends ${effort === undefined ? "no effort" : `effort ${effort}`} for a request carrying high`, async () => {
+      const { createCodexProviderExecutionAuthority } = await import("../src/codex/select.js");
+      const binding = createCodexProviderExecutionAuthority({
+        provider_id: "advice-effort", revision: 1, engine: "codex", protocol: "openai_responses",
+        base_url: "https://gateway.example/v1", auth_style: "bearer", credential: "advice-fixture-key",
+        model_map: { default: { model: "corp-off", effort: "off" }, "gpt-6-luna": { model: "corp-level", effort: "high" } },
+      });
+      const transport = new FakeTransport(authResponder);
+      transport.push(agentMessage("answer")).push(turnCompleted()).end();
+      const client = new Proxy({}, { get: (_target, name) => { throw new Error("vendor call: " + String(name)); } });
+      const factory = makeProductionCodexAdviceHarnessFactory(client as never, noopLog, "/unused", {
+        launchRoot: async () => ({ transport, cwd: "/isolated", dispose: async () => {} }),
+      });
+      const harness = await factory({ runId: "provider-advice-effort", binding });
+      await harness.run(makeAdviceRequest({ model: requested, effort: "high" }), noThrowPolicy);
+      const turn = transport.requests.find(r => r.method === "turn/start")!.params as { model?: string; effort?: string };
+      assert.equal(turn.model, model, slot);
+      assert.equal(Object.hasOwn(turn, "effort"), effort !== undefined, slot);
+      if (effort !== undefined) assert.equal(turn.effort, effort);
+    });
+  }
+});

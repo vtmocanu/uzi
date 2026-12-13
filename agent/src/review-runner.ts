@@ -13,7 +13,7 @@ import { acquireCodexOperationScope, codexOperationAuthorityIdentity } from "./c
 // the structured findings POSTed to `POST /worker/runs/{target}/task-review`.
 
 import os from "node:os";
-import { PROVIDER_LANE_UNSUPPORTED } from "./provider-binding.js";
+import { PROVIDER_LANE_UNSUPPORTED, providerEffortNoticeOnce } from "./provider-binding.js";
 
 import type { WorkerClient } from "./client.js";
 import type { ActiveRunRegistry } from "./active-run-registry.js";
@@ -34,7 +34,7 @@ import {
 import type { Outbox } from "./outbox.js";
 import type { SdkQueryFn } from "./sdk-executor.js";
 import { extractJsonObject } from "./judge-runner.js";
-import { selectCodexExecutionAuthority } from "./codex/select.js"; // PRD #1429 M3: the pure, fail-closed claim-shape discriminator — NOT a Codex class construction
+import { CodexSelectionError, selectCodexExecutionAuthority } from "./codex/select.js"; // PRD #1429 M3: the pure, fail-closed claim-shape discriminator — NOT a Codex class construction
 import type { CodexExecutionAuthority } from "./codex/select.js";
 import type { CodexAdviceHarnessFactory } from "./codex/codex-executor.js"; // type-only — the injected seam, never constructed here
 import { CODEX_TASK_REVIEW_MODEL } from "./codex/task-review-model.js"; // PRD #1551 M2: leaf value import (no runtime dep on the heavy codex-executor)
@@ -158,9 +158,12 @@ export class ReviewRunner {
     for (const k of providerKeys) this.log.addSecret(k);
     try {
       try { if (claim.secrets.provider) selectCodexExecutionAuthority(claim.secrets); }
-      catch {
+      catch (err) {
+        // Issue #5115: the typed `off` refusal reaches the owner as itself; every other selection error stays unsupported.
+        const reason = err instanceof CodexSelectionError && err.reason === "provider_effort_off_unenforceable"
+          ? err.message : PROVIDER_LANE_UNSUPPORTED;
         await safeReportFailed(this.client, this.log, "review", claim.run_id,
-          PROVIDER_LANE_UNSUPPORTED, undefined, claim.claim_generation, this.terminalDeps);
+          reason, undefined, claim.claim_generation, this.terminalDeps);
         return;
       }
       const scope = claim.secrets.codex?.auth_mode === "subscription"
@@ -220,6 +223,9 @@ export class ReviewRunner {
     // the reviewed run still receives a (report-only) result rather than nothing.
     let review: TaskReviewRequest;
     let modelUsage: AdviceUsageSnapshot | undefined;
+    // Issue #5115: the provider-effort notice (one per model), posted with the accounting frame below.
+    const effortNotices: string[] = [];
+    const noteProviderEffort = providerEffortNoticeOnce((text) => { effortNotices.push(text); });
     try {
       const runningAck = await this.client.reportState(reviewRunId, {
         status: "running",
@@ -281,14 +287,14 @@ export class ReviewRunner {
           modelUsage = snapshot;
         };
         if (selection.kind === "codex") {
-          review = await this.reviewCodex(claim, diff, selection.binding, onUsage, signal);
+          review = await this.reviewCodex(claim, diff, selection.binding, onUsage, signal, noteProviderEffort);
         } else {
           const token = claim.secrets?.anthropic_oauth_token?.trim();
           if (!token && !claim.secrets?.provider) {
             this.log.warn("review claim carried no Anthropic token; posting failed review", { run_id: reviewRunId });
             review = { status: "failed", summary: "No Anthropic token available for review.", findings: [] };
           } else {
-            review = await this.review(claim, diff, token ?? "", onUsage, claim.secrets?.provider);
+            review = await this.review(claim, diff, token ?? "", onUsage, claim.secrets?.provider, noteProviderEffort);
           }
         }
       }
@@ -329,11 +335,13 @@ export class ReviewRunner {
       // Single-pass advisory usage uses the existing judge result-frame fold. The
       // advice helper flushes once on success or failure; no evidence posts nothing.
       // Append after any claim-time notes to retain the accounting frame in the trace.
-      if (modelUsage) {
+      // Issue #5115: a provider-effort notice (a `status` text message) precedes the accounting frame in the same post.
+      const posted: Parameters<WorkerClient["postMessages"]>[1] = effortNotices.map((text, i) =>
+        ({ seq: claim.last_seq + 1 + i, kind: "status", agent: "reviewer", payload: { text } }));
+      if (modelUsage) posted.push({ seq: claim.last_seq + 1 + posted.length, kind: "status", agent: "reviewer", payload: { event: "result", modelUsage } });
+      if (posted.length > 0) {
         try {
-          await this.client.postMessages(reviewRunId, [{ seq: claim.last_seq + 1, kind: "status", agent: "reviewer",
-            payload: { event: "result", modelUsage },
-          }], claim.claim_generation);
+          await this.client.postMessages(reviewRunId, posted, claim.claim_generation);
         } catch (err) {
           if (isStaleClaimRefusal(err)) {
             this.log.warn("review claim superseded (stale) at usage post; abandoning", { run_id: reviewRunId });
@@ -404,10 +412,11 @@ export class ReviewRunner {
     claim: ClaimResponse, diff: string, token: string,
     onUsage: (snapshot: AdviceUsageSnapshot) => void,
     provider?: ClaimProviderBinding,
+    onProviderEffortNotice?: (notice: { model: string; text: string }) => void,
   ): Promise<TaskReviewRequest> {
     try {
       const prompt = buildReviewPrompt(diff);
-      const text = await this.runModel(token, prompt, onUsage, provider, configuredReviewModel(claim), configuredReviewEffort(claim));
+      const text = await this.runModel(token, prompt, onUsage, provider, configuredReviewModel(claim), configuredReviewEffort(claim), claim.task_review_effort_builtin === true, onProviderEffortNotice);
       return parseTaskReview(text);
     } catch (err) {
       this.log.warn("review model call failed; posting failed review", {
@@ -427,6 +436,7 @@ export class ReviewRunner {
     claim: ClaimResponse, diff: string, binding: CodexExecutionAuthority,
     onUsage: (snapshot: AdviceUsageSnapshot) => void,
     signal?: AbortSignal,
+    onProviderEffortNotice?: (notice: { model: string; text: string }) => void,
   ): Promise<TaskReviewRequest> {
     try {
       if (!this.codexAdviceHarnessFactory) {
@@ -444,6 +454,10 @@ export class ReviewRunner {
         // PRD #1570 M2: the server-resolved review effort (inheritance already folded in);
         // omitted when the claim carries none or an unknown value.
         ...configuredReviewEffortOpt(claim),
+        // Issue #5115: the claim's `task_review_effort_builtin` flag, never a source token; only a provider-bound
+        // pass ever tells the notice.
+        ...(claim.task_review_effort_builtin === true ? { effortBuiltin: true } : {}),
+        ...(onProviderEffortNotice ? { onProviderEffortNotice } : {}),
         homeRoot: this.homeRoot,
         homePrefix: "uzi-review-",
         label: "review",
@@ -467,12 +481,16 @@ export class ReviewRunner {
 
   private async runModel(
     token: string, prompt: string, onUsage: (snapshot: AdviceUsageSnapshot) => void,
-    provider?: ClaimProviderBinding, model?: string, effort?: HarnessEffort,
+    provider?: ClaimProviderBinding, model?: string, effort?: HarnessEffort, effortBuiltin = false,
+    onProviderEffortNotice?: (notice: { model: string; text: string }) => void,
   ): Promise<string> {
     return runReadOnlyModelPass({
       token,
       ...(model ? { model } : {}),
       ...(effort ? { effort } : {}),
+      // Issue #5115: the claim's `task_review_effort_builtin` flag, never a source token.
+      ...(effortBuiltin ? { effortBuiltin: true } : {}),
+      ...(onProviderEffortNotice ? { onProviderEffortNotice } : {}),
       ...(provider ? { provider } : {}),
       systemPrompt: REVIEW_SYSTEM_PROMPT,
       prompt,

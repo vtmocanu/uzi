@@ -1,8 +1,8 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
-  diagnosticNamesEffort, harnessDiagnostic, noControlFailure, projectRequest,
-  type CapturedRequest, type WireProtocol,
+  diagnosticNamesEffort, effortEvidence, findControlRequest, findControlRequests, harnessDiagnostic, noControlFailure, projectRequest,
+  sendsNoEffort, type CapturedRequest, type ControlSpec, type WireProtocol,
 } from "./provider-effort-wire-capture.js";
 
 // Issue #5112: unit tests of the shared wire-capture helpers, on synthetic requests. The real
@@ -125,5 +125,42 @@ describe("harness diagnostic and its classification", () => {
     assert.match(e.message, /^no request met the positive control/);
     assert.match(e.message, /connection refused/);
     assert.equal(/decision 9/.test(e.message), false);
+  });
+});
+
+describe("the all-matching control and the effort evidence (issue #5115)", () => {
+  const spec: ControlSpec = { pathname: "/gw/v1/messages", authStyle: "bearer", key: "synthetic-key-words", model: "corp-opus", marker: "MARK", promptField: "messages" };
+  const headers = { authorization: "Bearer synthetic-key-words", "content-type": "application/json" };
+  const matching = (extra: Record<string, unknown> = {}, h: Record<string, string> = {}): CapturedRequest => ({
+    url: "/gw/v1/messages?beta=true", headers: { ...headers, ...h },
+    body: JSON.stringify({ model: "corp-opus", messages: [{ role: "user", content: "MARK hello" }], ...extra }),
+  });
+  const wrongModel = (): CapturedRequest => ({ ...matching(), body: JSON.stringify({ model: "other", messages: [{ role: "user", content: "MARK" }] }) });
+
+  it("findControlRequests returns every request that meets the control, findControlRequest only the first", () => {
+    const a = matching({ n: 1 });
+    const b = matching({ n: 2 });
+    const all = [wrongModel(), a, wrongModel(), b];
+    assert.deepEqual(findControlRequests(all, spec), [a, b]);
+    assert.equal(findControlRequest(all, spec), a);
+    assert.deepEqual(findControlRequests([wrongModel()], spec), []);
+  });
+
+  it("reports a body field naming effort, at any object depth, with its value", () => {
+    const e = effortEvidence(matching({ output_config: { effort: "high" }, nested: { deep: { reasoning_effort: "low" } } }));
+    assert.deepEqual(e.fields, { "output_config.effort": "high", "nested.deep.reasoning_effort": "low" });
+    assert.equal(sendsNoEffort(matching({ output_config: { effort: "high" } })), false);
+  });
+
+  it("reports an effort beta token (also among other tokens) and an effort-named header, never an unrelated beta", () => {
+    const withBeta = matching({}, { "anthropic-beta": "claude-code-20250219,effort-2025-11-24,context-1m-2025-08-07" });
+    assert.deepEqual(effortEvidence(withBeta).betas, ["effort-2025-11-24"]);
+    assert.equal(sendsNoEffort(withBeta), false);
+    assert.deepEqual(effortEvidence(matching({}, { "x-reasoning-level": "3" })).headers, ["x-reasoning-level"]);
+    assert.equal(sendsNoEffort(matching({}, { "anthropic-beta": "claude-code-20250219,interleaved-thinking-2025-05-14" })), true);
+  });
+
+  it("a request with no effort member, beta or header sends none; prompt text that says effort is not a member", () => {
+    assert.equal(sendsNoEffort(matching({ system: "give it your best effort", tools: [{ name: "effort", input_schema: { properties: { effort: {} } } }] })), true);
   });
 });

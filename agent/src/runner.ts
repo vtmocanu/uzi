@@ -278,7 +278,7 @@ import {
   latchOnUnattributedUnreadable,
   residueQuarantine,
 } from "./residue-quarantine.js";
-import { ProviderLaneUnsupportedError } from "./provider-binding.js";
+import { PROVIDER_EFFORT_OFF_UNENFORCEABLE, ProviderLaneUnsupportedError, providerEffortNoticeOnce, type ProviderEffortNotice } from "./provider-binding.js";
 import { makeTextRedactor, providerKeyForms, REDACTION_WITHHELD, redactNonClosingReason, SecretSet } from "./redact.js";
 import { CredentialHolder } from "./credential-holder.js";
 import { coordinateCodexSwitchPreflight, type CodexSwitchAuthority, type CodexSwitchOperation } from "./codex-switch-preflight.js";
@@ -2077,9 +2077,10 @@ class DataVolumeWaitShutdown extends Error {
  *  throwers emit (provision-run appends `: <detail>` after REASON_PROVISION_FAILED;
  *  sdk-executor throws REASON_NO_TOKEN verbatim), and, by EXACT match, the static
  *  REASON_PLAN_MISSING both executors throw for a planning turn that stayed prose-only
- *  (issue #1593). Two more `<reason>: ` prefixes map as well: worker_residue_blocked
- *  (issue #1783) and skills_plugin_load_failed (issue #1888, the sdk-executor trip for a
- *  skills run whose plugin failed to load). Ordinary agent failures return undefined, so `fail_origin` is omitted
+ *  (issue #1593). Three more `<reason>: ` prefixes map as well: worker_residue_blocked
+ *  (issue #1783), skills_plugin_load_failed (issue #1888, the sdk-executor trip for a
+ *  skills run whose plugin failed to load) and provider_effort_off_unenforceable (issue
+ *  #5115, the Codex claim refusal before anything is sent). Ordinary agent failures return undefined, so `fail_origin` is omitted
  *  and the server defaults them to 'agent_failure'. Sent unvalidated; the server
  *  allowlists it. */
 export function failOriginForReason(rawReason: string): string | undefined {
@@ -2090,6 +2091,10 @@ export function failOriginForReason(rawReason: string): string | undefined {
   if (rawReason.startsWith(`${REASON_WORKER_RESIDUE_BLOCKED}: `)) return "worker_residue_blocked";
   // issue #1888: sdk-executor trips a skills run whose skills plugin reported load errors.
   if (rawReason.startsWith(`${REASON_SKILLS_PLUGIN_LOAD_FAILED}: `)) return "skills_plugin_load_failed";
+  // issue #5115 (O1): the claim-admission refusal of a Codex provider binding whose `off` entry cannot be
+  // honoured. Nothing started (FailClosedExecutor throws before any model work), so it is a pre-start
+  // infra failure exactly like REASON_NO_TOKEN: the judge skips it.
+  if (rawReason.startsWith(`${PROVIDER_EFFORT_OFF_UNENFORCEABLE}: `)) return "credential_unavailable";
   return undefined;
 }
 
@@ -3220,6 +3225,10 @@ interface RunFlight {
   readonly redact: SecretSet["payload"];
   readonly redactText: SecretSet["text"];
   readonly batcher: MessageBatcher;
+  /** Issue #5115: the run's ONE provider-effort notice sink: every consumer (the executor's lead, subagents and
+   *  summary passes, the Now summary, the PR-description publisher) shares it, so a gateway model is told once
+   *  per claim (a resumed run, which gets a new claim, announces again). */
+  readonly providerEffortNotice: (notice: ProviderEffortNotice | undefined) => void;
   readonly cancel: FlightCancel;
   readonly steering: SteeringChannel;
   /** PRD #1247 M5b: the claim-lane generation THIS claim holds (from claim.claim_generation).
@@ -3771,6 +3780,10 @@ function phaseSwitchHoldText(
       : `Paused: the runtime kept the ${kept} ${noun} ${have} instead of switching back to the planning ${noun} ${want}. ${tail}`;
   };
   if (cause === "model_mismatch") return mismatch("model");
+  if (cause === "effort_mismatch" && requested.effortOff === true) {
+    // Issue #5115: no effort was expected; say so rather than naming an unknown requested value.
+    return `Paused: the runtime kept the ${kept} effort ${clip(observed.effort)} but no effort was expected: the provider maps this model with effort off. ${tail}`;
+  }
   if (cause === "effort_mismatch") return mismatch("effort");
   if (cause === "timeout" || cause === "malformed") {
     return `Paused: the runtime's settings could not be verified before switching models. ${tail}`;
@@ -14403,6 +14416,12 @@ export class RunRunner {
       pass: flight.publicationOnly ? null : this.deliverySummaryRunner(),
       log: runLog,
       emit: (text) => batcher.emit({ kind: "status", agent: "worker", payload: { text } }),
+      // Issue #5115: the run's shared notice sink (never a sink of the publisher's own), behind the same claim
+      // fence as the usage below: a fenced (lost) claim says nothing and does not consume the model's once.
+      effortNotice: (notice) => {
+        if (flight.steering.claimFence() !== undefined) return;
+        flight.providerEffortNotice(notice);
+      },
       // Issue #2686: the PR-description editor pass's spend, emitted while the batcher is open
       // (publishing is awaited before it closes); a fenced (lost) claim emits nothing.
       emitUsage: (u) => {
@@ -15068,6 +15087,7 @@ export class RunRunner {
       redact,
       redactText,
       batcher,
+      providerEffortNotice: providerEffortNoticeOnce((text) => batcher.emit({ kind: "status", agent: "worker", payload: { text } })),
       cancel: flightCancel,
       steering,
       claimGeneration,
@@ -18237,6 +18257,9 @@ export class RunRunner {
               // Placeholder only: every call overrides it with the credential snapshot (deps.credential).
               token: flight.credential?.current().token ?? "",
               ...(claim.secrets.provider ? { provider: claim.secrets.provider } : {}),
+              // Issue #5115: the Now pass is uzi's built-in effort, so a provider map level applies to it (only a
+              // provider-bound pass ever calls this); one `status` message per model for this run.
+              onProviderEffortNotice: flight.providerEffortNotice,
               homeRoot: this.nowSummaryOpts.homeRoot,
               queryFn: this.nowSummaryOpts.queryFn,
             },
@@ -18396,6 +18419,7 @@ export class RunRunner {
       // PRD #3244: the one lead-config reporter of this claim. Executors, harnesses and epochs only
       // call it; inactive unless the claim carries default_effort_source.
       leadConfig,
+      providerEffortNotice: flight.providerEffortNotice,
       ...(codexCatalogReportActive(claim.config?.codex_catalog_context, claim.claim_generation)
         ? {
           // Issue #3251: one catalog-default reporter, only for a well-formed context.

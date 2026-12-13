@@ -1212,3 +1212,46 @@ test("provider-backed pairwise usage containment: a valid preference is accepted
   assert.equal(uploaded.find(text => text.includes(body)), undefined, "no part of the gateway key may reach an upload");
   assert.deepEqual(await fs.readdir(directory), []);
 });
+
+// Issue #5115: the pairwise grade claim's `default_effort_builtin` is the only thing that lets a provider
+// model-map level replace the reviewer's effort; an explicit pin (no flag) stands.
+for (const builtin of [true, false]) test(`pairwise provider effort: default_effort_builtin=${builtin} ${builtin ? "takes the mapped level" : "keeps the pinned level"}`, async t => {
+  const { fixture, git, cache, baseSha, directory } = await setup(t);
+  const artifacts: { base_sha: string; tree_sha: string; patch: string }[] = [];
+  for (const text of ["First proposed replacement for the line.", "A second, independent replacement of the line."]) {
+    await fs.writeFile(path.join(fixture.originPath, "README.md"), text + "\n");
+    git("add", "README.md");
+    artifacts.push({ base_sha: baseSha, tree_sha: git("write-tree").toString().trim(),
+      patch: git("diff", "--no-ext-diff", "--no-textconv", "--cached", "--binary", "--full-index", baseSha).toString("base64") });
+  }
+  const efforts: unknown[] = [];
+  const queryFn = (async function* (request) {
+    efforts.push(request.options!.effort);
+    for await (const frame of request.prompt) void frame;
+    yield { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: '{"rubric_version":1,"preference":"X"}' }] } };
+    yield { type: "result", subtype: "success", is_error: false, modelUsage: { "test-sonnet": { inputTokens: 1, outputTokens: 1 } } };
+  }) as SdkQueryFn;
+  const claim = {
+    kind: "eval_grade", run_id: "effort-pair-run", claim_generation: 1, repo: { clone_url: fixture.originPath },
+    config: { default_model: "sonnet", default_effort: "medium", ...(builtin ? { default_effort_builtin: true } : {}) },
+    eval_grade: { mode: "pairwise", harness: "claude", wall_deadline_at: new Date(Date.now() + 15_000).toISOString() },
+    secrets: { forge_pat: "", provider: { engine: "claude", provider_id: "effort-pair-reviewer", revision: 1,
+      base_url: "https://reviewer.invalid", protocol: "anthropic_messages", auth_style: "bearer", credential: "effort-pair-" + randomUUID(),
+      model_map: { haiku: { model: "test-haiku" }, sonnet: { model: "test-sonnet", effort: "low" }, opus: { model: "test-opus" } },
+    } },
+  } as EvalGradeClaim;
+  const results: string[] = [];
+  await runEvalGrade(claim, {
+    client: {
+      fetchEvalGradeInput: async () => decodeEvalGradeInput({ mode: "pairwise", artifacts, prompt: "Frozen task and blinded proposals" }),
+      postEvalGradeResult: async (_id, _generation, result) => { results.push(result); },
+    },
+    pairwise: { queryFn, buildCodex: async () => assert.fail("a Claude provider must not build a Codex harness") },
+    claude: { runGrade: async () => assert.fail("pairwise must not launch the single-grade checker") },
+    codex: { runGrade: async () => assert.fail("pairwise must not launch the single-grade checker") },
+    git: cache, log: nullLogger(), homeRoot: directory, signal: new AbortController().signal,
+    deadline: Date.now() + 15_000, postUsage: async () => {},
+  });
+  assert.equal(results.length, 1, "the grade settled");
+  assert.deepEqual(efforts, [builtin ? "low" : "medium"]);
+});

@@ -370,20 +370,34 @@ type runFenceQueries interface {
 // caller must already be inside the transaction the run write runs in, and must lock the worker
 // before the run row. Setting the opt-ins is harmless for a run that is enrolled in neither.
 func optInRunFences(ctx context.Context, q runFenceQueries, workerID uuid.UUID, workerLocked bool) error {
+	_, _, err := optInRunFencesRow(ctx, q, workerID, workerLocked)
+	return err
+}
+
+// optInRunFencesRow is optInRunFences returning the worker row it locked FOR UPDATE, so a caller that needs
+// the claimant's registered capabilities under that lock reads them without a second statement (the claim
+// finisher's effort-gated fence, issue #5115 D5). locked is false, and the row zero, when workerLocked said the
+// caller already held the lock (nothing was locked here) or on an error.
+func optInRunFencesRow(ctx context.Context, q runFenceQueries, workerID uuid.UUID, workerLocked bool) (row store.Worker, locked bool, err error) {
 	if !workerLocked {
-		if _, err := q.GetWorkerForUpdate(ctx, workerID); err != nil {
+		w, err := q.GetWorkerForUpdate(ctx, workerID)
+		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				// The worker row is gone (deleted). Callers that tolerate that (the owner
 				// Resume and the completion-hold continue) still need the opt-ins for the side
 				// row write that follows, so set them and report the missing row.
 				if optErr := q.OptInRunFences(ctx); optErr != nil {
-					return optErr
+					return store.Worker{}, false, optErr
 				}
 			}
-			return err
+			return store.Worker{}, false, err
 		}
+		row, locked = w, true
 	}
-	return q.OptInRunFences(ctx)
+	if err := q.OptInRunFences(ctx); err != nil {
+		return store.Worker{}, false, err
+	}
+	return row, locked, nil
 }
 
 // publicationEnrollmentReader is the statement surface that reads a run's active enrollment.

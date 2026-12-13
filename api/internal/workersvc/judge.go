@@ -1367,8 +1367,10 @@ func (s *Service) assembleJudgeClaim(ctx context.Context, wkr store.Worker, run 
 			QuestionMax:            s.p.QuestionMax,
 			QuestionTimeoutSeconds: s.p.QuestionTimeoutSeconds,
 			DefaultEffort:          resolveHarnessEffortPtr(Harness(run.Harness), defaultEffort),
-			ToolPackages:           []string{},
-			DeniedToolPackages:     toolprofile.DenylistNames(),
+			// The same resolution that produced DefaultEffort (issue #5115).
+			DefaultEffortBuiltin: resolveHarnessEffortBuiltin(Harness(run.Harness), defaultEffort),
+			ToolPackages:         []string{},
+			DeniedToolPackages:   toolprofile.DenylistNames(),
 		},
 	}
 

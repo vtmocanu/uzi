@@ -1,7 +1,7 @@
 import "../index.css";
 import { afterEach, expect, it, vi } from "vitest";
 import { page, userEvent } from "vitest/browser";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { AdminSharedProviders } from "./AdminSharedProviders";
 import { api, type AdminSharedProvider, type User } from "../lib/api";
@@ -80,7 +80,7 @@ it("defaults the create form to Claude at 390px, and a switch to Codex hides x-a
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
 });
 
-it("keeps the Codex edit form's focus order: name, then each Codex slot's model and window, then Save", async () => {
+it("keeps the Codex edit form's focus order: name, then each Codex slot's model, window and effort, then Save", async () => {
   await page.viewport(390, 844);
   const mock = vi.mocked(api);
   const row: AdminSharedProvider = {
@@ -99,16 +99,18 @@ it("keeps the Codex edit form's focus order: name, then each Codex slot's model 
     form.getByLabelText("Provider name"),
     form.getByLabelText("Default model (required)"),
     form.getByLabelText("Default context window"),
+    form.getByLabelText("Default effort"),
     form.getByLabelText("gpt-6-astra model"),
     form.getByLabelText("gpt-6-astra context window"),
+    form.getByLabelText("gpt-6-astra effort"),
   ];
   expected[0].focus();
   for (const el of expected.slice(1)) {
     await userEvent.tab();
     expect(document.activeElement).toBe(el);
   }
-  // The last slot's window is followed by Save, then Cancel.
-  form.getByLabelText("gpt-6-luna context window").focus();
+  // The last slot's effort select is followed by Save, then Cancel.
+  form.getByLabelText("gpt-6-luna effort").focus();
   await userEvent.tab();
   expect(document.activeElement).toBe(form.getByRole("button", { name: "Save changes" }));
   await userEvent.tab();
@@ -285,4 +287,40 @@ it("picks a level by keyboard and keeps the Your last Test card through the post
   expect(controls.scrollWidth).toBeLessThanOrEqual(controls.clientWidth + 1);
   expect(panel.scrollWidth).toBeLessThanOrEqual(panel.clientWidth + 1);
   expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+});
+
+// Issue #5115: the shared form carries the same per-model effort select. Keyboard-only: the select
+// is reached by Tab after the window input, takes a level by typing, and the page does not overflow
+// at phone width.
+it("reaches the effort select by keyboard after the window input at 390px, and saves the level", async () => {
+  await page.viewport(390, 844);
+  const mock = vi.mocked(api);
+  const url = "https://gateway.example.com/v1";
+  const row: AdminSharedProvider = {
+    id: "s1", name: "platform-gateway", engine: "claude", retired: false, current_revision: 1,
+    protocol: "anthropic_messages", base_url: url, auth_style: "bearer",
+    model_map: { haiku: { model: "platform-small", context_window: 65536 } },
+    credential_mode: "per_user_key", selected_user_count: 0, attached_key_count: 0, operator_all_users: false, named_grant_count: 0,
+  };
+  mock.adminListSharedProviders.mockResolvedValue({ providers: [row] });
+  mock.listProviders.mockResolvedValue({ enabled: true, allowed_base_urls: [url], providers: [] });
+  mock.adminPatchSharedProvider.mockResolvedValue({ provider: row });
+  render(<MemoryRouter><div className="px-4"><AdminSharedProviders /></div></MemoryRouter>);
+  await screen.findByRole("list", { name: "Shared providers" });
+  await userEvent.click(screen.getByRole("button", { name: `Edit ${row.name}` }));
+  const form = within(screen.getByRole("form", { name: `Edit ${row.name}` }));
+  const ctx = form.getByLabelText("Haiku context window");
+  ctx.focus();
+  await userEvent.tab();
+  const effort = form.getByLabelText("Haiku effort") as HTMLSelectElement;
+  expect(document.activeElement).toBe(effort);
+  await userEvent.selectOptions(effort, "xhigh");
+  expect(effort.value).toBe("xhigh");
+  const box = effort.getBoundingClientRect();
+  expect(box.right).toBeLessThanOrEqual(390);
+  expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+  await userEvent.click(form.getByRole("button", { name: "Save changes" }));
+  await waitFor(() => expect(mock.adminPatchSharedProvider).toHaveBeenCalledWith("s1", {
+    model_map: { haiku: { model: "platform-small", context_window: 65536, effort: "xhigh" } },
+  }));
 });

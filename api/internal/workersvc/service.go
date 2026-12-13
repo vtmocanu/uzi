@@ -4073,6 +4073,12 @@ func requestActivePairs(snap *ActiveSnapshot) ([]uuid.UUID, []int64) {
 	return ids, gens
 }
 
+// claimAssemblyRequeuer is the optional exact-claim requeue surface of recoverClaimAssembly's effort arm (the
+// codexStore idiom): *store.Queries satisfies it, a unit fake that does not model it fails the arm closed.
+type claimAssemblyRequeuer interface {
+	RequeueClaimAssemblyExact(ctx context.Context, arg store.RequeueClaimAssemblyExactParams) (int64, error)
+}
+
 // recoverClaimAssembly turns a failed CHAT-lane claim assembly into the right
 // terminal/transient outcome, always reporting idle (nil payload) to the caller so a
 // broken claim never wedges the worker's poll loop. The run lane no longer comes here:
@@ -4100,6 +4106,24 @@ func (s *Service) recoverClaimAssembly(ctx context.Context, run store.Run, err e
 			return rerr
 		}
 		return nil // idle; the run is queued again, awaiting unlock
+	case errors.Is(err, errProviderEffortCapabilityMissing):
+		// Issue #5115 D5: a provider chat whose frozen revision carries a per-model effort was claimed by a worker
+		// that does not advertise provider_model_effort_v1 (found at assembly, or by the finish transaction's
+		// effort fence after a registration change). Transient, like a locked vault: back to queued for a capable
+		// worker, nothing delivered. Unlike the vault arm it is fenced on the exact claim (worker and claim
+		// generation); a fence miss is another writer's settlement, so the chat reports idle either way. The next
+		// ClaimChatRun excludes this worker through its own effort term. A store without the exact requeue
+		// returns the error rather than requeue unfenced.
+		rq, ok := s.q.(claimAssemblyRequeuer)
+		if !ok {
+			return err
+		}
+		if _, rerr := rq.RequeueClaimAssemblyExact(ctx, store.RequeueClaimAssemblyExactParams{
+			ID: run.ID, WorkerID: run.WorkerID, ClaimGeneration: run.ClaimGeneration,
+		}); rerr != nil {
+			return rerr
+		}
+		return nil
 	case errors.Is(err, errCredentialUnavailable) || errors.Is(err, errToolPackagesRejected) || errors.Is(err, errGuardrailBlockedClaim):
 		// A guardrail block at claim (D1 layer 3) is TERMINAL — fail-closed even on a
 		// forge blip (R4; the user restarts after fixing protection), matching

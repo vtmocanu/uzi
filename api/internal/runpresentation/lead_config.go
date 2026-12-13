@@ -238,7 +238,28 @@ func isRuntimeReport(evidence *string) bool {
 	return false
 }
 
+// providerEffortOffText is the configured fact of a row whose model resolves to a provider model-map entry
+// with effort off, with the requested effort and its source in the parenthetical, e.g. "configured: effort
+// off for this provider model (requested high, this run)". It never reads the observation.
+func providerEffortOffText(p apitypes.LeadPhaseConfigDTO) string {
+	requested := "requested " + leadcfg.SourceLabel("effort", string(leadcfg.EffortModeRuntimeDefault), p.Harness)
+	if p.RequestedEffortMode != string(leadcfg.EffortModeRuntimeDefault) && p.RequestedEffort != nil && *p.RequestedEffort != "" {
+		requested = "requested " + *p.RequestedEffort
+		if label := leadcfg.SourceLabel("effort", p.RequestedEffortSource, p.Harness); label != "" {
+			requested += ", " + label
+		}
+	}
+	return leadcfg.ProviderEffortOffLabel + " (" + requested + ")"
+}
+
 func effortText(p apitypes.LeadPhaseConfigDTO) string {
+	if p.ProviderEffortOff {
+		// The configured fact first, then any observed level on its own, so a contradiction stays visible.
+		if obs, ok := concreteObserved(p); ok {
+			return providerEffortOffText(p) + "; observed " + obs
+		}
+		return providerEffortOffText(p)
+	}
 	runtimeDefault := leadcfg.SourceLabel("effort", string(leadcfg.EffortModeRuntimeDefault), p.Harness)
 	obs, hasObs := concreteObserved(p)
 	if p.RequestedEffortMode == string(leadcfg.EffortModeRuntimeDefault) {
@@ -274,6 +295,10 @@ func rowLines(p apitypes.LeadPhaseConfigDTO, fallbackHarness string) []string {
 		lines = append(lines, leadcfg.SourceLabel("effort", string(leadcfg.EffortModeRuntimeDefault), harness))
 	} else {
 		lines = append(lines, valueLine(*p.RequestedEffort, leadcfg.SourceLabel("effort", p.RequestedEffortSource, harness)))
+	}
+
+	if p.ProviderEffortOff {
+		lines = append(lines, providerEffortOffText(p))
 	}
 
 	lines = append(lines, "runtime: "+observedModelText(p), "effort: "+observedEffortText(p))

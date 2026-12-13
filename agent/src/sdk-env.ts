@@ -31,6 +31,7 @@ import { applyGoMemLimitDefault, goConcurrencyEnv } from "./go-concurrency.js";
 import { runnerPath, runnerTmpdir, uidSplitActive } from "./runner-uid.js";
 import { TrustedExecutionRefusal } from "./trusted-execution-refusal.js";
 import type { ClaimRunEnvVar } from "./protocol.js";
+import type { ProviderModelEffort } from "./harness.js";
 import { foldRunEnv, runEnvInjectedSet, type RunEnvInjectedSet, type RunEnvInjection } from "./run-env-inject.js";
 import { RUN_ATTEMPT_ENV, RUN_CLONE_ENV, RUN_CLONE_KEY_ENV, WORKER_SPAWN_ENV } from "./worker-spawn-mark.js";
 
@@ -60,6 +61,9 @@ export const PROTECTED_ENV_KEYS: ReadonlySet<string> = new Set([
   "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
   "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
   "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+  // Issue #5115: the worker-built per-model capability list that removes the effort parameter from a
+  // model map entry whose effort is "off". A provisioned or user variable must never add or clear it.
+  "CLAUDE_CODE_MODEL_CAPABILITIES",
   // The CLI's extra CA bundle (UZI_CLI_CA_FILE below). Worker-set; a provisioned var must
   // never point the CLI's TLS trust at a file of its choosing.
   "NODE_EXTRA_CA_CERTS",
@@ -99,6 +103,7 @@ export interface SdkAttemptEnv {
 export interface SdkProviderModel {
   model: string;
   context_window?: number;
+  effort?: ProviderModelEffort;
 }
 
 /** PRD #4320 module 6: the credential the Claude CLI runs under. `oauth` is the vendor subscription
@@ -169,6 +174,19 @@ function smallestContextWindow(modelMap: Extract<SdkCredential, { kind: "provide
   return min;
 }
 
+/** Issue #5115: the CLI's per-model capability list (`<model>=-effort`, `;`-joined). A listed model gets no
+ *  `output_config.effort` and no effort beta, whatever the options, a subagent definition, the settings, the
+ *  effort env or a resume says; the CLI compares the lowercased model name, so the entry is lowercased.
+ *  Gateway model names are validated to [A-Za-z0-9._:/@-] (they cannot carry the grammar's `;`, `=`, `,` or `*`).
+ *  Undefined when no mapped model is "off". */
+function providerEffortOffCapabilities(modelMap: Extract<SdkCredential, { kind: "provider" }>["modelMap"]): string | undefined {
+  const entries = new Set<string>();
+  for (const m of Object.values(modelMap)) {
+    if (m?.effort === "off") entries.add(`${m.model.toLowerCase()}=-effort`);
+  }
+  return entries.size > 0 ? [...entries].join(";") : undefined;
+}
+
 /** The credential-specific keys of {@link buildSdkEnv}, in the order the OAuth env always had them. */
 function credentialEnv(credential: SdkCredential): Record<string, string | undefined> {
   if (credential.kind === "oauth") {
@@ -184,6 +202,7 @@ function credentialEnv(credential: SdkCredential): Record<string, string | undef
     env[key] = credential.modelMap[alias as keyof typeof MODEL_ALIAS_ENV]?.model;
   }
   env.ANTHROPIC_SMALL_FAST_MODEL = credential.modelMap.haiku.model;
+  env.CLAUDE_CODE_MODEL_CAPABILITIES = providerEffortOffCapabilities(credential.modelMap);
   env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = "1";
   env.CLAUDE_CODE_MAX_CONTEXT_TOKENS = String(smallestContextWindow(credential.modelMap) ?? PROVIDER_FALLBACK_CONTEXT_WINDOW);
   return env;

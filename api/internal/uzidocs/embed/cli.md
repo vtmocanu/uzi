@@ -3144,6 +3144,9 @@ uzi provider create --name corp-gw --base-url https://gw.example.com/anthropic \
 uzi provider create --engine codex --name code-gw --base-url https://gw.example.com/openai \
   --model default=gw-model-a:200000 --model gpt-6-sol=gw-model-b:200000
 uzi provider edit corp-gw --name corp --model haiku=corp-haiku:200000
+uzi provider create --name corp-gw2 --base-url https://gw.example.com/anthropic \
+  --model haiku=corp-haiku --model sonnet=corp-sonnet \
+  --model-effort haiku=off --model-effort sonnet=high   # per-model reasoning effort
 uzi provider test corp                         # auth, tool-call and effort results, separately
 uzi provider test corp --effort high           # check a named effort level
 uzi provider retire corp
@@ -3159,6 +3162,23 @@ accepts `bearer` only. `--model` is `alias=model[:context_window]` and repeatabl
 replaces the whole map. A trailing `:0` stays part of the model id; any other all-digit suffix
 after the last colon is read as the context window.
 
+`--model-effort alias=LEVEL|off` is repeatable on `create` and `edit` and sets the reasoning effort
+of one mapped model. `LEVEL` is `low`, `medium`, `high`, `xhigh` or `max` and replaces only uzi's
+built-in default for that model: any explicit choice (a run override, a template pin, your
+saved preference, an eval pin) still wins. `off` sends no effort for that model whatever was requested. Without the flag
+the run's own effort applies. The alias (matched without regard to case) must also be given with
+`--model`; an alias with no `--model`, a repeated alias, a value without `=` and a value other than
+the six words are usage errors (exit 2), and so is the same gateway model set `off` on one alias and
+not `off` on another. On a Codex provider, `off` for a gateway model name that matches one of the
+Codex runtime's built-in model names (the match is broader than equality, see the page linked
+below) is refused the same way (`invalid provider profile: ...`) before anything is written. `edit` replaces the
+whole model map, so `--model-effort` needs `--model` there (a usage error without it) and an effort
+you do not repeat is dropped. `list` shows an effort after the entry as `alias=model[:window] (effort
+X)`, and `--json` carries `effort` on each model entry. See [Per-model reasoning
+effort](./providers.md#per-model-reasoning-effort) for the precedence, the wire behaviour, the
+`provider_model_effort_v1` worker capability and the rollout order (enable it only after every API
+replica is upgraded).
+
 The `--model` vocabulary is per engine. Claude: `haiku` (required), `sonnet`, `opus`, `fable`.
 Codex: `default` (required) plus the optional Codex model ids `gpt-6-astra`, `gpt-5.6-sol`,
 `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.3-astra` and `gpt-6-luna`. A Codex model the map does not name resolves through
@@ -3173,15 +3193,19 @@ model, a run override or a subagent." and "No result certifies full compatibilit
 The effort line is `effort: <outcome> (<level>, model <model>)` with the outcome `accepted`,
 `rejected` or `inconclusive`, or `Effort check not run: <reason>` (the web's wording) with one of
 "authentication did not succeed", "Runtime default (no effort level is sent)", "this provider is
-tested only with an explicit level (pass --effort)" or "this gateway has no effort value to send for
+tested only with an explicit level (pass --effort)", "this provider model sets effort off (no effort
+level is sent)" (`model_effort_off`) or "this gateway has no effort value to send for
 this level"; a reason the CLI does not know prints `Effort check not run: reason not recognised`. A
 server that predates the check prints `effort: not reported by this server`.
 
 `--effort <level>` (`low`, `medium`, `high`, `xhigh` or `max`) picks the level to check; any other
 value is a usage error (exit 2) before anything is sent. Without it, the level is your own effort
-preference for the provider's engine, and a Runtime default preference sends no effort
-(`not run`). `--json` adds `effort_check` with `outcome`, `level`, `model` (the probe model),
-`source` (`requested`, `user_default` or `builtin`) and `reason` (`not_run` only); it is omitted when
+preference for the provider's engine, except that when you have none saved (uzi's built-in default)
+the level pinned on the probe model's entry, if there is one, is checked instead; a Runtime default
+preference sends no effort (`not run`). A probe model whose entry sets effort `off` is never sent
+one, so the check is `not run` with `model_effort_off` even when you passed `--effort`. `--json` adds
+`effort_check` with `outcome`, `level`, `model` (the probe model), `source` (`requested`,
+`user_default`, `provider_model` or `builtin`) and `reason` (`not_run` only); it is omitted when
 the server predates the check. The
 effort check is returned only, never stored, so it is not in `uzi provider list`. A test can take up
 to 90 seconds and the command waits that long. When up-to-date workers would refuse
@@ -4643,6 +4667,13 @@ recorded nothing, prints `run <id> has no recorded lead config`.
 - **`--json`** prints the server response, `{"entries": [...], "truncated":
   bool}`, with each entry carrying `claim_generation` and the same fields as
   `lead_config.phases[]` in `run get --json`. `entries` is `[]` when empty.
+- **Provider model with effort off.** On a run bound to a custom provider, a row whose model
+  resolves to a model-map entry set to `off` on the run's frozen provider revision carries
+  `provider_effort_off: true` (omitted otherwise). `SOURCE` then ends with `configured: effort off
+  for this provider model`, and `run get` shows `configured: effort off for this provider model
+  (requested high, this run)` (the requested level and where it came from). This records the
+  configuration, not what the gateway received: `OBSERVED` stays what the runtime reported. See
+  [Per-model reasoning effort](./providers.md#per-model-reasoning-effort).
 - **Access.** Owner or admin, like `run get`; any other user gets a not-found
   error. It works with a `uzc_` CLI token (`GET /api/runs/{id}/lead-config`).
 - **Display only.** Rows are attested by the worker and never feed billing,

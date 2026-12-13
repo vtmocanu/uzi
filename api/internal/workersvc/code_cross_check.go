@@ -148,6 +148,12 @@ func (s *Service) SubmitCodeCrossCheck(ctx context.Context, worker store.Worker,
 			if !workerSupportsProvider(worker, string(harness), runkind.CrossCheck, mode, false) {
 				return store.Run{}, ErrCrossCheckUnavailable
 			}
+			// A provider revision whose model_map carries any per-model effort key needs the lead's worker to
+			// advertise provider_model_effort_v1 (issue #5115 D5); CreateCodeCrossCheckChild applies the same
+			// term to the stamped revision, so this check, too, only fails earlier than the insert would.
+			if resolved.ProviderSource.ModelMap.HasEffortKey() && !slices.Contains(worker.ProtocolCapabilities, capability.ProviderModelEffortV1) {
+				return store.Run{}, ErrCrossCheckUnavailable
+			}
 		}
 		contextBytes, e := json.Marshal(map[string]any{"issue_title": locked.IssueTitle, "issue_description": locked.IssueDescription})
 		if e != nil {

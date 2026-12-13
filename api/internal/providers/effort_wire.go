@@ -20,8 +20,8 @@ const (
 )
 
 // Reasons ProbeResult.EffortReason carries with EffortNotRun. Probe sets auth_not_ok and
-// no_wire_value; runtime_default and level_required are set by the handlers, which decide whether a
-// level is requested at all. They live here so the vocabulary has one home.
+// no_wire_value; runtime_default, level_required and model_effort_off are set by the handlers, which
+// decide whether a level is requested at all. They live here so the vocabulary has one home.
 const (
 	// EffortReasonAuthNotOK: the auth step did not return ok, so no effort request was made.
 	EffortReasonAuthNotOK = "auth_not_ok"
@@ -29,6 +29,9 @@ const (
 	EffortReasonRuntimeDefault = "runtime_default"
 	// EffortReasonLevelRequired: an organization key is tested only with an explicit level.
 	EffortReasonLevelRequired = "level_required"
+	// EffortReasonModelEffortOff: the provider's probe model entry sets effort off (issue #5115), so no
+	// effort is sent whatever level the caller picked.
+	EffortReasonModelEffortOff = "model_effort_off"
 	// EffortReasonNoWireValue: the wire spec has no string value for the requested level on this
 	// protocol. The handlers validate levels against agenttmpl.EffortLevels and the fixture covers
 	// every one of them, so this is unreachable through them; it keeps Probe total for any caller.

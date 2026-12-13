@@ -32,7 +32,8 @@ import (
 //
 // The optional body {"effort": "<level>"} names the level to check. An organization key has no
 // preference of its own to resolve, so without a level the effort check is not_run with reason
-// level_required (auth and tool still run).
+// level_required (auth and tool still run). A probe model entry whose effort is off is checked first: the
+// effort check is not_run with reason model_effort_off, with or without a level (issue #5115).
 //
 // Steps: (1) capture the definition and its key's identity in one read; (2) admission (allowlist, profile,
 // then the per-definition limiter; the audit boundary starts here); (3) read and open the sealed key;
@@ -109,10 +110,6 @@ func (h *Handler) AdminTestSharedProvider(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	effortSource := ""
-	if effort != "" {
-		effortSource = effortSourceRequested
-	}
 
 	// No instance secret box means no key can be opened. Refused before the capture and admission, so no
 	// audit line is written (as AdminPutOperatorKey does for its seal).
@@ -160,6 +157,13 @@ func (h *Handler) AdminTestSharedProvider(w http.ResponseWriter, r *http.Request
 	if model == "" {
 		httpx.Error(w, http.StatusConflict, "the provider has no probe model")
 		return
+	}
+	// An entry whose effort is off sends no effort, so no level applies even when one was picked.
+	effortSource, noLevelReason := "", providers.EffortReasonLevelRequired
+	if providerProbeEffort(snap.Engine, models) == providers.EffortOff {
+		effort, noLevelReason = "", providers.EffortReasonModelEffortOff
+	} else if effort != "" {
+		effortSource = effortSourceRequested
 	}
 	prober, limiter := h.providerProbe()
 	release, _, retryAfter, admitted := limiter.Acquire("admin-test:" + id.String())
@@ -277,7 +281,7 @@ func (h *Handler) AdminTestSharedProvider(w http.ResponseWriter, r *http.Request
 	httpx.JSON(w, http.StatusOK, apitypes.ProviderTestResultDTO{
 		Probe:           &apitypes.ProviderProbeDTO{AuthResult: res.Auth, ToolResult: res.Tool, ProbedAt: time.Now().UTC()},
 		KeyShapeWarning: keyShape,
-		EffortCheck:     providerEffortCheck(res, effort, effortSource, model, providers.EffortReasonLevelRequired),
+		EffortCheck:     providerEffortCheck(res, effort, effortSource, model, noLevelReason),
 	})
 }
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes/apitypestest"
@@ -23,9 +24,11 @@ import (
 //
 // The populator (apitypestest.Populate) sets every field non-zero so omitempty
 // fields are present, which is what makes the key-set check on the TS side total.
-// One stem, provider_test_result, adjusts the populated value after Populate
-// (newContractCaseWith) because its key_shape_warning is a closed vocabulary the "x"
-// sentinel would sit outside; every other full.json is the populated value as is.
+// A few stems adjust the populated value after Populate (newContractCaseWith) because a field of theirs
+// is a closed vocabulary or a format the "x" sentinel would sit outside: slack_notify_prefs (digest_at,
+// an "HH:MM" time), provider_test_result (its key_shape_warning and effort_check), and the provider,
+// admin_shared_provider and admin_shared_provider_list stems (the model-entry effort, issue #5115).
+// Every other full.json is the populated value as is.
 //
 // 🔴 THE FIXTURES ARE RECORDED, NOT AUTHORED, AND THERE IS NO -update FLAG. On a
 // mismatch this test prints the FULL marshaled JSON so a deliberate wire change
@@ -71,13 +74,28 @@ func newContractCase[T any](name string) contractCase {
 }
 
 // newContractCaseWith is newContractCase with the populated full value adjusted after Populate, for a
-// DTO whose populated "x" sentinel would sit outside a closed wire vocabulary.
+// DTO whose populated "x" sentinel would sit outside a closed wire vocabulary or format.
 func newContractCaseWith[T any](name string, adjust func(*T)) contractCase {
 	c := newContractCase[T](name)
 	f := c.full.(T)
 	adjust(&f)
 	c.full = f
 	return c
+}
+
+// setContractEfforts replaces the populated "x" effort of every entry of a model map with "off", a valid
+// member of the closed vocabulary.
+func setContractEfforts(m *ModelMapDTO) {
+	rv := reflect.ValueOf(m).Elem()
+	for i := 0; i < rv.NumField(); i++ {
+		f := rv.Field(i)
+		if f.Kind() == reflect.Ptr && !f.IsNil() {
+			f = f.Elem()
+		}
+		if e, ok := f.Addr().Interface().(*ModelEntryDTO); ok {
+			e.Effort = "off"
+		}
+	}
 }
 
 func contractCases() []contractCase {
@@ -126,7 +144,9 @@ func contractCases() []contractCase {
 			at := "08:30"
 			v.DigestAt = &at
 		}),
-		newContractCase[ProviderDTO]("provider"),
+		// Issue #5115: a model entry's effort is a closed vocabulary (low, medium, high, xhigh, max, off),
+		// so every populated entry of the model map carries a real word instead of "x".
+		newContractCaseWith[ProviderDTO]("provider", func(v *ProviderDTO) { setContractEfforts(&v.ModelMap) }),
 		// Issue #4948: the 200 body of a provider Test. Its key_shape_warning is a closed vocabulary
 		// ("structural_character" or "number_only"), so the populated "x" is replaced by a real word;
 		// the zero.json carries only the present-as-null probe. Issue #5112: effort_check is likewise a
@@ -140,8 +160,12 @@ func contractCases() []contractCase {
 			v.EffortCheck.Source = "user_default"
 			v.EffortCheck.Reason = "auth_not_ok"
 		}),
-		newContractCase[AdminSharedProviderDTO]("admin_shared_provider"),
-		newContractCase[AdminSharedProviderListDTO]("admin_shared_provider_list"),
+		newContractCaseWith[AdminSharedProviderDTO]("admin_shared_provider", func(v *AdminSharedProviderDTO) { setContractEfforts(&v.ModelMap) }),
+		newContractCaseWith[AdminSharedProviderListDTO]("admin_shared_provider_list", func(v *AdminSharedProviderListDTO) {
+			for i := range v.Providers {
+				setContractEfforts(&v.Providers[i].ModelMap)
+			}
+		}),
 		// PRD #3254 M2: the effective-settings view. The model and effort cells embed the shared
 		// settings cells, so the full fixtures carry the embedded fields inline (like
 		// RunListItemDTO). The start-preview body is a request too: its full.json round-trips

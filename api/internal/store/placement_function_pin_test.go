@@ -121,6 +121,9 @@ func TestPlacementAdmittingWorkersCarriesEveryInlineClause(t *testing.T) {
 		want["'"+c+"' = ANY(w.protocol_capabilities)"] = 1
 	}
 	want["WHEN 'claude' THEN 'claude_phase_models_v1' WHEN 'codex' THEN 'codex_phase_models_v1' END = ANY(w.protocol_capabilities)"] = 1
+	// Issue #5115 D5: the per-model effort conjunct is a standalone call of the shared helper (the capability itself
+	// is named only inside the helper), kept in lockstep with the inline claim sites.
+	want["AND (r.model_provider_key_mode IS NULL OR fn_provider_effort_protocol_admits(w.protocol_capabilities, r.model_provider_id, r.model_provider_revision))"] = 1
 	keys := make([]string, 0, len(want))
 	for k := range want {
 		keys = append(keys, k)

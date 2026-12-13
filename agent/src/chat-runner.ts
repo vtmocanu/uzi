@@ -291,6 +291,8 @@ export class ChatRunner {
         turnTimeoutMs,
         model: claim.config.default_model,
         effort: claim.config.default_effort,
+        // Issue #5115: only the flag decides whether a provider model-map level may replace the effort.
+        ...(claim.config.default_effort_builtin === true ? { effortBuiltin: true } : {}),
         mcpServers: { [UZI_TOOLS_SERVER_NAME]: uziTools.server },
         extraTools: uziTools.toolNames,
         // The stub executor (e2e) calls these directly; the real executor ignores

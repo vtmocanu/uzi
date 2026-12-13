@@ -237,6 +237,11 @@ export interface RunContext {
   /** PRD #3244: the claim's single lead-config reporter, constructed by the runner only. Executors
    *  call `enterPhase` before a lead turn; absent for stub/test executors and non-lead lanes. */
   leadConfig?: import("./lead-config-report.js").LeadConfigReporter;
+  /** Issue #5115: the run's ONE provider-effort notice sink (the runner's flight owns it), shared by the lead
+   *  phases, the subagents, the intent/plan summaries, the Now pass and the PR-description pass so a model is
+   *  told once per claim (a resumed run, which gets a new claim, announces again). Absent for stub/test
+   *  executors, which fall back to a sink of their own. */
+  providerEffortNotice?: (notice: import("./provider-binding.js").ProviderEffortNotice | undefined) => void;
   /** Issue #3251: the claim's single Codex catalog default reporter, built by the runner only when
    *  the claim carries a well-formed `codex_catalog_context`. Absent otherwise. */
   codexCatalogReport?: import("./codex/catalog-report.js").CodexCatalogReporter;

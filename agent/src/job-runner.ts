@@ -105,9 +105,13 @@ import {
   PROVIDER_GATEWAY_LIMIT,
   PROVIDER_LANE_UNSUPPORTED,
   ProviderModelUnmappedError,
+  providerEffortNoticeOnce,
   resolveProviderModel,
   sdkCredentialFromBinding,
+  sdkEffortDecision,
   stripProviderCost,
+  type EffortModelMap,
+  type SdkEffortDecision,
 } from "./provider-binding.js";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -592,6 +596,11 @@ export function buildJobSdkOptions(input: {
   toolNames: readonly string[];
   model?: string;
   effort?: EffortLevel;
+  /** Issue #5115: the bound provider's model map: `off` sends no `options.effort`, a mapped level replaces a
+   *  built-in `effort` (`effortBuiltin`). */
+  providerModelMap?: EffortModelMap;
+  /** Issue #5115: `effort` is uzi's own built-in default (the claim's `default_effort_builtin`). */
+  effortBuiltin?: boolean;
   /** The product skills this job carries (PRD #1909 D9): the local plugin dir the runner
    *  materialized and the plugin-qualified names to enable. Absent or empty means no skills: the
    *  `Skill` tool is not offered, no plugin is loaded and the SDK's `skills` list is the empty
@@ -640,8 +649,15 @@ export function buildJobSdkOptions(input: {
     includePartialMessages: false,
   };
   if (input.model) options.model = input.model;
-  if (input.effort) options.effort = input.effort;
+  const { effort } = jobEffortDecision(input);
+  if (effort) options.effort = effort;
   return options;
+}
+
+/** Issue #5115: the effort a job session (plain or lane) sends, and the run notice for it, after the provider
+ *  model-map rule. */
+function jobEffortDecision(input: Pick<Parameters<typeof buildJobSdkOptions>[0], "model" | "effort" | "providerModelMap" | "effortBuiltin">): SdkEffortDecision<EffortLevel> {
+  return sdkEffortDecision(input.providerModelMap, input.model, input.effort, input.effortBuiltin === true);
 }
 
 /** The SDK options of a lane job: the same shape buildJobSdkOptions gives a plain job, with the
@@ -682,7 +698,8 @@ function buildLaneJobSdkOptions(
     includePartialMessages: false,
   };
   if (input.model) options.model = input.model;
-  if (input.effort) options.effort = input.effort;
+  const { effort } = jobEffortDecision(input);
+  if (effort) options.effort = effort;
   return options;
 }
 
@@ -1114,6 +1131,14 @@ export class JobRunner {
         ...(providerKeys.length ? { redactText } : {}),
       });
       const credential: SdkCredential = provider ? sdkCredentialFromBinding(provider) : { kind: "oauth", token: token! };
+      const effortInput = {
+        model,
+        effort: claim.config?.default_effort,
+        // Issue #5115: the provider effort rule (`off` sends nothing, a mapped level replaces a built-in
+        // request); only the claim's flag says the request is uzi's own default.
+        ...(provider ? { providerModelMap: provider.model_map } : {}),
+        ...(claim.config?.default_effort_builtin === true ? { effortBuiltin: true } : {}),
+      };
       const options = buildJobSdkOptions({
         env: (lane ? isolateSdkEnv(buildSdkEnv(credential, ws.home)) : buildSdkEnv(credential, ws.home)) as unknown as Record<string, string | undefined>,
         systemPrompt: (lane ? LANE_JOB_SYSTEM_PROMPT : JOB_SYSTEM_PROMPT) + (productSkills ? JOB_SKILLS_PROMPT_SUFFIX : ""),
@@ -1122,11 +1147,13 @@ export class JobRunner {
         secretPaths: this.secretPaths,
         resultServer: resultTool.server,
         toolNames: resultTool.toolNames,
-        model,
-        effort: claim.config?.default_effort,
+        ...effortInput,
         ...(productSkills ? { productSkills } : {}),
         ...(lane && fetchServer ? { lane: { ...lane, fetchServer } } : {}),
       });
+      // Issue #5115: one `status` run message per model when the rule changed the job's effort.
+      const noticeBatcher = batcher;
+      providerEffortNoticeOnce((text) => noticeBatcher.emit({ kind: "status", agent: "worker", payload: { text } }))(jobEffortDecision(effortInput).notice);
       const outcome = await this.runSession({
         skills: productSkills !== undefined,
         ...(lane ? { lane } : {}),

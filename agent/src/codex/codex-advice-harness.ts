@@ -42,7 +42,7 @@
 
 import { createHash } from "node:crypto";
 import type { ClaimCodexProviderBinding } from "../protocol.js";
-import { resolveCodexProviderModelSlot } from "../provider-binding.js";
+import { codexSlotEffortEntry, providerEntryEffortDecision, resolveCodexProviderModelSlot, type SdkEffortDecision } from "../provider-binding.js";
 import { ownedSummaryHarnesses } from "./summary-ownership.js";
 import { renderCodexAdvice } from "./render.js";
 import {
@@ -65,6 +65,7 @@ import type {
   AdviceResultPolicy,
   AdviceModelUsage,
   AdviceUsageSnapshot,
+  HarnessEffort,
   HarnessError,
   HarnessTerminal,
   HarnessThrownFailure,
@@ -313,6 +314,12 @@ export class CodexAdviceHarness implements AdviceHarness {
 
     const providerSlot = this.providerBinding ? resolveCodexProviderModelSlot(request.model, this.providerBinding.model_map) : undefined;
     const model = this.providerBinding ? this.providerBinding.model_map[providerSlot!]!.model : rendered.model ?? this.provider.model;
+    // Issue #5115 (D3): the pass's slot decides its effort: `off` sends none, a level replaces a request that is uzi's
+    // own built-in default (`request.effortBuiltin`: a claim flag, or a pass uzi configures itself, such as the
+    // summary and Now `low`). An explicit request stands. Judge, task review, summary, Now and grading share this sink.
+    const effortDecision = providerEntryEffortDecision(
+      this.providerBinding ? codexSlotEffortEntry(this.providerBinding.model_map, providerSlot!) : undefined,
+      rendered.modelReasoningEffort, request.effortBuiltin === true);
 
     // Internal abort: fired by the external request.signal OR the wall-clock timeout. It
     // bounds the thread/turn RPCs and the notifications race so a hung pass settles.
@@ -368,7 +375,8 @@ export class CodexAdviceHarness implements AdviceHarness {
       });
       disposeSeam = launched.dispose;
       transportSeam = launched.transport;
-      return this.consume(launched.transport, launched.cwd, rendered, model, policy, internalAbort.signal, request.usageObserver, operation, connectionBudget);
+      return this.consume(launched.transport, launched.cwd, rendered, model, policy, internalAbort.signal, request.usageObserver, operation, connectionBudget,
+        effortDecision, request.onProviderEffortNotice?.bind(request));
     })();
 
     // Late-disposal owner: a launch that resolves AFTER the finally already ran (a slow
@@ -452,6 +460,8 @@ export class CodexAdviceHarness implements AdviceHarness {
     usageObserver?: AdviceRequest["usageObserver"],
     operation?: AdviceOperation,
     connectionBudget?: () => number,
+    effortDecision?: SdkEffortDecision<HarnessEffort>,
+    onProviderEffortNotice?: AdviceRequest["onProviderEffortNotice"],
   ): Promise<AdviceResult> {
     // Authentication is setup, so it completes before any thread/model work.
     await this.appServerAuth?.authenticate(transport, signal, connectionBudget);
@@ -461,7 +471,10 @@ export class CodexAdviceHarness implements AdviceHarness {
     // gate) and nothing carries over from another call.
     const accountant = new CodexUsageAccountant();
     accountant.registerThread(threadId, model ?? this.provider.model, false);
-    const turnId = await this.startTurnRpc(transport, threadId, rendered, model, signal, operation, connectionBudget);
+    const turnId = await this.startTurnRpc(transport, threadId, rendered, model, signal, operation, connectionBudget, effortDecision);
+    // Issue #5115: told once the turn was accepted, so it never describes an effort that was not sent. The caller
+    // dedups per model; a callback failure never reaches the pass.
+    try { if (effortDecision?.notice) onProviderEffortNotice?.(effortDecision.notice); } catch { /* telemetry only */ }
 
     // Single-consumer: obtain the notifications iterator exactly once.
     const notes = transport.notifications();
@@ -695,6 +708,7 @@ export class CodexAdviceHarness implements AdviceHarness {
     signal: AbortSignal,
     operation?: AdviceOperation,
     connectionBudget?: () => number,
+    effortDecision?: SdkEffortDecision<HarnessEffort>,
   ): Promise<string> {
     const params: Record<string, unknown> = {
       threadId,
@@ -702,7 +716,10 @@ export class CodexAdviceHarness implements AdviceHarness {
       input: [{ type: "text", text: rendered.prompt }],
     };
     if (model !== undefined) params.model = model;
-    if (rendered.modelReasoningEffort !== undefined) params.effort = rendered.modelReasoningEffort;
+    // Issue #5115: the provider model-map rule decided the effort (judge, task review, summary, now and eval grading
+    // all run through here); no decision (a vendor run) sends the rendered request unchanged.
+    const sentEffort = effortDecision !== undefined ? effortDecision.effort : rendered.modelReasoningEffort;
+    if (sentEffort !== undefined) params.effort = sentEffort;
     const check = (): void => { signal.throwIfAborted(); assertResidueQuarantineOpen("provider_turn"); };
     let permit: (() => boolean | void) | undefined;
     do {

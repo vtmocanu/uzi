@@ -9,8 +9,10 @@
 //   - resolveProviderModel: model resolution through the bound map. An unmapped alias or a full
 //     vendor model ID is a typed refusal; nothing is ever rewritten.
 
+import { codexBuiltinEffortSlug } from "./codex/builtin-effort-slugs.js";
 import { CODEX_MODEL_IDS } from "./codex/model-vocabulary.js";
 import type { EmittedMessage } from "./executor.js";
+import { isHarnessEffort, PROVIDER_MODEL_EFFORTS, type HarnessEffort, type ProviderModelEffort } from "./harness.js";
 import type { ClaimProviderBinding, ClaimClaudeProviderBinding, ClaimCodexProviderBinding, ClaimProviderModel } from "./protocol.js";
 import type { SdkCredential } from "./sdk-env.js";
 
@@ -76,6 +78,15 @@ export const CODEX_PROVIDER_OPERATOR_CAPABILITY = "codex_provider_operator_v1";
  *  gated by CLAUDE_PROVIDER_JUDGE_CAPABILITY, not by this one. */
 export const CLAUDE_PROVIDER_CHECKER_CAPABILITY = "claude_provider_checker_v1";
 
+/** The protocol capability that marks a build applying a provider model map's per-model `effort` (issue #5115):
+ *  the claim's binding `model_map` entries may carry an `effort`, which this image resolves per model call
+ *  (the precedence rule below). The api offers a provider-bound run whose pinned revision has ANY `effort` key
+ *  (whatever its value) only to a worker advertising it, at claim, placement, count and reap sites, and
+ *  client.ts requireProviderCapability refuses an effort-bearing binding on a registration that did not
+ *  advertise it: an older image would drop the key and run the engine at its own default. Advertised
+ *  UNCONDITIONALLY (worker.ts), next to the engine's provider capability. */
+export const PROVIDER_MODEL_EFFORT_CAPABILITY = "provider_model_effort_v1";
+
 /** The reason a claim whose lane cannot serve a provider reports (the server refuses these lanes
  *  first; this is the worker's second layer). */
 export const PROVIDER_LANE_UNSUPPORTED = "provider_lane_unsupported";
@@ -113,17 +124,26 @@ function isLoopbackHost(hostname: string): boolean {
   return h === "localhost" || h === "::1" || /^127(?:\.\d{1,3}){3}$/.test(h);
 }
 
-function decodeModel(v: unknown, what: string): { model: string; context_window?: number } {
+function decodeModel(v: unknown, what: string): { model: string; context_window?: number; effort?: ProviderModelEffort } {
   if (!isRecord(v)) throw new ProviderBindingError(`${what} is not an object`);
   const model = v.model;
   if (typeof model !== "string" || !MODEL_PATTERN.test(model)) throw new ProviderBindingError(`${what} model is outside the allowed form`);
-  const out: { model: string; context_window?: number } = { model };
+  const out: { model: string; context_window?: number; effort?: ProviderModelEffort } = { model };
   if (v.context_window !== undefined) {
     const w = v.context_window;
     if (typeof w !== "number" || !Number.isInteger(w) || w < MIN_CONTEXT_WINDOW || w > MAX_CONTEXT_WINDOW) {
       throw new ProviderBindingError(`${what} context_window is outside ${MIN_CONTEXT_WINDOW}..${MAX_CONTEXT_WINDOW}`);
     }
     out.context_window = w;
+  }
+  // Presence-aware (issue #5115): a present `effort` must be one of the closed values; "", null and
+  // non-strings are refused, and the message never echoes the value. Absent stays absent.
+  if (Object.hasOwn(v, "effort")) {
+    const e = v.effort;
+    if (typeof e !== "string" || !(PROVIDER_MODEL_EFFORTS as readonly string[]).includes(e)) {
+      throw new ProviderBindingError(`${what} effort is outside the allowed values`);
+    }
+    out.effort = e as ProviderModelEffort;
   }
   return out;
 }
@@ -274,6 +294,180 @@ export function resolveProviderModel(model: string | undefined, modelMap: Readon
   throw new ProviderModelUnmappedError(effective);
 }
 
+/** Whether a decoded binding's model map carries an `effort` on any entry (issue #5115): the presence test the
+ *  api applies to the pinned revision (fn_provider_effort_protocol_admits), so a binding the api offered only to a
+ *  worker advertising PROVIDER_MODEL_EFFORT_CAPABILITY is refused on a registration that did not. decodeModel has
+ *  already refused a malformed value, so here a present key is a closed-set value. */
+export function providerBindingHasEffort(binding: ClaimProviderBinding): boolean {
+  return Object.values(binding.model_map).some(entry => entry !== undefined && Object.hasOwn(entry, "effort"));
+}
+
+/** The slice of a Claude model map the effort rule reads. Both the claim wire type and the SDK credential's map satisfy it. */
+export type EffortModelMap = Readonly<Partial<Record<string, { model: string; effort?: ProviderModelEffort }>>>;
+
+/**
+ * Issue #5115: the model-map entry the SDK will route `model` to. `model` is what the SDK receives: a
+ * Claude alias (`opus`) or a mapped gateway id, as {@link resolveProviderModel} returns it. The alias key
+ * is tried first, then the gateway model compared case-insensitively (the CLI lowercases the name it
+ * applies a capability to). An empty, unset or `inherit` model is the CLI default slot, `sonnet`.
+ * Undefined when the map does not carry it; that is not a refusal here (resolveProviderModel refuses).
+ */
+function providerModelEntry(modelMap: EffortModelMap, model: string | undefined): { model: string; effort?: ProviderModelEffort } | undefined {
+  const effective = model === undefined || model.trim() === "" || model === "inherit" ? "sonnet" : model;
+  if ((ALIASES as readonly string[]).includes(effective)) return modelMap[effective];
+  const wanted = effective.toLowerCase();
+  for (const alias of ALIASES) {
+    const entry = modelMap[alias];
+    if (entry !== undefined && entry.model.toLowerCase() === wanted) return entry;
+  }
+  return undefined;
+}
+
+/** Whether the call's model resolves to a map entry whose effort is `off`: no effort may be sent for it.
+ *  The CLI's capability is keyed by the lowercased gateway model, so the model is off when ANY entry that
+ *  names the same gateway model (case-insensitively) is off, not only the first one found. The server
+ *  already requires such entries to agree; this keeps the worker safe if they ever do not. */
+export function providerEffortOff(modelMap: EffortModelMap | undefined, model: string | undefined): boolean {
+  if (modelMap === undefined) return false;
+  const entry = providerModelEntry(modelMap, model);
+  if (entry === undefined) return false;
+  const wanted = entry.model.toLowerCase();
+  return ALIASES.some((alias) => {
+    const other = modelMap[alias];
+    return other !== undefined && other.model.toLowerCase() === wanted && other.effort === "off";
+  });
+}
+
+/**
+ * Issue #5115 (D3): what the provider model-map rule did to one model call's effort, for the per-path
+ * run notice. `requested` is the effort as resolved before the rule (undefined: none was requested, so the
+ * engine's own default would have applied).
+ */
+export type ProviderEffortChange =
+  | { readonly kind: "off"; readonly requested: HarnessEffort | undefined }
+  | { readonly kind: "mapped"; readonly requested: HarnessEffort | undefined; readonly mapped: HarnessEffort };
+
+/** The effort one model call sends after the provider rule, plus what changed (absent: nothing did). */
+export interface ProviderEffortDecision<E extends string> {
+  readonly effort: E | HarnessEffort | undefined;
+  readonly change?: ProviderEffortChange;
+}
+
+/**
+ * Issue #5115 (D3): the one precedence rule for a provider model-map entry's `effort`, applied per model call.
+ * - `off`: send nothing. Reported as a change when a level was requested or the request was uzi's built-in
+ *   default (including a pass that sends nothing and lets the engine apply its own default).
+ * - a level: replaces the request only when `requestedIsBuiltin` (the claim's `*_builtin` flag, or a pass
+ *   whose effort uzi chooses itself); an explicit request (run override, template pin, eval
+ *   candidate pin, explicit reviewer effort, account level, account Runtime default) stands.
+ * - absent (or no entry: a vendor run): no change.
+ * Decide from the `*_builtin` flag; a cross-check checker, which has no flag, passes its
+ *   `cross_check.effort_source === "cross-check default"` as `requestedIsBuiltin`, and a pass whose
+ *   effort uzi chooses itself (summary, plan coverage) passes `true`.
+ */
+export function resolveProviderEffort<E extends string>(
+  entry: { readonly effort?: ProviderModelEffort } | undefined,
+  requested: E | undefined,
+  requestedIsBuiltin: boolean,
+): ProviderEffortDecision<E> {
+  const mapped = entry?.effort;
+  if (mapped === undefined) return { effort: requested };
+  const before = isHarnessEffort(requested) ? requested : undefined;
+  if (mapped === "off") {
+    return requested !== undefined || requestedIsBuiltin ? { effort: undefined, change: { kind: "off", requested: before } } : { effort: undefined };
+  }
+  if (!requestedIsBuiltin) return { effort: requested };
+  if (requested === mapped) return { effort: requested };
+  return { effort: mapped, change: { kind: "mapped", requested: before, mapped } };
+}
+
+/** The run-notice text for a {@link ProviderEffortChange} on `model` (the gateway model or slot the call used). */
+export function providerEffortNoticeText(model: string, change: ProviderEffortChange): string {
+  const was = change.requested === undefined ? "the engine default" : `${change.requested} (uzi default)`;
+  if (change.kind === "off") {
+    const requested = change.requested === undefined ? "the engine default" : change.requested;
+    return `provider model ${JSON.stringify(model)} is mapped with effort off: no reasoning effort sent (requested ${requested})`;
+  }
+  return `provider model ${JSON.stringify(model)} maps effort ${change.mapped}: it replaces ${was}`;
+}
+
+/** The SDK model-map entry a Claude call routes to, with the same-gateway-model `off` rule folded in: when any
+ *  entry naming the same gateway model is `off`, the returned entry reads as `off`. */
+export function sdkProviderEffortEntry(modelMap: EffortModelMap | undefined, model: string | undefined): { readonly model: string; readonly effort?: ProviderModelEffort } | undefined {
+  if (modelMap === undefined) return undefined;
+  const entry = providerModelEntry(modelMap, model);
+  if (entry === undefined) return undefined;
+  return providerEffortOff(modelMap, model) ? { model: entry.model, effort: "off" } : entry;
+}
+
+/** One run-notice a Claude model call's provider effort decision asks for: the gateway model the call
+ *  routed to (the per-run dedup key) and the exact `status` text. */
+export interface ProviderEffortNotice {
+  readonly model: string;
+  readonly text: string;
+  /** What the rule made the call send (`off` or the mapped level). Two slots may share a gateway model at different
+   *  levels, so {@link providerEffortNoticeOnce} dedups on the model AND this, never on the model alone. */
+  readonly effort?: string;
+}
+
+/** A {@link ProviderEffortDecision} plus the run notice its `change` asks for. */
+export interface SdkEffortDecision<E extends string> extends ProviderEffortDecision<E> {
+  readonly notice?: ProviderEffortNotice;
+}
+
+/**
+ * Issue #5115 (D3): a model-map `entry`'s effort rule applied to one model call, plus the run notice a `change`
+ * asks for. The notice is keyed by the entry's gateway model (the dedup key). Both engines go through it: the
+ * Claude SDK (via {@link sdkEffortDecision}) and every Codex turn sink (lead, child, advice, checker). No entry
+ * (a vendor run, or a model the map does not carry): the request stands.
+ */
+export function providerEntryEffortDecision<E extends string>(
+  entry: { readonly model: string; readonly effort?: ProviderModelEffort } | undefined,
+  requested: E | undefined,
+  requestedIsBuiltin: boolean,
+): SdkEffortDecision<E> {
+  const decision = resolveProviderEffort(entry, requested, requestedIsBuiltin);
+  if (decision.change === undefined || entry === undefined) return decision;
+  const effort = decision.change.kind === "off" ? "off" : decision.change.mapped;
+  return { ...decision, notice: { model: entry.model, text: providerEffortNoticeText(entry.model, decision.change), effort } };
+}
+
+/**
+ * Issue #5115 (D3, Claude): the one place a Claude SDK call turns its effort request into the effort it
+ * sends. `requested` is the effort as resolved before the provider rule and `requestedIsBuiltin` says
+ * whether uzi chose it itself (the claim's `*_builtin` flag, or a pass whose effort uzi picks). The
+ * model's map entry (same-gateway-model `off` rule included) then decides per
+ * {@link resolveProviderEffort}; a `change` also carries the notice text for the run. No map (a vendor
+ * run) or no entry for the model: the request stands.
+ */
+export function sdkEffortDecision<E extends string>(
+  modelMap: EffortModelMap | undefined,
+  model: string | undefined,
+  requested: E | undefined,
+  requestedIsBuiltin: boolean,
+): SdkEffortDecision<E> {
+  return providerEntryEffortDecision(sdkProviderEffortEntry(modelMap, model), requested, requestedIsBuiltin);
+}
+
+/**
+ * Issue #5115: a per-claim sink for provider-effort notices. The returned function emits `text` the first time
+ * it sees a model (case-insensitively) at one effort outcome and ignores every later notice for the same pair, so a
+ * claim says it once per model however many turns, phases or subagents call it (a resumed run gets a new claim,
+ * which announces again). Slots sharing a gateway model at different levels each get their own, truthful notice
+ * rather than the second being hidden by the first; the outcome is the notice's `effort`, never its text, so a
+ * different "requested" wording for the same outcome stays one notice.
+ */
+export function providerEffortNoticeOnce(emit: (text: string) => void): (notice: ProviderEffortNotice | undefined) => void {
+  const seen = new Set<string>();
+  return (notice) => {
+    if (notice === undefined) return;
+    const key = `${notice.model.toLowerCase()}\u0000${notice.effort ?? ""}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    emit(notice.text);
+  };
+}
+
 /**
  * Resolve every explicit model of a subagent roster through a provider's map (PRD #4320 module 7:
  * templates and repo-sourced agents alike). An agent with no `model`, or `model: inherit`, inherits the lead's, which the
@@ -289,6 +483,52 @@ export function assertAgentModelsMapped(
   }
 }
 
+
+/** The slice of a Codex model map the effort rule reads (the claim wire type satisfies it). */
+type CodexEffortModelMap = Readonly<Partial<Record<string, { readonly model: string; readonly effort?: ProviderModelEffort }>>>;
+
+/** Whether any slot of a Codex model map that names gateway model `model` is `off`: the runtime keys its
+ *  behaviour on the gateway model name, so one `off` slot makes the model effortless. The server already
+ *  requires slots naming the same gateway model to agree on `off`; this keeps the worker safe if they do not. */
+function codexModelEffortOff(modelMap: CodexEffortModelMap, model: string): boolean {
+  return Object.values(modelMap).some(entry => entry?.model === model && entry.effort === "off");
+}
+
+/**
+ * Issue #5115: the effort entry a Codex call routed to map slot `slot` is governed by, with the
+ * same-gateway-model `off` rule folded in (any slot naming the same gateway model that is `off` makes it
+ * read as `off`). Undefined when the slot is absent. Children and advice passes resolve their own slot.
+ */
+export function codexSlotEffortEntry(modelMap: CodexEffortModelMap, slot: string): { readonly model: string; readonly effort?: ProviderModelEffort } | undefined {
+  const entry = modelMap[slot];
+  if (entry === undefined) return undefined;
+  return codexModelEffortOff(modelMap, entry.model) ? { model: entry.model, effort: "off" } : entry;
+}
+
+/** Whether a Codex model map carries an effort on any slot (a map with none keeps every turn byte-identical to a
+ *  run without the rule). */
+export function codexModelMapHasEffort(modelMap: CodexEffortModelMap): boolean {
+  return Object.values(modelMap).some(entry => entry?.effort !== undefined);
+}
+
+/** The typed reason a Codex provider binding is refused at claim admission when an `off` entry cannot be
+ *  honoured by the pinned runtime (issue #5115, owner decision O1; fail closed, nothing is sent). */
+export const PROVIDER_EFFORT_OFF_UNENFORCEABLE = "provider_effort_off_unenforceable";
+
+/**
+ * Issue #5115 (O1): the pinned built-in slug the first `off` entry of a Codex model map names, or undefined
+ * when every `off` entry names a gateway model the runtime leaves effortless. The runtime injects its own
+ * default effort for a built-in model name even when the worker sends none, so `off` cannot be honoured
+ * there. Checks every slot, used or not: the api refuses the same maps at write time.
+ */
+export function codexEffortOffUnenforceableSlug(modelMap: Readonly<Partial<Record<string, { readonly model: string; readonly effort?: ProviderModelEffort }>>>): string | undefined {
+  for (const entry of Object.values(modelMap)) {
+    if (entry?.effort !== "off") continue;
+    const slug = codexBuiltinEffortSlug(entry.model);
+    if (slug !== undefined) return slug;
+  }
+  return undefined;
+}
 
 /** Internal Codex selections may use default; an explicit owner pin must have its own slot. */
 export function resolveCodexProviderModelSlot(

@@ -99,6 +99,107 @@ uzi provider create --name corp-gw \
     now also applies to unrecognized ids starting with `claude-`, which matches
     `claude-corp-custom` being enforced there but not at 2.1.319.) The web form and
     `uzi provider create`/`edit` show a caveat for any model name containing "claude".
+- **Effort (optional).** `--model-effort alias=LEVEL|off`, repeatable, pins a reasoning effort
+  level or turns effort off for one mapped model. The alias must also be given with `--model`.
+  See [Per-model reasoning effort](#per-model-reasoning-effort).
+
+## Per-model reasoning effort
+
+Each model-map entry can carry an optional **effort**: `low`, `medium`, `high`, `xhigh`, `max` or
+`off`. An entry with none (**Not set**) changes nothing: the run's own effort applies, as before.
+It works on Claude and Codex providers, and on your own, admin-shared and organization-funded
+definitions. Set it with the per-model effort select on the Settings provider form and on
+**Admin → Shared providers** (**Not set**, the five levels, or **off (send no effort)**), with
+`--model-effort` on `uzi provider create` and `edit` ([CLI](./cli.md#model-providers-uzi-provider)),
+or as `effort` on a model-map entry in the API. It is stored in the provider revision's model map,
+so existing providers need no data migration; an edit creates a new revision for later runs and
+older runs keep theirs ([What a run keeps](#what-a-run-keeps)).
+
+- **What the API accepts.** Exactly those six strings. An empty string, `null`, a non-string, any
+  other value and a key that is not spelled `effort` (for example `Effort`) are refused rather than
+  ignored. Entries whose gateway models are equal, compared without regard to case, must agree on
+  `off`: both or neither. A name cannot be both off and not off, because the Claude CLI applies it
+  per gateway model name.
+- **Precedence, per model call.**
+  - **`off`** sends no reasoning effort for that model, whatever was requested: a run override, a
+    template pin and your saved preference are all suppressed.
+  - **A level** replaces only uzi's own built-in default: medium for the lead, high for cross-check
+    and grading, low for the Codex summary and Now passes, and the passes that sent no effort
+    before. Every explicit choice still wins over it: a run override, a template pin,
+    an eval candidate pin, an explicit reviewer effort, your account's effort level and your
+    account's **Runtime default**.
+  - Each model call resolves against the entry of the model it uses, so a subagent on another
+    mapped model follows that model's entry, not the lead's.
+- **On the wire (Claude).** For an `off` model the Claude CLI sends no `output_config.effort` and
+  no effort beta header. The worker does this through the CLI's model-capabilities setting for that
+  gateway model, which a provisioned or user environment variable cannot add to or clear.
+- **On the wire (Codex).** For an `off` model the request carries no `reasoning.effort`. It can
+  still carry a `reasoning` object with other members, such as `summary`: the pinned runtime sends
+  one, and uzi does not try to remove it (owner decision).
+- **Codex built-in model names cannot be `off`.** The pinned Codex runtime applies its own default
+  effort to a model name it recognizes as one of its built-in models, even when the request names
+  none, so `off` could not be honoured. Saving `off` for such a gateway model on a Codex provider is
+  refused: `effort off is not supported for gateway model "<name>": the Codex runtime applies its
+  own default effort to built-in model "<slug>"`. The match is deliberately broad: without regard to
+  case, the whole name or any segment after a `/` starts with a built-in slug, so `corp/gpt-6-astra`
+  and `gpt-6-astra-mini` are both refused. A level on such a name is allowed. The slugs are
+  `codex-auto-review`, `gpt-5.5`, `gpt-5.6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-6-astra`,
+  `gpt-6-luna`, `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6.2-astra`, `gpt-6.2-sol`,
+  `gpt-6.3-astra`, `gpt-daybreak-blue-latest` and `gpt-daybreak-red-latest`, pinned to the Codex
+  runtime version in
+  `agent/codex/codex-package.lock` (0.177.3); a runtime bump re-captures them. A worker also refuses
+  a claim whose map holds such an entry (`provider_effort_off_unenforceable`) before sending anything.
+- **Never silent.** When `off` replaced a level that was requested (or uzi's built-in default), or a
+  mapped level replaced the built-in default, the run gets a status message, for example `provider
+  model "corp-haiku" is mapped with effort off: no reasoning effort sent (requested high)` or
+  `provider model "corp-haiku" maps effort low: it replaces medium (uzi default)`. It appears in the
+  run's activity on the web run page and in `uzi run logs <run-id>`, once per claim for each model
+  and outcome (a resumed run is a new claim and says it again). The run's effort view (the run
+  page, `uzi run get`, `uzi run lead-config`) shows `configured: effort off for this provider model
+  (requested high, this run)` apart from what the runtime reported, so a runtime that still reports
+  a level stays visible beside it. The `configured` line records the provider revision's setting, not
+  what the gateway received.
+- **Worker capability.** A run, chat, judge, job, eval trial or grade, or cross-check whose frozen
+  provider revision has any `effort` key, of any value, is placed and delivered only to a worker
+  advertising `provider_model_effort_v1`. See [Operators: per-model effort rollout](#operators-per-model-effort-rollout).
+
+### Operators: per-model effort rollout
+
+- **Capability.** Every worker image that carries this feature advertises `provider_model_effort_v1`
+  unconditionally. The api offers work bound to a provider revision with any `effort` key (whatever
+  its value) only to a worker advertising it, and checks it three times: at placement, at claim
+  assembly before the provider key is opened, and again at final delivery under the worker's row
+  lock. Work that no online worker can take stays queued, and its health reads "no online worker
+  supports per-model provider effort". That reason appears only when workers that meet the ordinary
+  provider requirements exist but none advertises the capability; a fleet missing more keeps the
+  other reasons ("no worker that supports model providers is online" and the like).
+- **Enable it only after every API replica is upgraded.** There is no feature flag. An API
+  replica that predates this change does not know the `effort` key or the capability, so it does not
+  gate claiming or delivery on it. Save an `effort` on a provider (Settings, `--model-effort` or the API) only
+  once no old replica is serving. The api rolls before the workers; effort-bearing work waits for an
+  upgraded worker.
+- **A pinned ephemeral job image without the capability fails the job.** A provider job whose
+  revision has an `effort` key, run on a run-bound ephemeral worker that registered without
+  `provider_model_effort_v1` (an old pinned image), fails with `no_job_capable_worker` and the worker
+  is removed. This is accepted: update the pinned image, or take the `effort` keys off the provider.
+- **Before rolling an API image back past this change, drain first.** Drain the affected runs and
+  account for queued and resumable runs bound to effort-bearing revisions: an older version ignores
+  the `effort` key, so a model mapped `off` would get an effort again. If those models must keep
+  `off`, roll forward instead. The migration's Down (`00614_provider_model_effort_capability.sql`
+  restores the previous placement function, then drops its helper) must run only with the API
+  stopped or the older image serving: the current image re-applies the migration at boot, and its
+  claim and count queries call the helper.
+- **Evals keep their own decision.** Whether a trial's or grade's effort is uzi's built-in default,
+  and so open to a mapped level, is frozen when the eval's settings are frozen. A later change to
+  the provider's revision does not alter an existing eval's decision.
+- **A delivery can occasionally be delayed.** The final-delivery check reads the worker's
+  capabilities under a lock it does not wait for. When a concurrent write to that worker's row (a
+  heartbeat, for example) holds it, the delivery is retried a few times; if every try misses, nothing
+  is delivered and the claim is picked up again by the existing sweep of claims that never started.
+  The cost is a short delay: the claim is not delivered to a worker without the capability.
+- **A registration that drops the capability between placement and delivery** (an older image
+  replacing the worker) sends a run or a chat back to the queue with nothing delivered. An eval trial
+  cannot be re-queued, so it ends, and an eval grade settles as reviewer unavailable.
 
 ## The key
 
@@ -165,15 +266,21 @@ fixed category of your own key's shape (`key_shape_warning`), never the key; see
 
 **Which effort level is checked.** Pick one beside Test, or pass
 `uzi provider test <name|id> --effort <low|medium|high|xhigh|max>`. A level outside those five
-is a 400 (`effort must be one of low, medium, high, xhigh, max`) before anything is sent. With no
+is a 400 (`effort must be one of low, medium, high, xhigh, max`) before anything is sent. A picked
+level is the one tested (source `requested`), unless the probe model's entry sets `off`. With no
 level, a personal provider, and a shared definition tested with your own key, use your own effort
-preference for that engine (Settings). A **Runtime default** preference sends no effort, so the check is
-`not_run` with the reason `runtime_default`. An organization-key Test (admin) needs an explicit
-level: without one the effort check is `not_run` with the reason `level_required`, and the admin's
-own preference is never used. The other `not_run` reasons are `auth_not_ok` and `no_wire_value`.
+preference for that engine (Settings). With no saved preference that is uzi's built-in default
+`medium` (source `builtin`), except that a level pinned on the probe model's entry (see [Per-model
+reasoning effort](#per-model-reasoning-effort)) replaces it (source `provider_model`), as it
+does for a run. A saved account level (source `user_default`) is tested as it is. A **Runtime
+default** preference sends no effort, so the check is `not_run` with the reason `runtime_default`.
+A probe model whose entry sets effort `off` sends no effort whatever was picked: the check is
+`not_run` with the reason `model_effort_off`, even when you picked a level. An organization-key Test
+(admin) checks `off` first, then needs an explicit level: without one the effort check is `not_run`
+with the reason `level_required`, and the admin's own preference is never used. The other `not_run`
+reasons are `auth_not_ok` and `no_wire_value`.
 The effort check carries the outcome, level, probe model, where the level came from (`requested`,
-`user_default` or `builtin`; with no saved preference, uzi's default `medium` is tested and the
-source is `builtin`) and the reason. It is returned only: it is not stored and not audited.
+`user_default`, `provider_model` or `builtin`) and the reason. It is returned only: it is not stored and not audited.
 The Test response carries this invocation's own auth and tool results, so two overlapping Tests of
 one key never mix their results.
 
@@ -526,7 +633,10 @@ picks the source from the provider's engine; clearing needs the engine named
     `provider_model_unmapped` before any credential is sent.
   - **A model uzi picks** (the default model, the planning default, the task-review model and the
     Codex judge model) resolves through its own key when the map has one, otherwise through `default`.
-  - **Effort** values pass through to the gateway unchanged.
+  - **Effort.** An entry with no `effort` sends the run's own effort level to the gateway
+    unchanged. An entry can instead pin a level or turn effort off; see
+    [Per-model reasoning effort](#per-model-reasoning-effort), including which Codex model
+    names cannot be set to `off` and what the request still carries.
   - **Context window.** A map entry's `context_window` sets the runtime's
     `model_context_window` for that model. Without one, the runtime's own fallback applies, which
     may not match the gateway model.
@@ -801,7 +911,8 @@ See [PRD #5028](../prds/5028-codex-organization-funded-provider-keys.md).
   successful auth step it also sends the effort check of [Test](#test), but only when the admin names a
   level (`{"effort": "<level>"}` in the request body; the CLI has no admin Test verb): an organization key
   has no effort preference of its own, so without a level the effort check is `not_run` with the
-  reason `level_required`, and the admin's own preference is never used. An invalid level is a 400 before
+  reason `level_required`, and the admin's own preference is never used. A probe model whose entry
+  sets effort `off` is checked first: `not_run` with the reason `model_effort_off`, with or without a level. An invalid level is a 400 before
   any request is sent. The effort check is returned in the response only; it is neither stored nor
   written to the audit line. The result (auth and tool outcome, time) is stored for the current definition and key only, so editing
   the model map, replacing, disabling, enabling or deleting the key, or retiring the definition

@@ -174,7 +174,18 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	const definition = `SELECT pg_get_functiondef('fn_placement_admitting_workers(runs,text,timestamptz,timestamptz,interval,boolean,text[])'::regprocedure)`
-	// runtimeV4Head is the live definition, read before any Down is applied: the Codex operator
+	// Roll back the effort migration before walking the runtime and provider predecessors.
+	var effortHead string
+	if err := tx.QueryRow(ctx, definition).Scan(&effortHead); err != nil {
+		t.Fatal(err)
+	}
+	effortMigration := migrationFileBySuffix(t, "_provider_model_effort_capability.sql")
+	for _, stmt := range migrationDownStatements(t, effortMigration) {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// runtimeV4Head is the definition after the effort Down: the Codex operator
 	// migration's definition plus the codex_runtime_v4 clause. operatorHead is the Codex operator
 	// migration's definition (PRD #5028 D4: the operator term at the end of the Codex provider arm on the
 	// Claude checker definition). The operator Down lands on liveHead, the Claude checker migration's
@@ -186,6 +197,10 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	var runtimeV4Head string
 	if err := tx.QueryRow(ctx, definition).Scan(&runtimeV4Head); err != nil {
 		t.Fatal(err)
+	}
+	const effortClause = "\n                 AND (r.model_provider_key_mode IS NULL OR fn_provider_effort_protocol_admits(w.protocol_capabilities, r.model_provider_id, r.model_provider_revision))"
+	if want := strings.Replace(effortHead, effortClause, "", 1); want == effortHead || runtimeV4Head != want {
+		t.Fatal("effort Down did not restore exactly the Codex runtime v4 definition")
 	}
 	const runtimeV4Clause = " AND 'codex_runtime_v4' = ANY(w.protocol_capabilities)"
 	operatorHead := strings.Replace(runtimeV4Head, runtimeV4Clause, "", 1)
@@ -482,6 +497,17 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	}
 	if restored != runtimeV4Head {
 		t.Fatal("Codex runtime v4 Up did not restore the exact live head definition")
+	}
+	for _, stmt := range migrationUpStatements(t, effortMigration) {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.QueryRow(ctx, definition).Scan(&restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored != effortHead {
+		t.Fatal("effort migration Up did not restore the exact live head definition")
 	}
 }
 

@@ -63,6 +63,9 @@ const EVIDENCE_LABELS: Record<string, string> = {
 const NOT_OBSERVED_LABEL = "not reported yet";
 const EFFORT_NOT_SENT_LABEL = "not sent";
 const OBSERVED_EFFORT_OTHER_LABEL = "an unrecognized level";
+/** TS twin of Go leadcfg.ProviderEffortOffLabel: the configured fact of a row whose model resolves to a
+ *  provider model-map entry with effort off (issue #5115). */
+const PROVIDER_EFFORT_OFF_LABEL = "configured: effort off for this provider model";
 
 const FOOTER = "This is the lead agent; subagents with their own pin may differ.";
 const NOT_RECORDED_NOTE =
@@ -105,8 +108,24 @@ function modelText(p: LeadPhaseConfig): string {
   return "default";
 }
 
+/** The configured off fact with the requested effort and its source, e.g. "configured: effort off for
+ *  this provider model (requested high, this run)". It never reads the observation. */
+function providerEffortOffText(p: LeadPhaseConfig): string {
+  let requested = `requested ${EFFORT_RUNTIME_DEFAULT_LABEL}`;
+  if (p.requested_effort_mode !== "runtime_default" && p.requested_effort) {
+    requested = `requested ${p.requested_effort}`;
+    const label = sourceLabel("effort", p.requested_effort_source, p.harness);
+    if (label) requested += `, ${label}`;
+  }
+  return `${PROVIDER_EFFORT_OFF_LABEL} (${requested})`;
+}
+
 function effortText(p: LeadPhaseConfig): string {
   const observed = concreteObserved(p.observed_effort);
+  if (p.provider_effort_off) {
+    // The configured fact first, then any observed level on its own, so a contradiction stays visible.
+    return observed ? `${providerEffortOffText(p)}; observed ${observed}` : providerEffortOffText(p);
+  }
   if (p.requested_effort_mode === "runtime_default") {
     return observed ? `${EFFORT_RUNTIME_DEFAULT_LABEL}: ${observed}` : EFFORT_RUNTIME_DEFAULT_LABEL;
   }
@@ -150,6 +169,7 @@ function phaseLines(p: LeadPhaseConfig, harness: string | null | undefined, pref
   } else {
     out.push(`${prefix}${p.requested_effort ?? EFFORT_RUNTIME_DEFAULT_LABEL}: ${sourceLabel("effort", p.requested_effort_source, harness)}`);
   }
+  if (p.provider_effort_off) out.push(`${prefix}${providerEffortOffText(p)}`);
   out.push(`${prefix}runtime: ${runtimeModelLine(p)}`);
   out.push(`${prefix}effort: ${runtimeEffortLine(p)}`);
   return out;

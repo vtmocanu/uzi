@@ -161,6 +161,13 @@ SELECT (COALESCE(fn_codex_claim_provenance_admits(r, @worker_id::uuid), false)
         ))
         AND (r.kind <> 'eval_grade' OR EXISTS (
             SELECT 1 FROM workers w WHERE w.id = @worker_id AND fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.model_provider_key_mode, r.id)
+        ))
+        -- Issue #5115 D5: a provider run whose pinned revision carries a per-model effort key is admitted only
+        -- for a worker advertising provider_model_effort_v1. A separate conjunct, so it applies to every engine
+        -- and kind alike; a missing worker row refuses (the EXISTS finds nothing).
+        AND (r.model_provider_id IS NULL OR EXISTS (
+            SELECT 1 FROM workers w WHERE w.id = @worker_id
+                 AND fn_provider_effort_protocol_admits(w.protocol_capabilities, r.model_provider_id, r.model_provider_revision)
         )))::boolean AS admitted
 FROM runs r WHERE r.id = @run_id;
 
@@ -196,6 +203,10 @@ WHERE r.status <> 'queued' OR w.hibernation_state IN ('hibernated', 'preparing')
                         AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'codex_provider_operator_v1' = ANY(w.protocol_capabilities))
        ELSE false
    END)
+   -- Issue #5115 D5: a wake row whose worker does not advertise provider_model_effort_v1 while the run's pinned
+   -- revision carries a per-model effort key is stale (the worker could never claim the run). A SEPARATE
+   -- disjunct, so it applies to every engine and kind alike.
+   OR (r.model_provider_id IS NOT NULL AND fn_provider_effort_protocol_admits(w.protocol_capabilities, r.model_provider_id, r.model_provider_revision) IS NOT TRUE)
 ORDER BY hw.worker_id, hw.run_id
 LIMIT @max_rows;
 
@@ -333,6 +344,8 @@ CROSS JOIN LATERAL (
            -- ClaimChatRun's provider clause (PRD #4320 / #4505): a provider-bound chat is claimable
            -- only by a worker advertising claude_provider_v1; chat has no placement function.
            AND (r.model_provider_key_mode IS NULL OR 'claude_provider_v1' = ANY(w.protocol_capabilities))
+           -- Issue #5115 D5: and ClaimChatRun's per-model effort conjunct (a non-chat run gets it through the placement function).
+           AND (r.model_provider_key_mode IS NULL OR fn_provider_effort_protocol_admits(w.protocol_capabilities, r.model_provider_id, r.model_provider_revision))
            AND (r.worker_id IS NULL OR r.worker_id = w.id OR r.updated_at < @affinity_cutoff::timestamptz))
           OR
           (r.kind <> 'chat'

@@ -214,6 +214,47 @@ export function findControlRequest(requests: readonly CapturedRequest[], spec: C
   throw new Error(`no request met the positive control (${requests.length} recorded; requests meeting each criterion: ${JSON.stringify(tally)})`);
 }
 
+/** Every request that meets the positive control, in capture order. The "all matching" variant of
+ *  {@link findControlRequest}: a retry, a compaction or a side request is a request too, and a capture
+ *  that proves a claim about the wire must be able to look at each of them. Returns an empty list when
+ *  none matches (the caller decides whether that is a failure). */
+export function findControlRequests(requests: readonly CapturedRequest[], spec: ControlSpec): CapturedRequest[] {
+  return requests.filter((req) => Object.values(criteria(req, spec)).every(Boolean));
+}
+
+/** What a request carries that names an effort: every body member whose key contains "effort" (dotted
+ *  path to its JSON value; the same walk as the projection, so arrays are not entered), every
+ *  `anthropic-beta` token that starts with `effort-`, and the name of every other header that carries
+ *  effort or reasoning semantics. All three empty means the request sends no effort at all. */
+export interface EffortEvidence {
+  fields: Record<string, unknown>;
+  betas: string[];
+  headers: string[];
+}
+
+export function effortEvidence(req: CapturedRequest): EffortEvidence {
+  const found: Array<[string, unknown]> = [];
+  effortProperties(parseBody(req), "", found);
+  const betas: string[] = [];
+  const headers: string[] = [];
+  for (const [name, raw] of Object.entries(req.headers)) {
+    const lower = name.toLowerCase();
+    if (lower === BETA_HEADER) {
+      const joined = Array.isArray(raw) ? raw.join(",") : (raw ?? "");
+      betas.push(...joined.split(",").map((t) => t.trim()).filter((t) => t.startsWith(EFFORT_BETA_PREFIX)));
+    } else if (lower.includes("effort") || lower.includes("reasoning")) {
+      headers.push(lower);
+    }
+  }
+  return { fields: Object.fromEntries(found), betas, headers };
+}
+
+/** Whether a request sends no effort of any kind (see {@link EffortEvidence}). */
+export function sendsNoEffort(req: CapturedRequest): boolean {
+  const e = effortEvidence(req);
+  return Object.keys(e.fields).length === 0 && e.betas.length === 0 && e.headers.length === 0;
+}
+
 // eslint-disable-next-line no-control-regex -- Strip control bytes from harness output before it reaches a failure message.
 const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/g;
 const DIAGNOSTIC_TAIL_CHARS = 500;

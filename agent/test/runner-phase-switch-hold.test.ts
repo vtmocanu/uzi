@@ -163,6 +163,13 @@ describe("phase-switch hold (issue #3252 m4)", () => {
       held: { cause: "effort_mismatch", phase: "implement", requested: { model: "sonnet", effort: "medium" }, observed: { effort: "high" } },
     });
     assert.ok(effort.feed.includes("Paused: the runtime kept the planning effort high instead of switching to medium. Resume retries on a new claim; Cancel ends the run."), effort.feed.join(" | "));
+    // Issue #5115: an off model expects no effort at all; the line says so instead of an unknown value.
+    const off = await runHold({
+      iid: 32599, post: [held],
+      held: { cause: "effort_mismatch", phase: "implement", requested: { model: "corp-opus", effortOff: true }, observed: { model: "corp-opus", effort: "high" } },
+    });
+    assert.ok(off.feed.includes("Paused: the runtime kept the planning effort high but no effort was expected: the provider maps this model with effort off. Resume retries on a new claim; Cancel ends the run."), off.feed.join(" | "));
+    assert.ok(!off.feed.some((l) => l.includes("an unknown value")), off.feed.join(" | "));
   });
 
   it("an unapplied request and a failed ownership read, then restored connectivity: held, no further turn, no terminal report", async () => {

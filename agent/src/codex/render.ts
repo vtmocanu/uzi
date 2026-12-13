@@ -173,6 +173,9 @@ export interface CodexRenderDiagnostic {
 export interface ResolvedCodexModel {
   readonly model?: string;
   readonly modelReasoningEffort?: HarnessEffort;
+  /** Issue #5115: a subagent role whose own template pin supplied `modelReasoningEffort` (an explicit choice the
+   *  provider model-map rule never replaces). False for a role that follows the run's request-scoped effort. */
+  readonly effortPinned?: boolean;
 }
 
 /** The rendered lead prompt pair. `systemPrompt`/`prompt` are threaded through
@@ -459,12 +462,14 @@ export function renderCodexRun(request: RunTurnRequest): RenderedCodexRun {
   const perRolePrompts = new Map<string, string>();
 
   for (const [role, agent] of roleEntries) {
+    const pinnedEffort = resolveEffort(agent.effort, role, diagnostics);
     perRoleModels.set(role, {
       model: resolveRoleModel(agent.model, requestModel, role, diagnostics),
       // A role's own effort pin wins; an unpinned (or out-of-contract, reported under the
       // role as `unknown_effort`) pin runs on the request-scoped effort, already validated
       // under the lead. Both undefined = the Runtime default, sent as no effort.
-      modelReasoningEffort: resolveEffort(agent.effort, role, diagnostics) ?? requestEffort,
+      modelReasoningEffort: pinnedEffort ?? requestEffort,
+      ...(pinnedEffort !== undefined ? { effortPinned: true } : {}),
     });
     perRoleGrants.set(role, {
       role,

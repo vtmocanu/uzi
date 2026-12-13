@@ -1,13 +1,13 @@
 import { Select } from "./ui";
 
-// The closed set of Agent SDK reasoning-effort levels (PRD #617). Kept UNEXPORTED
-// (web/knip.jsonc exports:error would flag an exported-but-not-cross-module const).
+// The closed set of Agent SDK reasoning-effort levels (PRD #617). Exported only for the
+// provider model-map effort picker (providerFields.tsx), which offers the same levels.
 // Mirrors the agent HARNESS_EFFORTS, the SDK's EffortLevel union, the Go
 // agenttmpl.EffortLevels list, and the protocol.ts default_effort type — no shared
 // source, so keep them in lockstep. "runtime" (Go EffortRuntime) is NOT a level: it is
 // a preference-only token, offered only through runtimeLabel, never sent on a claim
 // and never a cross-check pin.
-const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
+export const EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
 
 // EffortSelect is the per-user reasoning-effort picker: a caller-labelled Default (empty) option,
 // an optional "Runtime default" option (only when runtimeLabel is passed), plus the

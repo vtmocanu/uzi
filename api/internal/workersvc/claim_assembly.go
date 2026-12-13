@@ -651,17 +651,25 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		defaultModelSource, defaultEffortSource = &source, &source
 	}
 	shippedEffort := resolveHarnessEffortPtr(harness, defaultEffort)
+	// Issue #5115: shippedEffortBuiltin is true only when the source that supplies shippedEffort is uzi's
+	// built-in default, decided at each place shippedEffort is chosen. A checker child stays false: its
+	// cross_check.effort_source decides on the worker.
+	shippedEffortBuiltin := false
 	if frozen != nil {
 		shippedEffort = frozenCandidate.Effort
+		shippedEffortBuiltin = shippedEffort != nil && frozenCandidate.EffortBuiltin
 	} else if checkerResolution == nil {
 		// PRD #3250: a frozen run_override effort ships on every non-checker claim, including the
 		// lanes the lead block skips (a Codex review). An out-of-set one parks here, before any
 		// payload exists; the lead block above already caught it for the lanes it covers.
-		eff, _, bad := leadEffortFor(harness, run.Effort, run.EffortSource, defaultEffort)
+		eff, effSource, bad := leadEffortFor(harness, run.Effort, run.EffortSource, defaultEffort)
 		if bad {
 			return nil, &runOverrideUnavailableError{Setting: "effort", Value: run.Effort.String, Harness: harness}
 		}
 		shippedEffort = eff
+		// A legacy eval trial (no frozen settings) reports every effort as a run_override above, so it is
+		// never built-in either.
+		shippedEffortBuiltin = !evalTrial && effortSourceBuiltin(eff, effSource)
 	}
 	if leadResolved && leadcfg.LeadLane(run.Kind, run.ReviewTargetRunID.Valid, run.EgressProfileID.Valid) {
 		leadSettings.Effort, leadSettings.EffortSource, _ = leadEffortWithTemplate(harness, run.Effort, run.EffortSource, defaultEffort, leadTemplateEffort(templates, harness))
@@ -683,6 +691,7 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 			}
 		}
 		shippedEffort = leadSettings.Effort
+		shippedEffortBuiltin = effortSourceBuiltin(leadSettings.Effort, leadSettings.EffortSource)
 		es := string(leadSettings.EffortSource)
 		defaultEffortSource = &es
 		if leadSettings.Model.Valid {
@@ -801,6 +810,7 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// task_review_settings_v1; for one that lacks it, a configured value is withheld and the feed
 	// notice is recorded at the end of assembly. A non-review claim never carries them.
 	var taskReviewModel, taskReviewEffort *string
+	var taskReviewEffortBuiltin bool
 	var taskReviewWithheld []string
 	if isReviewRun {
 		tr, terr := s.resolveUserTaskReview(ctx, run.UserID, harness)
@@ -816,6 +826,10 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 			}
 			// The resolved level (inherited from the worker effort when unset), nil for Runtime default.
 			taskReviewEffort = tr.EffortLevelPtr()
+			// Issue #5115: built-in only when the review column is blank (inherited), the inherited worker
+			// effort resolved to the built-in default, a level ships, and no run override is frozen on the run.
+			taskReviewEffortBuiltin = taskReviewEffort != nil && tr.EffortInherited && effortResolutionBuiltin(tr.Effort) &&
+				!runEffortOverridden(run)
 		} else {
 			if tr.ModelSource == agenttmpl.WorkerDefaultSourceUserDefault {
 				taskReviewWithheld = append(taskReviewWithheld, taskReviewModelSettingName)
@@ -1081,6 +1095,8 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		SummaryModel:     summaryModel,
 		TaskReviewModel:  taskReviewModel,
 		TaskReviewEffort: taskReviewEffort,
+		// Issue #5115: whether TaskReviewEffort is uzi's built-in default (see taskReviewEffortBuiltin above).
+		TaskReviewEffortBuiltin: taskReviewEffortBuiltin,
 		// PRD #362 M3c (Decision 3): tell the worker whether the intent summary is
 		// already set, so a resume/re-claim skips INTENT generation rather than
 		// re-spending the owner's token. Derived straight off the run row.
@@ -1133,6 +1149,7 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 			CompletionHoldWindowSeconds: s.p.CompletionHoldWindowSeconds,
 			DefaultModel:                textPtr(defaultModel),
 			DefaultEffort:               shippedEffort,
+			DefaultEffortBuiltin:        shippedEffortBuiltin,
 			DefaultModelSource:          defaultModelSource,
 			DefaultEffortSource:         defaultEffortSource,
 			PlanPhase:                   leadSettings.Plan,

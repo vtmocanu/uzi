@@ -12,7 +12,7 @@ import type { EffortLevel } from "@anthropic-ai/claude-agent-sdk";
 // Type-only (erased at runtime): the sanitized-fields class lives beside the decoders that mint it.
 import type { SanitizedPrDescriptionFields } from "./client.js";
 import type { SemanticGateAck } from "./semantic-gate-wire.js";
-import type { HarnessEffort } from "./harness.js";
+import type { HarnessEffort, ProviderModelEffort } from "./harness.js";
 
 /** All worker endpoints live under this prefix and take a Bearer join token. */
 export const WORKER_API_PREFIX = "/api/worker";
@@ -1237,11 +1237,13 @@ export interface RunEnvRedactResponse {
   versions?: ClaimRunEnvRedact[];
 }
 
-/** One mapped gateway model of a provider's model map: the gateway model name and an optional
- *  context window in tokens (api/internal/providers ModelEntry). */
+/** One mapped gateway model of a provider's model map: the gateway model name, an optional
+ *  context window in tokens and an optional per-model reasoning effort (api/internal/providers
+ *  ModelEntry). Absent `effort` means no per-model choice. */
 export interface ClaimProviderModel {
   model: string;
   context_window?: number;
+  effort?: ProviderModelEffort;
 }
 
 /** The provider binding a provider-bound claim carries (api/internal/workersvc ClaimProviderBinding;
@@ -1377,6 +1379,12 @@ export interface ClaimConfig {
   /** PRD #3244: where `default_effort` (or its absence) came from. Always present on a lead-lane
    *  claim of an upgraded API, which makes it the worker's lead-config reporting activation signal. */
   default_effort_source?: LeadEffortSource;
+  /** Issue #5115: true only when the source that supplied `default_effort` is uzi's own built-in
+   *  default, so a provider model-map level may replace it. A run override, template pin,
+   *  eval candidate pin, explicit reviewer effort, the owner's account level and the owner's Runtime
+   *  default are explicit and leave it absent. Carried on every claim that ships an effort except a
+   *  cross-check checker (its `cross_check.effort_source` decides). Absent from an older API. */
+  default_effort_builtin?: boolean;
   /** PRD #3252: the Claude lead's planning-phase model/effort, present only on a Claude lead-lane
    *  claim whose owner/schedule configured a planning value. Each key resolves independently:
    *  an absent key means the planning phase uses the implement value. Sources are omitted when empty. */
@@ -1385,6 +1393,9 @@ export interface ClaimConfig {
     effort?: EffortLevel;
     model_source?: LeadModelSource;
     effort_source?: LeadEffortSource;
+    /** Issue #5115: true only when the plan pair's own winning effort source is the built-in default
+     *  (a planning default is explicit; a copied implement effort carries its built-in-ness). */
+    effort_builtin?: boolean;
   };
   /** Issue #3251: the opaque catalog context (64 lowercase hex) of a Codex lead-lane claim with a
    *  complete credential binding; echoed verbatim when reporting the catalog default effort. */
@@ -2086,6 +2097,10 @@ export interface ClaimResponse extends ClaimMemoryState {
    *  review should send an effort; the server has already folded in inheritance from the
    *  worker effort. Absent means send no effort (Runtime default). */
   task_review_effort?: EffortLevel;
+  /** Issue #5115: true only when `task_review_effort` is uzi's built-in default: the review effort
+   *  column is blank, the inherited worker effort is the built-in default, and no run override
+   *  applied. Absent means explicit (or no level). */
+  task_review_effort_builtin?: boolean;
   /** The model the inline run-summary generator runs on (PRD #362), resolved
    *  user-value-wins from users.summary_model over the instance summary_model at
    *  ordinary run claim assembly. Rides eligible run claims (unlike judge_model, which
@@ -2464,6 +2479,9 @@ export interface ChatClaimConfig {
    *  with the owner's choice or the uzi default `medium` (issue #1157); it is
    *  absent for a Runtime default preference (#3247) and from an un-upgraded API. */
   default_effort?: EffortLevel;
+  /** Issue #5115: true only when `default_effort` is uzi's built-in default (the owner has not
+   *  chosen), so a provider model-map level may replace it. Absent means explicit. */
+  default_effort_builtin?: boolean;
 }
 
 // ── Chat agent read surface (PRD #39 M3, Decision 7) ─────────────────────────

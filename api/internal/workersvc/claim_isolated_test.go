@@ -43,7 +43,7 @@ func TestStripForIsolation(t *testing.T) {
 		Repo:     ClaimRepo{ID: "r", URL: "u", CloneURL: "c", ForgeType: "github", SkillsEnabled: true},
 		Secrets:  ClaimSecrets{ForgeUsername: "bot", ForgePAT: "secret-pat", AnthropicOAuthToken: "model", Codex: &ClaimCodexSecrets{}},
 		Agents:   []ClaimAgent{{Name: "a"}}, Skills: []ClaimSkill{{Name: "s"}}, SkillsDropped: []ClaimSkillDrop{{Name: "d"}},
-		Config:                 ClaimConfig{ToolPackages: []string{"jq"}, RepoDevboxOptIn: true},
+		Config:                 ClaimConfig{ToolPackages: []string{"jq"}, RepoDevboxOptIn: true, DefaultEffort: strp("medium"), DefaultEffortBuiltin: true},
 		InflightTargets:        []string{"x"},
 		SelfImproveOpenMRs:     []string{"y"},
 		KnownImproveUziTargets: []string{"z"},
@@ -66,7 +66,9 @@ func TestStripForIsolation(t *testing.T) {
 			t.Errorf("stripped claim still carries %s: %s", leak, raw)
 		}
 	}
-	for _, keep := range []string{`"anthropic_oauth_token":"model"`, `"agents":[]`, `"skills":[]`, `"skills_dropped":[]`} {
+	// The research runner reads the effort and whether it is the built-in default (issue #5115).
+	for _, keep := range []string{`"anthropic_oauth_token":"model"`, `"agents":[]`, `"skills":[]`, `"skills_dropped":[]`,
+		`"default_effort":"medium"`, `"default_effort_builtin":true`} {
 		if !strings.Contains(string(raw), keep) {
 			t.Errorf("stripped claim lacks %s: %s", keep, raw)
 		}

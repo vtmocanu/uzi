@@ -113,6 +113,11 @@ func resolveLeadSettings(in LeadSettingsInput) LeadSettings {
 	return out
 }
 
+// runEffortOverridden reports whether a start-time run_override effort is frozen on the run.
+func runEffortOverridden(run store.Run) bool {
+	return run.Effort.Valid && run.EffortSource.Valid && run.EffortSource.String == string(leadcfg.EffortSourceRunOverride)
+}
+
 // leadEffortFor is the effort precedence: a start-time run_override effort that is exactly one of
 // agenttmpl.EffortLevels wins over the owner's column (including the `runtime` choice) with source
 // run_override; a run_override effort outside the set is unhonorable (the other results are then

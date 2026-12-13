@@ -67,3 +67,28 @@ func TestRunDetailNoLeadRowsForNonLeadRun(t *testing.T) {
 		t.Errorf("non-lead run must not print LEAD rows:\n%s", out)
 	}
 }
+
+func TestRunDetailLeadRowsProviderEffortOff(t *testing.T) {
+	opus, high, observed := "opus", "high", "corp-opus"
+	run := apitypes.RunDTO{ID: "lead", Kind: "issue", Status: "running", Harness: "claude", LeadConfig: &apitypes.RunLeadConfigDTO{
+		Applicable: true, ClaimGeneration: 1, Current: true,
+		Phases: []apitypes.LeadPhaseConfigDTO{{
+			Phase: "plan", PhaseEntry: 1, Seq: 1, Harness: "claude", ProviderEffortOff: true,
+			RequestedModel: &opus, RequestedModelSource: "user_default",
+			RequestedEffort: &high, RequestedEffortMode: "explicit", RequestedEffortSource: "run_override",
+			ObservedModel: &observed, ObservedModelEvidence: strPtrT("claude_init"),
+		}},
+	}}
+	out := renderLeadDetail(t, run)
+	for _, want := range []string{
+		"opus · configured: effort off for this provider model (requested high, this run)",
+		"opus: your Claude default; high: this run; configured: effort off for this provider model (requested high, this run); runtime: corp-opus (Claude SDK init); effort: not reported yet;",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "none sent") {
+		t.Errorf("rendering says none sent:\n%s", out)
+	}
+}

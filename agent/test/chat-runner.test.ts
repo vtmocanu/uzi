@@ -455,3 +455,38 @@ describe("ChatRunner — provider gateway key redaction (PRD #4320)", () => {
     assert.strictEqual((p["modelUsage"] as Record<string, Record<string, unknown>>)["corp-sonnet"]!["costUSD"], 0.42);
   });
 });
+
+describe("ChatRunner — provider model-map effort follows the claim's built-in flag (issue #5115)", () => {
+  const KEY = ["gw", "key", "do-not-scan", "5115", "chatrunner"].join("-");
+  const claimWith = (config: Partial<ChatClaimResponse["config"]>): ChatClaimResponse => baseClaim({
+    secrets: {
+      anthropic_oauth_token: "",
+      provider: {
+        provider_id: "p-1", revision: 1, engine: "claude", protocol: "anthropic_messages", base_url: "https://gw.example.test/a",
+        auth_style: "bearer", credential: KEY, model_map: { sonnet: { model: "corp-sonnet", effort: "low" }, haiku: { model: "corp-haiku" } },
+      },
+    },
+    config: { default_model: "sonnet", default_effort: "medium", ...config } as ChatClaimResponse["config"],
+  });
+  async function drive(claim: ChatClaimResponse): Promise<{ efforts: unknown[]; notices: string[] }> {
+    const { messages, client } = fakeClient();
+    const { queryFn, options } = fakeQuery();
+    const executor = new ChatExecutor(nullLogger(), homeDir, { queryFn });
+    await runner(client, executor, fakeSource([msg("hi"), { kind: "idle" }])).execute(claim);
+    const notices = messages.filter((m) => m.kind === "status").map((m) => (m.payload as { text?: unknown }).text)
+      .filter((t): t is string => typeof t === "string" && t.startsWith("provider model "));
+    return { efforts: options.map((o) => o.effort), notices };
+  }
+
+  it("a claim with default_effort_builtin takes the mapped level, and the chat says so once", async () => {
+    const seen = await drive(claimWith({ default_effort_builtin: true }));
+    assert.deepEqual(seen.efforts, ["low"]);
+    assert.deepEqual(seen.notices, ['provider model "corp-sonnet" maps effort low: it replaces medium (uzi default)']);
+  });
+
+  it("a claim without the flag keeps its explicit effort: nothing replaced, nothing told", async () => {
+    const seen = await drive(claimWith({}));
+    assert.deepEqual(seen.efforts, ["medium"]);
+    assert.deepEqual(seen.notices, []);
+  });
+});

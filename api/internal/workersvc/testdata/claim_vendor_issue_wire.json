@@ -54,6 +54,7 @@
     "question_timeout_seconds": 86400,
     "default_effort": "medium",
     "default_effort_source": "builtin",
+    "default_effort_builtin": true,
     "attribution_enabled": true,
     "skill_max_bytes": 65536,
     "skills_max_per_run": 32,

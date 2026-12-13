@@ -3882,6 +3882,190 @@
           "This is the lead agent; subagents with their own pin may differ."
         ]
       }
+    },
+    {
+      "id": "dcoff1-provider-effort-off-pre-dispatch",
+      "input": {
+        "status": "running",
+        "harness": "claude",
+        "preClaim": {},
+        "leadConfig": {
+          "applicable": true,
+          "claim_generation": 1,
+          "current": true,
+          "phases": [
+            {
+              "phase": "plan",
+              "phase_entry": 1,
+              "seq": 1,
+              "harness": "claude",
+              "requested_model": "opus",
+              "requested_model_source": "user_default",
+              "requested_model_fixed_at": "claim",
+              "requested_effort": "high",
+              "requested_effort_mode": "explicit",
+              "requested_effort_source": "run_override",
+              "requested_effort_fixed_at": "claim",
+              "provider_effort_off": true,
+              "observed_model": null,
+              "observed_model_evidence": null,
+              "observed_effort": null,
+              "observed_effort_evidence": null,
+              "truncated": false,
+              "reported_at": "2026-10-29T10:00:00Z"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "chip": "lead: opus \u00b7 configured: effort off for this provider model (requested high, this run)",
+        "lines": [
+          "opus: your Claude default",
+          "high: this run",
+          "configured: effort off for this provider model (requested high, this run)",
+          "runtime: not reported yet",
+          "effort: not reported yet",
+          "This is the lead agent; subagents with their own pin may differ."
+        ]
+      }
+    },
+    {
+      "id": "dcoff2-provider-effort-off-codex-runtime-default-unreported",
+      "input": {
+        "status": "running",
+        "harness": "codex",
+        "preClaim": {},
+        "leadConfig": {
+          "applicable": true,
+          "claim_generation": 1,
+          "current": true,
+          "phases": [
+            {
+              "phase": "plan",
+              "phase_entry": 1,
+              "seq": 1,
+              "harness": "codex",
+              "requested_model": "gpt-5",
+              "requested_model_source": "template",
+              "requested_model_fixed_at": "claim",
+              "requested_effort": null,
+              "requested_effort_mode": "runtime_default",
+              "requested_effort_source": "builtin",
+              "requested_effort_fixed_at": "claim",
+              "provider_effort_off": true,
+              "observed_model": "gpt-5",
+              "observed_model_evidence": "codex_thread_response",
+              "observed_effort": null,
+              "observed_effort_evidence": "unknown",
+              "truncated": false,
+              "reported_at": "2026-10-29T10:00:00Z"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "chip": "lead: gpt-5 \u00b7 configured: effort off for this provider model (requested runtime default)",
+        "lines": [
+          "gpt-5: lead template",
+          "runtime default",
+          "configured: effort off for this provider model (requested runtime default)",
+          "runtime: gpt-5 (Codex thread config)",
+          "effort: not reported by the runtime",
+          "This is the lead agent; subagents with their own pin may differ."
+        ]
+      }
+    },
+    {
+      "id": "dcoff3-provider-effort-off-claude-effort-not-sent",
+      "input": {
+        "status": "running",
+        "harness": "claude",
+        "preClaim": {},
+        "leadConfig": {
+          "applicable": true,
+          "claim_generation": 1,
+          "current": true,
+          "phases": [
+            {
+              "phase": "plan",
+              "phase_entry": 1,
+              "seq": 1,
+              "harness": "claude",
+              "requested_model": "opus",
+              "requested_model_source": "template",
+              "requested_model_fixed_at": "claim",
+              "requested_effort": "medium",
+              "requested_effort_mode": "explicit",
+              "requested_effort_source": "builtin",
+              "requested_effort_fixed_at": "claim",
+              "provider_effort_off": true,
+              "observed_model": "corp-opus",
+              "observed_model_evidence": "claude_init",
+              "observed_effort": null,
+              "observed_effort_evidence": "claude_get_settings",
+              "truncated": false,
+              "reported_at": "2026-10-29T10:00:00Z"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "chip": "lead: opus \u00b7 configured: effort off for this provider model (requested medium, built-in)",
+        "lines": [
+          "opus: lead template",
+          "medium: built-in",
+          "configured: effort off for this provider model (requested medium, built-in)",
+          "runtime: corp-opus (Claude SDK init)",
+          "effort: not sent",
+          "This is the lead agent; subagents with their own pin may differ."
+        ]
+      }
+    },
+    {
+      "id": "dcoff4-provider-effort-off-observed-level-contradicts",
+      "input": {
+        "status": "running",
+        "harness": "claude",
+        "preClaim": {},
+        "leadConfig": {
+          "applicable": true,
+          "claim_generation": 1,
+          "current": true,
+          "phases": [
+            {
+              "phase": "plan",
+              "phase_entry": 1,
+              "seq": 1,
+              "harness": "claude",
+              "requested_model": "opus",
+              "requested_model_source": "user_default",
+              "requested_model_fixed_at": "claim",
+              "requested_effort": "high",
+              "requested_effort_mode": "explicit",
+              "requested_effort_source": "run_override",
+              "requested_effort_fixed_at": "claim",
+              "provider_effort_off": true,
+              "observed_model": "corp-opus",
+              "observed_model_evidence": "claude_init",
+              "observed_effort": "high",
+              "observed_effort_evidence": "claude_init",
+              "truncated": false,
+              "reported_at": "2026-10-29T10:00:00Z"
+            }
+          ]
+        }
+      },
+      "expect": {
+        "chip": "lead: opus \u00b7 configured: effort off for this provider model (requested high, this run); observed high",
+        "lines": [
+          "opus: your Claude default",
+          "high: this run",
+          "configured: effort off for this provider model (requested high, this run)",
+          "runtime: corp-opus (Claude SDK init)",
+          "effort: high (Claude SDK init)",
+          "This is the lead agent; subagents with their own pin may differ."
+        ]
+      }
     }
   ]
 }

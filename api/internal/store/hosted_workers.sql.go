@@ -550,13 +550,18 @@ WHERE w.id = ANY($1::uuid[])
       OR (w.online_since IS NOT NULL
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
                       AND r.model_provider_key_mode IS NOT NULL
-                      AND NOT (
+                      AND (NOT (
                           (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities)))
                           OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities)
                               AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
                               AND 'codex_runtime_v2' = ANY(w.protocol_capabilities)
                               AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))
                               AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'codex_provider_operator_v1' = ANY(w.protocol_capabilities))))
+                          -- Issue #5115 D5: or the worker lacks provider_model_effort_v1 while the run's pinned revision
+                          -- carries a per-model effort key, so a reaper never keeps a worker the run can never use. A
+                          -- churn guard: provider_model_effort_v1 is advertised unconditionally, so only a worker
+                          -- image older than the capability trips this. Identical in both reap copies.
+                          OR (r.model_provider_id IS NOT NULL AND fn_provider_effort_protocol_admits(w.protocol_capabilities, r.model_provider_id, r.model_provider_revision) IS NOT TRUE))
                       AND r.status NOT IN ('completed', 'failed', 'cancelled')))
       OR (w.last_heartbeat_at IS NOT NULL
           AND NOT ('eval_trial_v1' = ANY(w.protocol_capabilities))
@@ -1075,13 +1080,18 @@ WHERE w.ephemeral
       OR (w.online_since IS NOT NULL
           AND EXISTS (SELECT 1 FROM runs r WHERE r.id = w.ephemeral_run_id
                       AND r.model_provider_key_mode IS NOT NULL
-                      AND NOT (
+                      AND (NOT (
                           (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities)))
                           OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities)
                               AND 'codex_harness_v1' = ANY(w.protocol_capabilities)
                               AND 'codex_runtime_v2' = ANY(w.protocol_capabilities)
                               AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities))
                               AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'codex_provider_operator_v1' = ANY(w.protocol_capabilities))))
+                          -- Issue #5115 D5: or the worker lacks provider_model_effort_v1 while the run's pinned revision
+                          -- carries a per-model effort key, so a reaper never keeps a worker the run can never use. A
+                          -- churn guard: provider_model_effort_v1 is advertised unconditionally, so only a worker
+                          -- image older than the capability trips this. Identical in both reap copies.
+                          OR (r.model_provider_id IS NOT NULL AND fn_provider_effort_protocol_admits(w.protocol_capabilities, r.model_provider_id, r.model_provider_revision) IS NOT TRUE))
                       AND r.status NOT IN ('completed', 'failed', 'cancelled')))
       OR (w.last_heartbeat_at IS NOT NULL
           AND NOT ('eval_trial_v1' = ANY(w.protocol_capabilities))

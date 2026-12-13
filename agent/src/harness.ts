@@ -60,6 +60,11 @@ export type HarnessEffort = (typeof HARNESS_EFFORTS)[number];
 export function isHarnessEffort(value: unknown): value is HarnessEffort {
   return typeof value === "string" && (HARNESS_EFFORTS as readonly string[]).includes(value);
 }
+/** The closed set of a custom-provider model-map entry's optional `effort` (issue #5115): the
+ *  claim effort levels plus `off`, which asks the worker to send no reasoning effort for that
+ *  model. Keep in lockstep with the api `providers.ModelEntry.Effort` validation. */
+export const PROVIDER_MODEL_EFFORTS = [...HARNESS_EFFORTS, "off"] as const;
+export type ProviderModelEffort = (typeof PROVIDER_MODEL_EFFORTS)[number];
 export type SessionPresence = "present" | "absent" | "unknown";
 export type JsonObject = Readonly<Record<string, unknown>>;
 
@@ -440,12 +445,21 @@ export interface RunTurnRequest {
    *  set. It never widens judge/summary/task-review advice or per-role agent pins. */
   modelSource?: "worker_default";
   effort?: HarnessEffort;
+  /** Issue #5115 (Codex): `effort` (or its absence) is uzi's own built-in default (the claim's `*_builtin` flag), so a
+   *  provider model-map level may replace it for the lead's model and a role with no pin of its own; an explicit
+   *  request stands. Read by the Codex adapter only. */
+  effortBuiltin?: boolean;
+  /** Issue #5115 (Codex): called with the gateway model and the notice text when the provider model-map rule
+   *  changed a lead turn's effort, once the turn was accepted. The caller owns the once-per-model dedup. */
+  onProviderEffortNotice?(notice: { model: string; text: string }): void;
   phase: "plan" | "implement";
   /** PRD #3252 D8 (Claude only): withhold the prompt until the runtime's applied settings match this
    *  requested pair; a pre-release failure throws PhaseSwitchUnverifiedError without sending a prompt.
    *  A later contradictory init also stops the turn, but a request may already have been admitted.
-   *  Absent = today's behaviour. */
-  verifyApplied?: { model?: string; effort?: string };
+   *  Absent = today's behaviour.
+   *  Issue #5115: `effortOff` (exclusive with `effort`) says the requested model's provider map entry has effort
+   *  `off`, so the runtime must report NO applied effort (`applied.effort` null) and an init frame that names none. */
+  verifyApplied?: { model?: string; effort?: string; effortOff?: true };
   /** Called once when the barrier's verdict admitted the turn (the owner latches "verified" on it). */
   onPhaseVerified?: () => void;
   /** Issue #5065 (Claude only, meaningful with `verifyApplied` and a non-empty `resumeSessionId`): the owner
@@ -806,6 +820,12 @@ export interface AdviceRequest {
   model?: string;
   /** Reasoning effort; applied to the SDK query only when set. */
   effort?: HarnessEffort;
+  /** Issue #5115: `effort` (or its absence, for a pass that sends none) is uzi's own built-in default, so a
+   *  provider model-map level may replace it. Read by the Claude and the Codex advice adapters. */
+  effortBuiltin?: boolean;
+  /** Issue #5115: called once, with the gateway model and the notice text, when the provider model-map rule
+   *  changed this pass's effort. Read by the Claude and the Codex advice adapters; the caller owns the once-per-model dedup. */
+  onProviderEffortNotice?(notice: { model: string; text: string }): void;
   /** Output-token cap; applied only when set (PRD #2603: the Now summary passes 256). */
   maxOutputTokens?: number;
   /** "disabled" turns extended thinking off; applied only when set. */
