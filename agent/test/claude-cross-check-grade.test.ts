@@ -22,6 +22,7 @@ import type { HookInput, Options as SdkOptions } from "@anthropic-ai/claude-agen
 import { boundedWalk } from "../src/bounded-json.js";
 import { ClaudeCrossCheck, type ClaudeCrossCheckOptions } from "../src/claude-cross-check.js";
 import { CrossCheckConfinementError } from "../src/cross-check-confinement.js";
+import { crossCheckDiagnostic } from "../src/cross-check-diagnostic.js";
 import * as contract from "../src/eval-grade-contract.js";
 import { EVAL_GRADE_BRIEF, EVAL_GRADE_SCHEMA, EVAL_PAIRWISE_BRIEF, InvalidEvalGradeResult, validateEvalGradeResult } from "../src/eval-grade-contract.js";
 import { createLogger, type Logger } from "../src/log.js";
@@ -367,6 +368,17 @@ describe("a refused grade leaves one record naming its class and bytes", () => {
     assert.deepEqual(result["errors"], []);
     assert.equal(JSON.stringify(out.usage).includes(MARKER), false);
     assert.equal(carries(lines, MARKER), false);
+  });
+
+  it("vendor, another failed grade subtype (error_during_execution): it stays an execution error and its errors[] is posted as the SDK sent it", async () => {
+    const frames = [initFrame(), { type: "result", subtype: "error_during_execution", is_error: true, errors: [MARKER] }];
+    const out = await run(claimOf(TOKEN), frames);
+    assert.ok(out.error instanceof Error && !(out.error instanceof InvalidEvalGradeResult), `an execution error was expected, got ${String(out.error)}`);
+    assert.equal(crossCheckDiagnostic(out.error, "plan", "claude").code, "checker_error_result");
+    const result = out.usage.find(payload => payload["event"] === "result");
+    assert.ok(result, "the result usage is posted");
+    assert.deepEqual(result["errors"], [MARKER]);
+    assert.equal(result["is_error"], true);
   });
 
   describe("provider-bound", () => {
