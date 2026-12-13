@@ -119,30 +119,28 @@ func TestEvalsInProgressCountLiveDB(t *testing.T) {
 		if err != nil {
 			t.Fatalf("IssueToken: %v", err)
 		}
-		setsAuth := func(rec *httptest.ResponseRecorder) (authSet, csrfSet bool) {
+		setsAuth := func(rec *httptest.ResponseRecorder) bool {
 			for _, c := range rec.Result().Cookies() {
-				switch c.Name {
-				case auth.AuthCookieName:
-					authSet = true
-				case auth.CSRFCookieName:
-					csrfSet = true
+				if c.Name == auth.AuthCookieName {
+					return true
 				}
 			}
-			return authSet, csrfSet
+			return false
 		}
 		rec := cookieReq(short, nil)
 		if rec.Code != http.StatusOK {
 			t.Fatalf("control status = %d, body = %s", rec.Code, rec.Body.String())
 		}
-		if a, _ := setsAuth(rec); !a {
+		if !setsAuth(rec) {
 			t.Fatalf("control: non-passive request did not re-mint the auth cookie; Set-Cookie = %v", rec.Header().Values("Set-Cookie"))
 		}
 		rec = cookieReq(short, map[string]string{"X-Uzi-Passive": "1"})
 		if rec.Code != http.StatusOK {
 			t.Fatalf("passive status = %d, body = %s", rec.Code, rec.Body.String())
 		}
-		if a, c := setsAuth(rec); a || c {
-			t.Fatalf("passive request re-minted cookies (auth=%v csrf=%v): %v", a, c, rec.Header().Values("Set-Cookie"))
+		// No Set-Cookie at all: not the auth/CSRF pair, nor a browser-slot or any other cookie.
+		if got := rec.Header().Values("Set-Cookie"); len(got) != 0 {
+			t.Fatalf("passive request set cookies: %v", got)
 		}
 	})
 }
