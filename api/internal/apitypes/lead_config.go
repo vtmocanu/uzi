@@ -31,6 +31,11 @@ type LeadConfigReportRequest struct {
 // RequestedModelFixedAt / RequestedEffortFixedAt are derived from the source (leadcfg.FixedAt): "create"
 // when the value was fixed when the run was created, "claim" when it resolves at claim. Model strings
 // are UNTRUSTED worker-attested text: a renderer folds terminal-unsafe characters.
+//
+// ProviderEffortOff records CONFIGURATION, not evidence (issue #5115): true when the run is bound to a
+// custom provider and this row's model resolves to a model-map entry of the run's frozen provider revision
+// whose effort is "off" (so no effort is sent for it). The observed fields stay the evidence and may
+// contradict it. It is omitted when false, and is never set for a run with no provider binding.
 type LeadPhaseConfigDTO struct {
 	Phase                  string    `json:"phase"`
 	PhaseEntry             int       `json:"phase_entry"`
@@ -47,6 +52,7 @@ type LeadPhaseConfigDTO struct {
 	ObservedModelEvidence  *string   `json:"observed_model_evidence"`
 	ObservedEffort         *string   `json:"observed_effort"`
 	ObservedEffortEvidence *string   `json:"observed_effort_evidence"`
+	ProviderEffortOff      bool      `json:"provider_effort_off,omitempty"`
 	Truncated              bool      `json:"truncated"`
 	ReportedAt             time.Time `json:"reported_at"`
 }

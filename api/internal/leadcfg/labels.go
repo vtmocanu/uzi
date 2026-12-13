@@ -14,6 +14,10 @@ const (
 	EffortNotSentLabel = "not sent"
 	// ObservedEffortOtherLabel labels the stored level "other".
 	ObservedEffortOtherLabel = "an unrecognized level"
+	// ProviderEffortOffLabel is the configured fact of a row whose model resolves to a provider model-map
+	// entry with effort off (issue #5115). It states configuration only; the observed effort stays the
+	// evidence and is rendered apart from it.
+	ProviderEffortOffLabel = "configured: effort off for this provider model"
 )
 
 var modelLabels = map[string]string{

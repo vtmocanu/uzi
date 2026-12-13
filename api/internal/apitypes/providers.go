@@ -64,12 +64,15 @@ type ProviderTestResultDTO struct {
 //     request was made because no level applied.
 //   - Model: the provider's mapped probe model the request named, from the provider's own model map.
 //   - Source: where Level came from: "requested" (the caller named it), "user_default" (the caller's
-//     saved preference) or "builtin" (the product default); empty when no level was resolved. A
+//     saved preference), "provider_model" (the level the provider's probe model entry pins, used when
+//     the caller named none and has no saved level) or "builtin" (the product default); empty when no
+//     level was resolved. A
 //     runtime_default not_run carries source "user_default" with no level; on the admin route
 //     no level means no source.
 //   - Reason: set only with Outcome "not_run": "auth_not_ok", "runtime_default" (the caller's
 //     preference is to leave effort to the runtime, so none is sent), "level_required" (an
-//     organization key is tested only with an explicit level) or "no_wire_value".
+//     organization key is tested only with an explicit level), "model_effort_off" (the provider's probe
+//     model entry sets effort off, so none is sent even when a level was picked) or "no_wire_value".
 type ProviderEffortCheckDTO struct {
 	Outcome string `json:"outcome"`
 	Level   string `json:"level,omitempty"`

@@ -31,6 +31,23 @@ func TestLeadHistoryRowCells(t *testing.T) {
 			},
 		},
 		{
+			name: "provider effort off adds the configured fact to the source cell",
+			row: apitypes.LeadPhaseConfigDTO{
+				Harness:        "claude",
+				RequestedModel: sp("opus"), RequestedModelSource: "user_default",
+				RequestedEffort: sp("high"), RequestedEffortMode: "explicit", RequestedEffortSource: "run_override",
+				ProviderEffortOff: true,
+				ObservedModel:     sp("corp-opus"), ObservedModelEvidence: sp("claude_init"),
+				ObservedEffort: sp("high"), ObservedEffortEvidence: sp("claude_init"),
+			},
+			want: LeadHistoryCells{
+				Requested: "opus · high",
+				Source:    "model: your Claude default; effort: this run; configured: effort off for this provider model",
+				Observed:  "corp-opus · high",
+				Evidence:  "model: Claude SDK init; effort: Claude SDK init",
+			},
+		},
+		{
 			name: "observed effort other",
 			row: apitypes.LeadPhaseConfigDTO{
 				Harness:        "claude",

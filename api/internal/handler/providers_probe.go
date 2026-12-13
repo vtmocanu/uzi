@@ -24,6 +24,15 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/vault"
 )
 
+// providerProbeEffort is the effort of the model-map entry providerProbeModel picks: "" (none), a level, or
+// providers.EffortOff (issue #5115).
+func providerProbeEffort(engine string, models providers.ModelMap) string {
+	if engine == providers.EngineCodex {
+		return models["default"].Effort
+	}
+	return models[providers.HaikuAlias].Effort
+}
+
 // providerProbeModel chooses the engine's model for an already validated profile.
 func providerProbeModel(engine string, models providers.ModelMap) string {
 	if engine == providers.EngineCodex {
@@ -91,7 +100,11 @@ func decodeProviderTestEffort(w http.ResponseWriter, r *http.Request) (string, b
 }
 
 // Sources of the level an effort check carried (apitypes.ProviderEffortCheckDTO.Source).
-const effortSourceRequested = "requested"
+const (
+	effortSourceRequested = "requested"
+	// effortSourceProviderModel: the level is the one the provider's probe model entry pins (issue #5115).
+	effortSourceProviderModel = "provider_model"
+)
 
 // providerEffortCheck is the response's effort check: the probe's outcome for the level the handler
 // asked for. level and source describe that ask (level is empty when no level applied); model is the
@@ -142,7 +155,10 @@ func (h *Handler) providerProbe() (*providers.Prober, *providers.ProbeLimiter) {
 //
 // The optional body {"effort": "<level>"} names the level to check; without one the caller's own saved
 // preference for the provider's engine decides (agenttmpl.ResolveHarnessEffort), and a "runtime
-// default" preference sends no effort at all (effort_check not_run, reason runtime_default).
+// default" preference sends no effort at all (effort_check not_run, reason runtime_default). When that
+// resolution lands on the built-in default and the probe model's entry pins a level, the entry's level is
+// checked instead (source provider_model). An entry whose effort is off sends none whatever was picked
+// (effort_check not_run, reason model_effort_off).
 func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 	user, ok := userForProviderRoute(w, r)
 	if !ok {
@@ -200,10 +216,16 @@ func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The level this Test checks and where it came from. A requested level wins; otherwise the caller's
-	// own preference for this engine resolves it (the same mapping a run uses).
+	// The level this Test checks and where it came from. An entry whose effort is off sends no effort, so no
+	// level applies whatever was picked (issue #5115). Otherwise a requested level wins; otherwise the
+	// caller's own preference for this engine resolves it (the same mapping a run uses), except that the
+	// built-in default yields to a level the probe model's entry pins, as it does for a run.
 	effort, effortSource, noEffortReason := requestedEffort, effortSourceRequested, ""
-	if effort == "" {
+	entryEffort := providerProbeEffort(row.Engine, models)
+	switch {
+	case entryEffort == providers.EffortOff:
+		effort, effortSource, noEffortReason = "", "", providers.EffortReasonModelEffortOff
+	case effort == "":
 		stored := user.DefaultEffort
 		if row.Engine == providers.EngineCodex {
 			stored = user.DefaultCodexEffort
@@ -212,6 +234,9 @@ func (h *Handler) TestMyProvider(w http.ResponseWriter, r *http.Request) {
 		effort, effortSource = resolved.Level, resolved.Source
 		if resolved.Mode == agenttmpl.EffortModeRuntimeDefault {
 			noEffortReason = providers.EffortReasonRuntimeDefault
+		}
+		if resolved.Source == agenttmpl.EffortSourceBuiltin && agenttmpl.IsEffortLevel(entryEffort) {
+			effort, effortSource = entryEffort, effortSourceProviderModel
 		}
 	}
 

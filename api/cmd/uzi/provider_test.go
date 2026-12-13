@@ -971,6 +971,7 @@ func TestProviderTestEffortTextOutput(t *testing.T) {
 		{"runtime default", &apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "runtime_default"}, "Effort check not run: Runtime default (no effort level is sent)"},
 		{"auth not ok", &apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "auth_not_ok"}, "Effort check not run: authentication did not succeed"},
 		{"level required", &apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "level_required"}, "Effort check not run: this provider is tested only with an explicit level (pass --effort)"},
+		{"model effort off", &apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "model_effort_off", Model: "corp-haiku"}, "Effort check not run: this provider model sets effort off (no effort level is sent)"},
 		{"no wire value", &apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "no_wire_value", Level: "max"}, "Effort check not run: this gateway has no effort value to send for this level"},
 		{"not run with no reason", &apitypes.ProviderEffortCheckDTO{Outcome: "not_run"}, "Effort check not run"},
 		{"old server", nil, "effort: not reported by this server"},
@@ -1034,6 +1035,14 @@ func TestProviderTestEffortJSON(t *testing.T) {
 	if want := map[string]any{"outcome": "accepted", "level": "high", "model": "corp-haiku", "source": "user_default"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("accepted: effort_check = %v, want %v", got, want)
 	}
+	got, _ = effortOf(t, &apitypes.ProviderEffortCheckDTO{Outcome: "accepted", Level: "low", Model: "corp-haiku", Source: "provider_model"})
+	if want := map[string]any{"outcome": "accepted", "level": "low", "model": "corp-haiku", "source": "provider_model"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("provider_model: effort_check = %v, want %v", got, want)
+	}
+	got, _ = effortOf(t, &apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "model_effort_off", Model: "corp-haiku"})
+	if want := map[string]any{"outcome": "not_run", "model": "corp-haiku", "reason": "model_effort_off"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("model_effort_off: effort_check = %v, want %v", got, want)
+	}
 	got, _ = effortOf(t, &apitypes.ProviderEffortCheckDTO{Outcome: "not_run", Reason: "runtime_default"})
 	if want := map[string]any{"outcome": "not_run", "reason": "runtime_default"}; !reflect.DeepEqual(got, want) {
 		t.Errorf("not_run: effort_check = %v, want %v", got, want)
@@ -1058,5 +1067,152 @@ func TestProviderTestEffortJSON(t *testing.T) {
 		if strings.Contains(out, secret) {
 			t.Errorf("--json echoed the unknown value %q: %s", secret, out)
 		}
+	}
+}
+
+// effortedProvider is a Claude provider whose haiku entry pins off and whose sonnet entry pins a level.
+func effortedProvider(name string) apitypes.ProviderDTO {
+	d := providerFixture(name)
+	d.ModelMap.Haiku.Effort = "off"
+	d.ModelMap.Sonnet.Effort = "high"
+	return d
+}
+
+func TestProviderCreateSendsModelEfforts(t *testing.T) {
+	fc := &uzicli.FakeClient{ProviderResult: effortedProvider("corp")}
+	out, errOut, code := runCLI(t, fakeEnv(fc), "provider", "create", "--name", "corp",
+		"--base-url", "https://gw.example.com/anthropic",
+		"--model", "haiku=corp-haiku:200000", "--model", "sonnet=corp-sonnet", "--model", "opus=corp-opus",
+		"--model-effort", "haiku=off", "--model-effort", "Sonnet=high")
+	if code != uzicli.ExitOK {
+		t.Fatalf("exit = %d, stderr %q", code, errOut)
+	}
+	r := fc.LastProviderCreate
+	if r == nil || r.ModelMap.Haiku.Effort != "off" || r.ModelMap.Sonnet == nil || r.ModelMap.Sonnet.Effort != "high" || r.ModelMap.Opus == nil || r.ModelMap.Opus.Effort != "" {
+		t.Fatalf("request model map = %+v", r)
+	}
+	// The window rides along with the effort.
+	if r.ModelMap.Haiku.ContextWindow == nil || *r.ModelMap.Haiku.ContextWindow != 200000 {
+		t.Errorf("haiku = %+v", r.ModelMap.Haiku)
+	}
+	for _, want := range []string{"haiku=corp-haiku:200000 (effort off)", "sonnet=corp-sonnet (effort high)"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("create output missing %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestProviderCreateModelEffortCodexSlot(t *testing.T) {
+	fc := &uzicli.FakeClient{ProviderResult: providerFixture("cx")}
+	_, errOut, code := runCLI(t, fakeEnv(fc), "provider", "create", "--name", "cx", "--engine", "codex",
+		"--base-url", "https://gw.example.com/v1", "--model", "default=gateway-default", "--model-effort", "default=xhigh")
+	if code != uzicli.ExitOK {
+		t.Fatalf("exit = %d, stderr %q", code, errOut)
+	}
+	if r := fc.LastProviderCreate; r == nil || r.ModelMap.Default == nil || r.ModelMap.Default.Effort != "xhigh" {
+		t.Errorf("request = %+v", r)
+	}
+}
+
+func TestProviderModelEffortRefusals(t *testing.T) {
+	create := []string{"provider", "create", "--name", "corp", "--base-url", "https://gw.example.com/anthropic", "--model", "haiku=h", "--model", "sonnet=s"}
+	cases := []struct {
+		name  string
+		extra []string
+		want  string
+	}{
+		{"alias absent from the --model set", []string{"--model-effort", "opus=high"}, "no --model opus was given"},
+		{"alias that is no model slot", []string{"--model-effort", "turbo=high"}, "no --model turbo was given"},
+		{"invalid value", []string{"--model-effort", "haiku=ultra"}, "effort for haiku must be one of low, medium, high, xhigh, max or off"},
+		{"wrong case", []string{"--model-effort", "haiku=High"}, "effort for haiku must be one of low, medium, high, xhigh, max or off"},
+		{"no equals", []string{"--model-effort", "haiku"}, "invalid --model-effort"},
+		{"empty value", []string{"--model-effort", "haiku="}, "invalid --model-effort"},
+		{"duplicate", []string{"--model-effort", "haiku=low", "--model-effort", "haiku=high"}, "--model-effort haiku given more than once"},
+		{"the same gateway model both off and not", []string{"--model-effort", "haiku=off", "--model-effort", "sonnet=low"}, "use the same gateway model, so both or neither must set effort off"},
+	}
+	for _, c := range cases {
+		t.Run("create "+c.name, func(t *testing.T) {
+			fc := &uzicli.FakeClient{ProviderResult: providerFixture("corp")}
+			args := append([]string{}, create...)
+			if c.name == "the same gateway model both off and not" {
+				args = []string{"provider", "create", "--name", "corp", "--base-url", "https://gw.example.com/anthropic", "--model", "haiku=same", "--model", "sonnet=same"}
+			}
+			_, errOut, code := runCLI(t, fakeEnv(fc), append(args, c.extra...)...)
+			if code != uzicli.ExitUsage || !strings.Contains(errOut, c.want) {
+				t.Errorf("exit = %d, stderr %q, want usage error containing %q", code, errOut, c.want)
+			}
+			if fc.LastProviderCreate != nil {
+				t.Errorf("a request was sent: %+v", fc.LastProviderCreate)
+			}
+		})
+	}
+
+	t.Run("edit without --model", func(t *testing.T) {
+		fc := &uzicli.FakeClient{ProviderList: enabledList(providerFixture("corp"))}
+		for _, args := range [][]string{
+			{"provider", "edit", "corp", "--model-effort", "haiku=low"},
+			{"provider", "edit", "corp", "--name", "renamed", "--model-effort", "haiku=low"},
+		} {
+			_, errOut, code := runCLI(t, fakeEnv(fc), args...)
+			if code != uzicli.ExitUsage || !strings.Contains(errOut, "--model-effort needs --model") || fc.LastProviderPatch != nil {
+				t.Errorf("%v: exit = %d, stderr %q, patch %+v", args, code, errOut, fc.LastProviderPatch)
+			}
+		}
+	})
+	t.Run("edit with an alias absent from --model", func(t *testing.T) {
+		fc := &uzicli.FakeClient{ProviderList: enabledList(providerFixture("corp"))}
+		_, errOut, code := runCLI(t, fakeEnv(fc), "provider", "edit", "corp", "--model", "haiku=h", "--model-effort", "sonnet=low")
+		if code != uzicli.ExitUsage || !strings.Contains(errOut, "no --model sonnet was given") || fc.LastProviderPatch != nil {
+			t.Errorf("exit = %d, stderr %q, patch %+v", code, errOut, fc.LastProviderPatch)
+		}
+	})
+	t.Run("edit with an invalid value", func(t *testing.T) {
+		fc := &uzicli.FakeClient{ProviderList: enabledList(providerFixture("corp"))}
+		_, errOut, code := runCLI(t, fakeEnv(fc), "provider", "edit", "corp", "--model", "haiku=h", "--model-effort", "haiku=ultra")
+		if code != uzicli.ExitUsage || !strings.Contains(errOut, "effort for haiku must be one of low, medium, high, xhigh, max or off") || fc.LastProviderPatch != nil {
+			t.Errorf("exit = %d, stderr %q, patch %+v", code, errOut, fc.LastProviderPatch)
+		}
+	})
+}
+
+func TestProviderEditSendsModelEfforts(t *testing.T) {
+	fc := &uzicli.FakeClient{ProviderList: enabledList(providerFixture("corp")), ProviderResult: effortedProvider("corp")}
+	out, errOut, code := runCLI(t, fakeEnv(fc), "provider", "edit", "corp",
+		"--model", "haiku=h2", "--model", "sonnet=s2", "--model-effort", "haiku=off", "--model-effort", "sonnet=high")
+	if code != uzicli.ExitOK {
+		t.Fatalf("exit = %d, stderr %q", code, errOut)
+	}
+	p := fc.LastProviderPatch
+	if p == nil || p.ModelMap == nil || p.ModelMap.Haiku.Effort != "off" || p.ModelMap.Sonnet == nil || p.ModelMap.Sonnet.Effort != "high" {
+		t.Fatalf("patch = %+v", p)
+	}
+	if !strings.Contains(out, "haiku=corp-haiku:200000 (effort off)") {
+		t.Errorf("edit output lacks the effort:\n%s", out)
+	}
+	// An edit that repeats --model without --model-effort drops the efforts: the map is replaced whole.
+	fc = &uzicli.FakeClient{ProviderList: enabledList(effortedProvider("corp")), ProviderResult: providerFixture("corp")}
+	if _, _, code := runCLI(t, fakeEnv(fc), "provider", "edit", "corp", "--model", "haiku=h2"); code != uzicli.ExitOK ||
+		fc.LastProviderPatch.ModelMap == nil || fc.LastProviderPatch.ModelMap.Haiku.Effort != "" {
+		t.Errorf("edit without efforts: code %d patch %+v", code, fc.LastProviderPatch)
+	}
+}
+
+func TestProviderListShowsAndCarriesModelEfforts(t *testing.T) {
+	fc := &uzicli.FakeClient{ProviderList: enabledList(effortedProvider("corp"))}
+	out, errOut, code := runCLI(t, fakeEnv(fc), "provider", "list")
+	if code != uzicli.ExitOK {
+		t.Fatalf("exit = %d, stderr %q", code, errOut)
+	}
+	if !strings.Contains(out, "haiku=corp-haiku:200000 (effort off) sonnet=corp-sonnet (effort high)") {
+		t.Errorf("list output lacks the efforts:\n%s", out)
+	}
+	out, _, code = runCLI(t, fakeEnv(fc), "--json", "provider", "list")
+	var got apitypes.ProviderListDTO
+	if code != uzicli.ExitOK || json.Unmarshal([]byte(out), &got) != nil || len(got.Providers) != 1 ||
+		got.Providers[0].ModelMap.Haiku.Effort != "off" || got.Providers[0].ModelMap.Sonnet == nil || got.Providers[0].ModelMap.Sonnet.Effort != "high" {
+		t.Errorf("json list: code %d, out %q", code, out)
+	}
+	if !strings.Contains(out, `"effort": "off"`) && !strings.Contains(out, `"effort":"off"`) {
+		t.Errorf("json list lacks the effort key: %s", out)
 	}
 }

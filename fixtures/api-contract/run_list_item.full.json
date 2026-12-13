@@ -864,6 +864,7 @@
         "observed_model_evidence": "x",
         "observed_effort": "x",
         "observed_effort_evidence": "x",
+        "provider_effort_off": true,
         "truncated": true,
         "reported_at": "2020-01-02T03:04:05Z"
       }

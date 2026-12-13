@@ -52,9 +52,13 @@ func LeadHistoryRowCells(p apitypes.LeadPhaseConfigDTO) LeadHistoryCells {
 		}
 	}
 
+	source := "model: " + modelSource + "; effort: " + effortSource
+	if p.ProviderEffortOff {
+		source += "; " + leadcfg.ProviderEffortOffLabel
+	}
 	return LeadHistoryCells{
 		Requested: modelText(p) + " · " + reqEffort,
-		Source:    "model: " + modelSource + "; effort: " + effortSource,
+		Source:    source,
 		Observed:  obsModel + " · " + obsEffort,
 		Evidence: "model: " + leadcfg.EvidenceLabel(derefStr(p.ObservedModelEvidence)) +
 			"; effort: " + leadcfg.EvidenceLabel(derefStr(p.ObservedEffortEvidence)),
