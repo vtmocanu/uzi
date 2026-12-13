@@ -743,7 +743,7 @@ func TestEvalPairedSpendLiveDB(t *testing.T) {
 			svc := f.pairedOn(pool)
 			draft := f.createWith(t, threshold(f.req(withTrials(f.explicit("a"), 2), withTrials(f.explicit("b"), 2), paired)))
 			if !graded {
-				// A draft frozen without grading: Confirm's graded stop check keys on the stored admission.
+				// Synthetic: every real paired draft is graded; clearing grading here pins Confirm's ungraded branch, whose stop check keys on the stored admission.
 				f.env.exec(t, `UPDATE evals SET grade_config = NULL, admission_summary = admission_summary - 'grading' WHERE id = $1`, draft.ID)
 			}
 			view, err := f.confirm(t.Context(), svc, draft)

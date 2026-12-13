@@ -86,10 +86,12 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 		// peer too, but only when a trial is running (a trial becomes running only
 		// through the running-gate trigger, which updates the eval row held locked
 		// here); a sequential or grade-only stopped eval keeps the plain early return.
-		// The peer cleanup runs in a savepoint so a refusal never costs the owner the
-		// publication revoke: the revoke (a no-op once the authority is revoked, so a
-		// retry repeats it safely) and the commit always happen, then the cleanup error
-		// is returned so Cancel retries a changed claim and surfaces a stuck peer.
+		// The peer cleanup runs in a savepoint so a cleanup error does not cost the
+		// owner the publication revoke: while the request context is live, the revoke
+		// (a no-op once the authority is revoked, so a retry repeats it safely) and the
+		// commit still run, then the cleanup error is returned so Cancel retries a
+		// changed claim and surfaces a stuck peer. If the context ends or the revoke or
+		// commit fails, the whole transaction rolls back.
 		var peerErr error
 		if row.Paired && row.Status != "cancelled" {
 			var running bool
