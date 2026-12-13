@@ -43,6 +43,9 @@ type evalCreateRequest struct {
 	Candidates        []evalCandidateRequest `json:"candidates"`
 	LeadReviewer      *evalReviewerRequest   `json:"lead_reviewer,omitempty"`
 	CrossReviewer     *evalReviewerRequest   `json:"cross_reviewer,omitempty"`
+	// Paired is omitted when false so a sequential create stays valid against an
+	// older server that rejects unknown fields.
+	Paired bool `json:"paired,omitempty"`
 }
 
 type evalConfirmRequest struct {
@@ -139,6 +142,7 @@ func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	f.StringArrayVar(&providers, "provider-id", nil, "candidate custom provider as label=UUID")
 	f.StringVar(&req.IdempotencyKey, "idempotency-key", "", "reuse this key to retry draft creation (defaults to a generated UUID)")
 	f.Float64Var(&threshold, "spend-threshold", 0, "optional spend threshold in USD")
+	f.BoolVar(&req.Paired, "paired", false, "admit each round's A and B trials together (needs an instance with paired admission enabled)")
 	return cmd
 }
 
@@ -558,6 +562,18 @@ func renderEval(p *uzicli.Printer, body []byte, opts renderEvalOptions) error {
 		if eval.IssueIID != nil {
 			rows = append(rows, []string{"Issue", fmt.Sprint(*eval.IssueIID)})
 		}
+	}
+	// The label is chosen here, never copied from the server, so it needs no sanitizing.
+	// An older server omits the key and gets no row.
+	var admission struct {
+		Paired *bool `json:"paired"`
+	}
+	if len(eval.Admission) > 0 && json.Unmarshal(eval.Admission, &admission) == nil && admission.Paired != nil {
+		mode := "sequential"
+		if *admission.Paired {
+			mode = "paired (A and B together)"
+		}
+		rows = append(rows, []string{"Admission", mode})
 	}
 	if eval.FailureReason != "" {
 		rows = append(rows, []string{"Reason", eval.FailureReason})
