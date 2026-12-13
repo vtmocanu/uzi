@@ -17,13 +17,16 @@
 // The worker Chromium also gets a TMPDIR short enough for its process-singleton socket.
 // Chromium binds `$TMPDIR/org.chromium.Chromium.XXXXXX/SingletonSocket` and aborts with
 // "Socket path too long" past the 107-byte sun_path limit, which a worker's own TMPDIR
-// (and any absolute path under a run's .uzi/scratch) already exceeds. A TMPDIR that fits is
-// passed through untouched; otherwise Chromium gets the worktree's .uzi/scratch, spelled
-// relative to the cwd it inherits (Playwright passes none), and /tmp only when there is no
-// scratch dir or it cannot be spelled short enough. Only Chromium's own env changes: the
-// node process, and so Playwright's profile and artifact dirs, keep the caller's TMPDIR.
+// (and an absolute path under a worker clone's .uzi/scratch) already exceeds. A TMPDIR that
+// fits is passed through untouched; otherwise Chromium gets the worktree's .uzi/scratch,
+// spelled relative to the cwd it inherits (Playwright passes none), and /tmp only when there
+// is no scratch dir or it cannot be spelled short enough. Only Chromium's own env changes:
+// the node process, and so Playwright's profile and artifact dirs, keep the caller's TMPDIR.
 // An explicit UZI_WEB_BROWSER_CHROMIUM keeps today's env exactly (a wrapper may cd or derive
-// other dirs from TMPDIR).
+// other dirs from TMPDIR). With a relative TMPDIR the profile's SingletonSocket symlink is
+// relative too and dangles from the profile dir, so a second Chromium could not find the
+// first through it: harmless for Playwright's fresh per-launch profiles, but do not reuse
+// this for a persistent profile.
 
 import { existsSync, realpathSync, statSync } from "node:fs";
 import os from "node:os";

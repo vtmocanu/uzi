@@ -69,6 +69,13 @@ describe("chromiumLaunchOptions", () => {
     assert.equal(path.resolve(cwd, got), path.resolve(cwd, want));
   });
 
+  it("rewrites a long TMPDIR to the scratch dir relative to cwd, whatever the host TMPDIR", () => {
+    const scratchDir = mkdtempSync(path.join(tmp, "s-"));
+    const cwd = path.dirname(scratchDir);
+    const opts = launch.chromiumLaunchOptions({ workerChromium, env: { TMPDIR: "/" + "y".repeat(120) }, cwd, scratchDir });
+    assert.equal(opts.env.TMPDIR, path.relative(cwd, scratchDir));
+  });
+
   it("leaves an explicit UZI_WEB_BROWSER_CHROMIUM's TMPDIR untouched", () => {
     const longTmp = "/" + "y".repeat(120);
     const opts = launch.chromiumLaunchOptions({
