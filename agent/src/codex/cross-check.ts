@@ -24,7 +24,7 @@ import { CrossCheckCheckerUnavailableError } from "./model-rejection.js";
 import { createCodexAppServerAuth, type CodexAppServerAuthSession } from "./appserver-auth.js";
 import { selectCodexExecutionAuthority } from "./select.js";
 import { codexCustomProviderName } from "./config.js";
-import { codexTurnEffortFor, ProviderModelUnmappedError, resolveCodexProviderModelSlot } from "../provider-binding.js";
+import { codexSlotEffortEntry, ProviderModelUnmappedError, providerEntryEffortDecision, resolveCodexProviderModelSlot, type ProviderEffortNotice } from "../provider-binding.js";
 import { makeTextRedactor, providerKeyForms, redactStrings } from "../redact.js";
 import { guardProviderVerdictText } from "../provider-verdict-guard.js";
 import type { ClaimCodexProviderBinding } from "../protocol.js";
@@ -453,13 +453,17 @@ export class CodexCrossCheck {
     /** Activity recorder (PRD #3166); fed paths, line ranges and counts only: never a query or file content. */
     activity?: CheckActivityRecorder,
     /** The logger of THIS claim, in place of the checker's own (PRD #4322 D33: a provider-bound claim hands its guarded one). */
-    log?: Logger): Promise<string> {
-  return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, activity, undefined, undefined, log);
+    log?: Logger,
+    /** Issue #5115: the check's provider-effort notice sink (a run `status` message; never the usage callback). */
+    onProviderEffortNotice?: (notice: ProviderEffortNotice) => void): Promise<string> {
+  return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, activity, undefined, undefined, log, onProviderEffortNotice);
  }
 
  async runGrade(claim: EvalGradeClaim, prompt: string, checkout: string, home: string, signal: AbortSignal,
   postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup: () => void,
-  observeModel?: (model: string) => void, log?: Logger): Promise<string> {
+  observeModel?: (model: string) => void, log?: Logger,
+  /** Issue #5115: the grade run's provider-effort notice sink (its own `status` text message, never usage). */
+  onProviderEffortNotice?: (notice: ProviderEffortNotice) => void): Promise<string> {
   const capability = claim.eval_grade?.codex_capability;
   const authMode = claim.eval_grade?.codex_auth_mode;
   const provider = claim.secrets.provider;
@@ -474,7 +478,7 @@ export class CodexCrossCheck {
   const grade = provider ? { prompt } : { prompt, capability: capability!, authMode: authMode as "api_key" | "subscription" };
   try {
    return await this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, undefined,
-    grade, observeModel, log);
+    grade, observeModel, log, onProviderEffortNotice);
   } catch (error) {
    if (error instanceof CrossCheckMalformedError) throw new InvalidEvalGradeResult();
    throw error;
@@ -484,7 +488,8 @@ export class CodexCrossCheck {
  private async runChecker(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,
   postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup?: () => void,
   activity?: CheckActivityRecorder, grade?: { prompt: string; capability?: undefined; authMode?: undefined } | { prompt: string; capability: string; authMode: "api_key" | "subscription" },
-  observeModel?: (model: string) => void, runLog?: Logger): Promise<string> {
+  observeModel?: (model: string) => void, runLog?: Logger,
+  onProviderEffortNotice?: (notice: ProviderEffortNotice) => void): Promise<string> {
   const log = runLog ?? this.log;
   const grading = grade !== undefined;
   let selected: ReturnType<typeof selectCodexExecutionAuthority> | undefined;
@@ -745,8 +750,14 @@ export class CodexCrossCheck {
    // checker is a non-pass only and must never reach a vendor cooldown, so a provider run opens none.
    const admissionAttempt = grading || providerAuthority ? undefined
     : this.client.codexAdmissionReporter?.(claim.run_id, claim.claim_generation)?.begin(threadId);
-   // Issue #5115: a checker slot mapped with effort `off` sends none.
-   const turnEffort = codexTurnEffortFor(providerEntry, claim.config?.default_effort || undefined);
+   // Issue #5115: the checker slot's map entry decides the effort: `off` sends none and a level replaces a request that
+   // is uzi's own built-in default (a grade claim's `default_effort_builtin` flag; a checker's own default carries
+   // the `cross-check default` source token). An explicit pin or reviewer effort stands.
+   const effortDecision = providerEntryEffortDecision(
+    providerMap && providerSlot ? codexSlotEffortEntry(providerMap, providerSlot) : undefined,
+    claim.config?.default_effort || undefined,
+    grading ? claim.config?.default_effort_builtin === true : claim.cross_check?.effort_source === "cross-check default");
+   const turnEffort = effortDecision.effort;
    const turn = await startupRequest<{ turn?: { id?: string } }>("turn/start", {
     threadId, model, ...(turnEffort ? { effort: turnEffort } : {}),
     input: [{ type: "text", text: prompt }], environments: [],
@@ -756,6 +767,9 @@ export class CodexCrossCheck {
    const turnId = turn.turn?.id;
    if (typeof turnId !== "string" || !turnId) throw new Error("cross-check missing turn");
    admissionAttempt?.bind(turnId);
+   // Issue #5115: told once the turn was accepted, so it never describes an effort that was not sent. The sink
+   // dedups per model and belongs to the caller; a failure in it never reaches the check.
+   try { if (effortDecision.notice) onProviderEffortNotice?.(effortDecision.notice); } catch { /* telemetry only */ }
    // The confirmed turn start is the first evidence that the model session started.
    try { activity?.modelStarted(); } catch { /* telemetry only */ }
    let calls = 0;

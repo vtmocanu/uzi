@@ -9,7 +9,7 @@ import type { CodexAdviceHarnessFactory } from "./codex/codex-executor.js";
 import { createCodexProviderExecutionAuthority, selectCodexBinding } from "./codex/select.js";
 import type { AdviceUsageSnapshot } from "./harness.js";
 import { runReadOnlyModelPass } from "./model-pass.js";
-import { resolveCodexProviderModelSlot } from "./provider-binding.js";
+import { providerEffortNoticeOnce, resolveCodexProviderModelSlot, type ProviderEffortNotice } from "./provider-binding.js";
 import type { SdkQueryFn } from "./sdk-executor.js";
 import { makeTextRedactor, redactStrings } from "./redact.js";
 import type { GitCache } from "./git.js";
@@ -29,6 +29,16 @@ export function isLiveEvalGradeWorkspace(directory: string): boolean {
 
 class EvalGradeUsageDeliveryError extends Error {
   constructor(mode: "single" | "pairwise") { super(`eval ${mode} usage delivery failed`); }
+}
+
+/** Issue #5115: the grade run's provider-effort notice sink: one `status` text message per gateway model, posted apart
+ *  from the usage frames and never failing the grade. Each grade run builds one (a run is one grade). */
+function gradeEffortNotice(options: EvalGradeOptions): (notice: ProviderEffortNotice | undefined) => void {
+  return providerEffortNoticeOnce((text) => {
+    // A refusal that throws synchronously (the output guard's check) is best-effort too: the grade's own guard
+    // check settles a refused run, never this notice.
+    try { void options.postNotice?.(text)?.catch(() => undefined); } catch { /* best-effort */ }
+  });
 }
 
 type GradeFailure = "artifact_mismatch" | "reviewer_unavailable";
@@ -51,6 +61,10 @@ interface EvalGradeOptions {
   deadline: number;
   signal: AbortSignal;
   postUsage: (payload: Record<string, unknown>) => Promise<void>;
+  /** Issue #5115: posts one provider-effort notice as the grade run's own `status` text message. It is a message
+   *  apart from `postUsage` (no event or leg fields, so the usage fold ignores it) and best-effort: a failure
+   *  never reaches the grade. Absent: the notice is not told. */
+  postNotice?: (text: string) => Promise<void>;
 }
 
 /** Execute one grade and post one generation-fenced result. Dispatch and terminal state belong to the caller. */
@@ -68,10 +82,11 @@ export async function runEvalGrade(claim: EvalGradeClaim, options: EvalGradeOpti
     }
     try {
       const codex: EvalGradeOptions["codex"] = {
-        runGrade: (claim, prompt, checkout, home, signal, postUsage, cleanup, observeModel) =>
-          options.codex.runGrade(claim, prompt, checkout, home, signal, postUsage, cleanup, observeModel, log),
+        runGrade: (claim, prompt, checkout, home, signal, postUsage, cleanup, observeModel, _log, onNotice) =>
+          options.codex.runGrade(claim, prompt, checkout, home, signal, postUsage, cleanup, observeModel, log, onNotice),
       };
-      await executeGrade(claim, { ...options, codex, log, postUsage: AsyncLocalStorage.bind(options.postUsage) });
+      await executeGrade(claim, { ...options, codex, log, postUsage: AsyncLocalStorage.bind(options.postUsage),
+        ...(options.postNotice ? { postNotice: AsyncLocalStorage.bind(options.postNotice) } : {}) });
     } catch (error) {
       guard.check();
       if (error instanceof EvalOutputGuardError) throw error;
@@ -162,7 +177,7 @@ async function runSingleGrade(claim: EvalGradeClaim, options: EvalGradeOptions, 
         if (/^[a-zA-Z0-9._:/@-]{1,256}$/.test(model) && !["opus", "sonnet", "haiku", "fable", "inherit"].includes(model)) {
           observedModel = model;
         }
-      });
+      }, undefined, gradeEffortNotice(options));
     if (observedModel) {
       const envelope = `{"resolved_model":${JSON.stringify(observedModel)},"result":${result}}`;
       if (Buffer.byteLength(envelope) <= EVAL_GRADE_RESULT_LIMIT) result = envelope;
@@ -259,6 +274,7 @@ async function compareVerifiedPair(claim: EvalGradeClaim, options: EvalGradeOpti
     assertResidueQuarantineOpen("provider_turn");
     const result = await runReadOnlyModelPass({
       token, provider, model, effort: claim.config?.default_effort, codex,
+      onProviderEffortNotice: gradeEffortNotice(options),
       // Issue #5115: only the grade claim's flag (the selected reviewer's frozen pin) makes the effort uzi's own default.
       ...(claim.config?.default_effort_builtin === true ? { effortBuiltin: true } : {}),
       systemPrompt: EVAL_PAIRWISE_BRIEF, prompt, homeRoot: options.homeRoot, homePrefix: "uzi-review-",

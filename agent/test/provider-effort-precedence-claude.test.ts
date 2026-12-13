@@ -43,7 +43,7 @@ import { portableTeardownTestDeps, testOwnedPassHomeRoot } from "./teardown-fixt
 //
 // The CENSUS below drives one real production entry per Claude path through the same four scenarios:
 //   (a) a mapped level replaces a built-in request,  (b) an explicit request beats the mapped level,
-//   (c) `off` suppresses the effort,                  (d) the run is told once per model.
+//   (c) `off` suppresses the effort,                  (d) the claim is told once per model.
 // Each rig reads the effort off the SdkOptions the path's own builder produced, and the notice from the
 // run message (or pass callback) the path owns. A path whose notice has no message sink says so in its rig
 // (`noNoticeSink`) and the (d) test names the blocker.
@@ -429,10 +429,8 @@ function checkerRig(stage: "plan" | "code"): Rig {
 function gradeRig(): Rig {
   return {
     name: "eval grading (checker)",
-    // The grader's only run-message channel is its usage stream (`status` frames, agent `eval-grader`), and no
-    // surface shows a grade run's messages: the eval report's grade rows carry no run id and a grade run is unlisted.
-    noNoticeSink: "no eval page or run list shows a grade run's messages, so the notice is not wired",
     async run(s) {
+      const notices: string[] = [];
       const usage: Record<string, unknown>[] = [];
       const { queryFn, calls } = capture(() => (async function* () { yield initFrameFor(s.model); yield { type: "result", subtype: "success", is_error: false, num_turns: 1, result: "not a grade" }; })());
       await new ClaudeCrossCheck(nullLogger(), { secretPaths: ["/run/secrets/"], queryFn })
@@ -440,10 +438,12 @@ function gradeRig(): Rig {
           kind: "eval_grade", run_id: "g", claim_generation: 3, last_seq: 0, agents: [], issue_iid: null, issue_title: "", issue_description: "",
           config: { default_model: s.model, ...(s.request ? { default_effort: s.request } : {}), ...(s.builtin ? { default_effort_builtin: true } : {}) },
           secrets: { forge_pat: "", provider: binding() },
-        } as unknown as ClaimResponse, "grade this", "/checkout", "/home", new AbortController().signal, async (payload) => { usage.push(payload); }, () => {})
+        } as unknown as ClaimResponse, "grade this", "/checkout", "/home", new AbortController().signal, async (payload) => { usage.push(payload); }, () => {},
+        undefined, undefined, (n) => { notices.push(n.text); })
         .catch(() => undefined);
-      // The usage channel must never carry a notice text.
-      return { efforts: effortsOf(calls), notices: noticesOf(usage.map((payload) => ({ kind: "status", payload }))) };
+      // The notice is the grade run's own `status` text message (the last argument); the usage channel never carries it.
+      assert.deepEqual(noticesOf(usage.map((payload) => ({ kind: "status", payload }))), []);
+      return { efforts: effortsOf(calls), notices };
     },
   };
 }

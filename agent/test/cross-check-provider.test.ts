@@ -864,3 +864,29 @@ describe("CrossCheckRunner: the Claude checker's provider-effort notice (issue #
     });
   }
 });
+
+// The Codex checker takes the same notice sink as the Claude one: a worker `status` message on the check's own run
+// stream, once per gateway model, and never through the usage callback.
+describe("CrossCheckRunner: the Codex checker's provider-effort notice (issue #5115)", () => {
+  const NOTICE = { model: "corp-reasoner", text: 'provider model "corp-reasoner" maps effort low: it replaces medium (uzi default)' };
+  for (const stage of ["plan", "code"] as const) {
+    it(`${stage}: told twice by the checker, posted once as a worker status, with no usage frame for it`, async () => {
+      const h = await harness();
+      try {
+        await runnerOf(h, nullLogger(), { run: async (_c, _co, _h, _s, postUsage, confirm, _activity, _log, onNotice) => {
+          confirm?.();
+          assert.equal(typeof onNotice, "function", "the runner hands the Codex checker a notice sink");
+          onNotice!(NOTICE);
+          onNotice!(NOTICE);
+          await postUsage({ event: "result", subtype: "cross_check", is_error: false, modelUsage: {} });
+          return stage === "code" ? codeText : planText;
+        } }).execute(providerClaim(stage));
+        const frames = h.posted.flatMap((args) => (args as unknown[])[1] as { kind: string; agent: string; payload: Record<string, unknown> }[]);
+        const told = frames.filter((f) => f.payload?.text === NOTICE.text);
+        assert.deepEqual(told.map((f) => [f.kind, f.agent]), [["status", "worker"]]);
+        assert.equal(frames.filter((f) => f.payload?.event === "result").length, 1, "control: the usage frame still posts, on its own");
+        assert.equal(h.verdicts.length, 1, "the check still delivers its verdict");
+      } finally { await h.cleanup(); }
+    });
+  }
+});

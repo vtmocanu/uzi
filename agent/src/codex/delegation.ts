@@ -80,6 +80,9 @@ export interface DelegationRole {
   readonly systemPrompt: string;
   readonly model?: string;
   readonly effort?: HarnessEffort;
+  /** Issue #5115: `effort` (or its absence) is uzi's own built-in default, so a provider model-map level for the
+   *  role's own slot may replace it. False or absent: a template-pinned (explicit) effort. */
+  readonly effortBuiltin?: boolean;
 }
 
 /** The spec the runner hands to {@link StartChildTurnSeam}. It carries only the child
@@ -96,6 +99,8 @@ export interface StartChildTurnSpec {
   readonly taskInput: string;
   readonly model?: string;
   readonly effort?: HarnessEffort;
+  /** Issue #5115: as {@link DelegationRole.effortBuiltin}. */
+  readonly effortBuiltin?: boolean;
   /** The parent callback's identity, for lineage/audit only (never authority). */
   readonly parent: CallbackRuntimeId;
   /** Fires on the run/turn abort, when the lead turn that owns the delegation returns (issue
@@ -325,6 +330,7 @@ export class CodexDelegationRunner {
         taskInput,
         model: roleDef.model,
         effort: roleDef.effort,
+        ...(roleDef.effortBuiltin === true ? { effortBuiltin: true } : {}),
         parent: request.parent,
         signal,
       });

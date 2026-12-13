@@ -394,6 +394,22 @@ export interface SdkEffortDecision<E extends string> extends ProviderEffortDecis
 }
 
 /**
+ * Issue #5115 (D3): a model-map `entry`'s effort rule applied to one model call, plus the run notice a `change`
+ * asks for. The notice is keyed by the entry's gateway model (the dedup key). Both engines go through it: the
+ * Claude SDK (via {@link sdkEffortDecision}) and every Codex turn sink (lead, child, advice, checker). No entry
+ * (a vendor run, or a model the map does not carry): the request stands.
+ */
+export function providerEntryEffortDecision<E extends string>(
+  entry: { readonly model: string; readonly effort?: ProviderModelEffort } | undefined,
+  requested: E | undefined,
+  requestedIsBuiltin: boolean,
+): SdkEffortDecision<E> {
+  const decision = resolveProviderEffort(entry, requested, requestedIsBuiltin);
+  if (decision.change === undefined || entry === undefined) return decision;
+  return { ...decision, notice: { model: entry.model, text: providerEffortNoticeText(entry.model, decision.change) } };
+}
+
+/**
  * Issue #5115 (D3, Claude): the one place a Claude SDK call turns its effort request into the effort it
  * sends. `requested` is the effort as resolved before the provider rule and `requestedIsBuiltin` says
  * whether uzi chose it itself (the claim's `*_builtin` flag, or a pass whose effort uzi picks). The
@@ -407,16 +423,13 @@ export function sdkEffortDecision<E extends string>(
   requested: E | undefined,
   requestedIsBuiltin: boolean,
 ): SdkEffortDecision<E> {
-  const entry = sdkProviderEffortEntry(modelMap, model);
-  const decision = resolveProviderEffort(entry, requested, requestedIsBuiltin);
-  if (decision.change === undefined || entry === undefined) return decision;
-  return { ...decision, notice: { model: entry.model, text: providerEffortNoticeText(entry.model, decision.change) } };
+  return providerEntryEffortDecision(sdkProviderEffortEntry(modelMap, model), requested, requestedIsBuiltin);
 }
 
 /**
- * Issue #5115: a per-run sink for provider-effort notices. The returned function emits `text` the first time
- * it sees a model (case-insensitively) and ignores every later notice for it, so a run says it once per model
- * however many turns, phases or subagents call it.
+ * Issue #5115: a per-claim sink for provider-effort notices. The returned function emits `text` the first time
+ * it sees a model (case-insensitively) and ignores every later notice for it, so a claim says it once per model
+ * however many turns, phases or subagents call it (a resumed run gets a new claim, which announces again).
  */
 export function providerEffortNoticeOnce(emit: (text: string) => void): (notice: ProviderEffortNotice | undefined) => void {
   const seen = new Set<string>();
@@ -445,29 +458,43 @@ export function assertAgentModelsMapped(
 }
 
 
+/** The slice of a Codex model map the effort rule reads (the claim wire type satisfies it). */
+type CodexEffortModelMap = Readonly<Partial<Record<string, { readonly model: string; readonly effort?: ProviderModelEffort }>>>;
+
+/** Whether any slot of a Codex model map that names gateway model `model` is `off`: the runtime keys its
+ *  behaviour on the gateway model name, so one `off` slot makes the model effortless. The server already
+ *  requires slots naming the same gateway model to agree on `off`; this keeps the worker safe if they do not. */
+function codexModelEffortOff(modelMap: CodexEffortModelMap, model: string): boolean {
+  return Object.values(modelMap).some(entry => entry?.model === model && entry.effort === "off");
+}
+
 /**
- * Issue #5115: the Codex turn/start `effort` for a call whose slot resolved to `entry`. An `off` entry
- * sends nothing (the runtime then carries no `reasoning.effort` for an unknown gateway name); any other
- * entry, or no entry (a vendor run), keeps the request unchanged. The one rule every Codex turn sink
- * (lead, child, advice, cross-check) applies; `model_reasoning_effort` is never set, because the runtime
- * always puts a configured value on the wire.
+ * Issue #5115: the effort entry a Codex call routed to map slot `slot` is governed by, with the
+ * same-gateway-model `off` rule folded in (any slot naming the same gateway model that is `off` makes it
+ * read as `off`). Undefined when the slot is absent. Children and advice passes resolve their own slot.
  */
-export function codexTurnEffortFor<E extends string>(entry: { readonly effort?: ProviderModelEffort } | undefined, requested: E | undefined): E | undefined {
-  return entry?.effort === "off" ? undefined : requested;
+export function codexSlotEffortEntry(modelMap: CodexEffortModelMap, slot: string): { readonly model: string; readonly effort?: ProviderModelEffort } | undefined {
+  const entry = modelMap[slot];
+  if (entry === undefined) return undefined;
+  return codexModelEffortOff(modelMap, entry.model) ? { model: entry.model, effort: "off" } : entry;
 }
 
-/** Whether a Codex map slot's entry is `off`: nothing is sent for it. */
-export function codexEntryEffortOff(entry: { readonly effort?: ProviderModelEffort } | undefined): boolean {
-  return entry?.effort === "off";
+/**
+ * Issue #5115: the effort entry for gateway model `model` when only the model is known (the lead harness
+ * latches its gateway model, not its slot). `off` when any slot naming it is off; otherwise the first slot
+ * naming it that carries an effort, else the first slot naming it. Undefined when no slot names it.
+ */
+export function codexModelEffortEntry(modelMap: CodexEffortModelMap, model: string): { readonly model: string; readonly effort?: ProviderModelEffort } | undefined {
+  const named = Object.values(modelMap).filter((entry): entry is { readonly model: string; readonly effort?: ProviderModelEffort } => entry?.model === model);
+  if (named.length === 0) return undefined;
+  if (codexModelEffortOff(modelMap, model)) return { model, effort: "off" };
+  return named.find(entry => entry.effort !== undefined) ?? named[0];
 }
 
-/** Whether any slot of a Codex model map that names gateway model `model` is `off` (the lead turn sink and
- *  the advice turn sink both ask this). */
-export function codexModelEffortOff(
-  modelMap: Readonly<Partial<Record<string, { readonly model: string; readonly effort?: ProviderModelEffort }>>>,
-  model: string,
-): boolean {
-  return Object.values(modelMap).some(entry => entry?.model === model && codexEntryEffortOff(entry));
+/** Whether a Codex model map carries an effort on any slot (a map with none keeps every turn byte-identical to a
+ *  run without the rule). */
+export function codexModelMapHasEffort(modelMap: CodexEffortModelMap): boolean {
+  return Object.values(modelMap).some(entry => entry?.effort !== undefined);
 }
 
 /** The typed reason a Codex provider binding is refused at claim admission when an `off` entry cannot be

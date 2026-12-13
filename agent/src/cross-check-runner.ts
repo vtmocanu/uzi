@@ -473,8 +473,8 @@ export class CrossCheckRunner {
         // emit() drops an over-size or second-outstanding optional frame without assigning a seq.
         if (b.currentSeq() > delivered) checkpointSeqs.add(b.currentSeq());
       };
-      // Issue #5115: the Claude checker's provider-effort notice is one `status` message per gateway model for this
-      // check, on the same batcher but apart from the usage callback (it never joins usageSeqs).
+      // Issue #5115: the checker's provider-effort notice is one `status` message per gateway model for this
+      // check (either engine), on the same batcher but apart from the usage callback (it never joins usageSeqs).
       const noteProviderEffort = providerEffortNoticeOnce((noticeText) => b.emit({ kind: "status", agent: "worker", payload: { text: noticeText } }));
       const postCheckerUsage = async (payload: Record<string, unknown>): Promise<void> => {
         if (payload.event === CODEX_USAGE_CHECKPOINT_EVENT) {
@@ -501,10 +501,11 @@ export class CrossCheckRunner {
         if (payload.event === "init") initSeq = b.currentSeq();
       };
       const confirmCleanup = code ? () => { nativeCleanupConfirmed = true; } : undefined;
-      // Only the Claude checker takes the notice sink (the Codex checker's `run` has no such parameter yet).
+      // Both checkers take the notice sink: the Claude checker tells it at option build, the Codex checker once its
+      // turn was accepted.
       const text = await (checker === this.claudeModel
         ? this.claudeModel.run(claim, checkout, home, cancel.signal, postCheckerUsage, confirmCleanup, rec, providerBound ? claimLog : undefined, noteProviderEffort)
-        : checker!.run(claim, checkout, home, cancel.signal, postCheckerUsage, confirmCleanup, rec, providerBound ? claimLog : undefined)
+        : checker!.run(claim, checkout, home, cancel.signal, postCheckerUsage, confirmCleanup, rec, providerBound ? claimLog : undefined, noteProviderEffort)
       ).finally(() => { sessionEnded = true; });
       cancel.signal.throwIfAborted();
       // Summary, then the one close: every row is delivered (or journaled) before the verdict and the

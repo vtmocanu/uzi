@@ -11,7 +11,7 @@ import { CodexSelectionError, createCodexProviderExecutionAuthority, selectCodex
 import { buildRunExecutor, type BuildRunExecutorDeps } from "../src/main.js";
 import { codexBuiltinEffortSlug } from "../src/codex/builtin-effort-slugs.js";
 import {
-  codexEffortOffUnenforceableSlug, codexEntryEffortOff, codexTurnEffortFor, PROVIDER_EFFORT_OFF_UNENFORCEABLE,
+  codexEffortOffUnenforceableSlug, codexModelEffortEntry, codexSlotEffortEntry, PROVIDER_EFFORT_OFF_UNENFORCEABLE, providerEntryEffortDecision,
 } from "../src/provider-binding.js";
 import { ReviewRunner } from "../src/review-runner.js";
 import { failOriginForReason } from "../src/runner.js";
@@ -35,15 +35,25 @@ function codexBinding(map: ClaimCodexProviderBinding["model_map"]): ClaimCodexPr
 }
 
 describe("the Codex effort rule helpers", () => {
-  it("codexTurnEffortFor suppresses only an off entry", () => {
-    assert.equal(codexTurnEffortFor({ effort: "off" }, "high"), undefined);
-    assert.equal(codexTurnEffortFor({ effort: "low" }, "high"), "high", "a mapped level does not replace the request here (milestone M3)");
-    assert.equal(codexTurnEffortFor({}, "high"), "high");
-    assert.equal(codexTurnEffortFor(undefined, "high"), "high");
-    assert.equal(codexTurnEffortFor({ effort: "off" }, undefined), undefined);
-    assert.equal(codexEntryEffortOff({ effort: "off" }), true);
-    assert.equal(codexEntryEffortOff({ effort: "high" }), false);
-    assert.equal(codexEntryEffortOff(undefined), false);
+  it("the Codex effort rule suppresses an off entry whatever was requested, and leaves every other request alone unless it is uzi's built-in default", () => {
+    const off = { model: "gw", effort: "off" as const };
+    assert.equal(providerEntryEffortDecision(off, "high", false).effort, undefined);
+    assert.equal(providerEntryEffortDecision(off, "high", true).effort, undefined);
+    assert.equal(providerEntryEffortDecision(off, undefined, false).effort, undefined);
+    assert.equal(providerEntryEffortDecision({ model: "gw", effort: "low" }, "high", false).effort, "high", "an explicit request beats a mapped level");
+    assert.equal(providerEntryEffortDecision({ model: "gw", effort: "low" }, "high", true).effort, "low", "a mapped level replaces the built-in default");
+    assert.equal(providerEntryEffortDecision({ model: "gw" }, "high", true).effort, "high");
+    assert.equal(providerEntryEffortDecision(undefined, "high", true).effort, "high");
+  });
+
+  it("codexSlotEffortEntry reads the slot, and one off slot naming the same gateway model makes every slot of it read as off", () => {
+    const map = { default: { model: "gw-a", effort: "off" as const }, "gpt-6-sol": { model: "gw-a", effort: "high" as const }, "gpt-6-luna": { model: "gw-b", effort: "low" as const } };
+    assert.deepEqual(codexSlotEffortEntry(map, "gpt-6-sol"), { model: "gw-a", effort: "off" });
+    assert.deepEqual(codexSlotEffortEntry(map, "gpt-6-luna"), { model: "gw-b", effort: "low" });
+    assert.equal(codexSlotEffortEntry(map, "gpt-6-astra"), undefined);
+    assert.deepEqual(codexModelEffortEntry(map, "gw-a"), { model: "gw-a", effort: "off" });
+    assert.deepEqual(codexModelEffortEntry(map, "gw-b"), { model: "gw-b", effort: "low" });
+    assert.equal(codexModelEffortEntry(map, "gw-c"), undefined);
   });
 
   it("codexEffortOffUnenforceableSlug names the matched slug for an off entry on a built-in name, in any slot", () => {

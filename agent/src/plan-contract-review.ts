@@ -198,7 +198,7 @@ export async function reviewPlanContract(input: PlanContractReviewInput): Promis
         maxOutputTokens: Math.min(16384, reservation.tokens - inputBound),
         thinking: "disabled", signal: abort.signal, graceMs: 0,
         // Issue #5115: the coverage pass sends no effort of its own (uzi's built-in default), so a provider
-        // map level applies to it and `off` suppresses the CLI default (read by the Claude path only).
+        // map level applies to it and `off` suppresses the CLI default (both the Claude and the Codex advice harness read it).
         effortBuiltin: true,
         denyReason: "Coverage reviewer has no tool authority",
         ...(transport.pass.codex ? { codex: { ...transport.pass.codex, refresh: "deny" } } : {}),

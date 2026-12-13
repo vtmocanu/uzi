@@ -89,6 +89,9 @@ export function buildCodexRunPlan(
       systemPrompt: rendered.perRolePrompts.get(role) ?? "",
       model: model?.model,
       effort: model?.modelReasoningEffort,
+      // Issue #5115: an unpinned role follows the run's request, so it is uzi's built-in default exactly when the
+      // request is; a template-pinned role effort is explicit.
+      ...(request.effortBuiltin === true && model?.effortPinned !== true ? { effortBuiltin: true } : {}),
     });
   }
 

@@ -11,7 +11,7 @@ import { PRIVATE_CA_TITLE } from "./private-ca-title.js";
 //      the receipts gate (`check:codex-m4-receipts`, the LEAD merge gate) exits non-zero until the
 //      maintainer discharges every O clause with a record in the gitignored candidate manifest.
 
-import { CODEX_BUILTIN_SLUGS_LIVE_TITLE, PROVIDER_ADVICE_JUDGE_TITLE, PROVIDER_ADVICE_SUMMARY_TITLE, PROVIDER_EFFORT_OFF_BUILTIN_CONTROL_TITLE, PROVIDER_EFFORT_OFF_WIRE_TITLE, PROVIDER_EFFORT_WIRE_TITLE, PROVIDER_ROOT_TITLES } from "./titles-provider.js";
+import { CODEX_BUILTIN_SLUGS_LIVE_TITLE, PROVIDER_ADVICE_JUDGE_TITLE, PROVIDER_ADVICE_SUMMARY_TITLE, PROVIDER_EFFORT_OFF_BUILTIN_CONTROL_TITLE, PROVIDER_EFFORT_OFF_WIRE_TITLE, PROVIDER_EFFORT_PRECEDENCE_WIRE_TITLE, PROVIDER_EFFORT_WIRE_TITLE, PROVIDER_ROOT_TITLES } from "./titles-provider.js";
 import type { ClauseRow } from "./clause.js";
 import { PHASE_MODEL_TITLES } from "./phase-model-titles.js";
 import { LARGE_RESUME_TITLE } from "./large-resume-title.js";
@@ -120,6 +120,14 @@ export const CODEX_CLAUSES: ClauseRow[] = [
     negativeOracle: "any request of an effort-off slot, on the lead, after the production plan-to-implement epoch recreation and thread resume, on a cold resume of a thread whose earlier turn sent an effort, or on a delegated child thread, that carries an effort field fails; a reasoning object without effort is allowed",
     intendedOutcome: "a model mapped with effort off sends no effort on the Codex lead, resumed thread and child sends the worker owns; no claim about the Claude engine, advice or cross-check sends (their unit tests cover the turn params), or about a built-in model name (refused at admission)",
     tests: [PROVIDER_EFFORT_OFF_WIRE_TITLE],
+  },
+  {
+    id: "codex-p-provider-effort-precedence-wire", adapter: "codex", layer: "P", family: "Credential isolation",
+    seam: "CodexExecutor with a provider execution authority whose frozen map has a level slot for the lead and a different level slot for a child and the plan phase, the real credential-free session store, the production launcher/config/auth/transport and pinned app-server HTTP, against a loopback Responses gateway that answers every request with a successful stream",
+    positiveControl: "every request of every case is recorded and identified (model, thread, child role marker): the same run with an explicit request carries the request's own level, so a missing level cannot pass for a replaced one",
+    negativeOracle: "any request of a built-in-request run that does not carry the mapped level of its own slot (lead, plan turn, the implement turn after the epoch recreation and thread resume, an unpinned child) or any request of an explicit-request or template-pinned run that does not carry the request's level fails",
+    intendedOutcome: "a mapped level replaces uzi's built-in request and only that, on the Codex lead, the resumed phase switch and child sends the worker owns, each resolved against its own slot; no claim about off (its own wire proof), advice or checker sends (their unit tests cover the turn params)",
+    tests: [PROVIDER_EFFORT_PRECEDENCE_WIRE_TITLE],
   },
   {
     id: "codex-p-provider-effort-off-builtin-control", adapter: "codex", layer: "P", family: "Credential isolation",

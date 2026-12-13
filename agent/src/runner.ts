@@ -3226,7 +3226,7 @@ interface RunFlight {
   readonly batcher: MessageBatcher;
   /** Issue #5115: the run's ONE provider-effort notice sink: every consumer (the executor's lead, subagents and
    *  summary passes, the Now summary, the PR-description publisher) shares it, so a gateway model is told once
-   *  per run. */
+   *  per claim (a resumed run, which gets a new claim, announces again). */
   readonly providerEffortNotice: (notice: ProviderEffortNotice | undefined) => void;
   readonly cancel: FlightCancel;
   readonly steering: SteeringChannel;

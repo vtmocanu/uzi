@@ -893,8 +893,8 @@ interface RunDrive {
    *  claim carries `plan_phase`. */
   planRequest: LeadRequest;
   implementRequest: LeadRequest;
-  /** Issue #5115: reports a provider-effort notice as ONE `status` run message per model for the whole run
-   *  (lead phases and subagents alike). */
+  /** Issue #5115: reports a provider-effort notice as ONE `status` run message per model for the whole claim
+   *  (lead phases and subagents alike; a resumed run, which gets a new claim, announces again). */
   noteProviderEffort: (notice: ProviderEffortNotice | undefined) => void;
   /** PRD #3244 M2: the phase entries whose first turn already carried the runtime-config callback
    *  ("phase:entry"); a later turn of the same entry (revise round, re-drive) does not get one. */
@@ -1118,8 +1118,8 @@ export class SdkExecutor implements Executor {
    *  shared provisioning HOME, a writable data-volume path — never the clone); tests
    *  inject a fake. Only used by the advisory summary hooks. */
   private readonly summaryRunner: SummaryRunner;
-  /** Issue #5115: one provider-effort notice sink per run (keyed by its context), so the lead phases, the
-   *  subagents and the run's summary passes tell each model once between them. */
+  /** Issue #5115: one provider-effort notice sink per claim (keyed by its context), so the lead phases, the
+   *  subagents and the run's summary passes tell each model once between them (a resumed run gets a new claim). */
   private readonly providerEffortNotifiers = new WeakMap<RunContext, (notice: ProviderEffortNotice | undefined) => void>();
   /** Issue #2686: the bound for {@link waitIntentSummary} and {@link settleIntentSummary}. */
   private readonly intentSettleBoundMs: number;
@@ -1610,7 +1610,7 @@ export class SdkExecutor implements Executor {
           candidate.generated = true;
           const result = await this.summaryRunner.generatePlanSummary({
             token, ...(ctx.provider ? { provider: ctx.provider } : {}), model: ctx.summaryModel ?? "", issueTitle: ctx.issueTitle,
-            // Issue #5115: told only by a provider-bound pass; once per model for the run.
+            // Issue #5115: told only by a provider-bound pass; once per model for the claim.
             onProviderEffortNotice: this.providerEffortNotifier(ctx),
             issueBody: ctx.issueDescription, prdText: prd.prdText, planMd,
             signal: AbortSignal.any([owned.ctrl.signal,
@@ -2012,7 +2012,7 @@ export class SdkExecutor implements Executor {
     // keys feed the Agent guard's allow set and the delegation lines below.
     const guarded = ctx.capturedMemory !== undefined;
     const planShaped = guarded ? shapeGuardedGrants(planTurn.subagents) : undefined;
-    // Issue #5115: one provider-effort notice per model for the whole run (lead phases and subagents).
+    // Issue #5115: one provider-effort notice per model for the whole claim (lead phases and subagents).
     const noteProviderEffort = this.providerEffortNotifier(ctx);
     // Fill a copy from this phase; explicit effort pins remain unchanged.
     const planRoster = planShaped ? planShaped.agents : planTurn.subagents;
@@ -2696,7 +2696,7 @@ export class SdkExecutor implements Executor {
             const summary = await this.summaryRunner.generateIntentSummary({
               token: cred.token,
               ...(ctx.provider ? { provider: ctx.provider } : {}),
-              // Issue #5115: told only by a provider-bound pass; once per model for the run.
+              // Issue #5115: told only by a provider-bound pass; once per model for the claim.
               onProviderEffortNotice: this.providerEffortNotifier(ctx),
               model: ctx.summaryModel ?? "",
               issueTitle: ctx.issueTitle,

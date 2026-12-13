@@ -1255,6 +1255,17 @@ async function mainBody(): Promise<void> {
         tail = tail.then(() => client.postMessages(claim.run_id, [frame], claim.claim_generation, signal));
         return tail;
       },
+      // Issue #5115: a provider-effort notice is its own `status` text message on the same ordered sink: no event
+      // or leg fields, so the api's usage fold skips it. A failed notice never poisons the usage chain: `tail`
+      // keeps the outcome it had before the notice, and the failure is returned to the (best-effort) caller only.
+      postNotice(text) {
+        currentEvalOutputGuard(claim.run_id)?.check();
+        const frame = { kind: "status" as const, agent: "eval-grader", seq: ++seq, payload: { text } };
+        const prior = tail;
+        const posted = prior.then(() => client.postMessages(claim.run_id, [frame], claim.claim_generation, signal));
+        tail = posted.catch(() => prior);
+        return posted;
+      },
     });
   };
 

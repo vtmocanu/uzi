@@ -155,6 +155,10 @@ describe("buildMacosLinuxRunPlan argv invariants", () => {
       plan.execute.includes("../e2e/codex-m4/provider-effort-off-wire.test.ts"),
       "execute runs provider-effort-off-wire.test.ts (reads codex-builtin-slugs.json from the same mount)",
     );
+    assert.ok(
+      plan.execute.includes("../e2e/codex-m4/provider-effort-precedence-wire.test.ts"),
+      "execute runs provider-effort-precedence-wire.test.ts",
+    );
   });
   it("scratch ownership follows the configured execution uid and gid", () => {
     const custom = buildMacosLinuxRunPlan({ ...OPTS, user: "2000:3000" });

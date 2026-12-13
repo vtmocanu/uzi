@@ -445,6 +445,13 @@ export interface RunTurnRequest {
    *  set. It never widens judge/summary/task-review advice or per-role agent pins. */
   modelSource?: "worker_default";
   effort?: HarnessEffort;
+  /** Issue #5115 (Codex): `effort` (or its absence) is uzi's own built-in default (the claim's `*_builtin` flag), so a
+   *  provider model-map level may replace it for the lead's model and a role with no pin of its own; an explicit
+   *  request stands. Read by the Codex adapter only. */
+  effortBuiltin?: boolean;
+  /** Issue #5115 (Codex): called with the gateway model and the notice text when the provider model-map rule
+   *  changed a lead turn's effort, once the turn was accepted. The caller owns the once-per-model dedup. */
+  onProviderEffortNotice?(notice: { model: string; text: string }): void;
   phase: "plan" | "implement";
   /** PRD #3252 D8 (Claude only): withhold the prompt until the runtime's applied settings match this
    *  requested pair; a pre-release failure throws PhaseSwitchUnverifiedError without sending a prompt.
@@ -814,10 +821,10 @@ export interface AdviceRequest {
   /** Reasoning effort; applied to the SDK query only when set. */
   effort?: HarnessEffort;
   /** Issue #5115: `effort` (or its absence, for a pass that sends none) is uzi's own built-in default, so a
-   *  provider model-map level may replace it. Read by the Claude adapter only. */
+   *  provider model-map level may replace it. Read by the Claude and the Codex advice adapters. */
   effortBuiltin?: boolean;
   /** Issue #5115: called once, with the gateway model and the notice text, when the provider model-map rule
-   *  changed this pass's effort. Read by the Claude adapter only; the caller owns the once-per-model dedup. */
+   *  changed this pass's effort. Read by the Claude and the Codex advice adapters; the caller owns the once-per-model dedup. */
   onProviderEffortNotice?(notice: { model: string; text: string }): void;
   /** Output-token cap; applied only when set (PRD #2603: the Now summary passes 256). */
   maxOutputTokens?: number;

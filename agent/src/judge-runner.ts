@@ -397,6 +397,7 @@ export class JudgeRunner {
           : await this.judgeCodex(claim, trace, authority, signal);
         review = judged.review;
         usageMessage = judged.usageMessage;
+        effortNotices = judged.effortNotices ?? [];
       } else if (claim.secrets?.provider) {
         // PRD #4322 M1a: a Claude provider-bound judge runs through the provider path (typed raw-frame
         // settlement, exact-key redaction); a non-Claude binding is still refused there.
@@ -790,7 +791,10 @@ export class JudgeRunner {
     authority: CodexProviderExecutionAuthority,
     signal: AbortSignal | undefined,
     scrub: TextRedactor,
-  ): Promise<{ review: ReviewRequest; usageMessage?: EmittedMessage }> {
+  ): Promise<{ review: ReviewRequest; usageMessage?: EmittedMessage; effortNotices?: string[] }> {
+    // Issue #5115: the provider-effort notice (one per model), posted with the accounting frame by execute().
+    const effortNotices: string[] = [];
+    const noteProviderEffort = providerEffortNoticeOnce((text) => { effortNotices.push(text); });
     const model = (claim.judge_model ?? "").trim();
     const fallback = (): ReviewRequest => {
       const fb = redactStrings(fallbackReview(claim.judge_signal, scrub), scrub);
@@ -828,6 +832,9 @@ export class JudgeRunner {
         provider: authority.providerBinding as ClaimProviderBinding,
         model,
         effort: claim.config?.default_effort,
+        // Issue #5115: only the claim's flag says the effort is uzi's own default, which a mapped level replaces.
+        ...(claim.config?.default_effort_builtin === true ? { effortBuiltin: true } : {}),
+        onProviderEffortNotice: noteProviderEffort,
         systemPrompt: JUDGE_SYSTEM_PROMPT,
         prompt,
         homeRoot: this.homeRoot,
@@ -876,7 +883,7 @@ export class JudgeRunner {
       }
       // 4d. Any other classified provider error keeps the deterministic fallback review.
       this.log.warn("provider judge model returned a classified error; using deterministic fallback", { run_id: claim.run_id });
-      return { review: fallback(), usageMessage };
+      return { review: fallback(), usageMessage, effortNotices };
     }
     // 5. A normal return needs a recorded success terminal and nothing else recorded.
     const returned = settlement.terminal;
@@ -887,10 +894,10 @@ export class JudgeRunner {
     }
     try {
       const review = calibrateReview(parseReview(scrub(text), scrub(model)), claim.failure_class ?? null);
-      return { review: redactStrings(review, scrub), usageMessage };
+      return { review: redactStrings(review, scrub), usageMessage, effortNotices };
     } catch (err) {
       this.log.warn("judge model output unusable; using deterministic fallback", { run_id: claim.run_id, error: safeMessage(err) });
-      return { review: fallback(), usageMessage };
+      return { review: fallback(), usageMessage, effortNotices };
     }
   }
 
@@ -908,7 +915,7 @@ export class JudgeRunner {
     trace: ReducedJudgeTrace,
     binding: CodexBinding,
     signal?: AbortSignal,
-  ): Promise<{ review: ReviewRequest; usageMessage?: EmittedMessage }> {
+  ): Promise<{ review: ReviewRequest; usageMessage?: EmittedMessage; effortNotices?: string[] }> {
     const model = (claim.judge_model ?? "").trim();
     let usageMessage: EmittedMessage | undefined;
     try {

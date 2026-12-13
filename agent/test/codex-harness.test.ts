@@ -1386,7 +1386,7 @@ function makeHarness(
     nowMs?: () => number;
     log?: Logger;
     catalogProbe?: import("../src/codex/codex-harness.js").CodexHarnessOptions["catalogProbe"];
-    modelEffortOff?: import("../src/codex/codex-harness.js").CodexHarnessOptions["modelEffortOff"];
+    providerEffortEntry?: import("../src/codex/codex-harness.js").CodexHarnessOptions["providerEffortEntry"];
   } = {},
 ): HarnessBits {
   const transport = opts.transport ?? new FakeTransport();
@@ -1414,7 +1414,7 @@ function makeHarness(
     idNonce: opts.idNonce,
     nowMs: opts.nowMs,
     catalogProbe: opts.catalogProbe,
-    modelEffortOff: opts.modelEffortOff,
+    providerEffortEntry: opts.providerEffortEntry,
   });
   return { harness, transport, registry };
 }
@@ -7784,7 +7784,7 @@ describe("CodexHarness effort off (issue #5115)", () => {
   };
   async function turn(off: ((model: string) => boolean) | undefined, effort: RunTurnRequest["effort"] = "high"): Promise<{ params: Record<string, unknown>; obs: Obs[] }> {
     const transport = new FakeTransport(response(GATEWAY, "medium"));
-    const { harness } = makeHarness({ transport, ...(off ? { modelEffortOff: off } : {}) });
+    const { harness } = makeHarness({ transport, ...(off ? { providerEffortEntry: (model: string) => off(model) ? { model, effort: "off" as const } : undefined } : {}) });
     const obs: Obs[] = [];
     transport.push(threadStarted("th-1")).push(turnCompleted("completed", undefined, "th-1")).end();
     try {
@@ -7808,10 +7808,10 @@ describe("CodexHarness effort off (issue #5115)", () => {
     }
   });
 
-  it("plan to implement on the same thread: the transition record and the request carry the same effort, so an off implement slot verifies", async () => {
-    const phaseTransition: CodexPhaseTransitionCell = { current: { threadId: "th-1", model: GATEWAY, effort: "high", modelSource: "worker_default", pending: true } };
+  it("plan to implement on the same thread: the record carries the effort the turn sends (none for off) and the request resolves to it, so an off implement slot verifies", async () => {
+    const phaseTransition: CodexPhaseTransitionCell = { current: { threadId: "th-1", model: GATEWAY, modelSource: "worker_default", pending: true } };
     const transport = new FakeTransport(response(GATEWAY, "medium"));
-    const { harness } = makeHarness({ transport, phaseTransition, modelEffortOff: model => model === GATEWAY, authMode: "api_key" });
+    const { harness } = makeHarness({ transport, phaseTransition, providerEffortEntry: model => model === GATEWAY ? { model, effort: "off" as const } : undefined, authMode: "api_key" });
     const request = makeRequest({ model: GATEWAY, modelSource: "worker_default", resumeSessionId: "th-1", effort: "high" });
     try {
       await harness.prepareRootAndThread(request, { verifyPhaseModel: true });
@@ -7825,7 +7825,7 @@ describe("CodexHarness effort off (issue #5115)", () => {
   it("the verification still compares the record with the request: a different effort is a model_mismatch", async () => {
     const phaseTransition: CodexPhaseTransitionCell = { current: { threadId: "th-1", model: GATEWAY, effort: "low", modelSource: "worker_default", pending: true } };
     const transport = new FakeTransport(response(GATEWAY, "medium"));
-    const { harness } = makeHarness({ transport, phaseTransition, modelEffortOff: model => model === GATEWAY, authMode: "api_key" });
+    const { harness } = makeHarness({ transport, phaseTransition, providerEffortEntry: model => model === GATEWAY ? { model, effort: "off" as const } : undefined, authMode: "api_key" });
     const request = makeRequest({ model: GATEWAY, modelSource: "worker_default", resumeSessionId: "th-1", effort: "high" });
     try {
       await harness.prepareRootAndThread(request, { verifyPhaseModel: true }).catch(() => undefined);

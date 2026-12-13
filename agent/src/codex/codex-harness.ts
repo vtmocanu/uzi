@@ -63,7 +63,7 @@ import { CATALOG_PROBE_LIMIT, parseCatalogEntry, type CodexCatalogEntry } from "
 export type { CodexCatalogEntry } from "./catalog-probe.js";
 import { CodexRateLimitObserver } from "./rate-limits.js";
 import { LimitReachedError } from "../limit.js";
-import { PROVIDER_GATEWAY_LIMIT } from "../provider-binding.js";
+import { PROVIDER_GATEWAY_LIMIT, providerEntryEffortDecision, type SdkEffortDecision } from "../provider-binding.js";
 import { PhaseSwitchUnverifiedError } from "../phase-switch-unverified.js";
 import { buildCodexDynamicTools } from "./dynamic-tools.js";
 import { DRAFT_PLAN_ACK } from "../draft-plan.js";
@@ -102,6 +102,7 @@ import type {
   ChildQuiescence,
   HarnessContext,
   HarnessAttribution,
+  HarnessEffort,
   HarnessError,
   HarnessEvent,
   HarnessItem,
@@ -110,6 +111,7 @@ import type {
   HarnessTurn,
   HarnessUsage,
   ProcessReap,
+  ProviderModelEffort,
   RunHarness,
   RunTurnRequest,
   RuntimeConfigObservation,
@@ -245,10 +247,11 @@ type CodexCatalogProbe = {
 };
 
 export interface CodexHarnessOptions {
-  /** Issue #5115: whether the provider map entry for the lead's gateway model is mapped with effort `off`. The
-   *  harness then sends no turn/start effort for that model and reports no effort level it did not send. Absent
-   *  for a vendor run and for a map with no `off` entry, which keeps every turn byte-identical. */
-  readonly modelEffortOff?: (model: string) => boolean;
+  /** Issue #5115: the provider map entry the lead's gateway model resolves to (its effort rule). The harness
+   *  applies it to every lead turn: `off` sends no turn/start effort and reports none it did not send, and a
+   *  level replaces a request that is uzi's own built-in default (`RunTurnRequest.effortBuiltin`). Absent for
+   *  a vendor run and for a map with no effort entry, which keeps every turn byte-identical. */
+  readonly providerEffortEntry?: (model: string) => { readonly model: string; readonly effort?: ProviderModelEffort } | undefined;
   /** One cell per executor claim, shared with the claim's accountant across all epochs.
    *  Mint current only at approval; model is the canonical rendered implementation model.
    *  A later claim creates a new cell and must not inherit pending transition intent. */
@@ -602,7 +605,7 @@ export class CodexHarness implements RunHarness {
     return this.threadId;
   }
   private currentModel?: string;
-  private readonly modelEffortOff?: (model: string) => boolean;
+  private readonly providerEffortEntry?: CodexHarnessOptions["providerEffortEntry"];
   private readonly phaseTransition?: CodexPhaseTransitionCell;
   private verifiedTransition?: CodexPhaseTransition;
   // A strict resume preparation keeps its admission guard through turn dispatch,
@@ -622,7 +625,15 @@ export class CodexHarness implements RunHarness {
 
   /** Issue #5115: the lead's latched gateway model resolves to an `off` map entry, so no effort is sent for it. */
   private leadEffortOff(): boolean {
-    return this.currentModel !== undefined && this.modelEffortOff?.(this.currentModel) === true;
+    return this.currentModel !== undefined && this.providerEffortEntry?.(this.currentModel)?.effort === "off";
+  }
+
+  /** Issue #5115 (D3): the effort the lead's turn/start sends, after the provider model-map rule: the request's
+   *  effort (as rendered, before the rule) and whether uzi chose it itself decide, per the entry of the latched
+   *  gateway model. The one decision the turn sink, the observation report and the phase-transition check share. */
+  private leadEffortDecision(request: RunTurnRequest, rendered: RenderedCodexRun): SdkEffortDecision<HarnessEffort> {
+    const entry = this.currentModel !== undefined ? this.providerEffortEntry?.(this.currentModel) : undefined;
+    return providerEntryEffortDecision(entry, rendered.lead.modelReasoningEffort, request.effortBuiltin === true);
   }
 
   private latchModel(rendered: RenderedCodexRun): void {
@@ -660,7 +671,7 @@ export class CodexHarness implements RunHarness {
     if (observed !== expected) fail("model_mismatch");
     if (transition?.pending) {
       if (transition.threadId !== this.threadId || transition.model !== expected ||
-          transition.effort !== request.effort || transition.modelSource !== request.modelSource)
+          transition.effort !== this.leadEffortDecision(request, rendered).effort || transition.modelSource !== request.modelSource)
         fail("model_mismatch");
       transition.verifiedHarness = this;
       this.verifiedTransition = transition;
@@ -879,7 +890,7 @@ export class CodexHarness implements RunHarness {
     this.providerFirstResponseMs = opts.providerFirstResponseMs ?? CODEX_PROVIDER_FIRST_RESPONSE_MS;
     this.accountant = opts.accountant ?? new CodexUsageAccountant();
     this.phaseTransition = opts.phaseTransition;
-    this.modelEffortOff = opts.modelEffortOff;
+    this.providerEffortEntry = opts.providerEffortEntry;
     this.onTokenUsageIncomplete = opts.onTokenUsageIncomplete;
     this.emitClaimInit = opts.emitClaimInit ?? true;
     this.scrubProjected = opts.scrubProjected ?? ((s: string): string => s);
@@ -1564,7 +1575,7 @@ export class CodexHarness implements RunHarness {
       const threadId = this.threadId;
       if (threadId === undefined)
         throw new CodexHarnessError({ category: "protocol", message: "codex prepared thread is unavailable" });
-      this.activeTurnId = await this.startTurnRpc(transport, threadId, rendered, request.signal, request.rootDispatch,
+      this.activeTurnId = await this.startTurnRpc(transport, threadId, request, rendered, request.signal, request.rootDispatch,
         () => {
           this.assertOpen();
           if (this.phaseModelVerificationRequired || this.phaseTransition?.current?.pending)
@@ -1578,6 +1589,14 @@ export class CodexHarness implements RunHarness {
       responseWait = codexInitialResponseWait(
         this.connectionBudget === undefined ? undefined : this.providerFirstResponseMs, threadId, this.activeTurnId);
       this.connectionBudget = undefined;
+      // Issue #5115: the run notice is told once turn/start was accepted, like the report below, so it never
+      // describes an effort that was not sent. The owner dedups per model; it never throws into the turn.
+      try {
+        const notice = this.leadEffortDecision(request, rendered).notice;
+        if (notice) request.onProviderEffortNotice?.(notice);
+      } catch (err) {
+        this.log.warn("provider effort notice failed", { error: err instanceof Error ? err.message : String(err) });
+      }
       // PRD #3244: report only once turn/start was accepted, so `codex_sent` never describes a turn
       // that was cancelled or refused before dispatch.
       if (this.runtimeConfigPending) {
@@ -1980,9 +1999,10 @@ export class CodexHarness implements RunHarness {
     try {
       const response = this.threadResponse;
       const model = decodeObservedModel(response?.model);
-      // An `off` slot sends nothing, so the thread's own configured level is not evidence of what was sent.
+      // An `off` slot sends nothing, so the thread's own configured level is not evidence of what was sent. A mapped
+      // level that replaced a built-in request is what was sent (the requested effort reports separately).
       const off = this.leadEffortOff();
-      const sent = off ? undefined : rendered.lead.modelReasoningEffort;
+      const sent = this.leadEffortDecision(request, rendered).effort;
       const reported = off ? undefined : mapObservedEffort(response?.reasoningEffort);
       const obs: RuntimeConfigObservation = {
         ...(model !== undefined ? { model } : {}),
@@ -2074,6 +2094,7 @@ export class CodexHarness implements RunHarness {
   private async startTurnRpc(
     transport: CodexTransport,
     threadId: string,
+    request: RunTurnRequest,
     rendered: RenderedCodexRun,
     signal: AbortSignal,
     dispatch?: RunTurnRequest["rootDispatch"],
@@ -2088,8 +2109,10 @@ export class CodexHarness implements RunHarness {
       environments: [],
     };
     if (this.currentModel !== undefined) params.model = this.currentModel;
-    // Issue #5115: an `off` slot sends no effort; the runtime then adds no reasoning.effort for the gateway name.
-    if (rendered.lead.modelReasoningEffort !== undefined && !this.leadEffortOff()) params.effort = rendered.lead.modelReasoningEffort;
+    // Issue #5115: the provider model-map rule decides the effort. `off` sends none (the runtime then adds no
+    // reasoning.effort for the gateway name); a level replaces a request that is uzi's own built-in default.
+    const sentEffort = this.leadEffortDecision(request, rendered).effort;
+    if (sentEffort !== undefined) params.effort = sentEffort;
     // Retry only preparation when negotiation invalidates an unsent permit.
     // Cancellation and the run wall bound this wait; no provider attempt is started.
     do {

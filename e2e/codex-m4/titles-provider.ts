@@ -31,6 +31,12 @@ export const CODEX_BUILTIN_SLUGS_LIVE_TITLE =
 export const PROVIDER_EFFORT_OFF_WIRE_TITLE =
   "provider-bound pinned app-server sends no reasoning effort for an effort-off model on the lead, the resumed phase switch, a cold resume and a child thread";
 
+/** Issue #5115 (M3): a Codex provider map entry that maps an effort level replaces uzi's built-in request on the
+ *  wire at every production send site the pinned app-server reaches (lead, plan to implement switch, child
+ *  thread), and an explicit request or a template pin keeps its own level. */
+export const PROVIDER_EFFORT_PRECEDENCE_WIRE_TITLE =
+  "provider-bound pinned app-server sends a mapped reasoning effort for a built-in request and keeps an explicit request on the lead, the resumed phase switch and a child thread";
+
 /** Issue #5115 (M2, owner decision O1): the wire controls that justify refusing effort off for a built-in
  *  Codex model name: the runtime injects its own default effort for such a name even when none is sent. */
 export const PROVIDER_EFFORT_OFF_BUILTIN_CONTROL_TITLE =

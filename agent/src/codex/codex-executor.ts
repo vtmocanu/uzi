@@ -81,7 +81,7 @@ import { constants as FS } from "node:fs";
 import type { Readable, Writable } from "node:stream";
 
 import type { Logger } from "../log.js";
-import { resolveLeadRequest, type LeadRequest } from "../lead-config-report.js";
+import { leadEffortIsBuiltin, resolveLeadRequest, type LeadRequest } from "../lead-config-report.js";
 import { toLeadObservation } from "../runtime-observation.js";
 import { CodexRequestFailure, RequestError, codexDeferralReason, codexRefreshFailure, isTransientStatus, type PlanCrossCheckFindings, type WorkerClient } from "../client.js";
 import { TransientRecoveryError } from "../sdk-executor.js";
@@ -233,7 +233,7 @@ import {
 import { createCodexTransport } from "./transport.js";
 import type { CodexNotification } from "./transport.js";
 import { createCodexProviderExecutionAuthority, type CodexBinding, type CodexExecutionAuthority } from "./select.js";
-import { codexEntryEffortOff, codexModelEffortOff, codexTurnEffortFor, resolveCodexProviderModelSlot } from "../provider-binding.js";
+import { codexModelEffortEntry, codexModelMapHasEffort, codexSlotEffortEntry, providerEffortNoticeOnce, providerEntryEffortDecision, resolveCodexProviderModelSlot, type ProviderEffortNotice } from "../provider-binding.js";
 import { CODEX_M3B_LOOPBACK_PROVIDER_NAME } from "./config.js";
 import { buildCodexDynamicTools } from "./dynamic-tools.js";
 import { assertResidueQuarantineOpen } from "../residue-quarantine.js";
@@ -2613,6 +2613,8 @@ export class CodexExecutor implements Executor {
   private switchBuildAuthority?: CodexEpochAuthority;
   private lastRootRequest?: RunTurnRequest;
   private phaseTransition: CodexPhaseTransitionCell = {};
+  /** Issue #5115: the fallback notice sinks, one per claim context (see {@link providerEffortNotifier}). */
+  private readonly providerEffortNotifiers = new WeakMap<RunContext, (notice: ProviderEffortNotice | undefined) => void>();
   private liveEpochSuspension?: (bounds: import("../codex-switch-coordinator.js").SwitchBounds) => Promise<CodexSuspendedEpoch>;
 
   suspendCodexEpoch(bounds: import("../codex-switch-coordinator.js").SwitchBounds): Promise<CodexSuspendedEpoch> {
@@ -3491,6 +3493,8 @@ export class CodexExecutor implements Executor {
             const skip: { reason?: SummarySkipReason } = {};
             const result = await this.summaryRunner.generatePlanSummary({
               ...inputs, planMd, signal: AbortSignal.any([lifecycleSignal, owned.ctrl.signal]),
+              // Issue #5115: told only by a provider-bound pass; once per model for the claim.
+              onProviderEffortNotice: this.providerEffortNotifier(ctx),
               onSkip: reason => { skip.reason = reason; },
               // Spend observed during bounded settlement counts even after close/abort; only
               // abandonment, a fence or a superseding flight drops it (as for the intent pass).
@@ -4511,6 +4515,8 @@ export class CodexExecutor implements Executor {
             const skip: { reason?: SummarySkipReason } = {};
             const summary = await this.summaryRunner.generateIntentSummary({
               ...inputs, signal: flight.ctrl.signal,
+              // Issue #5115: told only by a provider-bound pass; once per model for the claim.
+              onProviderEffortNotice: this.providerEffortNotifier(ctx),
               onSkip: reason => { skip.reason = reason; },
               onUsage: usage => {
                 if (flight.delivered || flight.abandoned || ctx.claimFenced?.() || this.intentFlight !== flight) return;
@@ -4935,9 +4941,15 @@ export class CodexExecutor implements Executor {
           const intended = this.buildRunRequest(ctx, "implement", "", savedPlanThreadId, lifecycleSignal,
             shared.selection.current, shared.repoInstructions);
           const rendered = renderCodexRun(intended);
+          const leadModel = rendered.lead.model ?? shared.provider.model;
+          // Issue #5115: the record carries the effort the implement turn will SEND (after the provider model-map
+          // rule), the same decision the harness's verify step makes from the request.
+          const leadEntry = this.opts.binding.authMode === "provider"
+            ? codexModelEffortEntry(this.opts.binding.providerBinding.model_map, leadModel) : undefined;
           shared.phaseTransition.current = {
-            threadId: savedPlanThreadId, model: rendered.lead.model ?? shared.provider.model,
-            effort: intended.effort, modelSource: intended.modelSource, pending: true,
+            threadId: savedPlanThreadId, model: leadModel,
+            effort: providerEntryEffortDecision(leadEntry, rendered.lead.modelReasoningEffort, intended.effortBuiltin === true).effort,
+            modelSource: intended.modelSource, pending: true,
           };
           await preparePendingImplementation();
         });
@@ -6232,9 +6244,10 @@ export class CodexExecutor implements Executor {
       };
 
       harness = new CodexHarness({
-        // Issue #5115: a lead whose gateway model is mapped with effort `off` sends and reports no effort.
-        ...(binding.authMode === "provider" && Object.values(binding.providerBinding.model_map).some(codexEntryEffortOff)
-          ? { modelEffortOff: (model: string) => codexModelEffortOff(binding.providerBinding.model_map, model) } : {}),
+        // Issue #5115: the lead's gateway model's map entry decides its turn effort: `off` sends and reports none, a
+        // level replaces uzi's built-in default. A map with no effort entry leaves every turn byte-identical.
+        ...(binding.authMode === "provider" && codexModelMapHasEffort(binding.providerBinding.model_map)
+          ? { providerEffortEntry: (model: string) => codexModelEffortEntry(binding.providerBinding.model_map, model) } : {}),
         admissionReporter: binding.authMode !== "provider" ? this.opts.client.codexAdmissionReporter?.(ctx.runId, ctx.claimGeneration) : undefined,
         registry,
         launchRoot: async (spec) => {
@@ -7318,9 +7331,9 @@ export class CodexExecutor implements Executor {
       this.assertSwitchAdmission();
       // Resolve internal role selections against THIS epoch's immutable authority, never
       // the owner's current provider source. Internal models without a slot use default.
-      const entry = binding.authMode === "provider"
-        ? binding.providerBinding.model_map[resolveCodexProviderModelSlot(spec.model, binding.providerBinding.model_map)]
-        : undefined;
+      const childSlot = binding.authMode === "provider"
+        ? resolveCodexProviderModelSlot(spec.model, binding.providerBinding.model_map) : undefined;
+      const entry = binding.authMode === "provider" ? binding.providerBinding.model_map[childSlot!] : undefined;
       const childModel = entry?.model ?? spec.model ?? provider.model;
       // Start a CHILD thread on the SAME app-server transport as the root (same untrusted
       // project / doc-max-0 config, never a hook-trust bypass).
@@ -7361,10 +7374,14 @@ export class CodexExecutor implements Executor {
           input: [{ type: "text", text: spec.taskInput }],
         };
         if (binding.authMode === "provider" || spec.model !== undefined) turnParams.model = childModel;
-        // Issue #5115: a child whose role slot is mapped with effort `off` sends none (a child thread carries no
-        // sticky effort from the root, so omitting is enough).
-        const childEffort = codexTurnEffortFor(entry, spec.effort);
-        if (childEffort !== undefined) turnParams.effort = childEffort;
+        // Issue #5115: the child's own role slot decides its effort: `off` sends none (a child thread carries no
+        // sticky effort from the root, so omitting is enough) and a level replaces a request that is uzi's built-in
+        // default (a role with no template pin of its own, on a built-in run request); a pinned effort stands.
+        const childDecision = providerEntryEffortDecision(
+          binding.authMode === "provider" ? codexSlotEffortEntry(binding.providerBinding.model_map, childSlot!) : undefined,
+          spec.effort, spec.effortBuiltin === true);
+        if (childDecision.effort !== undefined) turnParams.effort = childDecision.effort;
+        const childNotice = childDecision.notice;
         const revision = this.captureRevision;
         const check = (): void => {
           spec.signal?.throwIfAborted();
@@ -7389,6 +7406,8 @@ export class CodexExecutor implements Executor {
         if (typeof id !== "string" || id.length === 0) throw new Error("codex child turn/start returned no turn id");
         childTurnId = id;
         admissionAttempt?.bind(id);
+        // Issue #5115: told once the child's turn was accepted; the run's shared notifier dedups per model.
+        if (childNotice) this.providerEffortNotifier(ctx)(childNotice);
       } catch (err) {
         harness.unregisterChildSink(childThreadId);
         sink.end();
@@ -7433,6 +7452,20 @@ export class CodexExecutor implements Executor {
    *  and the child request all use. */
   private childTurnDeadlineMs(): number {
     return resolveChildTurnDeadlineMs(this.deps.childTurnDeadlineMs);
+  }
+
+  /** Issue #5115: one provider-effort notice sink per claim: the runner's (shared with the Now pass and the
+   *  PR-description pass), else one of this executor's own per context for a stub or test run. A model is told
+   *  once per claim between the lead phases, the children and the summary passes (a resumed run, which gets a
+   *  new claim, announces again). */
+  private providerEffortNotifier(ctx: RunContext): (notice: ProviderEffortNotice | undefined) => void {
+    if (ctx.providerEffortNotice) return ctx.providerEffortNotice;
+    let notify = this.providerEffortNotifiers.get(ctx);
+    if (notify === undefined) {
+      notify = providerEffortNoticeOnce((text) => ctx.emit({ kind: "status", agent: "worker", payload: { text } }));
+      this.providerEffortNotifiers.set(ctx, notify);
+    }
+    return notify;
   }
 
   /** PRD #3244: the lead's requested model/effort for a phase, from the one worker resolver. Pure in
@@ -7590,6 +7623,11 @@ export class CodexExecutor implements Executor {
       ...(ctx.preserveConversation === true ? { preserveConversation: true } : {}),
       ...(ctx.preserveConversation === true && ctx.policyFreshAllowance !== undefined ? { policyFreshAllowance: ctx.policyFreshAllowance } : {}),
       ...(effort !== undefined ? { effort } : {}),
+      // Issue #5115: whether `effort` (or its absence) is uzi's own built-in default, from the claim's `*_builtin`
+      // flags only; the lead's turn, a role with no pin of its own and the phase transition read it. The notice goes
+      // to the run's one shared sink.
+      ...(leadEffortIsBuiltin(ctx.config, phase) ? { effortBuiltin: true } : {}),
+      onProviderEffortNotice: this.providerEffortNotifier(ctx),
     };
     return request;
   }

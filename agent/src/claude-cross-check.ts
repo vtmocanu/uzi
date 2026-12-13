@@ -169,7 +169,7 @@ export function buildClaudeCrossCheckOptions(input: {
   /** Issue #5115: `effort` is uzi's own built-in default (a checker's `cross-check default`, or a grade claim's
    *  `default_effort_builtin`), so a mapped provider level may replace it. */
   effortBuiltin?: boolean;
-  /** Issue #5115: told once when the provider effort rule changed the checker's effort (the caller dedups per run
+  /** Issue #5115: told once when the provider effort rule changed the checker's effort (the caller dedups per check
    *  and model and owns the run message sink; it is not the usage callback). */
   onProviderEffortNotice?: (notice: ProviderEffortNotice) => void;
   spawn?: (opts: SpawnOptions) => SpawnedProcess;
@@ -532,8 +532,12 @@ export class ClaudeCrossCheck {
 
   async runGrade(claim: ClaimResponse, prompt: string, checkout: string, home: string, signal: AbortSignal,
     postUsage: (payload: Record<string, unknown>) => Promise<void>, confirmNativeCleanup: () => void,
-    observeModel?: (model: string) => void): Promise<string> {
-    return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, undefined, prompt, observeModel);
+    observeModel?: (model: string) => void,
+    /** The logger of THIS claim (the same slot as {@link CodexCrossCheck.runGrade}'s, so one call shape fits both checkers). */
+    log?: Logger,
+    /** Issue #5115: the grade run's provider-effort notice sink (its own `status` text message, never usage). */
+    onProviderEffortNotice?: (notice: ProviderEffortNotice) => void): Promise<string> {
+    return this.runChecker(claim, checkout, home, signal, postUsage, confirmNativeCleanup, undefined, prompt, observeModel, log, onProviderEffortNotice);
   }
 
   private async runChecker(claim: ClaimResponse, checkout: string, home: string, signal: AbortSignal,

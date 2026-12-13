@@ -287,7 +287,7 @@ export class ReviewRunner {
           modelUsage = snapshot;
         };
         if (selection.kind === "codex") {
-          review = await this.reviewCodex(claim, diff, selection.binding, onUsage, signal);
+          review = await this.reviewCodex(claim, diff, selection.binding, onUsage, signal, noteProviderEffort);
         } else {
           const token = claim.secrets?.anthropic_oauth_token?.trim();
           if (!token && !claim.secrets?.provider) {
@@ -436,6 +436,7 @@ export class ReviewRunner {
     claim: ClaimResponse, diff: string, binding: CodexExecutionAuthority,
     onUsage: (snapshot: AdviceUsageSnapshot) => void,
     signal?: AbortSignal,
+    onProviderEffortNotice?: (notice: { model: string; text: string }) => void,
   ): Promise<TaskReviewRequest> {
     try {
       if (!this.codexAdviceHarnessFactory) {
@@ -453,6 +454,10 @@ export class ReviewRunner {
         // PRD #1570 M2: the server-resolved review effort (inheritance already folded in);
         // omitted when the claim carries none or an unknown value.
         ...configuredReviewEffortOpt(claim),
+        // Issue #5115: the claim's `task_review_effort_builtin` flag, never a source token; only a provider-bound
+        // pass ever tells the notice.
+        ...(claim.task_review_effort_builtin === true ? { effortBuiltin: true } : {}),
+        ...(onProviderEffortNotice ? { onProviderEffortNotice } : {}),
         homeRoot: this.homeRoot,
         homePrefix: "uzi-review-",
         label: "review",

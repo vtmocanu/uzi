@@ -577,7 +577,7 @@ export class NowSummaryController {
           ...this.deps.pass,
           ...(cred ? { token: cred.token } : {}),
           // The Codex harness ignores the token, so a Codex call never carries the Anthropic one.
-          ...(codex ? { provider: codex.binding.authMode === "provider" ? codex.binding.providerBinding : undefined, token: undefined, model: NOW_MODEL_CODEX, effort: NOW_EFFORT_CODEX, codex: { ...codex, refresh: "deny" as const } } : { model: NOW_MODEL, effortBuiltin: true }),
+          ...(codex ? { provider: codex.binding.authMode === "provider" ? codex.binding.providerBinding : undefined, token: undefined, model: NOW_MODEL_CODEX, effort: NOW_EFFORT_CODEX, effortBuiltin: true, codex: { ...codex, refresh: "deny" as const } } : { model: NOW_MODEL, effortBuiltin: true }),
           systemPrompt: SYSTEM_PROMPT,
           prompt: buildPrompt(this.redact(title), frames),
           homePrefix: "uzi-now-",
