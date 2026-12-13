@@ -293,9 +293,9 @@ updates the eval row, which the old index did not do. The claim is not wider.
 **Stopped paired eval.** A claim refusal can fail a paired eval while the other
 trial of its round runs. Maintenance cancels that peer on a later pass, and the
 owner's cancel does so at once and revokes publication authority; a peer cleanup
-error with the request still live lets the revoke commit before the error is
-returned, while an ended request or a failed revoke or commit rolls the whole
-cancel back. Delete is refused while the
+error normally still lets the revoke commit before the error is returned, while
+an ended request or an earlier failure can leave it undone, so a failed cancel is
+simply retried (the revoke is idempotent). Delete is refused while the
 peer runs. Rollback is ordered: flag off, no two running trials, no stopped eval
 with a running peer and no unconfirmed paired draft (its reviewed revision would
 silently change meaning), API stopped, goose down from the newest version through
