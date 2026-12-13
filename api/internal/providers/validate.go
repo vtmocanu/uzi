@@ -101,6 +101,41 @@ func (m ModelMap) HasEffortLevel() bool {
 	return false
 }
 
+// HasEffortKey reports whether any entry carries an effort key of any value: a level, off, or a malformed
+// value the validator refuses (a null, an empty string, a non-string). It is the Go twin of the SQL
+// presence test in fn_provider_effort_protocol_admits, which gates a provider-bound run on a worker advertising
+// provider_model_effort_v1 whenever the pinned revision has one (issue #5115 D5); unlike HasEffortLevel it
+// counts off and malformed values, so a stored map the write path would now refuse still fails closed.
+func (m ModelMap) HasEffortKey() bool {
+	for _, e := range m {
+		if e.Effort != "" || e.effortInvalid {
+			return true
+		}
+	}
+	return false
+}
+
+// ModelMapJSONHasEffort reports whether a stored model_map document has an `effort` key on any entry, whatever
+// its value (the jsonpath $.*.effort presence test of fn_provider_effort_protocol_admits, over the same
+// documents the model_provider_revisions column holds: an object of entry objects). A document that does not
+// decode reports false; the column is jsonb, so a stored document always decodes.
+func ModelMapJSONHasEffort(raw []byte) bool {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return false
+	}
+	for _, v := range m {
+		var entry map[string]json.RawMessage
+		if json.Unmarshal(v, &entry) != nil {
+			continue
+		}
+		if _, ok := entry["effort"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // ModelMapJSONHasEffortLevel reports whether a stored model_map document has an entry that pins a level.
 // A document that does not decode reports false: callers use it to decide whether to freeze a flag that
 // only matters when a level can apply, and a map the claim path would refuse never reaches a worker.

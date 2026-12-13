@@ -292,6 +292,12 @@ const (
 	// that is missing more than this capability keeps today's judge, job or generic reason.
 	reasonNoCodexProviderOperatorCapableWorker = "no worker that supports organization-funded Codex providers (codex_provider_operator_v1) is online"
 	reasonNoOrganizationEvalOutputGuardWorker  = "no worker that screens organization-funded Codex eval output (codex_provider_operator_eval_v1) is online"
+	// reasonNoProviderEffortCapableWorker (issue #5115 D5) names the one missing capability of a provider-bound
+	// run whose pinned revision's model_map carries a per-model effort key: the owner has a worker that satisfies
+	// the run's ordinary provider protocol but none advertising provider_model_effort_v1. It is emitted only after
+	// a re-count with the provider revision unset finds such a worker, so a fleet missing more than this capability
+	// keeps the operator, judge, job or generic reason.
+	reasonNoProviderEffortCapableWorker = "no online worker supports per-model provider effort"
 	// reasonNoProviderJobCapableWorker (PRD #4322 M1b) is the job counterpart: a provider-bound JOB
 	// needs claude_provider_job_v1 (and claude_provider_v1) on a non-Docker job runner, so a fleet that
 	// only supports ordinary provider runs or vendor jobs still leaves it queued, and this names why.
@@ -1878,7 +1884,10 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 	if r.ModelProviderKeyMode.Valid && !orgEvalEligible {
 		// ModelProviderKeyMode drives the Codex operator term of the count (PRD #5028 D4); a Claude run and a
 		// Codex user_key run ignore it.
-		params := store.CountOnlineWorkersSatisfyingProviderParams{UserID: r.UserID, Engine: r.Harness, Kind: r.Kind, ModelProviderKeyMode: r.ModelProviderKeyMode}
+		// ModelProviderID and ModelProviderRevision name the pinned revision whose per-model effort keys a worker
+		// must admit (issue #5115 D5); a run with no pinned revision leaves them NULL and adds no term.
+		params := store.CountOnlineWorkersSatisfyingProviderParams{UserID: r.UserID, Engine: r.Harness, Kind: r.Kind, ModelProviderKeyMode: r.ModelProviderKeyMode,
+			ModelProviderID: r.ModelProviderID, ModelProviderRevision: r.ModelProviderRevision}
 		if r.EvalGradePairwise {
 			params.EvalGradeRunID = pgconv.UUID(r.ID)
 		}
@@ -1886,6 +1895,20 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 		if cerr != nil {
 			slog.Error("health: count online workers satisfying provider", "run_id", r.ID, "error", cerr)
 		} else if c == 0 {
+			// Tell a fleet missing only provider_model_effort_v1 from one missing more, first of all the specific
+			// reasons below: the second count drops only the effort term (provider revision unset), the same
+			// base-count idiom as the operator re-count. A failed re-count falls through to today's reasons.
+			if r.ModelProviderID.Valid {
+				base := params
+				base.ModelProviderID = pgtype.UUID{}
+				base.ModelProviderRevision = pgtype.Int4{}
+				n, berr := s.q.CountOnlineWorkersSatisfyingProvider(ctx, base)
+				if berr != nil {
+					slog.Error("health: count online workers satisfying provider (without effort term)", "run_id", r.ID, "error", berr)
+				} else if n > 0 {
+					return reasonNoProviderEffortCapableWorker
+				}
+			}
 			// Tell a fleet missing only codex_provider_operator_v1 from one missing more: the second count
 			// drops only the operator requirement (mode unset), the same base-count idiom as the job runner
 			// below. A failed re-count falls through to today's reasons.

@@ -78,6 +78,15 @@ export const CODEX_PROVIDER_OPERATOR_CAPABILITY = "codex_provider_operator_v1";
  *  gated by CLAUDE_PROVIDER_JUDGE_CAPABILITY, not by this one. */
 export const CLAUDE_PROVIDER_CHECKER_CAPABILITY = "claude_provider_checker_v1";
 
+/** The protocol capability that marks a build applying a provider model map's per-model `effort` (issue #5115):
+ *  the claim's binding `model_map` entries may carry an `effort`, which this image resolves per model call
+ *  (the precedence rule below). The api offers a provider-bound run whose pinned revision has ANY `effort` key
+ *  (whatever its value) only to a worker advertising it, at claim, placement, count and reap sites, and
+ *  client.ts requireProviderCapability refuses an effort-bearing binding on a registration that did not
+ *  advertise it: an older image would drop the key and run the engine at its own default. Advertised
+ *  UNCONDITIONALLY (worker.ts), next to the engine's provider capability. */
+export const PROVIDER_MODEL_EFFORT_CAPABILITY = "provider_model_effort_v1";
+
 /** The reason a claim whose lane cannot serve a provider reports (the server refuses these lanes
  *  first; this is the worker's second layer). */
 export const PROVIDER_LANE_UNSUPPORTED = "provider_lane_unsupported";
@@ -283,6 +292,14 @@ export function resolveProviderModel(model: string | undefined, modelMap: Readon
   }
   for (const alias of ALIASES) if (modelMap[alias]?.model === effective) return effective;
   throw new ProviderModelUnmappedError(effective);
+}
+
+/** Whether a decoded binding's model map carries an `effort` on any entry (issue #5115): the presence test the
+ *  api applies to the pinned revision (fn_provider_effort_protocol_admits), so a binding the api offered only to a
+ *  worker advertising PROVIDER_MODEL_EFFORT_CAPABILITY is refused on a registration that did not. decodeModel has
+ *  already refused a malformed value, so here a present key is a closed-set value. */
+export function providerBindingHasEffort(binding: ClaimProviderBinding): boolean {
+  return Object.values(binding.model_map).some(entry => entry !== undefined && Object.hasOwn(entry, "effort"));
 }
 
 /** The slice of a Claude model map the effort rule reads. Both the claim wire type and the SDK credential's map satisfy it. */

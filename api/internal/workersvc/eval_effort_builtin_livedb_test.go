@@ -193,6 +193,9 @@ func TestEvalTrialEffortBuiltinSnapshotAndClaimLiveDB(t *testing.T) {
 
 			// The claim ships the frozen flag as default_effort_builtin.
 			enableEvalClaim(pf)
+			// The mapped revision carries an effort key (an off entry included), which the claim offers only to a
+			// worker advertising provider_model_effort_v1 (issue #5115 D5).
+			pf.env.exec(`UPDATE workers SET protocol_capabilities = array_append(protocol_capabilities, 'provider_model_effort_v1') WHERE id = $1`, pf.workerID)
 			pf.svc.SetEvalTrialSettler(func(_ context.Context, _ pgx.Tx, _ store.Worker, _ store.Eval, _ store.EvalTrial, _ store.Run, status, reason string) error {
 				t.Errorf("the trial claim was refused and settled %s: %s", status, reason)
 				return nil

@@ -51,10 +51,11 @@ const (
 )
 
 // opGradeCaps is every capability a worker needs for the grades of these scenarios, Claude and Codex, single and
-// pairwise.
+// pairwise. provider_model_effort_v1 is there because the reviewer revisions of the effort scenarios carry a
+// per-model effort key (issue #5115 D5), which the claim offers only to a worker advertising it.
 var opGradeCaps = []string{"eval_grade_v1", "eval_grade_provider_v1", "eval_grade_pairwise_v1",
 	"claude_provider_v1", "claude_provider_judge_v1", "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3",
-	"codex_provider_v1", "codex_provider_checker_v1"}
+	"codex_provider_v1", "codex_provider_checker_v1", "provider_model_effort_v1"}
 
 // opCustodyLimit is the custody hold limit reader of the claim service.
 type opCustodyLimit int32

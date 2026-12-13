@@ -59,6 +59,9 @@ WHERE lead.id = @lead_run_id AND lead.user_id = @user_id AND lead.worker_id = @w
         ('claude_provider_v1' = ANY(w.protocol_capabilities) AND 'claude_provider_checker_v1' = ANY(w.protocol_capabilities))
        ELSE false
       END)
+ -- Issue #5115 D5: and the lead's worker must admit the stamped revision's per-model effort keys (a SEPARATE conjunct,
+ -- so it applies to either engine); the model_provider_id/revision parameters are the ones stamped above.
+ AND (sqlc.narg('model_provider_id')::uuid IS NULL OR fn_provider_effort_protocol_admits(w.protocol_capabilities, sqlc.narg('model_provider_id')::uuid, sqlc.narg('model_provider_revision')::int))
  AND NOT lead.report_only AND lead.fix_verdict IS DISTINCT FROM 'not_code'
  AND NOT EXISTS (SELECT 1 FROM cross_checks cc WHERE cc.lead_run_id = lead.id AND cc.stage = 'code')
 RETURNING *;

@@ -173,7 +173,21 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	const definition = `SELECT pg_get_functiondef('fn_placement_admitting_workers(runs,text,timestamptz,timestamptz,interval,boolean,text[])'::regprocedure)`
-	// operatorHead is the live definition, read before any Down is applied. It is the Codex operator
+	// The effort migration (issue #5115 D5) sits above the Codex operator migration: its Down restores the
+	// operator definition (and drops the helper it called), so it is rolled back first, the chain below runs
+	// on the operator definition as before, and it is replayed last (looked up by name, so a renumber on
+	// landing does not break the test).
+	var effortHead string
+	if err := tx.QueryRow(ctx, definition).Scan(&effortHead); err != nil {
+		t.Fatal(err)
+	}
+	effortMigration := migrationFileBySuffix(t, "_provider_model_effort_capability.sql")
+	for _, stmt := range migrationDownStatements(t, effortMigration) {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// operatorHead is the live definition, read before any Down of the chain below is applied. It is the Codex operator
 	// migration's definition (PRD #5028 D4: the operator term at the end of the Codex provider arm on the
 	// Claude checker definition). The operator Down lands on liveHead, the Claude checker migration's
 	// definition (the Claude checker clause on the user-scope definition); the Claude checker Down lands
@@ -451,6 +465,17 @@ func TestCodexProviderPlacementRollbackLiveDB(t *testing.T) {
 	}
 	if restored != operatorHead {
 		t.Fatal("Codex operator Up did not restore the exact live head definition")
+	}
+	for _, stmt := range migrationUpStatements(t, effortMigration) {
+		if _, err := tx.Exec(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.QueryRow(ctx, definition).Scan(&restored); err != nil {
+		t.Fatal(err)
+	}
+	if restored != effortHead {
+		t.Fatal("effort migration Up did not restore the exact live head definition")
 	}
 }
 

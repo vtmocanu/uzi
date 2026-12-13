@@ -1239,6 +1239,10 @@ SELECT w.id AS worker_id, r.id AS run_id, r.user_id AS user_id,
                   -- PRD #4322 M1b: and both provider capabilities for a provider-bound job.
                   AND (r.model_provider_key_mode IS NULL
                        OR ('claude_provider_v1' = ANY(w.protocol_capabilities) AND 'claude_provider_job_v1' = ANY(w.protocol_capabilities)))
+                  -- Issue #5115 D5: and the per-model effort capability when the job's provider revision carries effort
+                  -- keys. It sits INSIDE this NOT group, so a worker lacking it is unservable (positive form, like the
+                  -- other capability terms).
+                  AND (r.model_provider_key_mode IS NULL OR fn_provider_effort_protocol_admits(w.protocol_capabilities, r.model_provider_id, r.model_provider_revision))
                   -- PRD #1976 M1: and a profile-bound job needs 'isolated_job_v1' (the lane-job rollout gate).
                   AND (r.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(w.protocol_capabilities))
                   -- PRD #4322 M3: and a profile-bound PROVIDER job (a site-list job under a selected provider

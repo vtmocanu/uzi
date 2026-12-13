@@ -5,7 +5,7 @@ import { freshResumeCapabilities } from "./fresh-resume.js";
 import { TASK_CHECKPOINT_COORDINATES_CAPABILITY } from "./checkpoint-coordinates.js";
 import type { WorkerClient } from "./client.js";
 import { RequestError } from "./client.js";
-import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_ISOLATED_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_OPERATOR_CAPABILITY } from "./provider-binding.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_ISOLATED_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_OPERATOR_CAPABILITY, PROVIDER_MODEL_EFFORT_CAPABILITY } from "./provider-binding.js";
 import { RUN_ENV_CAPABILITY, RUN_ENV_V2_CAPABILITY } from "./run-env-claim.js";
 import { TerminalRejectionCoordinator } from "./terminal-rejections.js";
 import { replaySegment } from "./batcher.js";
@@ -1125,6 +1125,12 @@ export class Worker {
           // advertising it, and client.ts requireProviderCapability refuses a provider job claim on a
           // registration that did not advertise it.
           CLAUDE_PROVIDER_JOB_CAPABILITY,
+          // Issue #5115: this image resolves a provider claim's per-model `effort` (the model map entry's
+          // effort, applied per model call under the one precedence rule). Advertised UNCONDITIONALLY: the
+          // api offers a provider-bound run whose pinned revision has any `effort` key only to a worker
+          // advertising it, and client.ts requireProviderCapability refuses an effort-bearing binding on a
+          // registration that did not advertise it.
+          PROVIDER_MODEL_EFFORT_CAPABILITY,
           // Verified artifact files use Linux descriptor anchoring; other hosts remain logs-only.
           ...(process.platform === "linux" ? ["ci_artifacts_v1"] : []),
         ];

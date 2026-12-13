@@ -1718,6 +1718,12 @@ WITH checker_template_pins AS MATERIALIZED (
       AND (r.model_provider_key_mode IS NULL
            OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY($29::text[]) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY($29::text[])) AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY($29::text[])))
            OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY($29::text[]) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY($29::text[])) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY($29::text[])) AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'codex_provider_operator_v1' = ANY($29::text[]))))
+      -- Issue #5115 D5: a provider-bound run whose pinned revision's model_map carries ANY per-model effort key
+      -- (fn_provider_effort_protocol_admits) is claimable only by a worker advertising provider_model_effort_v1.
+      -- A SEPARATE conjunct, not folded into the arms above, so it applies to every engine and kind alike. Every
+      -- site that evaluates the provider arm carries it (the peer arm, the worker counts, the saturation and reap
+      -- queries, the stale-wake query, the code cross-check child and the placement function).
+      AND (r.model_provider_key_mode IS NULL OR fn_provider_effort_protocol_admits($29::text[], r.model_provider_id, r.model_provider_revision))
       AND (NOT (r.plan_cross_check_required OR (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY($29::text[]))
       AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -2051,6 +2057,8 @@ WITH checker_template_pins AS MATERIALIZED (
                 AND (r.model_provider_key_mode IS NULL
            OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(p.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(p.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(p.protocol_capabilities)))
            OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(p.protocol_capabilities) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(p.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(p.protocol_capabilities)) AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'codex_provider_operator_v1' = ANY(p.protocol_capabilities))))
+                -- Issue #5115 D5: MIRROR the per-model effort claim conjunct for the peer, for the same reason.
+                AND (r.model_provider_key_mode IS NULL OR fn_provider_effort_protocol_admits(p.protocol_capabilities, r.model_provider_id, r.model_provider_revision))
       AND (NOT (r.plan_cross_check_required OR (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(p.protocol_capabilities))
       AND (NOT (r.kind = 'cross_check' AND r.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = r.id AND pc.stage = 'plan'))
@@ -3506,6 +3514,8 @@ WHERE run.id = $1
   AND (run.model_provider_key_mode IS NULL
            OR (run.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (run.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (run.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities)))
            OR (run.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities) AND (run.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (run.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities)) AND (run.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'codex_provider_operator_v1' = ANY(w.protocol_capabilities))))
+  -- Issue #5115 D5: the per-model effort claim conjunct, mirrored (see ClaimRun).
+  AND (run.model_provider_key_mode IS NULL OR fn_provider_effort_protocol_admits(w.protocol_capabilities, run.model_provider_id, run.model_provider_revision))
       AND (NOT (run.plan_cross_check_required OR (run.kind = 'cross_check' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan')))
            OR 'cross_check_v1' = ANY(w.protocol_capabilities))
       AND (NOT (run.kind = 'cross_check' AND run.harness = 'claude' AND EXISTS (SELECT 1 FROM cross_checks pc WHERE pc.checker_run_id = run.id AND pc.stage = 'plan'))
@@ -4118,14 +4128,19 @@ WHERE w.user_id = $1
   AND $3::text <> 'eval_holdout'
   AND ($3::text <> 'eval_trial' OR fn_codex_operator_eval_protocol_admits(w.protocol_capabilities, $2::text, $4::text))
   AND ($3::text <> 'eval_grade' OR fn_eval_grade_run_protocol_admits(w.protocol_capabilities, $2::text, true, $4::text, $5::uuid))
+  -- Issue #5115 D5: when the caller names the run's provider revision (model_provider_id set), a worker satisfies
+  -- only if it admits that revision's per-model effort keys; NULL (the ordinary provider question) adds nothing.
+  AND ($6::uuid IS NULL OR fn_provider_effort_protocol_admits(w.protocol_capabilities, $6::uuid, $7::int))
 `
 
 type CountOnlineWorkersSatisfyingProviderParams struct {
-	UserID               uuid.UUID   `json:"user_id"`
-	Engine               string      `json:"engine"`
-	Kind                 string      `json:"kind"`
-	ModelProviderKeyMode pgtype.Text `json:"model_provider_key_mode"`
-	EvalGradeRunID       pgtype.UUID `json:"eval_grade_run_id"`
+	UserID                uuid.UUID   `json:"user_id"`
+	Engine                string      `json:"engine"`
+	Kind                  string      `json:"kind"`
+	ModelProviderKeyMode  pgtype.Text `json:"model_provider_key_mode"`
+	EvalGradeRunID        pgtype.UUID `json:"eval_grade_run_id"`
+	ModelProviderID       pgtype.UUID `json:"model_provider_id"`
+	ModelProviderRevision pgtype.Int4 `json:"model_provider_revision"`
 }
 
 // Provider-bound queued health uses the frozen engine. Codex needs its provider,
@@ -4140,6 +4155,8 @@ func (q *Queries) CountOnlineWorkersSatisfyingProvider(ctx context.Context, arg 
 		arg.Kind,
 		arg.ModelProviderKeyMode,
 		arg.EvalGradeRunID,
+		arg.ModelProviderID,
+		arg.ModelProviderRevision,
 	)
 	var count int64
 	err := row.Scan(&count)
@@ -13530,6 +13547,9 @@ SELECT id, runs.user_id, status, auto_approve,
        harness, codex_material_revision, codex_secret_id, worker_id, claim_generation, released_worker_id,
        egress_profile_id, job_protocol, ci_config_guard, repo_agent_source_commit, repo_agent_source_required, agent_source_requested,
        model_provider_key_mode,
+       -- Issue #5115 D5: the pinned provider revision rides this read so the queued arm can ask whether an online worker
+       -- admits its per-model effort keys (CountOnlineWorkersSatisfyingProvider's trailing provider parameters).
+       model_provider_id, model_provider_revision,
        EXISTS (SELECT 1 FROM eval_gradings eg WHERE runs.kind = 'eval_grade' AND eg.run_id = runs.id AND eg.mode = 'pairwise')::boolean AS eval_grade_pairwise,
        EXISTS (SELECT 1 FROM job_files af WHERE af.run_id = runs.id AND af.direction = 'input' AND af.state = 'attached')::boolean AS ci_artifacts_attached,
        -- PRD #4173: true when the run's repo is linked to an external issue tracker; gates the queued-reason issue_key rung so an unlinked run makes no extra query.
@@ -13696,6 +13716,8 @@ type ListActiveRunsForHealthRow struct {
 	RepoAgentSourceRequired        bool               `json:"repo_agent_source_required"`
 	AgentSourceRequested           pgtype.Text        `json:"agent_source_requested"`
 	ModelProviderKeyMode           pgtype.Text        `json:"model_provider_key_mode"`
+	ModelProviderID                pgtype.UUID        `json:"model_provider_id"`
+	ModelProviderRevision          pgtype.Int4        `json:"model_provider_revision"`
 	EvalGradePairwise              bool               `json:"eval_grade_pairwise"`
 	CiArtifactsAttached            bool               `json:"ci_artifacts_attached"`
 	RepoLinked                     bool               `json:"repo_linked"`
@@ -13840,6 +13862,8 @@ func (q *Queries) ListActiveRunsForHealth(ctx context.Context, codexCuratedModel
 			&i.RepoAgentSourceRequired,
 			&i.AgentSourceRequested,
 			&i.ModelProviderKeyMode,
+			&i.ModelProviderID,
+			&i.ModelProviderRevision,
 			&i.EvalGradePairwise,
 			&i.CiArtifactsAttached,
 			&i.RepoLinked,
@@ -17427,6 +17451,8 @@ WHERE r.status = 'queued'
   AND (r.model_provider_key_mode IS NULL
            OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities)))
            OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities)) AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'codex_provider_operator_v1' = ANY(w.protocol_capabilities))))
+  -- Issue #5115 D5: the per-model effort claim conjunct, mirrored (see ClaimRun).
+  AND (r.model_provider_key_mode IS NULL OR fn_provider_effort_protocol_admits(w.protocol_capabilities, r.model_provider_id, r.model_provider_revision))
                  AND (
                      NOT (
                          r.harness = 'codex'
@@ -17556,6 +17582,8 @@ WHERE r.status = 'queued'
   AND (r.model_provider_key_mode IS NULL
            OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities)))
            OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities)) AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'codex_provider_operator_v1' = ANY(w.protocol_capabilities))))
+  -- Issue #5115 D5: the per-model effort claim conjunct, mirrored (see ClaimRun).
+  AND (r.model_provider_key_mode IS NULL OR fn_provider_effort_protocol_admits(w.protocol_capabilities, r.model_provider_id, r.model_provider_revision))
                  AND (
                      NOT (
                          r.harness = 'codex'
@@ -17936,6 +17964,10 @@ WHERE r.status = 'queued'
         -- PRD #4322 M1b: and both provider capabilities for a provider-bound job.
         AND (r.model_provider_key_mode IS NULL
              OR ('claude_provider_v1' = ANY(wj.protocol_capabilities) AND 'claude_provider_job_v1' = ANY(wj.protocol_capabilities)))
+        -- Issue #5115 D5: and the per-model effort capability when the job's provider revision carries effort keys.
+        -- This sits inside the NOT EXISTS of satisfying workers, so the positive form is right: a worker lacking
+        -- the capability is not a satisfier, and the job stays demand.
+        AND (r.model_provider_key_mode IS NULL OR fn_provider_effort_protocol_admits(wj.protocol_capabilities, r.model_provider_id, r.model_provider_revision))
         -- PRD #1976 M1: and 'isolated_job_v1' for a profile-bound job (runs.egress_profile_id).
         AND (r.egress_profile_id IS NULL OR 'isolated_job_v1' = ANY(wj.protocol_capabilities))
         -- PRD #4322 M3: and 'claude_provider_isolated_v1' for a profile-bound provider job. Inert in this query

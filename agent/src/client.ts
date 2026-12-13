@@ -18,7 +18,7 @@ import type { PublicationIntentRequest, PublicationIntentResult } from "./public
 import type { CodexCatalogDefaultBody, LeadConfigReportBody } from "./protocol.js";
 import { decodeCompletionPending, type CompletionPending } from "./completion-pending.js";
 import { CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY } from "./codex/codex-runtime-probe.js";
-import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_ISOLATED_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY, decodeProviderBinding, ProviderBindingError, ProviderLaneUnsupportedError } from "./provider-binding.js";
+import { CLAUDE_PROVIDER_CAPABILITY, CLAUDE_PROVIDER_CHECKER_CAPABILITY, CLAUDE_PROVIDER_ISOLATED_CAPABILITY, CLAUDE_PROVIDER_JOB_CAPABILITY, CLAUDE_PROVIDER_JUDGE_CAPABILITY, CODEX_PROVIDER_CAPABILITY, CODEX_PROVIDER_CHECKER_CAPABILITY, CODEX_PROVIDER_JUDGE_CAPABILITY, decodeProviderBinding, PROVIDER_MODEL_EFFORT_CAPABILITY, ProviderBindingError, ProviderLaneUnsupportedError, providerBindingHasEffort } from "./provider-binding.js";
 import { decodeRunEnvClaim, decodeRunEnvRedactResponse } from "./run-env-claim.js";
 import { SEMANTIC_GATE_ACK_MAX_BYTES, semanticGateAckSchema } from "./semantic-gate-wire.js";
 import { decodeInterruptedCalls, interruptedRegistration, type InterruptedRegistration, type InterruptedCalls } from "./interrupted-calls.js";
@@ -1644,6 +1644,9 @@ export class WorkerClient {
    *  job claim that is also profile-bound (`isolated_fetch`) is refused without it. */
   private hasClaudeProviderIsolatedCapability = false;
   private hasCodexProviderCapability = false;
+  /** Whether this registration advertised provider_model_effort_v1 (issue #5115); a provider claim whose
+   *  binding model map carries an `effort` on any entry is refused without it. */
+  private hasProviderModelEffortCapability = false;
   private memoryAuthorityLostLogged = false;
   // Provenance survives uncertain registration; only a successful changed identity resets it.
   private completionWorkerId: string | undefined;
@@ -2250,6 +2253,7 @@ export class WorkerClient {
     this.hasClaudeProviderJobCapability = false;
     this.hasClaudeProviderIsolatedCapability = false;
     this.hasCodexProviderCapability = false;
+    this.hasProviderModelEffortCapability = false;
     this.hasBindinglessHoldCapability = false;
     this.latestDindMaintenanceValue = undefined;
     this.latestHibernationCachePruneValue = undefined;
@@ -2345,6 +2349,7 @@ export class WorkerClient {
     this.hasClaudeProviderIsolatedCapability = originalCapabilities?.includes(CLAUDE_PROVIDER_ISOLATED_CAPABILITY) ?? false;
     this.hasCodexProviderCapability = [CODEX_PROVIDER_CAPABILITY, CODEX_HARNESS_CAPABILITY, CODEX_RUNTIME_V2_CAPABILITY]
       .every(c => originalCapabilities?.includes(c) ?? false);
+    this.hasProviderModelEffortCapability = originalCapabilities?.includes(PROVIDER_MODEL_EFFORT_CAPABILITY) ?? false;
     // PRD #1390 M2a: capture the per-registration nonce the api minted, stamped onto every
     // ActiveSnapshot the worker sends. A string only (defensive); absent on an older api ⇒
     // undefined, in which case no snapshot is sent even if later heartbeat adverts grow the cache.
@@ -2894,7 +2899,7 @@ export class WorkerClient {
           if (!this.hasOperatorEvalCapability) throw new EvalOutputGuardError("eval_output_guard_claim");
           claimLog = guardedClaimLog(this.log, { forms: providerKeyForms(guardedProvider.credential), onRefusal: () => undefined });
         }
-        if (provider) this.requireProviderCapability(provider.engine, claim.kind, claim.isolated_fetch != null);
+        if (provider) this.requireProviderCapability(provider.engine, claim.kind, claim.isolated_fetch != null, providerBindingHasEffort(provider));
         // PRD #4416 M2: run_env / run_env_redact are decoded fail-closed and bounded (a malformed list
         // throws a RunEnvClaimError naming the field and rule, never a value). Empty lists are removed,
         // so a claim without variables keeps today's shape.
@@ -3020,7 +3025,7 @@ export class WorkerClient {
     if (isRecord(claim) && isRecord(claim.secrets)) {
       const provider = decodeProviderBinding(claim.secrets);
       if (provider) {
-        this.requireProviderCapability(provider.engine);
+        this.requireProviderCapability(provider.engine, undefined, false, providerBindingHasEffort(provider));
         claim.secrets.provider = provider;
       }
     }
@@ -3039,8 +3044,10 @@ export class WorkerClient {
  *  claim (PRD #4322 M2) claude_provider_checker_v1, on this registration; a Codex JUDGE claim (issue #4574)
  *  additionally needs codex_provider_judge_v1, and a Codex CROSS-CHECK claim (issue #4574 M2)
  *  codex_provider_checker_v1. A Claude EVAL GRADE claim is gated by claude_provider_judge_v1, not by
- *  the Claude checker capability, whereas a Codex eval grade claim needs the Codex checker one. */
-  private requireProviderCapability(engine: "claude" | "codex", kind?: string, isolated = false): void {
+ *  the Claude checker capability, whereas a Codex eval grade claim needs the Codex checker one. A binding
+ *  whose model map carries an `effort` on any entry (`effortBearing`, issue #5115) additionally needs
+ *  provider_model_effort_v1 on this registration, on either engine and every lane. */
+  private requireProviderCapability(engine: "claude" | "codex", kind?: string, isolated = false, effortBearing = false): void {
     if (kind === "eval_grade" && !this.hasEvalGradeProviderCapability) {
       throw new ProviderBindingError("eval grade capability not advertised");
     }
@@ -3048,6 +3055,7 @@ export class WorkerClient {
       if (!this.hasCodexProviderCapability) throw new ProviderLaneUnsupportedError();
       if (kind === "judge" && !this.hasCodexProviderJudgeCapability) throw new ProviderBindingError("judge capability not advertised");
       if ((kind === "cross_check" || kind === "eval_grade") && !this.hasCodexProviderCheckerCapability) throw new ProviderBindingError("checker capability not advertised");
+      if (effortBearing && !this.hasProviderModelEffortCapability) throw new ProviderBindingError("effort capability not advertised");
       return;
     }
     if (!this.hasClaudeProviderCapability) throw new ProviderBindingError("capability not advertised");
@@ -3055,6 +3063,7 @@ export class WorkerClient {
     if (kind === "job" && !this.hasClaudeProviderJobCapability) throw new ProviderBindingError("job capability not advertised");
     if (kind === "job" && isolated && !this.hasClaudeProviderIsolatedCapability) throw new ProviderBindingError("isolated job capability not advertised");
     if (kind === "cross_check" && !this.hasClaudeProviderCheckerCapability) throw new ProviderBindingError("checker capability not advertised");
+    if (effortBearing && !this.hasProviderModelEffortCapability) throw new ProviderBindingError("effort capability not advertised");
   }
 
   /** Claim guard (PRD #3247): a `config.default_effort` outside the closed HARNESS_EFFORTS set
