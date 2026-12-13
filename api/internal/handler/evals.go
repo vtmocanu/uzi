@@ -260,6 +260,8 @@ func writeEvalError(w http.ResponseWriter, err error) {
 		httpx.ErrorReason(w, http.StatusConflict, "issue is not open", evalsvc.ErrIssueNotOpen.Error())
 	case errors.Is(err, evalsvc.ErrIdempotencyConflict):
 		httpx.ErrorReason(w, http.StatusConflict, "idempotency key was already used for a different request", evalsvc.ErrIdempotencyConflict.Error())
+	case errors.Is(err, evalsvc.ErrPairedAdmissionDisabled):
+		httpx.ErrorReason(w, http.StatusConflict, "paired admission is not enabled on this instance", evalsvc.ErrPairedAdmissionDisabled.Error())
 	case errors.Is(err, evalsvc.ErrStateConflict):
 		httpx.ErrorReason(w, http.StatusConflict, "eval operation conflicts with its current state", "eval_state_conflict")
 	case errors.Is(err, evalsvc.ErrHoldoutTeardown):

@@ -16,7 +16,7 @@ const confirmEvalWithHoldout = `-- name: ConfirmEvalWithHoldout :one
 UPDATE evals SET status = 'running', confirmed_at = now(),
     holdout_version = $1, holdout_verification_attempt_id = $2
 WHERE id = $3 AND owner_user_id = $4 AND revision = $5 AND status = 'draft'
-RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id
+RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id, paired
 `
 
 type ConfirmEvalWithHoldoutParams struct {
@@ -61,6 +61,7 @@ func (q *Queries) ConfirmEvalWithHoldout(ctx context.Context, arg ConfirmEvalWit
 		&i.GradeConfig,
 		&i.HoldoutVersion,
 		&i.HoldoutVerificationAttemptID,
+		&i.Paired,
 	)
 	return i, err
 }

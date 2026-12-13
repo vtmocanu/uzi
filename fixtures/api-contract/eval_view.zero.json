@@ -12,6 +12,7 @@
     "estimated_spend_usd": null,
     "capacity_notice": "",
     "spend_notice": "",
-    "has_repo_env": false
+    "has_repo_env": false,
+    "paired": false
   }
 }

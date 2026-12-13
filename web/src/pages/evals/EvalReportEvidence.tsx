@@ -19,9 +19,11 @@ const RETRY_REASONS = new Set(["repository_capacity", "artifact_changed"]);
 const PENDING_PUBLICATIONS = new Set(["reserved", "ref_pending", "ref_created", "draft_pending", "cleanup_pending"]);
 
 export function reportIsSettled(report: EvalReport): boolean {
+  // A stopped paired eval can still have a peer trial waiting for cancellation.
+  if (report.trials?.some((trial) => trial.status === "running")) return false;
   if (report.publication_reason && RETRY_REASONS.has(report.publication_reason)) return false;
   const revoked = report.publication_reason === "authority_revoked";
-  // A revoked report never waits on CI evidence or a reservation; only in-flight stages keep polling.
+  // Revoked publication authority leaves stage polling in place and stops waiting on CI or reservations.
   if (!revoked && report.publication_reservation_pending) return false;
   return !report.publications?.some((publication) =>
     PENDING_PUBLICATIONS.has(publication.stage) ||

@@ -36,6 +36,9 @@ var (
 	ErrAdmissionChanged      = errors.New("eval_admission_changed")
 	ErrCredentialUnavailable = errors.New("no_credential_for_harness")
 	ErrCredentialBinding     = errors.New("eval_credential_binding_unavailable")
+	// ErrPairedAdmissionDisabled refuses a new paired eval while the deployment
+	// rollout flag is off.
+	ErrPairedAdmissionDisabled = errors.New("paired_admission_disabled")
 )
 
 const trialWallSeconds = 7200
@@ -65,7 +68,8 @@ type EvalProviderDestinationChecker interface {
 }
 
 type Service struct {
-	gradeAdmissionEnabled bool
+	gradeAdmissionEnabled  bool
+	pairedAdmissionEnabled bool
 
 	maintenance         maintenanceState
 	cleanupVerification sync.Mutex
@@ -98,6 +102,8 @@ type CreateRequest struct {
 	Candidates        []Candidate      `json:"candidates"`
 	LeadReviewer      *ReviewerRequest `json:"lead_reviewer,omitempty"`
 	CrossReviewer     *ReviewerRequest `json:"cross_reviewer,omitempty"`
+	// Paired opts the eval into admitting both candidates of an ordinal together.
+	Paired bool `json:"paired,omitempty"`
 }
 
 type AdmissionSummary struct {
@@ -119,6 +125,9 @@ type AdmissionSummary struct {
 	Candidate         *Candidate             `json:"candidate,omitempty"`
 	Candidates        []AdmissionCandidate   `json:"candidates,omitempty"`
 	Grading           *GradingConsent        `json:"grading,omitempty"`
+	// Paired reports the eval's frozen admission mode. loadView sets it from the
+	// evals.paired column, so the stored copy is never read back.
+	Paired bool `json:"paired"`
 }
 
 type AdmissionCandidate struct {

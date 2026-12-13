@@ -38,6 +38,9 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if view, err := replayCreate(ctx, s.db, s.q, key, requestDigest, pairwiseDigest); !errors.Is(err, pgx.ErrNoRows) {
 		return view, err
 	}
+	if req.Paired && !s.pairedAdmissionEnabled {
+		return s.replayDisabledPaired(ctx, ownerID, key, requestDigest, pairwiseDigest)
+	}
 	// An older request can replay even if the winning insert commits between
 	// the optimistic lookup and the owner lock. It has no need to reach the forge.
 	var observed publicationObservation
@@ -123,6 +126,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 		CapacityNotice: "Each trial uses an ordinary run slot at normal priority.",
 		SpendNotice:    "Only metered costs from prior trials and grades count. Subscription and unreported costs are unknown. The threshold provides no hard cost ceiling.",
 	}
+	summary.Paired = req.Paired
 	frozen := make([]store.CreateEvalCandidateParams, 0, len(req.Candidates))
 	for _, candidate := range req.Candidates {
 		binding, err := s.freezeCandidate(ctx, q, ownerID, candidate)
@@ -192,7 +196,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 		OwnerUserID: ownerID, RepoID: repo.ID, IdempotencyKey: req.IdempotencyKey,
 		IssueIid: req.IssueIID, IssueTitle: issueTitle, IssueBody: issueBody,
 		IssueDigest: issueDigest, BaseSha: base, MaxTrials: summary.MaxTrials, TrialWallSeconds: trialWallSeconds,
-		SpendThresholdUsd: threshold, AdmissionSummary: raw, TrialSettings: rawSettings,
+		SpendThresholdUsd: threshold, AdmissionSummary: raw, TrialSettings: rawSettings, Paired: req.Paired,
 	})
 	if err != nil {
 		return View{}, mapNotFound(err)
@@ -223,6 +227,31 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 		return View{}, err
 	}
 	return view, nil
+}
+
+// replayDisabledPaired answers a paired create while the rollout flag is off. The
+// optimistic replay missed, so repeat it under the owner lock Create takes: a
+// winning insert may have committed in between. It never reaches the forge.
+func (s *Service) replayDisabledPaired(ctx context.Context, ownerID uuid.UUID, key store.GetEvalByIdempotencyKeyParams, requestDigest, pairwiseDigest string) (View, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return View{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return View{}, err
+	}
+	if err := store.LockSecretMutationShared(ctx, tx, ownerID); err != nil {
+		return View{}, err
+	}
+	q := s.q.WithTx(tx)
+	if err := q.LockEvalOwner(ctx, ownerID); err != nil {
+		return View{}, err
+	}
+	if view, err := replayCreate(ctx, tx, q, key, requestDigest, pairwiseDigest); !errors.Is(err, pgx.ErrNoRows) {
+		return view, err
+	}
+	return View{}, ErrPairedAdmissionDisabled
 }
 
 type evalSettingsFreezer interface {
@@ -447,15 +476,16 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 			return View{}, err
 		}
 	}
-	var stopped bool
+	var stopped, spendChecked bool
 	if (admission.Grading != nil && admission.Grading.MaxPairwiseRuns > 0 || row.HoldoutVersion.Valid) && row.SpendThresholdUsd.Valid {
 		stopped, err = s.stopGradedEvalAtSpendThreshold(ctx, tx, q, row)
 		if err != nil {
 			return View{}, err
 		}
+		spendChecked = !stopped
 	}
 	if !stopped {
-		if err := s.advanceLocked(ctx, q, row); err != nil {
+		if err := s.advanceLocked(ctx, q, row, spendChecked); err != nil {
 			return View{}, err
 		}
 	}
@@ -539,6 +569,12 @@ func loadView(ctx context.Context, db store.DBTX, row store.Eval) (View, error) 
 	}
 	if err := json.Unmarshal(row.AdmissionSummary, &view.AdmissionSummary); err != nil {
 		return View{}, fmt.Errorf("read eval admission summary: %w", err)
+	}
+	// The column is authoritative. The capacity sentence is response-only so the
+	// stored sequential notice stays valid for any binary that reads it.
+	view.AdmissionSummary.Paired = row.Paired
+	if row.Paired {
+		view.AdmissionSummary.CapacityNotice += " A paired round can hold two run slots at once."
 	}
 	if publication := view.AdmissionSummary.Publication; publication != nil {
 		if !validPublicationRepoPath(publication.Repository) {

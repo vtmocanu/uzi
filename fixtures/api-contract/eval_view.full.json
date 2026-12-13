@@ -110,7 +110,8 @@
       "admission_notice": "x",
       "max_pairwise_runs": 1,
       "max_runs": 1
-    }
+    },
+    "paired": true
   },
   "trial_id": "01000000-0000-0000-0000-000000000000"
 }

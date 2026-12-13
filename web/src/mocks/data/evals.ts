@@ -48,6 +48,10 @@ export const mockEvalPolicySeeds: Record<string, MockEvalPolicySeed> = {
   "repo-atlas": { revision: 2, draft_pr_enabled: false, expected_checks: [{ app_id: 15368, name: "build" }] },
 };
 
+/** The stored capacity notice, and the sentence the server appends when answering a paired eval. */
+export const MOCK_EVAL_CAPACITY_NOTICE = "Each trial uses an ordinary run slot at normal priority.";
+export const MOCK_EVAL_PAIRED_CAPACITY_SENTENCE = "A paired round can hold two run slots at once.";
+
 const leadReviewer: EvalReviewer = { harness: "claude", model: "claude-opus-4-7", effort: "high" };
 const crossReviewer: EvalReviewer = { harness: "codex", model: "gpt-5.5", effort: "high" };
 
@@ -65,6 +69,8 @@ function mockEvalSummary(opts: {
   publication: "local" | "draft_pr";
   cross?: boolean;
   spend?: number | null;
+  /** Admits each ordinal round's A and B trials together. */
+  paired?: boolean;
 }): EvalAdmissionSummary {
   const optedOut = mockEvalPolicySeeds[opts.repoId]?.draft_pr_enabled === false;
   const maxTrials = opts.candidates.reduce((n, c) => n + c.trials, 0);
@@ -104,7 +110,10 @@ function mockEvalSummary(opts: {
     max_trials: maxTrials,
     trial_wall_seconds: 3600,
     estimated_spend_usd: opts.spend === undefined ? 12.4 : opts.spend,
-    capacity_notice: "Each trial uses an ordinary run slot at normal priority.",
+    capacity_notice: opts.paired
+      ? `${MOCK_EVAL_CAPACITY_NOTICE} ${MOCK_EVAL_PAIRED_CAPACITY_SENTENCE}`
+      : MOCK_EVAL_CAPACITY_NOTICE,
+    paired: opts.paired === true,
     spend_notice:
       "Only metered costs from prior trials and grades count. Subscription and unreported costs are unknown. The threshold provides no hard cost ceiling.",
     has_repo_env: false,
@@ -250,7 +259,8 @@ export const mockEvalSeeds: MockEvalSeed[] = [
     revision: 2,
     failure_reason: "configuration_invalidated",
     finished_at: minsAgo(60 * 49),
-    summary: mockEvalSummary({ repoId: "repo-uzi", candidates: mockEvalCandidates(1, 1), publication: "local" }),
+    // Paired: its one round admitted A and B together, and both failed the same way.
+    summary: mockEvalSummary({ repoId: "repo-uzi", candidates: mockEvalCandidates(1, 1), publication: "local", paired: true }),
     trials: [
       { candidate: "a", ordinal: 1, status: "failed", failure_reason: "configuration_invalidated" },
       { candidate: "b", ordinal: 1, status: "failed", failure_reason: "configuration_invalidated" },

@@ -98,6 +98,10 @@ const BY_REASON: Record<string, Entry> = {
     message: "Holdout placement is busy.",
     nextStep: "Try again in a moment.",
   },
+  paired_admission_disabled: {
+    message: "Paired admission is not enabled on this instance.",
+    nextStep: "Clear \"Run A and B together\" to admit trials one at a time, or ask an administrator to enable paired admission.",
+  },
   instance_intake_paused: {
     message: "This instance is not accepting new work right now.",
     nextStep: "Try again after an administrator resumes intake.",

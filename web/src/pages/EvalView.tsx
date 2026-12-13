@@ -304,7 +304,12 @@ function EvalViewPage({ id }: { id: string }) {
 function confirmedNotice(next: EvalViewData, revision: number): Notice {
   const trials = next.trials ?? [];
   if (trials.some((t) => t.run_id)) {
-    return { tone: "success", text: `Revision ${revision} confirmed. The first trial has started; the others follow one at a time.` };
+    return {
+      tone: "success",
+      text: next.admission_summary.paired
+        ? `Revision ${revision} confirmed. The first round's trials were admitted together; later rounds follow once each round finishes.`
+        : `Revision ${revision} confirmed. The first trial has started; the others follow one at a time.`,
+    };
   }
   const reasons = [...new Set(trials.map((t) => t.failure_reason).filter((r): r is string => Boolean(r)))];
   if (reasons.includes("spend_threshold")) {
@@ -535,6 +540,7 @@ function LimitsAndSpend({ summary }: { summary: EvalAdmissionSummary }) {
         <SectionHeading id="limits-heading">Limits and spend</SectionHeading>
         <Facts
           rows={[
+            ["Admission", summary.paired ? "Paired: each round's A and B trials together" : "Sequential: one trial at a time"],
             ["Max trials", String(summary.max_trials)],
             ["Trial wall time", formatWall(summary.trial_wall_seconds)],
             ["Estimated spend", spendText(summary.estimated_spend_usd)],

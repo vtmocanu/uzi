@@ -92,6 +92,10 @@ func resolveDBMinIdleConns(raw, dsn string) (int32, string) {
 type Config struct {
 	// EvalGradingEnabled opens admission after every API and maintenance process is upgraded.
 	EvalGradingEnabled bool
+	// EvalPairedAdmissionEnabled lets new evals request paired admission. Enable it
+	// only after every API and maintenance process runs this release (every
+	// admission writer is upgraded).
+	EvalPairedAdmissionEnabled bool
 
 	// Addr is the TCP address the API listens on (e.g. ":8080").
 	Addr string
@@ -1116,6 +1120,10 @@ func Load() (Config, error) {
 	}
 	cfg.RegistrationEnabled = regEnabled
 	cfg.EvalGradingEnabled, err = parseBool("UZI_EVAL_GRADING_ENABLED", false)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.EvalPairedAdmissionEnabled, err = parseBool("UZI_EVAL_PAIRED_ADMISSION_ENABLED", false)
 	if err != nil {
 		return Config{}, err
 	}

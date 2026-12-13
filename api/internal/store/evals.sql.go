@@ -25,6 +25,7 @@ WITH next_trial AS (
       AND NOT EXISTS (
           SELECT 1 FROM eval_trials prev
           WHERE prev.eval_id = e.id AND prev.id <> t.id
+            AND NOT (e.paired AND prev.ordinal = t.ordinal AND prev.candidate_id <> t.candidate_id)
             AND (prev.status = 'running' OR (prev.run_id IS NOT NULL AND (
                 prev.usage_finalized_at IS NULL OR EXISTS (
                     SELECT 1 FROM runs r WHERE r.id = prev.run_id
@@ -90,6 +91,11 @@ type AdmitEvalTrialParams struct {
 // the frozen revision: the caller must hold the definition FOR SHARE and must
 // have checked the custody identity, key generation and grant in this same
 // transaction (validateFrozenCredential).
+// For a paired eval the caller must have selected the round with
+// NextPendingEvalRound in the same transaction while holding the eval row FOR
+// UPDATE; the running-gate trigger's eval-row UPDATE serializes every writer
+// against that lock, so a same-ordinal running peer seen here was admitted
+// earlier in this transaction.
 func (q *Queries) AdmitEvalTrial(ctx context.Context, arg AdmitEvalTrialParams) (EvalTrial, error) {
 	row := q.db.QueryRow(ctx, admitEvalTrial,
 		arg.TrialID,
@@ -137,7 +143,7 @@ func (q *Queries) AdmitEvalTrial(ctx context.Context, arg AdmitEvalTrialParams) 
 const confirmEval = `-- name: ConfirmEval :one
 UPDATE evals SET status = 'running', confirmed_at = now()
 WHERE id = $1 AND owner_user_id = $2 AND revision = $3 AND status = 'draft'
-RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id
+RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id, paired
 `
 
 type ConfirmEvalParams struct {
@@ -174,6 +180,7 @@ func (q *Queries) ConfirmEval(ctx context.Context, arg ConfirmEvalParams) (Eval,
 		&i.GradeConfig,
 		&i.HoldoutVersion,
 		&i.HoldoutVerificationAttemptID,
+		&i.Paired,
 	)
 	return i, err
 }
@@ -194,15 +201,15 @@ const createEval = `-- name: CreateEval :one
 INSERT INTO evals (
     owner_user_id, repo_id, idempotency_key, issue_iid, issue_title, issue_body,
     issue_digest, base_sha, max_trials, trial_wall_seconds, spend_threshold_usd,
-    admission_summary, trial_settings
+    admission_summary, trial_settings, paired
 )
 SELECT $1, rp.id, $2, $3, $4, $5,
        $6, $7, $8, $9, $10,
-       $11, $12
+       $11, $12, $13::boolean
 FROM repos rp JOIN forge_connections fc ON fc.id = rp.connection_id
-WHERE rp.id = $13 AND fc.user_id = $1
+WHERE rp.id = $14 AND fc.user_id = $1
 ON CONFLICT (owner_user_id, idempotency_key) DO NOTHING
-RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id
+RETURNING id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id, paired
 `
 
 type CreateEvalParams struct {
@@ -218,6 +225,7 @@ type CreateEvalParams struct {
 	SpendThresholdUsd pgtype.Numeric `json:"spend_threshold_usd"`
 	AdmissionSummary  []byte         `json:"admission_summary"`
 	TrialSettings     []byte         `json:"trial_settings"`
+	Paired            bool           `json:"paired"`
 	RepoID            uuid.UUID      `json:"repo_id"`
 }
 
@@ -235,6 +243,7 @@ func (q *Queries) CreateEval(ctx context.Context, arg CreateEvalParams) (Eval, e
 		arg.SpendThresholdUsd,
 		arg.AdmissionSummary,
 		arg.TrialSettings,
+		arg.Paired,
 		arg.RepoID,
 	)
 	var i Eval
@@ -263,6 +272,7 @@ func (q *Queries) CreateEval(ctx context.Context, arg CreateEvalParams) (Eval, e
 		&i.GradeConfig,
 		&i.HoldoutVersion,
 		&i.HoldoutVerificationAttemptID,
+		&i.Paired,
 	)
 	return i, err
 }
@@ -384,8 +394,9 @@ func (q *Queries) CreateEvalTrial(ctx context.Context, arg CreateEvalTrialParams
 }
 
 const deleteEvalForOwner = `-- name: DeleteEvalForOwner :execrows
-DELETE FROM evals WHERE id = $1 AND owner_user_id = $2
-  AND status IN ('draft', 'completed', 'cancelled', 'failed')
+DELETE FROM evals WHERE evals.id = $1 AND evals.owner_user_id = $2
+  AND evals.status IN ('draft', 'completed', 'cancelled', 'failed')
+  AND (NOT evals.paired OR NOT EXISTS (SELECT 1 FROM eval_trials t WHERE t.eval_id = evals.id AND t.status = 'running'))
 `
 
 type DeleteEvalForOwnerParams struct {
@@ -460,7 +471,7 @@ func (q *Queries) EvalSpendThresholdReached(ctx context.Context, id uuid.UUID) (
 }
 
 const getEvalByIdempotencyKey = `-- name: GetEvalByIdempotencyKey :one
-SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id FROM evals WHERE owner_user_id = $1 AND idempotency_key = $2
+SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id, paired FROM evals WHERE owner_user_id = $1 AND idempotency_key = $2
 `
 
 type GetEvalByIdempotencyKeyParams struct {
@@ -496,6 +507,7 @@ func (q *Queries) GetEvalByIdempotencyKey(ctx context.Context, arg GetEvalByIdem
 		&i.GradeConfig,
 		&i.HoldoutVersion,
 		&i.HoldoutVerificationAttemptID,
+		&i.Paired,
 	)
 	return i, err
 }
@@ -536,7 +548,7 @@ func (q *Queries) GetEvalCandidateByRunForOwner(ctx context.Context, arg GetEval
 }
 
 const getEvalForOwner = `-- name: GetEvalForOwner :one
-SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id FROM evals WHERE id = $1 AND owner_user_id = $2
+SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id, paired FROM evals WHERE id = $1 AND owner_user_id = $2
 `
 
 type GetEvalForOwnerParams struct {
@@ -572,6 +584,7 @@ func (q *Queries) GetEvalForOwner(ctx context.Context, arg GetEvalForOwnerParams
 		&i.GradeConfig,
 		&i.HoldoutVersion,
 		&i.HoldoutVerificationAttemptID,
+		&i.Paired,
 	)
 	return i, err
 }
@@ -1013,7 +1026,7 @@ func (q *Queries) ListEvalSkillAllocations(ctx context.Context, userID pgtype.UU
 }
 
 const lockEvalForOwner = `-- name: LockEvalForOwner :one
-SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id FROM evals WHERE id = $1 AND owner_user_id = $2 FOR UPDATE
+SELECT id, owner_user_id, repo_id, idempotency_key, revision, issue_iid, issue_title, issue_body, issue_digest, base_sha, status, max_trials, trial_settings, failure_reason, trial_wall_seconds, spend_threshold_usd, publish_mode, admission_summary, created_at, confirmed_at, finished_at, grade_config, holdout_version, holdout_verification_attempt_id, paired FROM evals WHERE id = $1 AND owner_user_id = $2 FOR UPDATE
 `
 
 type LockEvalForOwnerParams struct {
@@ -1049,6 +1062,7 @@ func (q *Queries) LockEvalForOwner(ctx context.Context, arg LockEvalForOwnerPara
 		&i.GradeConfig,
 		&i.HoldoutVersion,
 		&i.HoldoutVerificationAttemptID,
+		&i.Paired,
 	)
 	return i, err
 }
@@ -1104,6 +1118,79 @@ func (q *Queries) LockEvalTrialByRun(ctx context.Context, runID pgtype.UUID) (Ev
 		&i.PublicationScannedAt,
 	)
 	return i, err
+}
+
+const nextPendingEvalRound = `-- name: NextPendingEvalRound :many
+SELECT t.id, t.eval_id, t.candidate_id, t.ordinal, t.run_id, t.status, t.failure_reason, t.base_sha, t.wall_deadline_at, t.finished_at, t.artifact_receipt_id, t.artifact_worker_id, t.artifact_claim_generation, t.artifact_digest, t.head_sha, t.tree_sha, t.patch, t.patch_sha256, t.patch_size, t.neutral_pack, t.artifacts_purged_at, t.queue_ms, t.active_ms, t.elapsed_ms, t.limit_wait_count, t.usage_finalized_at, t.usage_snapshot, t.cost_usd, t.cost_status, t.publication_scan_digest, t.publication_scanned_at FROM eval_trials t
+JOIN eval_candidates c ON c.id = t.candidate_id AND c.eval_id = t.eval_id
+WHERE t.eval_id = $1 AND t.status = 'not_started' AND t.failure_reason IS NULL AND t.run_id IS NULL
+  AND t.ordinal = (
+      SELECT min(p.ordinal) FROM eval_trials p
+      WHERE p.eval_id = t.eval_id AND p.status = 'not_started' AND p.failure_reason IS NULL AND p.run_id IS NULL
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM eval_trials prev WHERE prev.eval_id = t.eval_id
+        AND (prev.status = 'running' OR (prev.run_id IS NOT NULL AND (
+                prev.usage_finalized_at IS NULL OR EXISTS (
+                    SELECT 1 FROM runs r WHERE r.id = prev.run_id
+                      AND r.status NOT IN ('completed', 'failed', 'cancelled')
+                )
+            )))
+  )
+ORDER BY c.label
+`
+
+// Paired admission: every pending trial at the lowest pending ordinal (one per candidate). Hold the parent lock before this read. Same strict gate as NextPendingEvalTrial, with no same-round exemption.
+func (q *Queries) NextPendingEvalRound(ctx context.Context, evalID uuid.UUID) ([]EvalTrial, error) {
+	rows, err := q.db.Query(ctx, nextPendingEvalRound, evalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []EvalTrial{}
+	for rows.Next() {
+		var i EvalTrial
+		if err := rows.Scan(
+			&i.ID,
+			&i.EvalID,
+			&i.CandidateID,
+			&i.Ordinal,
+			&i.RunID,
+			&i.Status,
+			&i.FailureReason,
+			&i.BaseSha,
+			&i.WallDeadlineAt,
+			&i.FinishedAt,
+			&i.ArtifactReceiptID,
+			&i.ArtifactWorkerID,
+			&i.ArtifactClaimGeneration,
+			&i.ArtifactDigest,
+			&i.HeadSha,
+			&i.TreeSha,
+			&i.Patch,
+			&i.PatchSha256,
+			&i.PatchSize,
+			&i.NeutralPack,
+			&i.ArtifactsPurgedAt,
+			&i.QueueMs,
+			&i.ActiveMs,
+			&i.ElapsedMs,
+			&i.LimitWaitCount,
+			&i.UsageFinalizedAt,
+			&i.UsageSnapshot,
+			&i.CostUsd,
+			&i.CostStatus,
+			&i.PublicationScanDigest,
+			&i.PublicationScannedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const nextPendingEvalTrial = `-- name: NextPendingEvalTrial :one

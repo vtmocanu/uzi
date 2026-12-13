@@ -20,6 +20,13 @@ func (s *Service) SetGradeAdmission(enabled bool) {
 	s.gradeAdmissionEnabled = enabled
 }
 
+// SetPairedAdmission configures the paired-eval rollout switch before serving
+// traffic. Enable it only after every API and maintenance process runs this
+// release.
+func (s *Service) SetPairedAdmission(enabled bool) {
+	s.pairedAdmissionEnabled = enabled
+}
+
 // advanceGradeLocked runs under the same owner and eval locks as trial
 // progression. Failed bindings roll back the run before settling the grade.
 func (s *Service) advanceGradeLocked(ctx context.Context, tx pgx.Tx, q *store.Queries, row store.Eval) error {

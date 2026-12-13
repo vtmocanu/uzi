@@ -329,6 +329,33 @@ describe("EvalView", () => {
     expect(within(table).queryByText("No run yet")).toBeNull();
   });
 
+  it("shows the frozen admission mode, reading a view without the field as sequential", async () => {
+    const admission = () =>
+      within(screen.getByRole("region", { name: "Limits and spend" })).getByText("Admission").nextElementSibling?.textContent;
+    const running = renderAt("/evals/eval-running");
+    await heading();
+    expect(admission()).toBe("Sequential: one trial at a time");
+    running.unmount();
+
+    const failed = renderAt("/evals/eval-failed");
+    await heading();
+    expect(admission()).toBe("Paired: each round's A and B trials together");
+    // The capacity notice is the server's text, paired sentence included.
+    expect(screen.getByText(/A paired round can hold two run slots at once\./)).toBeTruthy();
+    failed.unmount();
+
+    // An older server sends no paired field: its evals are sequential.
+    mocked.getEval.mockImplementation(async (id, signal) => {
+      const view = await evalsApi.getEval(id, signal);
+      const summary = { ...view.admission_summary };
+      delete summary.paired;
+      return { ...view, admission_summary: summary };
+    });
+    renderAt("/evals/eval-running");
+    await heading();
+    expect(admission()).toBe("Sequential: one trial at a time");
+  });
+
   it("renders the same generic unavailable state for a foreign id and a missing id", async () => {
     const seen: string[] = [];
     for (const id of ["eval-foreign", "00000000-0000-4000-8000-00000000dead"]) {
@@ -727,7 +754,7 @@ it("polls explicit publication retries, in-progress stages, and published pendin
   expect(mocked.getEval).toHaveBeenCalledTimes(1);
 });
 
-describe("report polling for publication evidence", () => {
+describe("report polling after the eval stops", () => {
   // Serves each report in turn on the 5s poll cadence, then proves polling stopped after the last one.
   async function expectPollsThenSettles(sequence: EvalReport[]) {
     for (const report of sequence) mocked.getEvalReport.mockResolvedValueOnce(report);
@@ -754,6 +781,26 @@ describe("report polling for publication evidence", () => {
     const withStage = (stage: string): EvalReport => ({ ...original, publications: [{ trial_id: published.trial_id, stage }, manual] });
     return { original, published, manual, withCheck, withStage };
   }
+
+  it("keeps polling a stopped paired eval until its running peer is cancelled", async () => {
+    const { original } = await fixture();
+    const stopped: EvalReport = {
+      ...original,
+      status: "failed",
+      admission_summary: { ...original.admission_summary, paired: true },
+      publications: [],
+      publication_reason: "authority_revoked",
+    };
+    const withPeer = (status: "running" | "cancelled"): EvalReport => ({
+      ...stopped,
+      trials: stopped.trials!.map((trial) =>
+        trial.candidate === "a" && trial.ordinal === 1 ? { ...trial, status } : trial,
+      ),
+    });
+    await expectPollsThenSettles([withPeer("running"), withPeer("cancelled")]);
+    const peer = screen.getByRole("rowheader", { name: /A1$/ }).closest("tr")!;
+    expect(within(peer).getByText("Cancelled")).toBeTruthy();
+  });
 
   it("polls while a publication reservation is pending, then settles when it clears", async () => {
     const { original } = await fixture();
