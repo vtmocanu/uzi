@@ -6,7 +6,7 @@ audience: user
 
 # Evals
 
-Compare two configurations on one open issue. Trials run without forge writes. An eval pins the issue and base commit, records the settings shown in its draft, and runs one trial at a time in ordinary worker slots. Each candidate can run one to three times. Workers must advertise `eval_trial_v1`, and `eval_trial_reclaim_v1` as well to claim an organization-funded trial (see [Use an organization-funded provider](#use-an-organization-funded-provider)).
+Compare two configurations on one open issue. Trials run without forge writes. An eval pins the issue and base commit, records the settings shown in its draft, and admits trials into ordinary worker slots: one trial at a time by default, or both candidates of a round together when you opt into [paired admission](#paired-admission). Each candidate can run one to three times. Workers must advertise `eval_trial_v1`, and `eval_trial_reclaim_v1` as well to claim an organization-funded trial (see [Use an organization-funded provider](#use-an-organization-funded-provider)).
 
 ```sh
 uzi eval create --repo <repo-id> --issue 42 \
@@ -167,6 +167,65 @@ After single grades settle, each reviewer compares trials with the same ordinal 
 
 The authenticated API uses `POST /api/evals` to draft. Include a `lead_reviewer` object for new creates, for example `"lead_reviewer":{"harness":"claude","model":"sonnet"}`. Include `cross_reviewer` with a `model` to enable the optional reviewer. Each reviewer object accepts an optional `provider` UUID and `effort`. Use `POST /api/evals/{id}/confirm` with `{"revision":1,"confirm_grading":true}` to start a draft with grading. Include `"confirm_pairwise_grading":true` for a draft with a pairwise run limit. Include `"confirm_cross_grading":true` for a draft that includes the cross reviewer, after reviewing both destinations. Legacy drafts continue to accept revision-only confirmation. Use `GET /api/evals` with optional `cursor`, `GET /api/evals/{id}`, `GET /api/evals/{id}/report` and `GET /api/evals/{id}/trials/{trial}/patch` to read. Use `POST /api/evals/{id}/cancel` to cancel and `DELETE /api/evals/{id}` to delete. Cookie-authenticated writes require CSRF protection. The CLI uses its Bearer token.
 
+## Paired admission
+
+An eval admits one trial at a time by default (sequential admission). Opt in to paired admission to run each round's A and B trials together:
+
+```sh
+uzi eval create --repo <repo-id> --issue 42 --paired \
+  --candidate a=claude:<model> --candidate b=codex:<model> --trials 2 \
+  --lead-reviewer claude:<reviewer-model>
+```
+
+The web draft form has a **Run A and B together** checkbox, and the API accepts `"paired":true` in the `POST /api/evals` body. The mode is chosen when you create the eval, is frozen with the draft and cannot be changed afterward; the default is sequential. `uzi eval get` and `uzi eval report` print an `Admission` row (`sequential` or `paired (A and B together)`), the web draft and report pages show the same, and `admission_summary.paired` carries it in the JSON. For a paired eval, the capacity notice in the admission summary ends with "A paired round can hold two run slots at once."
+
+### How rounds are admitted
+
+- **A round** is the not-started trials at the lowest pending ordinal, one per candidate. When one candidate has more trials than the other (2-vs-1), the later rounds hold a single trial.
+- **A round opens** only when no trial of the eval is running and every earlier admitted trial's run is terminal with its usage finalized. A round that has started therefore finishes, and its usage settles, before the next one is admitted.
+- **The trials of a round are admitted together** in one transaction, all or none. A refusal leaves the whole round not started.
+- **Admission is not start.** Admitting a round makes both trials eligible for workers at the same time. Worker capacity decides when each one actually starts, so with one free slot the second trial waits for a worker.
+- **Sequential mode is unchanged.** A sequential eval still admits one trial at a time.
+
+Two trials of one round hold two run slots and two checkouts of the pinned commit at once, so a paired eval uses twice the slots and disk of a sequential one while a round runs. No disk guard was added for this; see [ADR-4809](../adr/4809-evals-core.md). Both trials can share one worker's CPU and disk, which can skew their active times. Placement is unchanged.
+
+`--spend-threshold` is checked once, before a round opens, against finalized spend. It never cancels an admitted trial, so a round that has started can take the total above the threshold. The threshold prevents the next round from opening.
+
+Pairing changes only how trials are admitted. Grading and holdout admission are unchanged. The comparison fingerprint covers the candidate and reviewer configuration and not the admission mode, so paired and sequential evals of the same configuration, issue and base commit are compared together. See [Compare across evals](#compare-across-evals).
+
+### Enable paired admission
+
+An administrator turns on paired creation with `UZI_EVAL_PAIRED_ADMISSION_ENABLED`, which is off by default (see [Configuration](./configuration.md#evals-issue-5136)).
+
+- **Enable it only after every API and maintenance process runs this release.** Every process that admits trials must be upgraded. An older process admits only one trial of a paired round at a time, and the round gate then waits for it, which defeats pairing for that round.
+- **When it is off,** a paired create is refused with HTTP 409 and reason `paired_admission_disabled` ("paired admission is not enabled on this instance"). A create whose idempotency key already created an eval still replays that eval. Only creation is gated: an existing paired eval keeps admitting rounds together after the flag is turned off.
+- **Helm:** set `api.config.UZI_EVAL_PAIRED_ADMISSION_ENABLED: "true"` in the freeform `api.config` map. **Compose:** set `UZI_EVAL_PAIRED_ADMISSION_ENABLED=true` in `.env`; both compose files pass it through.
+- **An older API** rejects the `paired` field as unknown. `uzi eval create` sends it only with `--paired`, so a sequential create still works against an older server.
+
+### Upgrade and migration
+
+Migration `00614_eval_paired_admission.sql` adds the mode. Before any change it takes an `ACCESS EXCLUSIVE` lock on the `eval_trials` and `evals` tables with a 5-second lock timeout. If it cannot get the locks in time, or the statements deadlock, the migration rolls back and the API exits at boot. Kubernetes and the packaged compose stack (`deploy/compose/compose.yaml`, `restart: unless-stopped`) restart the API and retry on their own. The root development `docker-compose.yml` has no restart policy: run `docker compose up -d api` after the blocker clears.
+
+The migration adds a database gate on running trials. It keeps one running trial per candidate for every eval, and for a sequential eval still allows one running trial in total. Product code writes at `READ COMMITTED` and keeps the sequential behavior. Raw SQL at `REPEATABLE READ` or `SERIALIZABLE` can receive a serialization failure (`40001`) on a legal first transition to running while another transaction updates the same eval row, which the previous index did not do.
+
+### Stop a paired eval and its peer
+
+A claim refusal (for example `configuration_invalidated`) fails a paired eval while the other trial of its round can still be running. Maintenance cancels that peer on a later pass, with no timing bound. `uzi eval cancel <eval-id>` cancels it immediately and always revokes publication authority. If the peer cannot be cancelled yet, the cancel returns 409 (`eval_state_conflict`) after the revoke has committed, and you can run it again. The web Cancel button is offered only for a draft or a running or grading eval, so use the CLI or `POST /api/evals/{id}/cancel` for a stopped eval.
+
+`uzi eval delete <eval-id>` of a paired eval with a running trial is refused with 409 and reason `eval_state_conflict` until that peer is cancelled. Deleting a sequential eval is unchanged.
+
+### Roll back paired admission
+
+Roll back in this order:
+
+1. Turn `UZI_EVAL_PAIRED_ADMISSION_ENABLED` off.
+2. Wait until no paired eval has two running trials and no stopped paired eval has a running peer, or cancel those evals.
+3. Stop all API replicas of this release. A running or restarting API of this release applies 00614 again at boot.
+4. Run goose down one version at a time, starting with 00614 and continuing past it. Down takes the same locks as Up and refuses, naming the cause, if step 2 is incomplete:
+   - `refusing to roll back 00614: a paired eval has two running trials; cancel it or wait for its round to finish`
+   - `refusing to roll back 00614: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel`
+5. Start the older binaries. Unfinished paired evals continue under sequential admission, and the paired flag is forgotten.
+
 ## Use an organization-funded provider
 
 An admin can fund a Claude or Codex provider with one organization key and grant it to named users or to all users. With a grant, you can use the provider for a candidate or reviewer on that engine. See [Organization key](./providers.md#organization-key).
@@ -225,6 +284,7 @@ Review the latest draft before confirming, and include cross-reviewer consent if
 | `holdout_image_not_allowed` | Choose an approved image and verify the replacement bundle. |
 | `holdout_reupload_required` | Upload the manifest again and verify the new revision. |
 | `holdout_teardown_pending` | Wait for the controller to confirm cleanup. A draft being deleted refuses upload, confirmation and verification. |
+| `paired_admission_disabled` | Returned when creating an eval, not when confirming it. Clear **Run A and B together** (`--paired`) to admit trials one at a time, or ask an administrator to enable paired admission. See [Paired admission](#paired-admission). |
 
 Disabling holdouts or removing the pinned image revokes affected custody and invalidates affected receipts. Restoring policy requires fresh verification for a draft. If `uzi eval delete <eval-id>` returns `holdout_teardown_pending`, retry deletion after the controller confirms teardown. An unresolved create or unproven stop keeps cleanup pending.
 

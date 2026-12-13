@@ -252,3 +252,47 @@ frozen artifact download and a spend stop after two metered trials. A
 registered legacy ephemeral worker cannot claim. Reaping it releases the
 bound-worker slot and a capable replacement can claim. The deployment
 image and strict packaged Codex run require exact-head verification.
+
+## Addendum (issue #5136, 2026-12-12): opt-in paired admission
+
+An eval can opt in at create to admit both candidates of an ordinal together
+(`evals.paired`, default false). Sequential admission, one trial at a time, stays
+the default and is unchanged. The decision summary above describes that default.
+See [Paired admission](../docs/evals.md#paired-admission) for the user contract.
+
+**Disk and slots.** Two concurrent checkouts per eval double that eval's disk and
+run-slot use while a round runs. The owner accepted this for the opt-in mode and
+added no new disk guard, restating the premise of the cold-Git-disk decision
+above: the pinned-fetch path has no per-trial or aggregate eval byte ceiling.
+Pairing makes both trials of a round eligible together and worker capacity
+decides when each starts. Both may share one worker's CPU and disk, which can
+skew active time. Placement is unchanged. This skew is a residual risk.
+
+**Rounds.** A round is the not-started trials at the lowest pending ordinal. It
+opens only when no trial of the eval is running and every earlier admitted
+trial's run is terminal with finalized usage, and its trials are admitted in one
+transaction, all or none. The spend threshold is checked once before a round
+opens and never cancels an admitted trial, so a started round can exceed it.
+
+**Database gate.** A unique index allows one running trial per candidate for every
+eval. A running-gate trigger replaces the old one-running-per-eval index: a
+sequential eval still admits one running trial, a paired eval the trials of one
+ordinal. The trigger's no-op eval-row `UPDATE` serializes every transition into
+running for that eval. A trigger freezes `evals.paired` after create.
+
+**Rollout flag.** `UZI_EVAL_PAIRED_ADMISSION_ENABLED` (default off) gates only
+creation of a paired eval, refused with 409 `paired_admission_disabled`. Enable
+it after every admission writer runs this release: an older writer admits one
+trial of a paired round at a time and the round gate then waits.
+
+**Compatibility, scoped.** Product writers use `READ COMMITTED` and keep the
+sequential behavior. Raw SQL at `REPEATABLE READ` or `SERIALIZABLE` can get
+`40001` on a legal first transition to running when a concurrent transaction
+updates the eval row, which the old index did not do. The claim is not wider.
+
+**Stopped paired eval.** A claim refusal can fail a paired eval while the other
+trial of its round runs. Maintenance cancels that peer on a later pass, and the
+owner's cancel does so at once and always revokes publication authority. Delete
+is refused while the peer runs. Rollback is ordered: flag off, no two running
+trials and no stopped eval with a running peer, API stopped, goose down from
+00614, then the older binaries; Down refuses with a named message otherwise.

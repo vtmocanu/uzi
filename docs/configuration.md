@@ -1271,6 +1271,16 @@ its recommendations feed that job.
 |---|---|---|
 | `JUDGE_RATE_LIMIT_MAX` / `JUDGE_RATE_LIMIT_WINDOW` | `60` / `1m` | Per-user limiter on the "re-run judge" action. Dedicated budget, separate from `CHAT_RATE_LIMIT_MAX`/`_WINDOW` — re-running the judge and chatting don't share an allowance. |
 
+## Evals (issue #5136)
+
+See [Evals](evals.md#paired-admission) for what paired admission does and how to roll it back. [ADR-4809](../adr/4809-evals-core.md) records the decision.
+
+| Var | Default | Notes |
+|---|---|---|
+| `UZI_EVAL_PAIRED_ADMISSION_ENABLED` | `false` | Lets a new eval request paired admission (`uzi eval create --paired`, `"paired": true` on `POST /api/evals`, **Run A and B together** in the web form). Empty or unset keeps the default; a value that is not a boolean fails boot. While it is off, a paired create is refused with HTTP 409 and reason `paired_admission_disabled`, after the idempotent replay check, so a create that already made an eval with the same idempotency key still replays it. Only creation is gated: an existing paired eval keeps admitting rounds together. **Enable it only after every API and maintenance process runs this release**: an older process admits one trial of a paired round at a time and the round then waits, which defeats pairing for that round. |
+
+**Helm.** There is no first-class chart value. Set `api.config.UZI_EVAL_PAIRED_ADMISSION_ENABLED: "true"` in the freeform `api.config` map, as a quoted string. **Compose.** Set `UZI_EVAL_PAIRED_ADMISSION_ENABLED=true` in `.env`; `docker-compose.yml` and `deploy/compose/compose.yaml` both pass it through.
+
 ## uzi CLI (PRD #64)
 
 See [cli.md](cli.md) for the user-facing install/auth/command guide. The one
