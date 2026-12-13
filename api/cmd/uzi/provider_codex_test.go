@@ -20,9 +20,10 @@ func codexProviderFixture() apitypes.ProviderDTO {
 func TestProviderCodexCreateAndRender(t *testing.T) {
 	fc := &uzicli.FakeClient{ProviderResult: codexProviderFixture()}
 	args := []string{"provider", "create", "--engine", "codex", "--name", "code", "--base-url", "https://gw.example.com/anthropic", "--model", "default=gateway:0"}
-	for _, alias := range []string{"gpt-6-astra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6-luna"} {
+	for _, alias := range []string{"gpt-6-astra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna"} {
 		args = append(args, "--model", alias+"=claude-gateway:100000")
 	}
+	args = append(args, "--model", "gpt-6.3-astra=astra-gateway:100000", "--model-effort", "gpt-6.3-astra=off")
 	_, stderr, code := runCLI(t, fakeEnv(fc), args...)
 	if code != uzicli.ExitOK {
 		t.Fatalf("code %d: %s", code, stderr)
@@ -30,6 +31,9 @@ func TestProviderCodexCreateAndRender(t *testing.T) {
 	r := fc.LastProviderCreate
 	if r == nil || r.Engine != "codex" || r.Protocol != "openai_responses" || r.AuthStyle != "bearer" || r.ModelMap.Default.Model != "gateway:0" || r.ModelMap.Default.ContextWindow != nil || r.ModelMap.Haiku.Model != "" {
 		t.Fatalf("request: %+v", r)
+	}
+	if r.ModelMap.GPT63Astra == nil || r.ModelMap.GPT63Astra.Effort != "off" {
+		t.Fatalf("gpt-6.3-astra entry = %+v, want effort off", r.ModelMap.GPT63Astra)
 	}
 	if strings.Contains(stderr, "warning") {
 		t.Fatal(stderr)
@@ -39,7 +43,7 @@ func TestProviderCodexCreateAndRender(t *testing.T) {
 	if code != 0 {
 		t.Fatal(code)
 	}
-	for _, want := range []string{"ENGINE", "codex", "default=gateway:0", "gpt-6-astra=claude-gateway:100000", "gpt-5.6-sol=", "gpt-6-sol=", "gpt-6.1-sol=", "gpt-6.2-sol=claude-gateway:100000", "gpt-6.2-astra=claude-gateway:100000", "gpt-6.3-astra=claude-gateway:100000", "gpt-6-luna="} {
+	for _, want := range []string{"ENGINE", "codex", "default=gateway:0", "gpt-6-astra=claude-gateway:100000", "gpt-5.6-sol=", "gpt-6-sol=", "gpt-6.1-sol=", "gpt-6.2-sol=claude-gateway:100000", "gpt-6.2-astra=claude-gateway:100000", "gpt-6.3-astra=astra-gateway:100000 (effort off)", "gpt-6-luna="} {
 		if !strings.Contains(out, want) {
 			t.Errorf("missing %s: %s", want, out)
 		}
@@ -157,12 +161,12 @@ func TestProviderCodexNewSlotsEditRoundtrip(t *testing.T) {
 	for _, slot := range []string{"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"} {
 		t.Run(slot, func(t *testing.T) {
 			fc := &uzicli.FakeClient{ProviderList: enabledList(codexProviderFixture()), ProviderResult: codexProviderFixture()}
-			_, stderr, code := runCLI(t, fakeEnv(fc), "provider", "edit", "code", "--model", "default=base", "--model", slot+"=edited:100000")
+			_, stderr, code := runCLI(t, fakeEnv(fc), "provider", "edit", "code", "--model", "default=base", "--model", slot+"=edited:100000", "--model-effort", slot+"=off")
 			if code != 0 || fc.LastProviderPatch == nil {
 				t.Fatalf("edit: %d %s", code, stderr)
 			}
 			got := modelsCell(*fc.LastProviderPatch.ModelMap)
-			if !strings.Contains(got, slot+"=edited:100000") {
+			if !strings.Contains(got, slot+"=edited:100000 (effort off)") {
 				t.Fatal(got)
 			}
 			_, _, code = runCLI(t, fakeEnv(fc), "provider", "edit", "code", "--model", "default=base", "--model", slot+"=edited:8191")

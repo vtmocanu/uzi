@@ -696,6 +696,8 @@ func modelEntryFor(mm *apitypes.ModelMapDTO, alias string) *apitypes.ModelEntryD
 		return mm.GPT62Sol
 	case "gpt-6.2-astra":
 		return mm.GPT62Astra
+	case "gpt-6.3-astra":
+		return mm.GPT63Astra
 	case "gpt-6-luna":
 		return mm.GPT6Luna
 	}
