@@ -10,11 +10,11 @@ WHERE owner_user_id = $1 AND status IN ('draft', 'running', 'grading');
 INSERT INTO evals (
     owner_user_id, repo_id, idempotency_key, issue_iid, issue_title, issue_body,
     issue_digest, base_sha, max_trials, trial_wall_seconds, spend_threshold_usd,
-    admission_summary, trial_settings
+    admission_summary, trial_settings, paired
 )
 SELECT @owner_user_id, rp.id, @idempotency_key, @issue_iid, @issue_title, @issue_body,
        @issue_digest, @base_sha, @max_trials, @trial_wall_seconds, sqlc.narg(spend_threshold_usd),
-       @admission_summary, sqlc.narg(trial_settings)
+       @admission_summary, sqlc.narg(trial_settings), @paired::boolean
 FROM repos rp JOIN forge_connections fc ON fc.id = rp.connection_id
 WHERE rp.id = @repo_id AND fc.user_id = @owner_user_id
 ON CONFLICT (owner_user_id, idempotency_key) DO NOTHING
@@ -64,6 +64,11 @@ RETURNING *;
 -- the frozen revision: the caller must hold the definition FOR SHARE and must
 -- have checked the custody identity, key generation and grant in this same
 -- transaction (validateFrozenCredential).
+-- For a paired eval the caller must have selected the round with
+-- NextPendingEvalRound in the same transaction while holding the eval row FOR
+-- UPDATE; the running-gate trigger's eval-row UPDATE serializes every writer
+-- against that lock, so a same-ordinal running peer seen here was admitted
+-- earlier in this transaction.
 WITH next_trial AS (
     SELECT t.id, e.owner_user_id, e.repo_id, e.issue_title, e.issue_body, e.trial_wall_seconds,
            c.harness, c.model, c.effort, c.provider_id, c.provider_revision, c.provider_key_mode,
@@ -76,6 +81,7 @@ WITH next_trial AS (
       AND NOT EXISTS (
           SELECT 1 FROM eval_trials prev
           WHERE prev.eval_id = e.id AND prev.id <> t.id
+            AND NOT (e.paired AND prev.ordinal = t.ordinal AND prev.candidate_id <> t.candidate_id)
             AND (prev.status = 'running' OR (prev.run_id IS NOT NULL AND (
                 prev.usage_finalized_at IS NULL OR EXISTS (
                     SELECT 1 FROM runs r WHERE r.id = prev.run_id
@@ -162,6 +168,26 @@ WHERE t.eval_id = $1 AND t.status = 'not_started' AND t.failure_reason IS NULL A
             )))
   )
 ORDER BY t.ordinal, c.label LIMIT 1;
+
+-- name: NextPendingEvalRound :many
+-- Paired admission: every pending trial at the lowest pending ordinal (one per candidate). Hold the parent lock before this read. Same strict gate as NextPendingEvalTrial, with no same-round exemption.
+SELECT t.* FROM eval_trials t
+JOIN eval_candidates c ON c.id = t.candidate_id AND c.eval_id = t.eval_id
+WHERE t.eval_id = $1 AND t.status = 'not_started' AND t.failure_reason IS NULL AND t.run_id IS NULL
+  AND t.ordinal = (
+      SELECT min(p.ordinal) FROM eval_trials p
+      WHERE p.eval_id = t.eval_id AND p.status = 'not_started' AND p.failure_reason IS NULL AND p.run_id IS NULL
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM eval_trials prev WHERE prev.eval_id = t.eval_id
+        AND (prev.status = 'running' OR (prev.run_id IS NOT NULL AND (
+                prev.usage_finalized_at IS NULL OR EXISTS (
+                    SELECT 1 FROM runs r WHERE r.id = prev.run_id
+                      AND r.status NOT IN ('completed', 'failed', 'cancelled')
+                )
+            )))
+  )
+ORDER BY c.label;
 
 -- name: EvalSpendThresholdReached :one
 SELECT (e.spend_threshold_usd IS NOT NULL AND

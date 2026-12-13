@@ -493,6 +493,7 @@ type Eval struct {
 	GradeConfig                  []byte             `json:"grade_config"`
 	HoldoutVersion               pgtype.Int4        `json:"holdout_version"`
 	HoldoutVerificationAttemptID pgtype.UUID        `json:"holdout_verification_attempt_id"`
+	Paired                       bool               `json:"paired"`
 }
 
 type EvalCandidate struct {
