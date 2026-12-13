@@ -41,7 +41,18 @@ var (
 	ErrPairedAdmissionDisabled = errors.New("paired_admission_disabled")
 )
 
+// trialWallSeconds is the default per-trial wall clock when a request omits
+// trial_wall_seconds.
 const trialWallSeconds = 7200
+
+const (
+	minTrialWallSeconds = 1800
+	// workerTimerMaxWallSeconds is 24 days. The worker arms a setTimeout for
+	// deadline - Date.now() and refuses a delay over 2^31-1 ms (about 24.8
+	// days), so this ceiling keeps about 20.5 h of margin for clock lag between
+	// the database and the worker.
+	workerTimerMaxWallSeconds = 2_073_600
+)
 
 var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
@@ -70,6 +81,8 @@ type EvalProviderDestinationChecker interface {
 type Service struct {
 	gradeAdmissionEnabled  bool
 	pairedAdmissionEnabled bool
+	// trialWallMaxSeconds is the largest accepted trial_wall_seconds override.
+	trialWallMaxSeconds int64
 
 	maintenance         maintenanceState
 	cleanupVerification sync.Mutex
@@ -104,6 +117,8 @@ type CreateRequest struct {
 	CrossReviewer     *ReviewerRequest `json:"cross_reviewer,omitempty"`
 	// Paired opts the eval into admitting both candidates of an ordinal together.
 	Paired bool `json:"paired,omitempty"`
+	// TrialWallSeconds overrides the per-trial wall clock. Nil means the default.
+	TrialWallSeconds *int64 `json:"trial_wall_seconds,omitempty"`
 }
 
 type AdmissionSummary struct {

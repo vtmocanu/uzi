@@ -39,7 +39,11 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 		return view, err
 	}
 	if req.Paired && !s.pairedAdmissionEnabled {
-		return s.replayDisabledPaired(ctx, ownerID, key, requestDigest, pairwiseDigest)
+		return s.replayThenRefuse(ctx, ownerID, key, requestDigest, pairwiseDigest, ErrPairedAdmissionDisabled)
+	}
+	wall, err := trialWall(req, s.trialWallMaxSeconds)
+	if err != nil {
+		return s.replayThenRefuse(ctx, ownerID, key, requestDigest, pairwiseDigest, err)
 	}
 	// An older request can replay even if the winning insert commits between
 	// the optimistic lookup and the owner lock. It has no need to reach the forge.
@@ -121,7 +125,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 		return View{}, err
 	}
 	summary := AdmissionSummary{
-		IssueDigest: issueDigest, BaseSHA: base, TrialWallSeconds: trialWallSeconds,
+		IssueDigest: issueDigest, BaseSHA: base, TrialWallSeconds: int(wall),
 		SpendThresholdUSD: req.SpendThresholdUSD, HasRepoEnv: hasEnv,
 		CapacityNotice: "Each trial uses an ordinary run slot at normal priority.",
 		SpendNotice:    "Only metered costs from prior trials and grades count. Subscription and unreported costs are unknown. The threshold provides no hard cost ceiling.",
@@ -148,7 +152,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if !ok {
 		return View{}, ErrCredentialBinding
 	}
-	settings, err := freezer.FreezeEvalTrialSettings(ctx, q, ownerID, repo.ID, trialWallSeconds, frozen)
+	settings, err := freezer.FreezeEvalTrialSettings(ctx, q, ownerID, repo.ID, wall, frozen)
 	if err != nil {
 		var missingDefault *workersvc.EvalModelDefaultRequiredError
 		if errors.As(err, &missingDefault) {
@@ -195,7 +199,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	row, err := q.CreateEval(ctx, store.CreateEvalParams{
 		OwnerUserID: ownerID, RepoID: repo.ID, IdempotencyKey: req.IdempotencyKey,
 		IssueIid: req.IssueIID, IssueTitle: issueTitle, IssueBody: issueBody,
-		IssueDigest: issueDigest, BaseSha: base, MaxTrials: summary.MaxTrials, TrialWallSeconds: trialWallSeconds,
+		IssueDigest: issueDigest, BaseSha: base, MaxTrials: summary.MaxTrials, TrialWallSeconds: wall,
 		SpendThresholdUsd: threshold, AdmissionSummary: raw, TrialSettings: rawSettings, Paired: req.Paired,
 	})
 	if err != nil {
@@ -229,10 +233,11 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	return view, nil
 }
 
-// replayDisabledPaired answers a paired create while the rollout flag is off. The
-// optimistic replay missed, so repeat it under the owner lock Create takes: a
-// winning insert may have committed in between. It never reaches the forge.
-func (s *Service) replayDisabledPaired(ctx context.Context, ownerID uuid.UUID, key store.GetEvalByIdempotencyKeyParams, requestDigest, pairwiseDigest string) (View, error) {
+// replayThenRefuse answers a create that admission would refuse before any forge
+// call (paired admission off, trial_wall_seconds out of range). The optimistic
+// replay missed, so repeat it under the owner lock Create takes: a winning
+// insert may have committed in between. It never reaches the forge.
+func (s *Service) replayThenRefuse(ctx context.Context, ownerID uuid.UUID, key store.GetEvalByIdempotencyKeyParams, requestDigest, pairwiseDigest string, refusal error) (View, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return View{}, err
@@ -251,7 +256,7 @@ func (s *Service) replayDisabledPaired(ctx context.Context, ownerID uuid.UUID, k
 	if view, err := replayCreate(ctx, tx, q, key, requestDigest, pairwiseDigest); !errors.Is(err, pgx.ErrNoRows) {
 		return view, err
 	}
-	return View{}, ErrPairedAdmissionDisabled
+	return View{}, refusal
 }
 
 type evalSettingsFreezer interface {

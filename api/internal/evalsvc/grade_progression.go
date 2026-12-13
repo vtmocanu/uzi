@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -25,6 +27,26 @@ func (s *Service) SetGradeAdmission(enabled bool) {
 // release.
 func (s *Service) SetPairedAdmission(enabled bool) {
 	s.pairedAdmissionEnabled = enabled
+}
+
+// SetTrialWallLimit caps trial_wall_seconds at the instance run timeout, bounded
+// by what the worker's timer can arm. Call it before serving traffic.
+func (s *Service) SetTrialWallLimit(runTimeout time.Duration) {
+	s.trialWallMaxSeconds = min(max(int64(runTimeout.Seconds()), 0), workerTimerMaxWallSeconds)
+}
+
+// trialWall resolves the per-trial wall clock for a request against limit.
+func trialWall(req CreateRequest, limit int64) (int32, error) {
+	if req.TrialWallSeconds == nil {
+		return trialWallSeconds, nil
+	}
+	if limit < minTrialWallSeconds {
+		return 0, fmt.Errorf("%w: this instance's run timeout is below 30 minutes, so trial_wall_seconds overrides are refused", ErrInvalidRequest)
+	}
+	if v := *req.TrialWallSeconds; v < minTrialWallSeconds || v > limit {
+		return 0, fmt.Errorf("%w: trial_wall_seconds must be from %d to %d seconds", ErrInvalidRequest, minTrialWallSeconds, limit)
+	}
+	return int32(*req.TrialWallSeconds), nil
 }
 
 // advanceGradeLocked runs under the same owner and eval locks as trial
