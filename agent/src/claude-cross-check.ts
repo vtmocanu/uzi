@@ -646,9 +646,11 @@ export class ClaudeCrossCheck {
     let queryStarted = false;
     // Vendor grading requests the grade schema and reads the SDK-decoded carrier (vendorGradeText), which is
     // walked against EVAL_GRADE_CARRIER_LIMITS before anything serializes it. A provider-bound check AND a
-    // provider-bound grade request no schema (PRD #4322 D34): their raw result text is scanned and masked
-    // before any parse, which the carrier's decoded value would bypass. With no schema the carrier leaves
-    // BOTH surface call sites (the options surface and the run loop's init check) and the read budget.
+    // provider-bound grade request no schema (PRD #4322 D34), so their raw result text is examined for the key
+    // before any parse, which the carrier's decoded value would bypass: a check masks the key through the
+    // provider verdict guard (providerVerdictText), while a grade refuses the whole result when any key form
+    // occurs in it and otherwise validates the original text (providerGradeText). With no schema the carrier
+    // leaves BOTH surface call sites (the options surface and the run loop's init check) and the read budget.
     const schema = provider ? undefined : grading ? EVAL_GRADE_SCHEMA : code ? CODE_VERDICT_SCHEMA : PLAN_VERDICT_SCHEMA;
     const surface = checkerSurface(schema !== undefined);
     let mapper: ActivityMapper | undefined;

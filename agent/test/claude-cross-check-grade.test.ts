@@ -382,9 +382,10 @@ describe("a refused grade leaves one record naming its class and bytes", () => {
   });
 
   describe("provider-bound", () => {
-    const plain = canonical(gradeOf());
+    // Every rejected reply carries MARKER, so a log line that quoted the reply in any form would be seen.
+    const plain = canonical(gradeOf({ evidence: MARKER }));
     const cases: Array<[string, string, string]> = [
-      ["prose", "I could not grade this proposal.", "not_json"],
+      ["prose", "I could not grade this proposal: " + MARKER, "not_json"],
       ["a fence first", "```json\n" + plain + "\n```", "fenced"],
       ["prose, then a fence", "Here is the grade:\n```json\n" + plain + "\n```", "fenced"],
       ["an indented fence", "Here is the grade:\n   ```\n" + plain + "\n   ```", "fenced"],
@@ -392,11 +393,13 @@ describe("a refused grade leaves one record naming its class and bytes", () => {
       ["a score written 4.0", plain.replace('"score":4', '"score":4.0'), "shape"],
     ];
     for (const [name, text, reason] of cases) {
-      it(`${name}: ${reason} with the text's bytes`, async () => {
+      it(`${name}: ${reason} with the text's bytes, and no recorded line carries the reply`, async () => {
+        assert.ok(text.includes(MARKER), "control: the rejected reply carries the marker");
         const { logger, lines } = recordingLogger();
         const out = await run(claimOf(), [initFrame(), success(text)], { log: logger });
         assert.deepEqual(rejection(out), { reason, bytes: byteLength(text) });
         assert.deepEqual(onlyRecord(lines), { level: "warn", msg: REJECTED, reason, bytes: byteLength(text) });
+        assert.equal(carries(lines, MARKER), false, "no recorded line, of any message, carries the rejected reply");
       });
     }
 
