@@ -620,6 +620,7 @@ function SidebarContent({
   onToggleCollapse,
   judgeTodo = 0,
   runsInProgress = 0,
+  evalsInProgress = 0,
   schedulesEnabled = 0,
   schedulesParked = 0,
   workersAttention = 0,
@@ -640,6 +641,9 @@ function SidebarContent({
   // (kind NOT IN chat/judge, Decision 4). Brand "count" tone, NOT the Workers `alert` red:
   // in-progress runs are healthy activity / a queue to get to, not "go look now".
   runsInProgress?: number;
+  // In-progress eval count for the Evals nav badge: the caller's running + grading evals,
+  // from /me/evals/in-progress-count. Same brand tone and noun as the Runs badge.
+  evalsInProgress?: number;
   // Enabled-schedule count for the Schedules nav badge (PRD #241 M5). The caller's
   // enabled schedules (paused ones don't nag), brand "count" tone like Runs. 0 renders
   // nothing.
@@ -737,6 +741,8 @@ function SidebarContent({
         // "in progress": the noun the mock spec'd for this count. Brand tone (Decision 2),
         // not the Workers alert red.
         return { badge: runsInProgress, badgeLabel: "in progress" };
+      case "evals":
+        return { badge: evalsInProgress, badgeLabel: "in progress" };
       case "findings":
         return { badge: findingsOpen, badgeTone: "count", badgeLabel: "open" };
       case "schedules":
@@ -1162,6 +1168,10 @@ export function AppShell({ children }: { children: ReactNode }) {
   // In-progress runs badge (PRD #239). Owned here alongside `judgeTodo`, from
   // /me/runs/in-progress-count — the caller's non-terminal, non-chat/judge run count.
   const [runsInProgress, setRunsInProgress] = useState(0);
+  // Evals-in-progress badge. Stored with the owner id it was fetched for, so a user switch
+  // can hide the previous owner's count in the very render that commits the new user.
+  const [evalsState, setEvalsState] = useState<{ owner: string; count: number } | null>(null);
+  const evalsInProgress = user && evalsState && evalsState.owner === user.id ? evalsState.count : 0;
   // Enabled-schedule badge (PRD #241 M5). Owned here alongside runsInProgress; the
   // caller's enabled schedules, from the owner-scoped listSchedules.
   const [schedulesEnabled, setSchedulesEnabled] = useState(0);
@@ -1233,6 +1243,31 @@ export function AppShell({ children }: { children: ReactNode }) {
       alive = false;
     };
   }, [user, location.pathname]);
+
+  // Evals-in-progress poll: on-navigation like the Runs poll, keyed on the user id. A failed
+  // fetch leaves the state unchanged (same owner keeps its last count). The api call is passive
+  // and does not notify on 401, so a late response cannot sign out a newer owner.
+  const userId = user?.id;
+  useEffect(() => {
+    if (!userId) {
+      setEvalsState(null);
+      return;
+    }
+    const owner = userId;
+    // Owner transition: drop another owner's count so A -> B -> A cannot resurrect A's old one.
+    setEvalsState((s) => (s && s.owner === owner ? s : null));
+    // A response from a superseded owner or navigation is ignored.
+    let alive = true;
+    api
+      .evalsInProgressCount()
+      .then(({ count }) => {
+        if (alive) setEvalsState({ owner, count });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [userId, location.pathname]);
 
   // Enabled-schedule poll (PRD #241 M5): the same on-navigation cadence as the Runs
   // poll above, reading the owner-scoped listSchedules and counting enabled rows, and
@@ -1374,6 +1409,7 @@ export function AppShell({ children }: { children: ReactNode }) {
           onToggleCollapse={() => setCollapsed((c) => !c)}
           judgeTodo={judgeTodo}
           runsInProgress={runsInProgress}
+          evalsInProgress={evalsInProgress}
           schedulesEnabled={schedulesEnabled}
           schedulesParked={schedulesParked}
           workersAttention={workersAttention}
@@ -1424,7 +1460,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             >
               <XIcon />
             </button>
-            <SidebarContent onNavigate={() => setMobileOpen(false)} judgeTodo={judgeTodo} runsInProgress={runsInProgress} schedulesEnabled={schedulesEnabled} schedulesParked={schedulesParked} workersAttention={workersAttention} findingsOpen={findingsOpen} onOpenChangelog={() => setChangelogOpen(true)} />
+            <SidebarContent onNavigate={() => setMobileOpen(false)} judgeTodo={judgeTodo} runsInProgress={runsInProgress} evalsInProgress={evalsInProgress} schedulesEnabled={schedulesEnabled} schedulesParked={schedulesParked} workersAttention={workersAttention} findingsOpen={findingsOpen} onOpenChangelog={() => setChangelogOpen(true)} />
           </div>
         </div>
       )}

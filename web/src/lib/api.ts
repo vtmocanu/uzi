@@ -2500,6 +2500,13 @@ const realApi = {
   runsInProgressCount: () =>
     request<{ count: number }>("GET", "/me/runs/in-progress-count"),
 
+  // Evals-in-progress count for the Evals nav badge: the caller's running + grading evals.
+  // The passive header keeps this poll from re-minting/sliding cookies or changing the
+  // browser slot (precedent: /admin/slack/status), and notifyUnauthorized=false keeps a late
+  // 401 from signing out a newer owner; the other nav polls still catch a real expiry.
+  evalsInProgressCount: () =>
+    request<{ count: number }>("GET", "/me/evals/in-progress-count", undefined, { "X-Uzi-Passive": "1" }, false),
+
   // ── CLI tokens (PRD #64) — cookie-only CRUD ────────────────────────────────
   // A CLI token can never reach these endpoints (deliberate: a stolen token would
   // mint replacements, making revocation whack-a-mole) — they are the webui's own.

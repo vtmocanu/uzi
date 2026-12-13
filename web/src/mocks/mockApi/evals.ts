@@ -922,6 +922,13 @@ function checkPolicyInput(checks: EvalExpectedCheck[]): EvalExpectedCheck[] {
 }
 
 export const evalsApi = {
+  // The Evals nav badge: the caller's running + grading evals, counted live like the server's
+  // owner-scoped count (a foreign eval is excluded).
+  evalsInProgressCount: async (): Promise<{ count: number }> => {
+    requireSession();
+    const count = evals.filter((e) => e.owned && (e.status === "running" || e.status === "grading")).length;
+    return respond({ count });
+  },
   listEvals: async (cursor?: string, signal?: AbortSignal): Promise<EvalListPage> => {
     requireSession();
     throwIfAborted(signal);

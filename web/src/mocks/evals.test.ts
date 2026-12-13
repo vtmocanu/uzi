@@ -125,6 +125,24 @@ describe("seeded fixtures", () => {
     }
   });
 
+  it("counts only the caller's running and grading evals for the nav badge", async () => {
+    // One owned running eval is seeded, and a foreign running eval (eval-foreign) must not count.
+    expect(mockEvalSeeds.some((s) => !s.owned && s.status === "running")).toBe(true);
+    expect(await mockApi.evalsInProgressCount()).toEqual({ count: 1 });
+    ctl.reset("empty");
+    expect(await mockApi.evalsInProgressCount()).toEqual({ count: 0 });
+  });
+
+  it("answers 401 to the in-progress count without a session", async () => {
+    const session = state.session;
+    state.session = null;
+    try {
+      await expect(mockApi.evalsInProgressCount()).rejects.toMatchObject({ status: 401 });
+    } finally {
+      state.session = session;
+    }
+  });
+
   it("requires a session", async () => {
     const session = state.session;
     state.session = null;

@@ -36,6 +36,7 @@ const NAMES = [
   "workerUpgradeSummary",
   "getJudgeStats",
   "runsInProgressCount",
+  "evalsInProgressCount",
   "listSchedules",
   "getFindingsStats",
   "getMyRateLimits",
@@ -71,6 +72,7 @@ export function setupAppShellMocks(api: typeof realApi, useAuth: typeof realUseA
   m.workerUpgradeSummary.mockResolvedValue({ attention: 0, target_release: "0.6.0" });
   m.getJudgeStats.mockResolvedValue({ total: 0, todo: 0, filed: 0, done: 0, dismissed: 0, false_positives: 0 });
   m.runsInProgressCount.mockResolvedValue({ count: 0 });
+  m.evalsInProgressCount.mockResolvedValue({ count: 0 });
   m.listSchedules.mockResolvedValue([]);
   m.getFindingsStats.mockResolvedValue({ total: 0, todo: 0, filed: 0, done: 0, dismissed: 0, false_positives: 0 });
   m.getMyRateLimits.mockResolvedValue({ status: "no_token" } as never);

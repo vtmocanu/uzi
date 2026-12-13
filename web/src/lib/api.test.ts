@@ -258,6 +258,20 @@ describe("testSecret request", () => {
 });
 
 describe("request() global 401 handling", () => {
+  it("sends the Evals nav poll passively and keeps its 401 away from the unauthorized handler", async () => {
+    const onUnauthorized = vi.fn();
+    setUnauthorizedHandler(onUnauthorized);
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => fakeResponse(401, { error: "session expired" }));
+    vi.stubGlobal("fetch", fetchMock);
+    vi.stubGlobal("document", { cookie: "", hidden: false });
+
+    await expect(api.evalsInProgressCount()).rejects.toMatchObject({ status: 401 });
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/me/evals/in-progress-count");
+    const init = fetchMock.mock.calls[0][1] as RequestInit;
+    expect((init.headers as Record<string, string>)["X-Uzi-Passive"]).toBe("1");
+    expect(onUnauthorized).not.toHaveBeenCalled();
+  });
+
   it("runs against the real API client (not mock mode)", () => {
     expect(MOCK_MODE).toBe(false);
   });
