@@ -114,7 +114,7 @@ func effortRefusal(key string) error {
 // ModelMap maps an engine-specific model key to its gateway model.
 type ModelMap map[string]ModelEntry
 
-// HasEffortLevel reports whether any entry pins a level (a member of agenttmpl.EffortLevels). An entry
+// HasEffortLevel reports whether any entry sets a level (a member of agenttmpl.EffortLevels). An entry
 // with effort off or with no effort does not count: only a level can replace uzi's built-in default.
 func (m ModelMap) HasEffortLevel() bool {
 	for _, e := range m {
@@ -129,7 +129,10 @@ func (m ModelMap) HasEffortLevel() bool {
 // value the validator refuses (a null, an empty string, a non-string). It is the Go twin of the SQL
 // presence test in fn_provider_effort_protocol_admits, which gates a provider-bound run on a worker advertising
 // provider_model_effort_v1 whenever the pinned revision has one (issue #5115 D5); unlike HasEffortLevel it
-// counts off and malformed values, so a stored map the write path would now refuse still fails closed.
+// counts off and malformed values, so a stored map the write path would now refuse still fails closed. One
+// deliberate exception: a key spelled differently from "effort" (e.g. "Effort") counts here as a present,
+// invalid effort but is invisible to the case-sensitive SQL test; validation refuses such a map for every
+// worker before this check matters (see effortKeyMisspelled).
 func (m ModelMap) HasEffortKey() bool {
 	for _, e := range m {
 		if e.Effort != "" || e.effortInvalid {
@@ -160,7 +163,7 @@ func ModelMapJSONHasEffort(raw []byte) bool {
 	return false
 }
 
-// ModelMapJSONHasEffortLevel reports whether a stored model_map document has an entry that pins a level.
+// ModelMapJSONHasEffortLevel reports whether a stored model_map document has an entry that sets a level.
 // A document that does not decode reports false: callers use it to decide whether to freeze a flag that
 // only matters when a level can apply, and a map the claim path would refuse never reaches a worker.
 func ModelMapJSONHasEffortLevel(raw []byte) bool {
