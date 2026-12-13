@@ -7,6 +7,22 @@ SET LOCAL lock_timeout = '5s';
 -- an abort the API exits and the deployment restarts it.
 LOCK TABLE eval_trials, evals IN ACCESS EXCLUSIVE MODE;
 
+-- Keep the old gate in place if the concurrent build left no usable backstop.
+-- +goose StatementBegin
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_index i
+        WHERE i.indexrelid = to_regclass('eval_trials_one_running_per_candidate_idx')
+          AND i.indrelid = 'eval_trials'::regclass
+          AND i.indisvalid AND i.indisready AND i.indisunique
+    ) THEN
+        RAISE EXCEPTION 'eval_trials_one_running_per_candidate_idx is missing, invalid, not ready or not unique; repair the concurrent index before retrying';
+    END IF;
+END;
+$$;
+-- +goose StatementEnd
+
 -- Opt-in paired admission: both candidates of one ordinal may run together.
 -- Existing rows keep the sequential behaviour.
 ALTER TABLE evals ADD COLUMN paired boolean NOT NULL DEFAULT false;
@@ -23,10 +39,6 @@ CREATE TRIGGER evals_paired_frozen
     BEFORE UPDATE OF paired ON evals
     FOR EACH ROW WHEN (NEW.paired IS DISTINCT FROM OLD.paired)
     EXECUTE FUNCTION fn_evals_paired_frozen();
-
--- One running trial per candidate is the hard floor for every eval.
-CREATE UNIQUE INDEX eval_trials_one_running_per_candidate_idx
-    ON eval_trials (eval_id, candidate_id) WHERE status = 'running';
 
 -- The gate replaces the old one-running-per-eval unique index: a sequential eval
 -- still admits one running trial, a paired eval admits the two trials of one
@@ -82,17 +94,17 @@ BEGIN
     IF EXISTS (
         SELECT 1 FROM eval_trials GROUP BY eval_id HAVING count(*) FILTER (WHERE status = 'running') > 1
     ) THEN
-        RAISE EXCEPTION 'refusing to roll back 00614: a paired eval has two running trials; cancel it or wait for its round to finish';
+        RAISE EXCEPTION 'refusing to roll back 00615: a paired eval has two running trials; cancel it or wait for its round to finish';
     END IF;
     IF EXISTS (
         SELECT 1 FROM evals e
         WHERE e.paired AND e.status IN ('failed', 'completed')
           AND EXISTS (SELECT 1 FROM eval_trials t WHERE t.eval_id = e.id AND t.status = 'running')
     ) THEN
-        RAISE EXCEPTION 'refusing to roll back 00614: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel';
+        RAISE EXCEPTION 'refusing to roll back 00615: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel';
     END IF;
     IF EXISTS (SELECT 1 FROM evals WHERE paired AND status = 'draft') THEN
-        RAISE EXCEPTION 'refusing to roll back 00614: an unconfirmed paired draft would lose its mode; delete it or confirm it first';
+        RAISE EXCEPTION 'refusing to roll back 00615: an unconfirmed paired draft would lose its mode; delete it or confirm it first';
     END IF;
 END;
 $$;
@@ -105,5 +117,4 @@ DROP FUNCTION fn_eval_trials_running_gate();
 DROP TRIGGER evals_paired_frozen ON evals;
 DROP FUNCTION fn_evals_paired_frozen();
 CREATE UNIQUE INDEX eval_trials_one_running_idx ON eval_trials (eval_id) WHERE status = 'running';
-DROP INDEX eval_trials_one_running_per_candidate_idx;
 ALTER TABLE evals DROP COLUMN paired;

@@ -18,37 +18,46 @@ import (
 )
 
 const (
-	pairedDownRefusedTwoRunning  = "refusing to roll back 00614: a paired eval has two running trials; cancel it or wait for its round to finish"
-	pairedDownRefusedStoppedPeer = "refusing to roll back 00614: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel"
-	pairedDownRefusedPairedDraft = "refusing to roll back 00614: an unconfirmed paired draft would lose its mode; delete it or confirm it first"
+	pairedIndexRequired          = "eval_trials_one_running_per_candidate_idx is missing, invalid, not ready or not unique; repair the concurrent index before retrying"
+	pairedDownRefusedTwoRunning  = "refusing to roll back 00615: a paired eval has two running trials; cancel it or wait for its round to finish"
+	pairedDownRefusedStoppedPeer = "refusing to roll back 00615: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel"
+	pairedDownRefusedPairedDraft = "refusing to roll back 00615: an unconfirmed paired draft would lose its mode; delete it or confirm it first"
 	pairedSequentialNotice       = "Each trial uses an ordinary run slot at normal priority."
 )
 
 // pairedStandResult is an isolated database migrated to just below the
-// paired-admission migration. baseline is the applied version read from goose,
-// never computed as version-1, because renumbering can leave gaps.
+// paired-admission index migration. baseline is the applied version read from
+// goose, never computed as version-1, because renumbering can leave gaps.
 type pairedStandResult struct {
-	ctx      context.Context
-	dsn      string
-	version  int64
-	baseline int64
-	pool     *pgxpool.Pool
-	ids      rollbackIDs
+	ctx          context.Context
+	dsn          string
+	version      int64
+	indexVersion int64
+	baseline     int64
+	pool         *pgxpool.Pool
+	ids          rollbackIDs
 }
 
-func pairedStand(t *testing.T, prefix string) pairedStandResult {
+func pairedMigrationVersion(t *testing.T, suffix string) int64 {
 	t.Helper()
-	ctx, dsn := standIsolatedDB(t, prefix)
-	files, err := filepath.Glob("migrations/*_eval_paired_admission.sql")
+	files, err := filepath.Glob("migrations/*_" + suffix)
 	if err != nil || len(files) != 1 {
-		t.Fatalf("paired admission migration: %v %v", files, err)
+		t.Fatalf("paired admission migration %s: %v %v", suffix, files, err)
 	}
 	numeric, _, _ := strings.Cut(filepath.Base(files[0]), "_")
 	version, err := strconv.ParseInt(numeric, 10, 64)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.MigrateTo(ctx, dsn, version-1); err != nil {
+	return version
+}
+
+func pairedStand(t *testing.T, prefix string) pairedStandResult {
+	t.Helper()
+	ctx, dsn := standIsolatedDB(t, prefix)
+	version := pairedMigrationVersion(t, "eval_paired_admission.sql")
+	indexVersion := pairedMigrationVersion(t, "eval_paired_candidate_idx.sql")
+	if err := store.MigrateTo(ctx, dsn, indexVersion-1); err != nil {
 		t.Fatal(err)
 	}
 	pool, err := store.OpenPool(ctx, dsn)
@@ -60,7 +69,7 @@ func pairedStand(t *testing.T, prefix string) pairedStandResult {
 	if err := pool.QueryRow(ctx, `SELECT max(version_id) FROM goose_db_version WHERE is_applied`).Scan(&baseline); err != nil {
 		t.Fatal(err)
 	}
-	return pairedStandResult{ctx: ctx, dsn: dsn, version: version, baseline: baseline, pool: pool, ids: rollbackOwner(ctx, t, pool)}
+	return pairedStandResult{ctx: ctx, dsn: dsn, version: version, indexVersion: indexVersion, baseline: baseline, pool: pool, ids: rollbackOwner(ctx, t, pool)}
 }
 
 type pairedSchemaFacts struct {
@@ -92,7 +101,7 @@ func (s pairedStandResult) facts(t *testing.T) pairedSchemaFacts {
 	return f
 }
 
-// requireSchema asserts the whole 00614 schema is either applied or absent,
+// requireSchema asserts both paired migrations are either applied or absent,
 // with the goose version recorded to match.
 func (s pairedStandResult) requireSchema(t *testing.T, up bool) {
 	t.Helper()
@@ -111,12 +120,20 @@ func (s pairedStandResult) requireSchema(t *testing.T, up bool) {
 	}
 }
 
+func (s pairedStandResult) requireIndexStage(t *testing.T, hasIndex bool) {
+	t.Helper()
+	want := pairedSchemaFacts{applied: s.indexVersion, perCandidate: hasIndex, oldIndex: true}
+	if got := s.facts(t); got != want {
+		t.Fatalf("index stage schema = %+v, want %+v", got, want)
+	}
+}
+
 type pairedEval struct {
 	id, a, b uuid.UUID
 }
 
 // seedEval inserts an eval with candidates a and b. The paired column exists
-// only once 00614 is applied, so a paired eval can be seeded only then.
+// only once the paired admission migration is applied.
 func (s pairedStandResult) seedEval(t *testing.T, paired bool, status, summary string) pairedEval {
 	t.Helper()
 	e := pairedEval{id: uuid.New(), a: uuid.New(), b: uuid.New()}
@@ -171,6 +188,49 @@ func (s pairedStandResult) requireDownRefused(t *testing.T, message string) {
 	s.requireSchema(t, true)
 }
 
+func TestEvalPairedAdmissionIndexGuardLiveDB(t *testing.T) {
+	for _, state := range []string{"missing", "invalid"} {
+		t.Run(state, func(t *testing.T) {
+			s := pairedStand(t, "evpaired_idx_")
+			if err := store.MigrateTo(s.ctx, s.dsn, s.indexVersion); err != nil {
+				t.Fatal(err)
+			}
+			s.requireIndexStage(t, true)
+			mustExec(s.ctx, t, s.pool, `DROP INDEX eval_trials_one_running_per_candidate_idx`)
+			if state == "invalid" {
+				// Two different evals can each have ordinal 1 running. A concurrent
+				// unique build on ordinal alone fails and leaves an invalid index.
+				for range 2 {
+					e := s.seedEval(t, false, "running", `{}`)
+					s.seedTrial(t, e, e.a, 1, "running")
+				}
+				_, err := s.pool.Exec(s.ctx, `CREATE UNIQUE INDEX CONCURRENTLY eval_trials_one_running_per_candidate_idx
+					ON eval_trials (ordinal) WHERE status = 'running'`)
+				if err == nil || pairedPgError(t, err).Code != "23505" {
+					t.Fatalf("expected duplicate ordinals to leave an invalid index: %v", err)
+				}
+				var invalid bool
+				if err := s.pool.QueryRow(s.ctx, `SELECT NOT indisvalid FROM pg_index
+					WHERE indexrelid='eval_trials_one_running_per_candidate_idx'::regclass`).Scan(&invalid); err != nil || !invalid {
+					t.Fatalf("expected an invalid index: invalid=%t err=%v", invalid, err)
+				}
+			}
+			if err := store.MigrateTo(s.ctx, s.dsn, s.version); err == nil || !strings.Contains(err.Error(), pairedIndexRequired) {
+				t.Fatalf("Up did not refuse the %s index: %v", state, err)
+			}
+			s.requireIndexStage(t, state == "invalid")
+			// Rolling back the index stage lets the next attempt rebuild it.
+			if err := store.MigrateDownTo(s.ctx, s.dsn, s.baseline); err != nil {
+				t.Fatal(err)
+			}
+			if err := store.MigrateTo(s.ctx, s.dsn, s.version); err != nil {
+				t.Fatal(err)
+			}
+			s.requireSchema(t, true)
+		})
+	}
+}
+
 func TestEvalPairedAdmissionMigrationLiveDB(t *testing.T) {
 	t.Run("up_applied", func(t *testing.T) {
 		s := pairedStand(t, "evpaired_up_")
@@ -188,6 +248,10 @@ func TestEvalPairedAdmissionMigrationLiveDB(t *testing.T) {
 		if err := s.pool.QueryRow(s.ctx, `SELECT paired FROM evals WHERE id=$1`, fresh.id).Scan(&paired); err != nil || paired {
 			t.Fatalf("paired must default to false: paired=%t err=%v", paired, err)
 		}
+		if err := store.MigrateDownTo(s.ctx, s.dsn, s.indexVersion); err != nil {
+			t.Fatal(err)
+		}
+		s.requireIndexStage(t, true)
 	})
 
 	t.Run("mode_freeze", func(t *testing.T) {
@@ -439,8 +503,11 @@ func TestEvalPairedAdmissionMigrationLiveDB(t *testing.T) {
 	t.Run("contention_up", func(t *testing.T) {
 		s := pairedStand(t, "evpaired_cup_")
 		e := s.seedEval(t, false, "running", `{}`)
+		if err := store.MigrateTo(s.ctx, s.dsn, s.indexVersion); err != nil {
+			t.Fatal(err)
+		}
 		contend(t, s, e.id, func(ctx context.Context) error { return store.MigrateTo(ctx, s.dsn, s.version) })
-		s.requireSchema(t, false)
+		s.requireIndexStage(t, true)
 		if err := store.MigrateTo(s.ctx, s.dsn, s.version); err != nil {
 			t.Fatalf("migration after the blocker released: %.300v", err)
 		}

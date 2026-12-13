@@ -204,7 +204,7 @@ An administrator turns on paired creation with `UZI_EVAL_PAIRED_ADMISSION_ENABLE
 
 ### Upgrade and migration
 
-Migration `00614_eval_paired_admission.sql` adds the mode. Before any change it takes an `ACCESS EXCLUSIVE` lock on the `eval_trials` and `evals` tables with a 5-second lock timeout. If it cannot get the locks in time, or the statements deadlock, the migration rolls back and the API exits at boot. Kubernetes and the packaged compose stack (`deploy/compose/compose.yaml`, `restart: unless-stopped`) restart the API and retry on their own. The root development `docker-compose.yml` has no restart policy: run `docker compose up -d api` after the blocker clears.
+Migration `00614_eval_paired_candidate_idx.sql` builds the per-candidate index concurrently while the old index still enforces sequential admission. If the build is interrupted, retrying replaces the leftover index. Migration `00615_eval_paired_admission.sql` takes `ACCESS EXCLUSIVE` locks on `eval_trials` and `evals` with a 5-second lock timeout, verifies the new index is ready and valid, then adds the paired mode and replaces the old gate. If that index check fails, repair the concurrent index before retrying. If the mode migration cannot get the locks in time, or the statements deadlock, it rolls back and the API exits at boot. Kubernetes and the packaged compose stack (`deploy/compose/compose.yaml`, `restart: unless-stopped`) restart the API and retry on their own. The root development `docker-compose.yml` has no restart policy. Run `docker compose up -d api` after the blocker clears.
 
 The migration adds a database gate on running trials. It keeps one running trial per candidate for every eval, and for a sequential eval still allows one running trial in total. Product code writes at `READ COMMITTED` and keeps the sequential behavior. Raw SQL at `REPEATABLE READ` or `SERIALIZABLE` can receive a serialization failure (`40001`) on a legal first transition to running while another transaction updates the same eval row, which the previous index did not do.
 
@@ -220,11 +220,11 @@ Roll back in this order:
 
 1. Turn `UZI_EVAL_PAIRED_ADMISSION_ENABLED` off.
 2. Wait until no paired eval has two running trials and no stopped paired eval has a running peer, or cancel those evals. Confirm, cancel or delete every unconfirmed paired draft: after the rollback its mode would be gone while its reviewed revision stayed the same. Only each draft's owner can do this; find them with `SELECT id, owner_user_id FROM evals WHERE paired AND status = 'draft'`.
-3. Stop all API replicas of this release. A running or restarting API of this release applies 00614 again at boot.
-4. Run goose down one version at a time, from the newest applied version down to and including 00614, and stop at the older release's head version (the highest migration that release ships). Never go below it. After any step or crash, rediscover the version with `SELECT max(version_id) FROM goose_db_version WHERE is_applied`. Down takes the same locks as Up and refuses, naming the cause, if step 2 is incomplete:
-   - `refusing to roll back 00614: a paired eval has two running trials; cancel it or wait for its round to finish`
-   - `refusing to roll back 00614: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel`
-   - `refusing to roll back 00614: an unconfirmed paired draft would lose its mode; delete it or confirm it first`
+3. Stop all API replicas of this release. A running or restarting API of this release reapplies the migrations at boot.
+4. Run goose down one version at a time through the paired mode migration (00615) and its index migration (00614). Stop at the older release's head version (the highest migration that release ships). Never go below it. After any step or crash, rediscover the version with `SELECT max(version_id) FROM goose_db_version WHERE is_applied`. The mode migration's Down takes the same locks as Up and refuses, naming the cause, if step 2 is incomplete. The index migration's Down then removes the per-candidate index concurrently.
+   - `refusing to roll back 00615: a paired eval has two running trials; cancel it or wait for its round to finish`
+   - `refusing to roll back 00615: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel`
+   - `refusing to roll back 00615: an unconfirmed paired draft would lose its mode; delete it or confirm it first`
 5. Start the older binaries only at the older release's head version. Unfinished paired evals continue under sequential admission, and the paired flag is forgotten.
 
 ## Use an organization-funded provider

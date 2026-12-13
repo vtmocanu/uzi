@@ -298,6 +298,7 @@ an ended request or an earlier failure can leave it undone, so a failed cancel i
 simply retried (the revoke is idempotent). Delete is refused while the
 peer runs. Rollback is ordered: flag off, no two running trials, no stopped eval
 with a running peer and no unconfirmed paired draft (its reviewed revision would
-silently change meaning), API stopped, goose down from the newest version through
-00614 to the older release's head, then the older binaries; Down refuses with a
-named message otherwise.
+silently change meaning), API stopped, then goose down through the paired mode
+migration (00615) and its concurrent index migration (00614) to the older
+release's head before starting the older binaries. The mode migration's Down
+refuses with a named message if the paired state is unsafe to roll back.

@@ -12,7 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// paired_admission_gate_livedb_test.go drives 00614's eval_trials_running_gate trigger and the per-candidate
+// paired_admission_gate_livedb_test.go drives the eval_trials_running_gate trigger and the per-candidate
 // unique index with raw SQL, below the service: a sequential eval admits one running trial, a paired eval the
 // two trials of one ordinal, and every transition into running serializes on the eval row.
 
