@@ -1380,7 +1380,7 @@ export interface ClaimConfig {
    *  claim of an upgraded API, which makes it the worker's lead-config reporting activation signal. */
   default_effort_source?: LeadEffortSource;
   /** Issue #5115: true only when the source that supplied `default_effort` is uzi's own built-in
-   *  default, so a provider model-map level may replace it. A run override, schedule, template pin,
+   *  default, so a provider model-map level may replace it. A run override, template pin,
    *  eval candidate pin, explicit reviewer effort, the owner's account level and the owner's Runtime
    *  default are explicit and leave it absent. Carried on every claim that ships an effort except a
    *  cross-check checker (its `cross_check.effort_source` decides). Absent from an older API. */

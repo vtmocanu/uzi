@@ -362,7 +362,8 @@ export interface ProviderEffortDecision<E extends string> {
  *   candidate pin, explicit reviewer effort, account level, account Runtime default) stands.
  * - absent (or no entry: a vendor run): no change.
  * Decide from the `*_builtin` flag; a cross-check checker, which has no flag, passes its
- *   `cross_check.effort_source === "cross-check default"` as `requestedIsBuiltin`.
+ *   `cross_check.effort_source === "cross-check default"` as `requestedIsBuiltin`, and a pass whose
+ *   effort uzi chooses itself (summary, plan coverage) passes `true`.
  */
 export function resolveProviderEffort<E extends string>(
   entry: { readonly effort?: ProviderModelEffort } | undefined,
