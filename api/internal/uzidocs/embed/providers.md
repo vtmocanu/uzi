@@ -122,10 +122,10 @@ older runs keep theirs ([What a run keeps](#what-a-run-keeps)).
   per gateway model name.
 - **Precedence, per model call.**
   - **`off`** sends no reasoning effort for that model, whatever was requested: a run override, a
-    schedule pin, a template pin and your saved preference are all suppressed.
+    template pin and your saved preference are all suppressed.
   - **A level** replaces only uzi's own built-in default: medium for the lead, high for cross-check
     and grading, low for the Codex summary and Now passes, and the passes that sent no effort
-    before. Every explicit choice still wins over it: a run override, a schedule or template pin,
+    before. Every explicit choice still wins over it: a run override, a template pin,
     an eval candidate pin, an explicit reviewer effort, your account's effort level and your
     account's **Runtime default**.
   - Each model call resolves against the entry of the model it uses, so a subagent on another
@@ -174,7 +174,7 @@ older runs keep theirs ([What a run keeps](#what-a-run-keeps)).
   other reasons ("no worker that supports model providers is online" and the like).
 - **Enable it only after every API replica is upgraded.** There is no feature flag. An API
   replica that predates this change does not know the `effort` key or the capability, so it does not
-  gate placement on it. Save an `effort` on a provider (Settings, `--model-effort` or the API) only
+  gate claiming or delivery on it. Save an `effort` on a provider (Settings, `--model-effort` or the API) only
   once no old replica is serving. The api rolls before the workers; effort-bearing work waits for an
   upgraded worker.
 - **A pinned ephemeral job image without the capability fails the job.** A provider job whose

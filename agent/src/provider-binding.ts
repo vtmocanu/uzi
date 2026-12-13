@@ -358,10 +358,11 @@ export interface ProviderEffortDecision<E extends string> {
  * - `off`: send nothing. Reported as a change when a level was requested or the request was uzi's built-in
  *   default (including a pass that sends nothing and lets the engine apply its own default).
  * - a level: replaces the request only when `requestedIsBuiltin` (the claim's `*_builtin` flag, or a pass
- *   whose effort uzi chooses itself); an explicit request (run override, schedule, template pin, eval
+ *   whose effort uzi chooses itself); an explicit request (run override, template pin, eval
  *   candidate pin, explicit reviewer effort, account level, account Runtime default) stands.
  * - absent (or no entry: a vendor run): no change.
- * Decide from the `*_builtin` flag only, never from an effort source token.
+ * Decide from the `*_builtin` flag; a cross-check checker, which has no flag, passes its
+ *   `cross_check.effort_source === "cross-check default"` as `requestedIsBuiltin`.
  */
 export function resolveProviderEffort<E extends string>(
   entry: { readonly effort?: ProviderModelEffort } | undefined,

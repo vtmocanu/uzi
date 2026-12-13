@@ -819,7 +819,7 @@ type ClaimConfig struct {
 	DefaultEffortSource *string `json:"default_effort_source,omitempty"`
 	// DefaultEffortBuiltin is true only when the source that actually supplied the shipped DefaultEffort is
 	// uzi's own built-in default (issue #5115), so a provider model-map level may replace it. A run override,
-	// schedule, template pin, eval candidate pin, explicit reviewer effort, the owner's account level and the
+	// template pin, eval candidate pin, explicit reviewer effort, the owner's account level and the
 	// owner's Runtime default are all explicit choices and leave it false. Unlike DefaultEffortSource it is
 	// carried on every claim that ships an effort (lead lanes, review, judge, job, eval trial and eval grade;
 	// chat has its own config type), never a cross-check checker (its cross_check.effort_source decides).

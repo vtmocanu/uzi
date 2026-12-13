@@ -250,7 +250,9 @@ func newProviderCmd(env Env, gf *globalFlags) *cobra.Command {
 			"The effort check sends one request carrying the effort setting a real run sends, to the provider's\n" +
 			"mapped probe model, and reports whether the gateway accepted it. Pass --effort " + strings.Join(crossCheckEffortLevels, ", ") + "\n" +
 			"to choose the level. Without --effort the level is your own effort preference for this provider's\n" +
-			"engine; when that preference is Runtime default, no effort level is sent and the check is not run.\n" +
+			"engine; when that preference is Runtime default, no effort level is sent and the check is not run;\n" +
+			"when it is uzi's built-in default, a level set on the probe model's entry (--model-effort) is tested\n" +
+			"instead. A probe model whose entry is off is never sent an effort: the check is not run, even with --effort.\n" +
 			"A pass means only that the gateway accepted this one request; it may ignore effort, or behave\n" +
 			"differently for another model, a run override or a subagent. No result certifies that the gateway\n" +
 			"is fully compatible with its engine. The provider needs its key (added in the web Settings) to be\n" +
@@ -313,7 +315,7 @@ func newProviderCmd(env Env, gf *globalFlags) *cobra.Command {
 			return nil
 		},
 	}
-	test.Flags().StringVar(&tEffort, "effort", "", "effort level to check: "+strings.Join(crossCheckEffortLevels, ", ")+" (default: your effort preference for the provider's engine)")
+	test.Flags().StringVar(&tEffort, "effort", "", "effort level to check: "+strings.Join(crossCheckEffortLevels, ", ")+" (default: your effort preference for the provider's engine; a probe model set to effort off is never checked)")
 
 	retire := &cobra.Command{
 		Use:   "retire <name|id>",
@@ -634,7 +636,7 @@ const (
 	modelEffortFlagUsage = "alias=LEVEL|off, repeatable; LEVEL is low, medium, high, xhigh or max, off sends no effort for that model; the alias must also be given with --model"
 	modelEffortHelp      = "--model-effort alias=LEVEL|off sets the reasoning effort for one mapped model and is repeatable; the alias\n" +
 		"must also be given with --model. LEVEL is low, medium, high, xhigh or max and replaces only uzi's built-in default:\n" +
-		"any explicit choice (a run override, a schedule or template pin, your saved preference, an eval pin) still wins.\n" +
+		"any explicit choice (a run override, a template pin, your saved preference, an eval pin) still wins.\n" +
 		"off sends no effort for that model whatever was requested. Without it the run's own effort applies.\n\n"
 )
 

@@ -3164,14 +3164,14 @@ after the last colon is read as the context window.
 
 `--model-effort alias=LEVEL|off` is repeatable on `create` and `edit` and sets the reasoning effort
 of one mapped model. `LEVEL` is `low`, `medium`, `high`, `xhigh` or `max` and replaces only uzi's
-built-in default for that model: any explicit choice (a run override, a schedule or template pin,
-your saved preference, an eval pin) still wins. `off` sends no effort for that model whatever was requested. Without the flag
+built-in default for that model: any explicit choice (a run override, a template pin, your
+saved preference, an eval pin) still wins. `off` sends no effort for that model whatever was requested. Without the flag
 the run's own effort applies. The alias (matched without regard to case) must also be given with
 `--model`; an alias with no `--model`, a repeated alias, a value without `=` and a value other than
 the six words are usage errors (exit 2), and so is the same gateway model set `off` on one alias and
 not `off` on another. On a Codex provider, `off` for a gateway model name that matches one of the
 Codex runtime's built-in model names (the match is broader than equality, see the page linked
-below) is refused the same way (`invalid provider profile: ...`) before anything is sent. `edit` replaces the
+below) is refused the same way (`invalid provider profile: ...`) before anything is written. `edit` replaces the
 whole model map, so `--model-effort` needs `--model` there (a usage error without it) and an effort
 you do not repeat is dropped. `list` shows an effort after the entry as `alias=model[:window] (effort
 X)`, and `--json` carries `effort` on each model entry. See [Per-model reasoning
