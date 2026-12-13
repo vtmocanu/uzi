@@ -664,7 +664,8 @@ describe("EvalNew", () => {
   it("offers Run A and B together unchecked, describes it, and sends no paired field for a sequential eval", async () => {
     renderForm();
     await fillValid();
-    const paired = screen.getByRole("checkbox", { name: /^Run A and B together/ }) as HTMLInputElement;
+    // The exact name pins that the hint is the description only, not repeated in the name.
+    const paired = screen.getByRole("checkbox", { name: "Run A and B together" }) as HTMLInputElement;
     expect(paired.checked).toBe(false);
     const hint = document.getElementById(paired.getAttribute("aria-describedby") ?? "")?.textContent ?? "";
     expect(hint).toMatch(/each round's A and B trials at the same time/);
@@ -685,7 +686,7 @@ describe("EvalNew", () => {
     await fillValid();
     fireEvent.click(screen.getByRole("checkbox", { name: /^Run A and B together/ }));
     const candidates = screen.getByRole("heading", { name: "Candidates" }).parentElement as HTMLElement;
-    expect(candidates.textContent).toMatch(/Each round runs A's and B's trials together\./);
+    expect(candidates.textContent).toMatch(/Each round admits A's and B's trials together\./);
     expect(candidates.textContent).not.toMatch(/Trials run one at a time\./);
     fireEvent.click(submitButton());
     await screen.findByText("Eval detail page");

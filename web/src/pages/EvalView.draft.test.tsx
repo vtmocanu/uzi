@@ -477,7 +477,7 @@ describe("draft review: the admission mode", () => {
 
     fireEvent.click(confirmButton());
     await screen.findByText(
-      "Revision 1 confirmed. The first round's trials have started together; later rounds follow once each round finishes.",
+      "Revision 1 confirmed. The first round's trials were admitted together; later rounds follow once each round finishes.",
     );
     expect(screen.queryByText(/the others follow one at a time/)).toBeNull();
     const started = async () =>

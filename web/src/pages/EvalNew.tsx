@@ -210,7 +210,7 @@ export function EvalNew() {
           <SectionHeading id="candidates-form-heading">Candidates</SectionHeading>
           <p className="max-w-prose text-sm text-muted">
             Each candidate is a harness and model run on the issue up to three times.{" "}
-            {form.paired ? "Each round runs A's and B's trials together." : "Trials run one at a time."}
+            {form.paired ? "Each round admits A's and B's trials together." : "Trials run one at a time."}
           </p>
           <div className="grid gap-4 lg:grid-cols-2">
             {(["a", "b"] as const).map((label) => (
@@ -595,8 +595,8 @@ function ProviderField({
   );
 }
 
-// The admission mode is chosen here and nowhere else: the server freezes it at create, so a draft
-// cannot switch it later. Sequential stays the default and sends no field at all.
+// The admission mode is chosen at create (here, or `uzi eval create --paired`): the server freezes it,
+// so a draft cannot switch it later. Sequential stays the default and sends no field at all.
 function PairedField({ checked, onChange }: { checked: boolean; onChange: (paired: boolean) => void }) {
   return (
     <label
@@ -610,11 +610,14 @@ function PairedField({ checked, onChange }: { checked: boolean; onChange: (paire
         type="checkbox"
         className="mt-0.5 h-4 w-4 shrink-0 accent-brand"
         checked={checked}
+        aria-labelledby="eval-paired-label"
         aria-describedby="eval-paired-hint"
         onChange={(e) => onChange(e.target.checked)}
       />
       <span>
-        <span className="block font-medium">Run A and B together</span>
+        <span id="eval-paired-label" className="block font-medium">
+          Run A and B together
+        </span>
         <span id="eval-paired-hint" className="mt-0.5 block max-w-prose text-muted">
           Admits each round's A and B trials at the same time, so the eval can hold two run slots at once. A round
           starts after the previous round's runs finish. An administrator must enable paired admission on this

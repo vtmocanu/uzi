@@ -89,7 +89,7 @@ describe.each(["dawn", "ember"])("Run A and B together at %s, 390px", (theme) =>
     await userEvent.click(screen.getByText("Run A and B together"));
     expect(box.checked).toBe(true);
     const candidates = screen.getByRole("heading", { name: "Candidates" }).parentElement as HTMLElement;
-    expect(candidates.textContent).toMatch(/Each round runs A's and B's trials together\./);
+    expect(candidates.textContent).toMatch(/Each round admits A's and B's trials together\./);
 
     // The keyboard reaches it from the last candidate field with the visible ring; Space toggles it.
     const trialsB = within(screen.getByRole("group", { name: /Candidate B/ })).getByLabelText("Trials");

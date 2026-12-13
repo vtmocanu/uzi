@@ -2344,8 +2344,8 @@ choices.
   `--provider-id` take `label=value` per candidate; `--base <sha>` pins the base commit;
   `--spend-threshold <usd>` stops admitting trials once finalized metered cost reaches it;
   `--paired` admits both candidates' trials of each round together instead of one trial at a
-  time (the default), and needs an instance with paired admission enabled (otherwise the create
-  fails with a 409, `paired_admission_disabled`); the draft's `Admission` row shows which mode applies;
+  time (the default), and needs an instance with paired admission enabled (a flag-off instance
+  refuses with a 409, `paired_admission_disabled`; an older server rejects the unknown field); the draft's `Admission` row shows which mode applies;
   `--idempotency-key` makes a retried create return the same draft. Use `--publish local` or
   `--publish draft-pr` to override the repo policy for this eval. Draft publishing requires a
   verified, supported GitHub repository.

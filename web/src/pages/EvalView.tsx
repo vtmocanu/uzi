@@ -307,7 +307,7 @@ function confirmedNotice(next: EvalViewData, revision: number): Notice {
     return {
       tone: "success",
       text: next.admission_summary.paired
-        ? `Revision ${revision} confirmed. The first round's trials have started together; later rounds follow once each round finishes.`
+        ? `Revision ${revision} confirmed. The first round's trials were admitted together; later rounds follow once each round finishes.`
         : `Revision ${revision} confirmed. The first trial has started; the others follow one at a time.`,
     };
   }
