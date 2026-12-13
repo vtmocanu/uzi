@@ -345,8 +345,11 @@ var visibilityTable = map[string]visEntry{
 	// workersvc/eval_settings.go (#5115): FreezeEvalTrialSettings reads only the model_map of the
 	// candidate's own server-frozen provider revision, in the transaction that admitted that candidate,
 	// to decide whether its built-in effort may be replaced; it returns no secret and no other row.
+	// handler/run_lead_config.go (#5115): after GetRun / GetRunForViewer authorized the run (owner or
+	// admin), it reads the model_map of that run's own server-frozen revision only to set the boolean
+	// provider_effort_off marker per lead phase; no model name, key or other row reaches the response.
 	"GetModelProviderRevision": {class: classIdentity, must: []string{"WHERE provider_id = $1 AND revision = $2"},
-		callers: []string{"handler/providers.go", "handler/providers_admin.go", "workersvc/cross_check_same_model.go", "workersvc/eval_settings.go"}},
+		callers: []string{"handler/providers.go", "handler/providers_admin.go", "handler/run_lead_config.go", "workersvc/cross_check_same_model.go", "workersvc/eval_settings.go"}},
 	"GetProviderBindingKeyByID": {class: classIdentity, must: []string{"WHERE id = $1 AND user_id = $2"},
 		callers: []string{"workersvc/provider_claim.go", "workersvc/provider_source.go"}},
 	// The grading input reader checks the owner, exact claim and frozen key
