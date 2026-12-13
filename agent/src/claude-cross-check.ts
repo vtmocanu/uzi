@@ -493,9 +493,11 @@ function providerGradeText(frame: Record<string, unknown>, forms: readonly strin
 
 /**
  * The one record a refused grade leaves in the worker log: the class and the byte length, built from the error's own
- * two fields (an allowlisted class, a non-negative safe integer) and never from the result. It is written only when
- * no protected form occurs in it, at any length, and the logger's own diagnostic redaction leaves it unchanged; a
- * logger with no such redaction is not given it. Any failure of the logger is swallowed: it never changes the outcome.
+ * two fields (an allowlisted class, a non-negative safe integer) and never from the result. The check covers the
+ * record's own content, `{level, msg, reason, bytes}`: it is written only when no lane form occurs in that content, at
+ * any length, and the logger's own diagnostic redaction leaves it unchanged; a logger with no such redaction is not
+ * given it. The logger adds its own `ts` and base fields to the line, which this check does not cover. Any failure of
+ * the logger is swallowed: it never changes the outcome.
  */
 function logGradeRejection(log: Logger, error: InvalidEvalGradeResult, forms: readonly string[]): void {
   try {
@@ -760,7 +762,9 @@ export class ClaudeCrossCheck {
         if (em.payload["event"] === "result") {
           resultPosted = true;
           const usage = provider ? stripProviderCost(em) : em;
-          // A grade's usage payload carries no errors[]: the SDK's text for an exhausted retry (schema-validation messages) is not posted.
+          // On the retries-exhausted frame a grade's usage payload carries an empty errors[]: the SDK's text for an exhausted
+          // retry (schema-validation messages) is not posted. Another failed grade subtype (error_during_execution,
+          // error_max_turns) still posts the SDK's errors[], as it did before this change.
           await gradeUsage({ ...usage.payload, ...(grading && retriesExhausted ? { errors: [] } : {}), is_error: isErrorResult(resultFrame) });
         }
       }

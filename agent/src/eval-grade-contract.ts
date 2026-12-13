@@ -132,9 +132,10 @@ function classifyUnparsable(text: string): EvalGradeRejection {
   return "not_json";
 }
 
-// Return only the validated JSON values. The raw text of the provider-bound lane can carry
-// discarded duplicate members whose bytes must never leave the worker; vendor grading passes
-// the canonical serialization of the SDK-decoded carrier instead, which has no duplicates.
+// Return only the validated JSON values. The raw text this validator reads (the Claude provider-bound lane's
+// result and the Codex lane's final answer, vendor and provider) can carry discarded duplicate members whose
+// bytes must never leave the worker; a Claude VENDOR grade passes the canonical serialization of the
+// SDK-decoded carrier instead, which has no duplicates.
 export function validateEvalGradeResult(text: string, scrub?: TextRedactor): string {
   const bytes = Buffer.byteLength(text);
   const fail = (reason: EvalGradeRejection = "shape"): never => { throw new InvalidEvalGradeResult(reason, bytes); };
@@ -148,8 +149,9 @@ export function validateEvalGradeResult(text: string, scrub?: TextRedactor): str
   try {
     // The parse validates syntax. Inspect member tokens in the original text,
     // including escaped names and duplicates, before rounding or replacement.
-    // These checks constrain raw text, which only the provider-bound lane has: a
-    // vendor grade arrives as the canonical serialization of the SDK-decoded carrier.
+    // These checks constrain raw text, which the Claude provider-bound lane and the Codex lane (vendor and
+    // provider) pass. A Claude vendor grade arrives as the canonical serialization of the SDK-decoded
+    // carrier, so these token checks cannot see its original spellings.
     for (const token of text.matchAll(/"(?:[^"\\]|\\.)*"/gs)) {
       const member = /\s*:\s*([^,}\]\s]+)/y;
       member.lastIndex = token.index + token[0].length;

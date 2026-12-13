@@ -8,7 +8,9 @@
 //   structured_output the frame happens to carry is ignored.
 //
 // A refused grade leaves one worker-log record, `eval grade result rejected`, naming its class and byte length and
-// nothing of the result, and only when the logger can prove the record carries no protected form.
+// nothing of the result, and only when no lane form occurs in the record's own fields (level, message, class and
+// bytes) and the logger's diagnostic redaction leaves them unchanged. The `ts` and base fields the logger adds to the
+// line are outside that check.
 //
 // This file imports by name only what existed before the change, so it also loads, and fails, on the old code: the
 // one new runtime export is read through the namespace.
@@ -225,6 +227,24 @@ describe("a provider-bound grade reads its raw result text", () => {
     const out = await run(claimOf(), [initFrame(), success(raw)]);
     assert.deepEqual(rejection(out), { reason: "scrub", bytes: byteLength(raw) });
   });
+
+  it("a raw key form inside a discarded duplicate member is scrub, with the text's bytes", async () => {
+    // The parse keeps the last `findings` and drops the first, so the decoded grade is clean: only the scan of the raw text sees the key.
+    const raw = canonical(gradeOf()).replace('"findings":[]', `"findings":["${GATEWAY_VALUE}"],"findings":[]`);
+    assert.ok(KEY_FORMS.some(form => raw.includes(form)), "control: the raw text carries a key form");
+    assert.equal(canonical(JSON.parse(raw)), canonical(gradeOf()), "control: the parse discards the member that carries it");
+    const out = await run(claimOf(), [initFrame(), success(raw)]);
+    assert.deepEqual(rejection(out), { reason: "scrub", bytes: byteLength(raw) });
+  });
+
+  it("a text past the result cap that carries a key form is shape, not scrub, with the text's bytes", async () => {
+    // The cap is weighed before the key forms: this text names the key and is also past the cap.
+    const raw = `${GATEWAY_VALUE} ${"x".repeat(64 * 1024)}`;
+    assert.ok(byteLength(raw) > 64 * 1024, "control: the text is past the cap");
+    assert.ok(KEY_FORMS.some(form => raw.includes(form)), "control: and carries a key form");
+    const out = await run(claimOf(), [initFrame(), success(raw)]);
+    assert.deepEqual(rejection(out), { reason: "shape", bytes: byteLength(raw) });
+  });
 });
 
 describe("the grade briefs", () => {
@@ -313,6 +333,20 @@ describe("a refused grade leaves one record naming its class and bytes", () => {
     assert.deepEqual(onlyRecord(lines), { level: "warn", msg: REJECTED, reason: "shape", bytes });
   });
 
+  it("vendor, a carrier past the result cap that also carries the token: shape, not scrub, with the exact length", async () => {
+    const { logger, lines } = recordingLogger();
+    // The 3-byte spread of the test above, with the token in every criterion's evidence: the cap is weighed before the token.
+    const carrier = gradeOf({ evidence: `Observed ${TOKEN} in the export`, findings: Array.from({ length: 20 }, () => "一".repeat(1100)) });
+    const bytes = byteLength(canonical(carrier));
+    assert.ok(canonical(carrier).includes(TOKEN), "control: the carrier carries the token");
+    assert.ok(boundedWalk(carrier, contract.EVAL_GRADE_CARRIER_LIMITS).ok, "control: the walk admits it");
+    assert.ok(bytes > 64 * 1024, `control: it serializes past the cap, ${bytes}`);
+    const out = await run(claimOf(TOKEN), vendorFrames(carrier), { log: logger });
+    assert.deepEqual(rejection(out), { reason: "shape", bytes });
+    assert.deepEqual(onlyRecord(lines), { level: "warn", msg: REJECTED, reason: "shape", bytes });
+    assert.equal(carries(lines, TOKEN), false);
+  });
+
   it("vendor, the token in the carrier: scrub with the carrier's bytes", async () => {
     const { logger, lines } = recordingLogger();
     const carrier = gradeOf({ evidence: `Observed ${TOKEN} in the export` });
@@ -361,6 +395,20 @@ describe("a refused grade leaves one record naming its class and bytes", () => {
       assert.deepEqual(onlyRecord(lines), { level: "warn", msg: REJECTED, reason: "scrub", bytes: byteLength(raw) });
       assert.equal(rejection(out).reason, "scrub");
       assert.ok(KEY_FORMS.every(form => !carries(lines, form)));
+    });
+
+    it("a credential that spells the seam of the record: the record is withheld, whatever the logger redacts", async () => {
+      // `recordingLogger` redacts nothing, so only the lane's own forms can withhold the record.
+      const seam = ["rejected", "reason"].join('","') + '":"' + "shape";
+      const { logger, lines } = recordingLogger();
+      const claim = { ...claimOf(), secrets: { forge_pat: "", provider: { ...binding(), credential: seam } } } as unknown as ClaimResponse;
+      const raw = canonical(gradeOf({ score: 6 }));
+      assert.ok(JSON.stringify({ level: "warn", msg: REJECTED, reason: "shape", bytes: byteLength(raw) }).includes(seam),
+        "control: the credential is a seam of the record this refusal would write");
+      const out = await run(claim, [initFrame(), success(raw)], { log: logger });
+      assert.deepEqual(rejection(out), { reason: "shape", bytes: byteLength(raw) });
+      assert.equal(records(lines).length, 0);
+      assert.equal(carries(lines, seam), false);
     });
   });
 
