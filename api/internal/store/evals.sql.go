@@ -394,8 +394,9 @@ func (q *Queries) CreateEvalTrial(ctx context.Context, arg CreateEvalTrialParams
 }
 
 const deleteEvalForOwner = `-- name: DeleteEvalForOwner :execrows
-DELETE FROM evals WHERE id = $1 AND owner_user_id = $2
-  AND status IN ('draft', 'completed', 'cancelled', 'failed')
+DELETE FROM evals WHERE evals.id = $1 AND evals.owner_user_id = $2
+  AND evals.status IN ('draft', 'completed', 'cancelled', 'failed')
+  AND (NOT evals.paired OR NOT EXISTS (SELECT 1 FROM eval_trials t WHERE t.eval_id = evals.id AND t.status = 'running'))
 `
 
 type DeleteEvalForOwnerParams struct {

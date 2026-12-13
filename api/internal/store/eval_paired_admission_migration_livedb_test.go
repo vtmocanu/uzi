@@ -69,6 +69,7 @@ type pairedSchemaFacts struct {
 	gateTrig     bool
 	perCandidate bool
 	oldIndex     bool
+	functions    int
 }
 
 func (s pairedStandResult) facts(t *testing.T) pairedSchemaFacts {
@@ -81,8 +82,10 @@ func (s pairedStandResult) facts(t *testing.T) pairedSchemaFacts {
 		EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='evals'::regclass AND tgname='evals_paired_frozen' AND NOT tgisinternal),
 		EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='eval_trials'::regclass AND tgname='eval_trials_running_gate' AND NOT tgisinternal),
 		to_regclass('eval_trials_one_running_per_candidate_idx') IS NOT NULL,
-		to_regclass('eval_trials_one_running_idx') IS NOT NULL`).Scan(
-		&f.applied, &f.column, &f.frozenTrig, &f.gateTrig, &f.perCandidate, &f.oldIndex); err != nil {
+		to_regclass('eval_trials_one_running_idx') IS NOT NULL,
+		(SELECT count(*) FROM pg_proc WHERE pronamespace=current_schema()::regnamespace
+			AND proname IN ('fn_evals_paired_frozen','fn_eval_trials_running_gate'))`).Scan(
+		&f.applied, &f.column, &f.frozenTrig, &f.gateTrig, &f.perCandidate, &f.oldIndex, &f.functions); err != nil {
 		t.Fatal(err)
 	}
 	return f
@@ -97,7 +100,12 @@ func (s pairedStandResult) requireSchema(t *testing.T, up bool) {
 	if up {
 		want = s.version
 	}
-	if f.applied != want || f.column != up || f.frozenTrig != up || f.gateTrig != up || f.perCandidate != up || f.oldIndex == up {
+	wantFunctions := 0
+	if up {
+		wantFunctions = 2
+	}
+	if f.applied != want || f.column != up || f.frozenTrig != up || f.gateTrig != up || f.perCandidate != up || f.oldIndex == up ||
+		f.functions != wantFunctions {
 		t.Fatalf("schema mismatch (want up=%t, version %d): %+v", up, want, f)
 	}
 }
@@ -367,11 +375,12 @@ func TestEvalPairedAdmissionMigrationLiveDB(t *testing.T) {
 		done := make(chan error, 1)
 		go func() { done <- migrate(bounded) }()
 
+		// Poll until the lock wait is visible or the migration returns first. The
+		// 30 second context above bounds the loop through the migration itself.
 		var waiting int
-		deadline := time.Now().Add(4 * time.Second)
 		var early error
 		returned := false
-		for waiting == 0 && time.Now().Before(deadline) && !returned {
+		for waiting == 0 && !returned {
 			if err := s.pool.QueryRow(s.ctx, `SELECT count(*) FROM pg_stat_activity
 				WHERE datname = current_database() AND pid <> pg_backend_pid()
 				  AND wait_event_type = 'Lock'
@@ -389,10 +398,7 @@ func TestEvalPairedAdmissionMigrationLiveDB(t *testing.T) {
 		}
 		if waiting == 0 {
 			release()
-			if !returned {
-				early = <-done
-			}
-			t.Fatalf("migration never waited on its first LOCK TABLE statement (returned early: %.300v)", early)
+			t.Fatalf("migration returned before any wait on its first LOCK TABLE statement was observed: %.300v", early)
 		}
 		var err2 error
 		select {

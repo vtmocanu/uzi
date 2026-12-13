@@ -69,27 +69,9 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 		return err
 	}
 	q := s.q.WithTx(tx)
-	observed, err := cancelAssignments(ctx, tx, owner, id)
+	observed, workers, err := lockAssignedWorkers(ctx, tx, q, owner, id)
 	if err != nil {
 		return err
-	}
-	var workerIDs []uuid.UUID
-	for _, assignment := range observed {
-		if assignment.worker.Valid {
-			workerIDs = append(workerIDs, uuid.UUID(assignment.worker.Bytes))
-		}
-	}
-	slices.SortFunc(workerIDs, func(a, b uuid.UUID) int { return slices.Compare(a[:], b[:]) })
-	workers := make(map[uuid.UUID]store.Worker, len(workerIDs))
-	for _, workerID := range slices.Compact(workerIDs) {
-		worker, err := q.GetWorkerForUpdate(ctx, workerID)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return errCancelClaimChanged
-		}
-		if err != nil {
-			return err
-		}
-		workers[workerID] = worker
 	}
 	if err := q.LockEvalOwner(ctx, owner); err != nil {
 		return err
@@ -100,6 +82,13 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 	}
 	switch row.Status {
 	case "completed", "failed", "cancelled":
+		// A paired eval can stop while its round peer is still running. Cancel that
+		// peer too; a sequential eval has none and keeps the plain early return.
+		if row.Paired && row.Status != "cancelled" {
+			if err := cancelStoppedTrials(ctx, tx, q, owner, row, observed, workers); err != nil {
+				return err
+			}
+		}
 		if err := q.RevokeEvalPublicationAuthority(ctx, store.RevokeEvalPublicationAuthorityParams{EvalID: id, OwnerUserID: owner}); err != nil {
 			return err
 		}
@@ -108,44 +97,16 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 	default:
 		return ErrStateConflict
 	}
-	current, err := cancelAssignments(ctx, tx, owner, id)
+	runs, err := lockAssignedRuns(ctx, tx, q, owner, row, observed)
 	if err != nil {
 		return err
 	}
-	if !slices.Equal(observed, current) {
-		return errCancelClaimChanged
-	}
-	for _, assignment := range current {
-		if err := q.LockRunUsage(ctx, assignment.id); err != nil {
-			return err
-		}
-	}
-	runs := make([]store.Run, 0, len(current))
-	for _, assignment := range current {
-		run, err := q.GetRunByIDForUpdate(ctx, assignment.id)
-		if err != nil {
-			return err
-		}
-		if run.WorkerID != assignment.worker || run.ClaimGeneration != assignment.generation {
-			return errCancelClaimChanged
-		}
-		if run.UserID != owner || run.RepoID != pgconv.UUID(row.RepoID) {
-			return ErrStateConflict
-		}
-		runs = append(runs, run)
-	}
-
 	trials := make(map[uuid.UUID]store.EvalTrial)
 	grades := make(map[uuid.UUID]gradeLifecycle)
 	for _, run := range runs {
 		switch run.Kind {
 		case runkind.EvalTrial:
-			if run.ClaimReleasedAt.Valid ||
-				(!run.WorkerID.Valid && (run.ClaimGeneration != 0 || run.Status != "queued")) ||
-				(run.WorkerID.Valid && run.ClaimGeneration < 1) {
-				return ErrStateConflict
-			}
-			trial, err := q.LockEvalTrialByRun(ctx, pgconv.UUID(run.ID))
+			trial, err := lockCancellableTrial(ctx, q, run)
 			if err != nil {
 				return err
 			}
@@ -229,6 +190,176 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 	return tx.Commit(ctx)
 }
 
+// lockAssignedWorkers reads the eval's active run assignments, then locks their
+// workers in ID order. The caller rechecks the assignments after locking the eval.
+func lockAssignedWorkers(ctx context.Context, tx pgx.Tx, q *store.Queries, owner, id uuid.UUID) ([]evalAssignment, map[uuid.UUID]store.Worker, error) {
+	observed, err := cancelAssignments(ctx, tx, owner, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	var workerIDs []uuid.UUID
+	for _, assignment := range observed {
+		if assignment.worker.Valid {
+			workerIDs = append(workerIDs, uuid.UUID(assignment.worker.Bytes))
+		}
+	}
+	slices.SortFunc(workerIDs, func(a, b uuid.UUID) int { return slices.Compare(a[:], b[:]) })
+	workers := make(map[uuid.UUID]store.Worker, len(workerIDs))
+	for _, workerID := range slices.Compact(workerIDs) {
+		worker, err := q.GetWorkerForUpdate(ctx, workerID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil, errCancelClaimChanged
+		}
+		if err != nil {
+			return nil, nil, err
+		}
+		workers[workerID] = worker
+	}
+	return observed, workers, nil
+}
+
+// lockAssignedRuns runs after the owner and eval locks. It rechecks that the
+// assignments match the pre-lock read, then locks every usage boundary and run in
+// ID order and confirms each claim is unchanged.
+func lockAssignedRuns(ctx context.Context, tx pgx.Tx, q *store.Queries, owner uuid.UUID, row store.Eval, observed []evalAssignment) ([]store.Run, error) {
+	current, err := cancelAssignments(ctx, tx, owner, row.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Equal(observed, current) {
+		return nil, errCancelClaimChanged
+	}
+	for _, assignment := range current {
+		if err := q.LockRunUsage(ctx, assignment.id); err != nil {
+			return nil, err
+		}
+	}
+	runs := make([]store.Run, 0, len(current))
+	for _, assignment := range current {
+		run, err := q.GetRunByIDForUpdate(ctx, assignment.id)
+		if err != nil {
+			return nil, err
+		}
+		if run.WorkerID != assignment.worker || run.ClaimGeneration != assignment.generation {
+			return nil, errCancelClaimChanged
+		}
+		if run.UserID != owner || run.RepoID != pgconv.UUID(row.RepoID) {
+			return nil, ErrStateConflict
+		}
+		runs = append(runs, run)
+	}
+	return runs, nil
+}
+
+// lockCancellableTrial refuses a trial run whose claim state is inconsistent,
+// then locks its trial row.
+func lockCancellableTrial(ctx context.Context, q *store.Queries, run store.Run) (store.EvalTrial, error) {
+	if run.ClaimReleasedAt.Valid ||
+		(!run.WorkerID.Valid && (run.ClaimGeneration != 0 || run.Status != "queued")) ||
+		(run.WorkerID.Valid && run.ClaimGeneration < 1) {
+		return store.EvalTrial{}, ErrStateConflict
+	}
+	return q.LockEvalTrialByRun(ctx, pgconv.UUID(run.ID))
+}
+
+// cancelStoppedTrials cancels the running trial runs of a paired eval that has
+// already stopped (failed or completed), for example after a claim refusal left
+// the other trial of its round running. It changes no eval status, writes no
+// preference rows and leaves grade runs to reconcileGrade. The caller holds the
+// worker, owner and eval locks and commits.
+func cancelStoppedTrials(ctx context.Context, tx pgx.Tx, q *store.Queries, owner uuid.UUID, row store.Eval, observed []evalAssignment, workers map[uuid.UUID]store.Worker) error {
+	runs, err := lockAssignedRuns(ctx, tx, q, owner, row, observed)
+	if err != nil {
+		return err
+	}
+	trials := make(map[uuid.UUID]store.EvalTrial)
+	for _, run := range runs {
+		switch run.Kind {
+		case runkind.EvalTrial:
+			trial, err := lockCancellableTrial(ctx, q, run)
+			if err != nil {
+				return err
+			}
+			trials[run.ID] = trial
+		case runkind.EvalGrade:
+		default:
+			return ErrStateConflict
+		}
+	}
+	if len(trials) == 0 {
+		return nil
+	}
+	var finished pgtype.Timestamptz
+	if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&finished); err != nil {
+		return err
+	}
+	for _, run := range runs {
+		if run.Kind != runkind.EvalTrial {
+			continue
+		}
+		if err := cancelTrial(ctx, tx, q, trialSettlement{eval: row, trial: trials[run.ID], run: run}, workers[uuid.UUID(run.WorkerID.Bytes)], finished); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// reconcileBeforeCommitHook lets a test interrupt reconcileStoppedEval after its
+// writes and before the commit. A non-nil error rolls the transaction back.
+var reconcileBeforeCommitHook func(ctx context.Context, tx pgx.Tx) error
+
+// reconcileStoppedEval cancels a running trial left beside a stopped paired eval.
+// It takes the locks in cancel's order and acts only on a paired eval that is
+// failed or completed; anything else commits nothing.
+func (s *Service) reconcileStoppedEval(ctx context.Context, owner, id uuid.UUID) error {
+	for range 3 {
+		err := s.reconcileStoppedEvalOnce(ctx, owner, id)
+		if errors.Is(err, errCancelClaimChanged) {
+			continue
+		}
+		return err
+	}
+	return errCancelClaimChanged
+}
+
+func (s *Service) reconcileStoppedEvalOnce(ctx context.Context, owner, id uuid.UUID) error {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED"); err != nil {
+		return err
+	}
+	if err := store.LockSettingsAdmission(ctx, tx); err != nil {
+		return err
+	}
+	q := s.q.WithTx(tx)
+	observed, workers, err := lockAssignedWorkers(ctx, tx, q, owner, id)
+	if err != nil {
+		return err
+	}
+	if err := q.LockEvalOwner(ctx, owner); err != nil {
+		return err
+	}
+	row, err := q.LockEvalForOwner(ctx, store.LockEvalForOwnerParams{ID: id, OwnerUserID: owner})
+	if err != nil {
+		return mapNotFound(err)
+	}
+	if !row.Paired || (row.Status != "failed" && row.Status != "completed") {
+		return nil
+	}
+	if err := cancelStoppedTrials(ctx, tx, q, owner, row, observed, workers); err != nil {
+		return err
+	}
+	if reconcileBeforeCommitHook != nil {
+		if err := reconcileBeforeCommitHook(ctx, tx); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
 func cancelTrial(ctx context.Context, tx pgx.Tx, q *store.Queries, locked trialSettlement, worker store.Worker, finished pgtype.Timestamptz) error {
 	run := locked.run
 	count, err := q.CancelRunServerSide(ctx, store.CancelRunServerSideParams{ID: run.ID, UserID: run.UserID})
@@ -279,6 +410,17 @@ func (s *Service) Delete(ctx context.Context, owner, id uuid.UUID) error {
 	case "draft", "completed", "cancelled", "failed":
 	default:
 		return ErrStateConflict
+	}
+	if row.Paired {
+		// A stopped paired eval can still have a running peer. Deleting it would
+		// strand that run, so it waits for maintenance or an owner cancel.
+		var running bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM eval_trials WHERE eval_id=$1 AND status='running')`, id).Scan(&running); err != nil {
+			return err
+		}
+		if running {
+			return ErrStateConflict
+		}
 	}
 	if err := revokeHoldoutAttempts(ctx, tx, &id, nil); err != nil {
 		return err

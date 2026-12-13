@@ -26,6 +26,7 @@ type maintenanceState struct {
 	progress maintenanceCursor
 	expiry   maintenanceCursor
 	grades   maintenanceCursor
+	stopped  maintenanceCursor
 }
 
 type maintenanceItem struct {
@@ -49,11 +50,20 @@ func (s *Service) Maintain(ctx context.Context) error {
 			AND (t.patch IS NOT NULL OR t.neutral_pack IS NOT NULL))
 		AND (e.finished_at,e.id)>($1,$2)
 		ORDER BY e.finished_at,e.id LIMIT $3`
+	// A paired eval can stop (claim refusal) while the other trial of its round is
+	// still running. Discover those from the running trial so a restarted service
+	// finds them in committed state.
+	const stopped = `SELECT DISTINCT e.id, e.owner_user_id, e.finished_at
+		FROM eval_trials t JOIN evals e ON e.id = t.eval_id
+		WHERE t.status = 'running' AND e.paired AND e.status IN ('failed','completed')
+		AND (e.finished_at, e.id) > ($1, $2)
+		ORDER BY e.finished_at, e.id LIMIT $3`
 	return errors.Join(
 		s.expireHoldoutCiphertext(ctx),
 		s.maintainHoldoutCustody(ctx),
 		s.maintainPage(ctx, gradeReconciliationPage, &s.maintenance.grades, s.reconcileGrade),
 		s.maintainPage(ctx, progress, &s.maintenance.progress, s.Advance),
+		s.maintainPage(ctx, stopped, &s.maintenance.stopped, s.reconcileStoppedEval),
 		s.maintainPage(ctx, expiry, &s.maintenance.expiry, s.expireArtifacts),
 	)
 }

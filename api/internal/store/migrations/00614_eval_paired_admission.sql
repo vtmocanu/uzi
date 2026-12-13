@@ -69,7 +69,10 @@ DROP INDEX eval_trials_one_running_idx;
 -- +goose Down
 SET LOCAL lock_timeout = '5s';
 
--- Block concurrent writers before checking for state the old index cannot hold.
+-- Block concurrent writers, then refuse in two cases. (a) An eval with two running
+-- trials is state the restored one-running-per-eval index cannot hold. (b) A stopped
+-- paired eval with a running peer is refused because an older binary could not
+-- settle that peer.
 LOCK TABLE eval_trials, evals IN ACCESS EXCLUSIVE MODE;
 -- +goose StatementBegin
 DO $$
