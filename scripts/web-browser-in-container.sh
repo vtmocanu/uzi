@@ -2,9 +2,10 @@
 # Run the web browser tests (vitest browser mode, then the runtime-web-modules harness) in
 # the pinned CI Playwright image (task test:web-browser:in-container).
 #
-# Why a container: host Chromium cannot open its SingletonSocket under .uzi/scratch (the
-# path is too long for a unix socket), and the image is the one CI runs `test-web-browser`
-# in, so the result is the CI result.
+# Why a container: the image is the one CI runs `test-web-browser` in, so the result is the
+# CI result (Playwright's own Chromium and fonts, not the worker's). A worker's host Chromium
+# also runs these tests directly now: web/scripts/browser-launch.mjs gives it a TMPDIR its
+# SingletonSocket fits in.
 #
 # What is tested: the candidate = `git archive HEAD` plus this worktree's uncommitted and
 # untracked (non-ignored) changes, exported to .uzi/scratch/snap-<slot>. web/node_modules is

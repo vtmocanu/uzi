@@ -2990,8 +2990,9 @@ tasks:
 
   test:web-browser:in-container:
     desc: Opt-in run test:web-browser's tests in the pinned CI Playwright image (docker) against HEAD plus uncommitted changes
-    # For a host whose Chromium cannot start (a worker: the profile socket path is too long
-    # under .uzi/scratch). Exports the candidate to .uzi/scratch/snap-<slot> (SLOT, default
+    # For reproducing the CI browser environment exactly (Playwright's image, Chromium and
+    # fonts); a worker's own Chromium also runs test:web-browser directly, since
+    # web/scripts/browser-launch.mjs keeps its socket path short. Exports the candidate to .uzi/scratch/snap-<slot> (SLOT, default
     # inrun), copies it and web/node_modules into a `docker create --init` container, runs the
     # browser tests there and removes the container. Not wired into any gate. Exit 2 = the
     # instrument is broken; the details are in scripts/web-browser-in-container.sh.
