@@ -138,8 +138,10 @@ func (s *Service) nextAdmissionRound(ctx context.Context, q *store.Queries, row 
 // advanceLocked admits the next round. spendChecked tells a paired eval that the
 // caller has just run the graded spend-stop check under the same locks and it
 // found no stop; sequential evals ignore it and keep their existing queries.
-// Every round member is validated before any is admitted, and the first error
-// returns, so the caller's transaction or savepoint discards a partial round.
+// Every provider-backed round member is validated before any is admitted; a
+// vendor candidate's credential is bound inside admitTrial, after earlier members
+// were written. The first error returns, so the caller's transaction or savepoint
+// discards a partial round.
 func (s *Service) advanceLocked(ctx context.Context, q *store.Queries, row store.Eval, spendChecked bool) error {
 	// Select first: a permanent error must not fail an eval whose round is running.
 	round, err := s.nextAdmissionRound(ctx, q, row)
@@ -155,7 +157,7 @@ func (s *Service) advanceLocked(ctx context.Context, q *store.Queries, row store
 	}
 	var iterations pgtype.Int4
 	if settings != nil {
-		if !(row.Paired && spendChecked) {
+		if !row.Paired || !spendChecked {
 			reached, err := q.EvalSpendThresholdReached(ctx, row.ID)
 			if err != nil {
 				return err

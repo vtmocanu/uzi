@@ -2,6 +2,7 @@ package evalsvc
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -135,7 +136,7 @@ func TestEvalPairedRunningGateLiveDB(t *testing.T) {
 			ids := map[string]uuid.UUID{}
 			for _, tr := range trials {
 				label, ordinal := tr[0].(string), tr[1].(int)
-				ids[label+string(rune('0'+ordinal))] = g.mustInsert(t, label, ordinal, "not_started")
+				ids[fmt.Sprintf("%s%d", label, ordinal)] = g.mustInsert(t, label, ordinal, "not_started")
 			}
 			return g, ids
 		}

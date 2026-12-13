@@ -371,7 +371,7 @@ func TestEvalPairedAtomicAdmissionLiveDB(t *testing.T) {
 				t.Fatalf("advance: %v, want the admission stopped without an error", err)
 			}
 			if n := tr.count(opAdmitStmt); n != 0 {
-				t.Fatalf("AdmitEvalTrial ran %d times, want 0: every candidate is validated before any is admitted", n)
+				t.Fatalf("AdmitEvalTrial ran %d times, want 0: every provider-backed candidate is validated before any is admitted", n)
 			}
 			f.wantEval(t, view.ID, "failed", workersvc.EvalConfigurationInvalidated)
 			f.wantRuns(t, 2)
