@@ -76,6 +76,8 @@ COPY fixtures/model-settings/ /app/fixtures/model-settings/
 COPY fixtures/lead-config/ /app/fixtures/lead-config/
 # mockApi.effortDefaults.test.ts imports the effort-defaults parity fixture (#3247).
 COPY fixtures/effort-defaults/ /app/fixtures/effort-defaults/
+# mockApi.providerEffort.test.ts imports the built-in Codex effort slug fixture (#5115).
+COPY fixtures/provider-effort-wire/ /app/fixtures/provider-effort-wire/
 # issue #3607: the policy-hold wording table the web panel and the CLI share.
 COPY fixtures/policy-hold/ /app/fixtures/policy-hold/
 # issue #3250: the hold presentation table and the run start-options cases the web and the CLI share.
