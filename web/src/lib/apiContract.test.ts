@@ -657,8 +657,10 @@ import type {
   AdminSharedProvider,
   AdminSharedProviderList,
   ProviderDTO,
+  LeadPhaseConfig,
   ProviderEffortCheck,
   ProviderKeyShapeWarning,
+  ProviderModelEntry,
   ProviderTestResult,
 } from "./apiTypes";
 
@@ -704,15 +706,33 @@ describe("provider Test result contract (PRD #4322 D38)", () => {
     const check: ProviderEffortCheck = providerTestResultFull.effort_check as ProviderEffortCheck;
     const OUTCOMES: Record<ProviderEffortCheck["outcome"], true> = { accepted: true, rejected: true, inconclusive: true, not_run: true };
     const LEVELS: Record<NonNullable<ProviderEffortCheck["level"]>, true> = { low: true, medium: true, high: true, xhigh: true, max: true };
-    const SOURCES: Record<NonNullable<ProviderEffortCheck["source"]>, true> = { requested: true, user_default: true, builtin: true };
+    const SOURCES: Record<NonNullable<ProviderEffortCheck["source"]>, true> = { requested: true, user_default: true, provider_model: true, builtin: true };
     const REASONS: Record<NonNullable<ProviderEffortCheck["reason"]>, true> = {
-      auth_not_ok: true, runtime_default: true, level_required: true, no_wire_value: true,
+      auth_not_ok: true, runtime_default: true, level_required: true, model_effort_off: true, no_wire_value: true,
     };
     expect(Object.prototype.hasOwnProperty.call(OUTCOMES, check.outcome)).toBe(true);
     expect(Object.prototype.hasOwnProperty.call(LEVELS, check.level ?? "")).toBe(true);
     expect(Object.prototype.hasOwnProperty.call(SOURCES, check.source ?? "")).toBe(true);
     expect(Object.prototype.hasOwnProperty.call(REASONS, check.reason ?? "")).toBe(true);
     expect(providerTestResultZero.effort_check).toBeNull();
+  });
+});
+
+describe("provider model effort contract (issue #5115)", () => {
+  it("records effort on every model-map entry the client's entry type names", () => {
+    const LEVELS: Record<NonNullable<ProviderModelEntry["effort"]>, true> = { low: true, medium: true, high: true, xhigh: true, max: true, off: true };
+    const entries = Object.values(providerFull.model_map) as ProviderModelEntry[];
+    expect(entries.length).toBeGreaterThan(0);
+    for (const e of entries) expect(Object.prototype.hasOwnProperty.call(LEVELS, e.effort ?? "")).toBe(true);
+  });
+
+  it("records provider_effort_off on a lead-config row of both run shapes", () => {
+    const rows: LeadPhaseConfig[] = [
+      ...(runFull.lead_config as unknown as { phases: LeadPhaseConfig[] }).phases,
+      ...(runListItemFull.lead_config as unknown as { phases: LeadPhaseConfig[] }).phases,
+    ];
+    expect(rows.length).toBeGreaterThan(0);
+    for (const r of rows) expect(r.provider_effort_off).toBe(true);
   });
 });
 

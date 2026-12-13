@@ -246,6 +246,10 @@ describe("Providers — Test effort check (issue #5112)", () => {
       text: "Effort check not run: authentication did not succeed", caveat: false },
     { name: "not run, level required", check: { outcome: "not_run", model: "gw-small", reason: "level_required" },
       text: "Effort check not run: choose a level to test", caveat: false },
+    { name: "accepted, level pinned by the provider model", check: { outcome: "accepted", level: "xhigh", model: "gw-small", source: "provider_model" },
+      text: "Effort xhigh (this provider model): accepted by the gateway (model gw-small)", caveat: true },
+    { name: "not run, provider model sets effort off", check: { outcome: "not_run", model: "gw-small", reason: "model_effort_off" },
+      text: "Effort check not run: this provider model sets effort off (no effort level is sent)", caveat: false },
     { name: "not run, no wire value", check: { outcome: "not_run", level: "max", model: "gw-small", source: "requested", reason: "no_wire_value" },
       text: "Effort check not run: this gateway has no effort value to send for this level", caveat: false },
   ];
@@ -1373,5 +1377,129 @@ describe("Providers — missing selection (PRD #4540 R7)", () => {
     }
     expect(texts[0]).toBe(texts[1]);
     expect(texts[0]).toContain(MISSING);
+  });
+});
+
+describe("Providers — per-model effort (issue #5115)", () => {
+  const form = () => screen.getByRole("form", { name: "Add a provider" });
+  const select = (scope: HTMLElement, label: string) => within(scope).getByLabelText(label) as HTMLSelectElement;
+  const openEdit = async (id = "p1") => {
+    const row = await screen.findByTestId(`provider-${id}`);
+    fireEvent.click(within(row).getByRole("button", { name: "Edit name and models" }));
+    return row;
+  };
+  const sentMap = (call: unknown[][]) => (call[0][1] as { model_map: Record<string, Record<string, unknown>> }).model_map;
+
+  it("offers Not set, the five levels and off on every role, Not set by default", async () => {
+    await renderCard(list({ providers: [] }));
+    for (const label of ["Haiku effort", "Sonnet effort", "Opus effort", "Fable effort"]) {
+      const el = select(form(), label);
+      expect(el.tagName).toBe("SELECT");
+      expect(el.value).toBe("");
+      expect(Array.from(el.options).map((o) => [o.value, o.textContent])).toEqual([
+        ["", "Not set"], ["low", "low"], ["medium", "medium"], ["high", "high"], ["xhigh", "xhigh"], ["max", "max"], ["off", "off (send no effort)"],
+      ]);
+    }
+  });
+
+  it("creates with a level, with off and with an unset role that carries no effort key", async () => {
+    mockApi.createProvider.mockResolvedValue({ provider: provider() });
+    await renderCard(list({ providers: [] }));
+    fireEvent.change(within(form()).getByLabelText("Provider name"), { target: { value: "gw" } });
+    fireEvent.change(within(form()).getByLabelText("Base URL"), { target: { value: URL_A } });
+    fireEvent.change(within(form()).getByLabelText("Haiku model (required)"), { target: { value: "gw-small" } });
+    fireEvent.change(select(form(), "Haiku effort"), { target: { value: "high" } });
+    fireEvent.change(within(form()).getByLabelText("Sonnet model"), { target: { value: "gw-large" } });
+    fireEvent.change(select(form(), "Sonnet effort"), { target: { value: "off" } });
+    fireEvent.change(within(form()).getByLabelText("Opus model"), { target: { value: "gw-opus" } });
+    fireEvent.click(within(form()).getByRole("button", { name: "Add provider" }));
+    await waitFor(() => expect(mockApi.createProvider).toHaveBeenCalledTimes(1));
+    const map = mockApi.createProvider.mock.calls[0][0].model_map as Record<string, Record<string, unknown>>;
+    expect(map.haiku).toEqual({ model: "gw-small", effort: "high" });
+    expect(map.sonnet).toEqual({ model: "gw-large", effort: "off" });
+    expect(Object.keys(map.opus)).toEqual(["model"]);
+  });
+
+  it("round-trips an edit: set, change, off, then back to Not set drops the key", async () => {
+    mockApi.patchProvider.mockResolvedValue({ provider: provider() });
+    await renderCard(list({ providers: [provider({ model_map: { haiku: { model: "gw-small", effort: "high" }, sonnet: { model: "gw-large" } } })] }));
+    const row = await openEdit();
+    // The stored level is what the select shows.
+    expect(select(row, "Haiku effort").value).toBe("high");
+    expect(select(row, "Sonnet effort").value).toBe("");
+
+    fireEvent.change(select(row, "Haiku effort"), { target: { value: "xhigh" } });
+    fireEvent.change(select(row, "Sonnet effort"), { target: { value: "off" } });
+    fireEvent.click(within(row).getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(mockApi.patchProvider).toHaveBeenCalledTimes(1));
+    expect(sentMap(mockApi.patchProvider.mock.calls)).toEqual({ haiku: { model: "gw-small", effort: "xhigh" }, sonnet: { model: "gw-large", effort: "off" } });
+
+    // A second edit from the saved shape clears both back to Not set: the keys are gone, not "".
+    mockApi.patchProvider.mockClear();
+    const row2 = await openEdit();
+    fireEvent.change(select(row2, "Haiku effort"), { target: { value: "" } });
+    fireEvent.change(select(row2, "Sonnet effort"), { target: { value: "" } });
+    fireEvent.click(within(row2).getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(mockApi.patchProvider).toHaveBeenCalledTimes(1));
+    const cleared = sentMap(mockApi.patchProvider.mock.calls);
+    expect(Object.keys(cleared.haiku)).toEqual(["model"]);
+    expect(Object.keys(cleared.sonnet)).toEqual(["model"]);
+  });
+
+  it("treats a changed effort alone as a change, and an untouched one as none", async () => {
+    mockApi.patchProvider.mockResolvedValue({ provider: provider() });
+    await renderCard(list({ providers: [provider({ model_map: { haiku: { model: "gw-small", effort: "off" } } })] }));
+    let row = await openEdit();
+    fireEvent.click(within(row).getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(within(row).queryByRole("button", { name: "Save changes" })).toBeNull());
+    expect(mockApi.patchProvider).not.toHaveBeenCalled();
+
+    row = await openEdit();
+    fireEvent.change(select(row, "Haiku effort"), { target: { value: "" } });
+    fireEvent.click(within(row).getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(mockApi.patchProvider).toHaveBeenCalledTimes(1));
+  });
+
+  it("refuses off on one role and not on another that names the same gateway model, without calling the API", async () => {
+    await renderCard(list({ providers: [] }));
+    fireEvent.change(within(form()).getByLabelText("Provider name"), { target: { value: "gw" } });
+    fireEvent.change(within(form()).getByLabelText("Base URL"), { target: { value: URL_A } });
+    fireEvent.change(within(form()).getByLabelText("Haiku model (required)"), { target: { value: "Gw-Shared" } });
+    fireEvent.change(select(form(), "Haiku effort"), { target: { value: "off" } });
+    fireEvent.change(within(form()).getByLabelText("Sonnet model"), { target: { value: "gw-shared" } });
+    fireEvent.click(within(form()).getByRole("button", { name: "Add provider" }));
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Haiku and Sonnet use the same gateway model, so both or neither must set effort off.",
+    );
+    expect(mockApi.createProvider).not.toHaveBeenCalled();
+    // Both off is accepted.
+    mockApi.createProvider.mockResolvedValue({ provider: provider() });
+    fireEvent.change(select(form(), "Sonnet effort"), { target: { value: "off" } });
+    fireEvent.click(within(form()).getByRole("button", { name: "Add provider" }));
+    await waitFor(() => expect(mockApi.createProvider).toHaveBeenCalledTimes(1));
+  });
+
+  it("shows each mapped model's effort in the provider's row", async () => {
+    await renderCard(list({ providers: [provider({
+      model_map: { haiku: { model: "gw-small", context_window: 32768, effort: "high" }, sonnet: { model: "gw-large", effort: "off" }, opus: { model: "gw-opus" } },
+    })] }));
+    const row = await screen.findByTestId("provider-p1");
+    const items = Array.from(row.querySelectorAll("li")).map((li) => li.textContent);
+    expect(items).toContain("Haiku: gw-small (32,768 tokens), effort high");
+    expect(items.find((t) => t?.startsWith("Sonnet:"))).toMatch(/^Sonnet: gw-large.*, effort off \(no effort level is sent\)$/);
+    expect(items.find((t) => t?.startsWith("Opus:"))).not.toMatch(/effort/);
+  });
+
+  it("renders a Codex provider's model effort too, and an unknown effort value as nothing", async () => {
+    const raw = "zqrawzq";
+    await renderCard(list({ providers: [provider({
+      id: "cx", engine: "codex", protocol: "openai_responses",
+      model_map: { default: { model: "gw-code", effort: "max" }, "gpt-6-sol": { model: "gw-sol", effort: raw as never } },
+    })] }));
+    const row = await screen.findByTestId("provider-cx");
+    expect(row.textContent).toContain("effort max");
+    expect(row.textContent).not.toContain(raw);
+    fireEvent.click(within(row).getByRole("button", { name: "Edit name and models" }));
+    expect(select(row, "Default effort").value).toBe("max");
   });
 });

@@ -2128,3 +2128,117 @@ describe("AdminSharedProviders — late action replies", () => {
     expect(screen.queryByText(/org-gateway deleted/)).toBeNull();
   });
 });
+
+describe("AdminSharedProviders — per-model effort (issue #5115)", () => {
+  const select = (scope: ReturnType<typeof within>, label: string) => scope.getByLabelText(label) as HTMLSelectElement;
+  const sentMap = () => mockApi.adminPatchSharedProvider.mock.calls[0][1].model_map as Record<string, Record<string, unknown>>;
+
+  it("creates with a level and off on two roles and no effort key on the unset one", async () => {
+    mockApi.adminCreateSharedProvider.mockResolvedValue({ provider: shared({ id: "s2", name: "new-gw" }) });
+    await renderPage([]);
+    fireEvent.click(screen.getByRole("button", { name: "New shared provider" }));
+    const form = within(screen.getByRole("form", { name: "New shared provider" }));
+    expect(select(form, "Haiku effort").value).toBe("");
+    fireEvent.change(form.getByLabelText("Provider name"), { target: { value: "new-gw" } });
+    fireEvent.change(form.getByLabelText("Base URL"), { target: { value: URL_B } });
+    fireEvent.change(form.getByLabelText("Haiku model (required)"), { target: { value: "gw-small" } });
+    fireEvent.change(select(form, "Haiku effort"), { target: { value: "max" } });
+    fireEvent.change(form.getByLabelText("Sonnet model"), { target: { value: "gw-large" } });
+    fireEvent.change(select(form, "Sonnet effort"), { target: { value: "off" } });
+    fireEvent.change(form.getByLabelText("Opus model"), { target: { value: "gw-opus" } });
+    fireEvent.click(form.getByRole("button", { name: "Create shared provider" }));
+    await waitFor(() => expect(mockApi.adminCreateSharedProvider).toHaveBeenCalledTimes(1));
+    const map = mockApi.adminCreateSharedProvider.mock.calls[0][0].model_map as Record<string, Record<string, unknown>>;
+    expect(map.haiku).toEqual({ model: "gw-small", effort: "max" });
+    expect(map.sonnet).toEqual({ model: "gw-large", effort: "off" });
+    expect(Object.keys(map.opus)).toEqual(["model"]);
+  });
+
+  it("shows the stored effort in the row, and in the edit form's select", async () => {
+    await renderPage([shared({ model_map: { haiku: { model: "gw-small", effort: "low" }, sonnet: { model: "gw-large", effort: "off" } } })]);
+    const items = Array.from(screen.getByRole("list", { name: "Shared providers" }).querySelectorAll("li")).map((li) => li.textContent ?? "");
+    expect(items.some((t) => /^Haiku: gw-small.*, effort low$/.test(t))).toBe(true);
+    expect(items.some((t) => /^Sonnet: gw-large.*, effort off \(no effort level is sent\)$/.test(t))).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Edit platform-gateway" }));
+    const form = within(screen.getByRole("form", { name: "Edit platform-gateway" }));
+    expect(select(form, "Haiku effort").value).toBe("low");
+    expect(select(form, "Sonnet effort").value).toBe("off");
+  });
+
+  it("round-trips an edit: change a level, set off, then clear back to Not set drops the key", async () => {
+    mockApi.adminPatchSharedProvider.mockResolvedValue({ provider: shared() });
+    await renderPage([shared({ model_map: { haiku: { model: "gw-small", effort: "low" }, sonnet: { model: "gw-large" } } })]);
+    fireEvent.click(screen.getByRole("button", { name: "Edit platform-gateway" }));
+    let form = within(screen.getByRole("form", { name: "Edit platform-gateway" }));
+    fireEvent.change(select(form, "Haiku effort"), { target: { value: "high" } });
+    fireEvent.change(select(form, "Sonnet effort"), { target: { value: "off" } });
+    fireEvent.click(form.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(mockApi.adminPatchSharedProvider).toHaveBeenCalledTimes(1));
+    expect(sentMap()).toEqual({ haiku: { model: "gw-small", effort: "high" }, sonnet: { model: "gw-large", effort: "off" } });
+
+    // A fresh page on the saved shape; clearing both back to Not set sends no effort key at all.
+    mockApi.adminPatchSharedProvider.mockClear();
+    cleanup();
+    await renderPage([shared({ model_map: { haiku: { model: "gw-small", effort: "high" }, sonnet: { model: "gw-large", effort: "off" } } })]);
+    fireEvent.click(screen.getByRole("button", { name: "Edit platform-gateway" }));
+    form = within(screen.getByRole("form", { name: "Edit platform-gateway" }));
+    fireEvent.change(select(form, "Haiku effort"), { target: { value: "" } });
+    fireEvent.change(select(form, "Sonnet effort"), { target: { value: "" } });
+    fireEvent.click(form.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(mockApi.adminPatchSharedProvider).toHaveBeenCalledTimes(1));
+    const cleared = sentMap();
+    expect(Object.keys(cleared.haiku)).toEqual(["model"]);
+    expect(Object.keys(cleared.sonnet)).toEqual(["model"]);
+  });
+
+  it("sends nothing when only the unchanged stored effort is saved", async () => {
+    await renderPage([shared({ model_map: { haiku: { model: "gw-small", effort: "off" } } })]);
+    fireEvent.click(screen.getByRole("button", { name: "Edit platform-gateway" }));
+    const form = within(screen.getByRole("form", { name: "Edit platform-gateway" }));
+    fireEvent.click(form.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(screen.queryByRole("form", { name: "Edit platform-gateway" })).toBeNull());
+    expect(mockApi.adminPatchSharedProvider).not.toHaveBeenCalled();
+  });
+
+  it("refuses off on one role but not the other when both name the same gateway model", async () => {
+    await renderPage([shared({ model_map: { haiku: { model: "gw-small" }, sonnet: { model: "GW-Small" } } })]);
+    fireEvent.click(screen.getByRole("button", { name: "Edit platform-gateway" }));
+    const form = within(screen.getByRole("form", { name: "Edit platform-gateway" }));
+    fireEvent.change(select(form, "Sonnet effort"), { target: { value: "off" } });
+    fireEvent.click(form.getByRole("button", { name: "Save changes" }));
+    expect((await form.findByRole("alert")).textContent).toBe(
+      "Haiku and Sonnet use the same gateway model, so both or neither must set effort off.",
+    );
+    expect(mockApi.adminPatchSharedProvider).not.toHaveBeenCalled();
+  });
+
+  it("offers a Codex definition the same effort select on every slot", async () => {
+    const codex = shared({ engine: "codex", protocol: "openai_responses", auth_style: "bearer", model_map: { default: { model: "gw-code", effort: "xhigh" } } });
+    await renderPage([codex]);
+    fireEvent.click(screen.getByRole("button", { name: "Edit platform-gateway" }));
+    const form = within(screen.getByRole("form", { name: "Edit platform-gateway" }));
+    expect(select(form, "Default effort").value).toBe("xhigh");
+    expect(select(form, "gpt-6-luna effort").value).toBe("");
+  });
+
+  it("labels an organization key's effort check for the provider-model source and for effort off", async () => {
+    const probe = { auth_result: "ok" as const, tool_result: "passed" as const, probed_at: "2026-11-21T00:00:00Z" };
+    const checks: [ProviderEffortCheck, string][] = [
+      [{ outcome: "accepted", level: "high", model: "gw-small", source: "provider_model" }, "Effort high (this provider model): accepted by the gateway (model gw-small)"],
+      [{ outcome: "not_run", model: "gw-small", reason: "model_effort_off" }, "Effort check not run: this provider model sets effort off (no effort level is sent)"],
+    ];
+    const tested = () => operator({ operator_key: { present: true, enabled: true, set_at: "2026-11-20T10:00:00Z", probe: { ...probe } } });
+    await renderPage([operator()]);
+    for (const [check, text] of checks) {
+      mockApi.adminTestOperatorKey.mockImplementation(async () => ({ probe: { ...probe }, effort_check: { ...check } }));
+      mockApi.adminListSharedProviders.mockImplementation(async () => ({ providers: [tested()] }));
+      const calls = mockApi.adminTestOperatorKey.mock.calls.length;
+      const button = () => screen.getByRole("button", { name: "Test organization key for org-gateway" }) as HTMLButtonElement;
+      fireEvent.click(button());
+      await waitFor(() => expect(mockApi.adminTestOperatorKey).toHaveBeenCalledTimes(calls + 1));
+      await waitFor(() => expect(button().disabled).toBe(false));
+      const lines = Array.from(screen.getByTestId("effort-check-o1").querySelectorAll("p")).map((p) => p.textContent);
+      expect(lines[3]).toBe(text);
+    }
+  });
+});

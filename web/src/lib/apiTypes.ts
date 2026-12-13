@@ -174,8 +174,8 @@ export interface ProviderEffortCheck {
   outcome: "accepted" | "rejected" | "inconclusive" | "not_run";
   level?: "low" | "medium" | "high" | "xhigh" | "max";
   model?: string;
-  source?: "requested" | "user_default" | "builtin";
-  reason?: "auth_not_ok" | "runtime_default" | "level_required" | "no_wire_value";
+  source?: "requested" | "user_default" | "provider_model" | "builtin";
+  reason?: "auth_not_ok" | "runtime_default" | "level_required" | "model_effort_off" | "no_wire_value";
 }
 
 /** The 200 body of a provider key Test (POST /me/providers/{id}/test and
@@ -4278,6 +4278,9 @@ export interface LeadPhaseConfig {
   requested_effort_mode: "explicit" | "runtime_default";
   requested_effort_source: LeadEffortSource;
   requested_effort_fixed_at: "create" | "claim";
+  /** Issue #5115: true only when the provider model's entry sets effort off, so no effort is sent;
+   *  omitted otherwise. Configured fact, never observed evidence. */
+  provider_effort_off?: boolean;
   observed_model: string | null;
   observed_model_evidence: "claude_init" | "codex_thread_response" | "unknown" | null;
   observed_effort: string | null;

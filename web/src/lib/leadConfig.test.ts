@@ -114,6 +114,65 @@ describe("leadConfigView display_cases (fixtures/lead-config/contract.json)", ()
   });
 });
 
+// Issue #5115: a provider model whose effort is off shows as a configured fact, apart from the
+// observed evidence. The exact strings are pinned by the dcoff display_cases the Go twin reads too.
+describe("leadConfigView provider effort off (issue #5115)", () => {
+  const OFF = "configured: effort off for this provider model";
+  const caseInput = (id: string) => {
+    const c = contract.display_cases.find((d) => d.id === id);
+    expect(c, id).toBeDefined();
+    return structuredClone(c!.input) as unknown as LeadConfigViewInput;
+  };
+  const row = (input: LeadConfigViewInput) => input.leadConfig!.phases[0];
+
+  it("pins the four dcoff cases in the shared contract", () => {
+    const ids = contract.display_cases.map((d) => d.id).filter((id) => id.startsWith("dcoff"));
+    expect(ids).toHaveLength(4);
+  });
+
+  it("states the configured fact before any observation, never as none sent", () => {
+    for (const d of contract.display_cases.filter((c) => c.id.startsWith("dcoff"))) {
+      const view = leadConfigView(d.input as unknown as LeadConfigViewInput);
+      expect(view.chip, d.id).toContain(OFF);
+      const at = view.lines.findIndex((l) => l.startsWith(OFF));
+      const runtime = view.lines.findIndex((l) => l.startsWith("runtime: "));
+      expect(at, d.id).toBeGreaterThan(-1);
+      expect(at, d.id).toBeLessThan(runtime);
+      expect([view.chip, ...view.lines].join("\n"), d.id).not.toMatch(/none sent/);
+    }
+  });
+
+  it("appends an observed level to the chip, and never when none was observed", () => {
+    const contradicts = leadConfigView(caseInput("dcoff4-provider-effort-off-observed-level-contradicts"));
+    expect(contradicts.chip.endsWith("; observed high")).toBe(true);
+    const unobserved = leadConfigView(caseInput("dcoff1-provider-effort-off-pre-dispatch"));
+    expect(unobserved.chip).not.toContain("observed");
+    // An "other" observation is no concrete level.
+    const input = caseInput("dcoff4-provider-effort-off-observed-level-contradicts");
+    row(input).observed_effort = "other";
+    expect(leadConfigView(input).chip).not.toContain("observed");
+  });
+
+  it("leaves the observed effort line to its own evidence wording", () => {
+    const view = leadConfigView(caseInput("dcoff3-provider-effort-off-claude-effort-not-sent"));
+    expect(view.lines).toContain("effort: not sent");
+  });
+
+  it("reads the same row without the marker exactly as before", () => {
+    const input = caseInput("dcoff4-provider-effort-off-observed-level-contradicts");
+    delete row(input).provider_effort_off;
+    const view = leadConfigView(input);
+    expect(view.chip).toBe("lead: opus \u00b7 high");
+    expect(view.lines.some((l) => l.includes("configured:"))).toBe(false);
+  });
+
+  it("does not take a false marker for the off fact", () => {
+    const input = caseInput("dcoff1-provider-effort-off-pre-dispatch");
+    row(input).provider_effort_off = false;
+    expect(leadConfigView(input).chip).toBe("lead: opus \u00b7 high");
+  });
+});
+
 describe("leadConfigView model sanitising", () => {
   it("strips format characters from model strings", () => {
     const base = otherLevelInput();

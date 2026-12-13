@@ -19,6 +19,7 @@ const LEVELS: ReadonlySet<string> = new Set(["low", "medium", "high", "xhigh", "
 // Where a level the caller did not pick came from. "requested" needs no note: the caller chose it.
 const SOURCE_NOTES: ReadonlyMap<string, string> = new Map([
   ["user_default", "your default"],
+  ["provider_model", "this provider model"],
   ["builtin", "uzi default"],
 ]);
 
@@ -26,6 +27,7 @@ const NOT_RUN_LABELS: ReadonlyMap<string, string> = new Map([
   ["runtime_default", "Runtime default (no effort level is sent)"],
   ["auth_not_ok", "authentication did not succeed"],
   ["level_required", "choose a level to test"],
+  ["model_effort_off", "this provider model sets effort off (no effort level is sent)"],
   ["no_wire_value", "this gateway has no effort value to send for this level"],
 ]);
 
