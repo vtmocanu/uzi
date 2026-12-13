@@ -259,6 +259,56 @@ func TestEvalPairedPeerCancelLiveDB(t *testing.T) {
 		}
 	})
 
+	// The owner's cancel of a stopped eval always revokes publication authority, even when its peer cannot be
+	// cancelled: the refusal is returned only after the revoke committed, and the peer is left as it was.
+	t.Run("cancel revokes publication authority even when the peer cannot be cancelled", func(t *testing.T) {
+		f := env.newPaired(t)
+		p := f.stoppedPeer(t, true, "failed")
+		env.exec(t, `INSERT INTO eval_publication_settings (eval_id, eval_revision, policy_revision, connection_id,
+			forge_origin, forge_project_id, target_ref)
+			SELECT e.id, e.revision, 0, gen_random_uuid(), 'https://api.github.com', 481100000051, 'refs/heads/main'
+			FROM evals e WHERE e.id = $1`, p.view.ID)
+		env.exec(t, `UPDATE runs SET claim_released_at = clock_timestamp() WHERE id = $1`, p.runB)
+		before := p.snap(t)
+		if _, err := f.svc.Cancel(t.Context(), f.owner, p.view.ID); !errors.Is(err, ErrStateConflict) {
+			t.Fatalf("cancel = %v, want ErrStateConflict", err)
+		}
+		if n := env.count(t, `SELECT count(*) FROM eval_publication_settings WHERE eval_id = $1 AND cancelled_at IS NOT NULL`, p.view.ID); n != 1 {
+			t.Fatalf("%d publication settings revoked after the refused cancel, want 1", n)
+		}
+		if got := p.snap(t); got != before {
+			t.Fatalf("a refused peer cancel changed the peer: %+v then %+v", before, got)
+		}
+	})
+
+	// A stopped paired eval with no running trial has no peer: its cancel must not lock or cancel any run, grade
+	// runs included.
+	t.Run("cancel of a stopped paired eval with only a grading leaves it alone", func(t *testing.T) {
+		f := env.newPaired(t)
+		p := f.stoppedPeer(t, false, "failed")
+		p.maintain(t)
+		p.wantCancelled(t)
+		gradeRun := uuid.New()
+		env.exec(t, `INSERT INTO runs (id, user_id, repo_id, kind, issue_title, issue_description, report_only, auto_approve, wait_on_limit,
+			harness, model, effort, budget_wall_seconds)
+			SELECT $1, e.owner_user_id, e.repo_id, 'eval_grade', 'grade', 'grade', true, true, true, 'claude', 'opus', 'medium', 3600
+			FROM evals e WHERE e.id = $2`, gradeRun, p.view.ID)
+		env.exec(t, `INSERT INTO eval_gradings (eval_id, trial_id, reviewer, run_id, deadline_at)
+			VALUES ($1, $2, 'lead', $3, now() + interval '1 hour')`, p.view.ID, f.trialID(t, p.view.ID, "a", 1), gradeRun)
+		pool, tr := tracedPool(env, t)
+		view, err := New(pool, f.src, f.resolver).Cancel(t.Context(), f.owner, p.view.ID)
+		if err != nil || view.Status != "failed" {
+			t.Fatalf("cancel: status=%q err=%v, want a failed eval and no error", view.Status, err)
+		}
+		if n := tr.count("-- name: GetRunByIDForUpdate") + tr.count(cancelRunStmt); n != 0 {
+			t.Fatalf("cancel locked or cancelled %d runs of an eval with no running trial, want 0", n)
+		}
+		var runStatus string
+		if err := env.pool.QueryRow(t.Context(), `SELECT status FROM runs WHERE id = $1`, gradeRun).Scan(&runStatus); err != nil || runStatus != "queued" {
+			t.Fatalf("the grade run is %q (err=%v) after the cancel, want it untouched (queued)", runStatus, err)
+		}
+	})
+
 	// Case 30: a sequential failed eval keeps its old behavior: its cancel is a no-op and its delete is allowed.
 	t.Run("a sequential failed eval is unchanged", func(t *testing.T) {
 		start := func(t *testing.T) (*pairedFx, View) {

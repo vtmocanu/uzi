@@ -83,16 +83,40 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 	switch row.Status {
 	case "completed", "failed", "cancelled":
 		// A paired eval can stop while its round peer is still running. Cancel that
-		// peer too; a sequential eval has none and keeps the plain early return.
+		// peer too, but only when a trial is running (a trial becomes running only
+		// through the running-gate trigger, which updates the eval row held locked
+		// here); a sequential or grade-only stopped eval keeps the plain early return.
+		// The peer cleanup runs in a savepoint so a refusal never costs the owner the
+		// publication revoke: the revoke (a no-op once the authority is revoked, so a
+		// retry repeats it safely) and the commit always happen, then the cleanup error
+		// is returned so Cancel retries a changed claim and surfaces a stuck peer.
+		var peerErr error
 		if row.Paired && row.Status != "cancelled" {
-			if err := cancelStoppedTrials(ctx, tx, q, owner, row, observed, workers); err != nil {
+			var running bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM eval_trials WHERE eval_id=$1 AND status='running')`, id).Scan(&running); err != nil {
 				return err
+			}
+			if running {
+				sp, err := tx.Begin(ctx)
+				if err != nil {
+					return err
+				}
+				if peerErr = cancelStoppedTrials(ctx, sp, q.WithTx(sp), owner, row, observed, workers); peerErr != nil {
+					if err := sp.Rollback(ctx); err != nil {
+						return err
+					}
+				} else if err := sp.Commit(ctx); err != nil {
+					return err
+				}
 			}
 		}
 		if err := q.RevokeEvalPublicationAuthority(ctx, store.RevokeEvalPublicationAuthorityParams{EvalID: id, OwnerUserID: owner}); err != nil {
 			return err
 		}
-		return tx.Commit(ctx)
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		return peerErr
 	case "draft", "running", "grading":
 	default:
 		return ErrStateConflict

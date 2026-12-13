@@ -300,9 +300,11 @@ func TestEvalsMigrationCatalogAndDownLiveDB(t *testing.T) {
 		t.Fatalf("Down with eval data: %v", err)
 	}
 	mustExec(ctx, t, pool, `UPDATE evals SET status = 'cancelled', finished_at = now() WHERE id = $1`, trial.EvalID)
-	n, err := fx.q.DeleteEvalForOwner(ctx, store.DeleteEvalForOwnerParams{ID: trial.EvalID, OwnerUserID: fx.userID})
-	if err != nil || n != 1 {
-		t.Fatalf("delete eval: count=%d err=%v", n, err)
+	// Raw SQL: the sqlc DeleteEvalForOwner tracks the head schema (evals.paired), which this test's schema lacks.
+	tag, err := pool.Exec(ctx, `DELETE FROM evals WHERE id = $1 AND owner_user_id = $2
+		AND status IN ('draft', 'completed', 'cancelled', 'failed')`, trial.EvalID, fx.userID)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("delete eval: rows=%d err=%v", tag.RowsAffected(), err)
 	}
 	var trialID uuid.UUID
 	if err := pool.QueryRow(ctx, `SELECT id FROM eval_trials WHERE run_id=$1`, trial.RunID).Scan(&trialID); !errors.Is(err, pgx.ErrNoRows) {
