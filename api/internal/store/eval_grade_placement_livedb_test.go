@@ -84,7 +84,7 @@ func TestEvalGradeProviderCapacityLiveDB(t *testing.T) {
 	}{
 		{"claude", []string{capability.EvalGradeV1, capability.EvalGradeProviderV1, capability.ClaudeProviderV1}, capability.ClaudeProviderJudgeV1},
 		{"codex", []string{capability.EvalGradeV1, capability.EvalGradeProviderV1, capability.CodexProviderV1, capability.CodexHarnessV1,
-			capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexCustomModelV1}, capability.CodexProviderCheckerV1},
+			capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4, capability.CodexCustomModelV1}, capability.CodexProviderCheckerV1},
 	} {
 		t.Run(tc.engine, func(t *testing.T) {
 			fx := newFleetFixture(t)

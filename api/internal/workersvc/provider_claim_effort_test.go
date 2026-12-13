@@ -65,7 +65,7 @@ func assembleEffortBindingFor(t *testing.T, engine, arm, modelMap string, withEf
 	protocol, caps := providers.ProtocolAnth, []string{capability.ClaudeProviderV1}
 	if engine == harnessCodex {
 		protocol = providers.ProtocolResponses
-		caps = []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3}
+		caps = []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4}
 	}
 	if withEffortCap {
 		caps = append(caps, capability.ProviderModelEffortV1)

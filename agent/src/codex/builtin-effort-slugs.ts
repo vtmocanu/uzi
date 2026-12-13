@@ -6,7 +6,7 @@
 // agent/codex/codex-package.lock must re-capture the fixture and update both copies.
 
 /** The pinned Codex runtime version this slug set was captured with. */
-export const CODEX_BUILTIN_EFFORT_SLUGS_RUNTIME = "0.172.0";
+export const CODEX_BUILTIN_EFFORT_SLUGS_RUNTIME = "0.177.3";
 
 /** The built-in slugs whose catalog row carries a default reasoning level. */
 export const CODEX_BUILTIN_EFFORT_SLUGS: readonly string[] = [
@@ -22,6 +22,7 @@ export const CODEX_BUILTIN_EFFORT_SLUGS: readonly string[] = [
   "gpt-6.1-terra",
   "gpt-6.2-astra",
   "gpt-6.2-sol",
+  "gpt-6.3-astra",
   "gpt-daybreak-blue-latest",
   "gpt-daybreak-red-latest",
 ];

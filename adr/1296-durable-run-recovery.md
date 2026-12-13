@@ -1324,3 +1324,74 @@ retirement and the retention-survival controls.
 holds a base-compatible execute regression that fails on the PR base. A
 launch-round lock wait under a shorter parent deadline is covered by code
 review only.
+
+## Amendment 2026-12-12 — top-level launch-round deadline timers honour the wall clock (#5130)
+
+**Cause.** The launch-round retry classifier (`withLaunchLockRetry` in
+`agent/src/runner.ts`) calls an abort the round's own deadline only when
+`Date.now()` has reached the round's `deadlineAt`. The abort comes from the
+operation timer in `withRecoveryOperation` (`agent/src/git.ts`), which libuv
+fires on its monotonic millisecond clock. That timer can fire while `Date.now()`
+still reads the deadline minus one (measured 3 in 400 probes). The abort then
+classified as unknown, the retry was skipped, and the run failed at startup with
+"remediation restriction facts unavailable". The classifier is unchanged.
+
+**Scope.** `withRecoveryOperation` takes an opt-in `wallClockDeadline`. It is
+honoured only for a top-level operation (no parent recovery operation), and for a
+nested operation whose clamped deadline equals its wall-clock-honouring parent's.
+The runner sets it only on the outer launch rounds (`requireLaunchAuthority`
+and `cloneRemediationRound`). Eval trials (the clone round runs under the eval
+wall operation, a parent), enclosed launch rounds and every other top-level
+caller keep today's plain timer byte for byte. Nested operations opened inside a
+launch round inherit the behaviour only when their clamped deadline equals the
+round's.
+
+**Qualification rule.** When the timer fires it reads `Date.now()` and
+`performance.now()` once each. It re-arms only if the wall clock is below the
+deadline and the monotonic clock is at or past the timer's original due time
+minus 1 ms. Otherwise it aborts as today.
+
+**Budget rule.** The due time `monoDue` is recorded once at the original arm
+and never reset on a re-arm. The budget left is `monoDue + 50 ms - now`. With
+less than 1 ms left the timer aborts with `RecoveryDeadlineExhaustedError`.
+Otherwise it re-arms for `floor(min(ceil(wall remaining), budget remaining))`
+milliseconds, a whole number between 1 and the budget left. The 50 ms constant
+is module-private.
+
+**Bounds.** A timer requests at most `monoDue + 50 ms` of monotonic time before
+it aborts. Event-loop latency stays unbounded, as before. The extra time a
+round holds authority grows by at most 50 ms of requested time per round. The
+exact `Date.now() >= deadlineAt` predicate is unchanged, so an abort before the
+wall clock reaches the deadline, an enclosing deadline or a far-early
+notification is still unknown and fails closed.
+
+**Behaviour change.** The early-own-timer case that previously failed closed
+(an own timer observed shortly before the deadline) now re-arms and, once the
+wall clock reaches the deadline, retries as a fresh round.
+
+**Residuals.** A deadline that expires before the wait installs (the nested
+operation's pre-check or `withLock` entry) is unchanged. A launch round under an
+enclosing operation keeps the plain timer. A wall-clock step back between the
+outer round's arm and the nested restriction-facts arm leaves the nested raw
+deadline below the round's, so the nested operation keeps the plain timer and an
+early nested fire fails closed as before. A step back between the deadline
+computation in `runner.ts` and `withRemediationLifecycle` leaves the operation
+deadline below `deadlineAt`; the operation still re-arms to its own deadline, and
+the classifier then fails closed against `deadlineAt`. A timer that fires more
+than 1 ms early on the monotonic clock (possible where libuv's loop clock is
+coarser than `performance.now()`) is outside the qualification and aborts and
+fails closed as before.
+
+State is process-local; this amendment adds no storage-loss or power-loss
+durability guarantee.
+
+Tests: the "#5130" cases in
+[runner-remediation-bootstrap.test.ts](../agent/test/runner-remediation-bootstrap.test.ts)
+(direct and execute-level, one and ten milliseconds early, far-early and
+enclosing-parent controls),
+[git-recovery-wall-clock-timer.test.ts](../agent/test/git-recovery-wall-clock-timer.test.ts)
+(the budget arithmetic and the nested same-deadline inheritance; the runner-level
+cases fire only the outer timer, so the nested-timer-first ordering is pinned by
+that unit only) and
+[eval-trial.test.ts](../agent/test/eval-trial.test.ts) (the eval clone keeps the
+plain timer).

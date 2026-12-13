@@ -298,7 +298,7 @@ var (
 		"operator_all_users", "named_grant_count", "operator_key"}
 	// The optional model slots (ModelMapDTO); haiku is required for Claude.
 	ksOptionalSlots = []string{"default", "gpt-6-astra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol",
-		"gpt-6.2-astra", "gpt-6-luna", "opus", "sonnet", "fable"}
+		"gpt-6.2-astra", "gpt-6.3-astra", "gpt-6-luna", "opus", "sonnet", "fable"}
 )
 
 func ksCheckModelMap(c ksChecker, where string, raw json.RawMessage) {

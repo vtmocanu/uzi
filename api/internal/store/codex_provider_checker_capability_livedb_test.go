@@ -23,7 +23,7 @@ const codexProviderCheckerCap = "codex_provider_checker_v1"
 
 var (
 	// cpcBaseCaps is the Codex provider set plus cross_check_v1, without the checker capability.
-	cpcBaseCaps = []string{"cross_check_v1", "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_provider_v1"}
+	cpcBaseCaps = []string{"cross_check_v1", "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_runtime_v4", "codex_provider_v1"}
 	// cpcCheckerCaps is cpcBaseCaps plus the checker capability.
 	cpcCheckerCaps = append(append([]string{}, cpcBaseCaps...), codexProviderCheckerCap)
 )

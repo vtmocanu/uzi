@@ -199,7 +199,7 @@ describe("M6 per-model evidence completeness", () => {
       assert.equal(row.layer, "P");
       assert.deepEqual([...row.tests].sort(), Object.values(titles).sort());
     });
-    for (const model of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+    for (const model of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"]) {
       const entries = Object.entries(titles).filter(([key]) => key === model || key.startsWith(`${model}/`));
       it(`${id} includes ${model}`, () => { assert.ok(entries.length > 0); });
       for (const [, title] of entries) {

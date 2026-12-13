@@ -9,6 +9,7 @@ export const EXCEPTIONS_TITLE = "codex P #1566: pinned async questions and UTC r
 export const ASYNC_MESSAGE_TITLES: Readonly<Record<string, string>> = {
   "gpt-6.2-sol": "codex P native async message has no worker authority: gpt-6.2-sol",
   "gpt-6.2-astra": "codex P native async message has no worker authority: gpt-6.2-astra",
+  "gpt-6.3-astra": "codex P native async message has no worker authority: gpt-6.3-astra",
 };
 export const INVENTORY_TITLE = "codex #1566 inventory helper includes namespace and nested code-mode tools";
 

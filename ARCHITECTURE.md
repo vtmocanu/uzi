@@ -3620,9 +3620,9 @@ The release workflow (manual dispatch and opt-in nightly RCs) isolates App crede
 
 ### Codex runtime admission baseline
 
-Runtime 0.171.0 adds `codex_runtime_v3` alongside the compatible
-`codex_harness_v1` and `codex_runtime_v2` advertisements. ClaimRun and placement
-require all three when harness is `codex`, `codex_material_revision` is non-null,
+Runtime 0.177.3 adds `codex_runtime_v4` alongside the compatible
+`codex_harness_v1`, `codex_runtime_v2` and `codex_runtime_v3` advertisements.
+ClaimRun and placement require all four when harness is `codex`, `codex_material_revision` is non-null,
 or `codex_secret_id` is non-null, independently of `required_capabilities`,
 `fn_worker_can_claim` and the capability-aware switch. See
 [ADR-1106](adr/1106-codex-harness.md) for the audit and

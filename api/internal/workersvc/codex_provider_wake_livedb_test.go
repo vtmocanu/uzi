@@ -41,7 +41,7 @@ func frozenCodexWakeRun(t *testing.T, p *provFix) store.Run {
 }
 
 func codexWakeCaps() []string {
-	return []string{capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexProviderV1, capability.RepoAgentSourceV1}
+	return []string{capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4, capability.CodexProviderV1, capability.RepoAgentSourceV1}
 }
 
 func setWakeCaps(f *hibFx, id uuid.UUID, caps []string) {
@@ -183,7 +183,7 @@ func TestCodexOrganizationEvalReplacesStaleWakeLiveDB(t *testing.T) {
 	}
 
 	f.env.exec(`UPDATE workers SET protocol_capabilities=array_remove(protocol_capabilities, $2) WHERE id=$1`,
-		recorded, capability.CodexRuntimeV3)
+		recorded, capability.CodexRuntimeV4)
 	checkRecordedWake(false)
 	if got := wakeCandidate(t, f, run); got != replacement {
 		t.Fatalf("demand behind runtime-ineligible recorded wake = %s, want %s", got, replacement)

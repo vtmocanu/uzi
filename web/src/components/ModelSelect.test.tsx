@@ -380,7 +380,7 @@ describe("ModelSelect — custom-mode report (PRD #3245)", () => {
 
 
 describe("6.2 picker writes", () => {
-  it.each(["gpt-6.2-sol", "gpt-6.2-astra"])("emits %s from both curated and closed role pickers", (model) => {
+  it.each(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"])("emits %s from both curated and closed role pickers", (model) => {
     const { unmount } = render(<Harness initial="" pickerHarness="codex" />);
     fireEvent.change(combo(), { target: { value: model } });
     expect(value()).toBe(model);

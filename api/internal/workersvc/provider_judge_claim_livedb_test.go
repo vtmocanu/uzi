@@ -345,7 +345,7 @@ func TestProviderJudgeStaleFinisherLiveDB(t *testing.T) {
 
 // pjCodexBaseCaps is the Codex provider claim set WITHOUT codex_provider_judge_v1: what a worker that
 // serves ordinary Codex provider runs advertises before PRD #4574 M1.
-var pjCodexBaseCaps = []string{capability.RecoveryArchiveV1, capability.CredentialSwitchV1, capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3}
+var pjCodexBaseCaps = []string{capability.RecoveryArchiveV1, capability.CredentialSwitchV1, capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4}
 
 func pjCodexJudgeCaps() []string {
 	return append(append([]string{}, pjCodexBaseCaps...), capability.CodexProviderJudgeV1)

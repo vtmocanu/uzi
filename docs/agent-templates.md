@@ -116,7 +116,7 @@ Save-time rules apply to builtin, global and personal templates:
   IDs, except the supported Codex role IDs below. Model IDs must satisfy
   the shared syntax rules (at most 100 bytes, no control or format characters).
 - The Codex pin accepts `gpt-5.6-sol`, `gpt-6-astra`, `gpt-6-luna`,
-  `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.2-sol` and `gpt-6.2-astra`. Other IDs, including custom Codex IDs and
+  `gpt-6-sol`, `gpt-6.1-sol`, `gpt-6.2-sol`, `gpt-6.2-astra` and `gpt-6.3-astra`. Other IDs, including custom Codex IDs and
   Claude aliases, are rejected.
 - JSON `null` or a blank string clears a pin. Omitting `codex_model` on create
   leaves it empty; omitting it on update preserves the stored Codex pin.

@@ -318,8 +318,8 @@ To see the effort your next run would use before it starts, read the read-only
 
 ## Worker rollout
 
-Codex claims require `codex_runtime_v3` in addition to `codex_harness_v1` and
-`codex_runtime_v2`: the current runtime/catalog baseline and correct
+Codex claims require `codex_runtime_v4` in addition to `codex_harness_v1`,
+`codex_runtime_v2` and `codex_runtime_v3`: the current runtime/catalog baseline and correct
 claimed-effort handling. The gate also covers a Codex material revision or
 secret binding, independently of optional capability requirements. Until the
 worker image is updated, Codex runs wait with the reason **no worker with the

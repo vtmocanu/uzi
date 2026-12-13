@@ -46,6 +46,8 @@ cleanup() {
 }
 trap cleanup EXIT
 revision=$(git rev-parse HEAD)
+runtime_version=$(awk -F= '$1 == "CODEX_VERSION" { print $2 }' agent/codex/codex-package.lock)
+[[ "$runtime_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
 build_started=$(date +%s)
 if [[ -n "${FIXTURE_IMAGE+x}" ]]; then
   IMAGE=$FIXTURE_IMAGE
@@ -80,7 +82,7 @@ set +e
 set -x
 started_seconds=$(date +%s)
 bounded_child 240000 docker run --rm --name "$name" --network none \
-  --env "FIXTURE_CONTAINER_STARTED_SECONDS=$started_seconds" \
+  --env "FIXTURE_CONTAINER_STARTED_SECONDS=$started_seconds" --env "FIXTURE_CODEX_VERSION=$runtime_version" \
   --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add SETPCAP --cap-add SETUID --cap-add SETGID \
   --security-opt no-new-privileges --tmpfs /data \
   --mount "type=bind,src=$HERE,dst=/work/private-ca,readonly" \

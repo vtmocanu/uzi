@@ -226,7 +226,7 @@ func TestProviderBoundRowsRefuseUnsupportedLanes(t *testing.T) {
 	// refuses it (were the lane restriction removed, the claim would proceed to the nil store and panic).
 	allCaps := store.Worker{ProtocolCapabilities: []string{
 		capability.ClaudeProviderV1, capability.ClaudeProviderJudgeV1, capability.ClaudeProviderJobV1,
-		capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexProviderJudgeV1,
+		capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4, capability.CodexProviderJudgeV1,
 	}}
 	codexJob := providerBoundRow(runkind.Job)
 	codexJob.Harness = harnessCodex
@@ -299,7 +299,7 @@ func TestProviderBoundRowsRefuseUnsupportedLanes(t *testing.T) {
 // A Codex provider judge needs codex_provider_judge_v1 on top of the Codex provider trio and
 // codex_provider_v1 (PRD #4574 M1); an ordinary Codex provider run does not.
 func TestWorkerSupportsProviderCodexJudge(t *testing.T) {
-	base := []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3}
+	base := []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4}
 	withJudge := append(append([]string{}, base...), capability.CodexProviderJudgeV1)
 	onlyJudge := []string{capability.CodexProviderJudgeV1}
 	for _, tc := range []struct {
@@ -330,7 +330,7 @@ func TestProviderBoundCodexJudgeRefusedWithoutJudgeCapability(t *testing.T) {
 	svc := New(&fakeStore{}, newBox(t), testParams())
 	run := providerBoundRow(runkind.Judge)
 	run.Harness = harnessCodex
-	wkr := store.Worker{ProtocolCapabilities: []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3}}
+	wkr := store.Worker{ProtocolCapabilities: []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4}}
 	if _, err := svc.assembleClaim(context.Background(), wkr, run); !errors.Is(err, ErrProviderLaneUnsupported) || !errors.Is(err, errCredentialUnavailable) {
 		t.Fatalf("err = %v, want terminal provider_lane_unsupported", err)
 	}

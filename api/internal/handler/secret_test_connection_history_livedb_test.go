@@ -252,9 +252,13 @@ func TestSecretConnectionAnthropicHistoryFailureLeavesResponseLiveDB(t *testing.
 			if rec.ctx.Value(ctxKey{}) != "request-ctx" {
 				t.Fatal("the copy context is not derived from the request context")
 			}
+			// The copy starts after the handler's own reads, which a loaded runner can stretch, so its
+			// deadline is bounded by the call's start and end rather than by a fixed slack after the start.
 			dl, ok := rec.ctx.Deadline()
-			if !ok || dl.Sub(start) > 400*time.Millisecond {
-				t.Fatalf("copy deadline = %v (present=%v), want about 250ms from the call", dl, ok)
+			lo, hi := start.Add(anthropicHistoryCopyTimeout), start.Add(elapsed+anthropicHistoryCopyTimeout)
+			if !ok || dl.Before(lo) || dl.After(hi) {
+				t.Fatalf("copy deadline = %v (present=%v), want %v after the copy started: between %v and %v",
+					dl, ok, anthropicHistoryCopyTimeout, lo, hi)
 			}
 			if tc.rec != nil && strings.Contains(tc.name, "stalled") && (elapsed < 200*time.Millisecond || elapsed > 2*time.Second) {
 				t.Fatalf("stalled copy took %v, want about 250ms", elapsed)

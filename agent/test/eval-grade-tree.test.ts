@@ -14,12 +14,12 @@ import { isLiveEvalGradeWorkspace, runEvalGrade } from "../src/eval-grade.js";
 import type { AdviceRequest } from "../src/harness.js";
 import type { CodexAdviceHarnessBuildParams } from "../src/codex/codex-executor.js";
 import type { SdkQueryFn } from "../src/sdk-executor.js";
-import { decodeEvalGradeInput, EVAL_GRADE_BRIEF, EVAL_PAIRWISE_BRIEF, validatePairwiseResult, type EvalGradeClaim } from "../src/eval-grade-contract.js";
+import { decodeEvalGradeInput, EVAL_GRADE_BRIEF, EVAL_GRADE_SCHEMA, EVAL_PAIRWISE_BRIEF, validatePairwiseResult, type EvalGradeClaim } from "../src/eval-grade-contract.js";
 import { GitCache, gitEnv } from "../src/git.js";
 import { listingFixturePaths, makeFixture, makeScratchRoot } from "./fixture-repo.js";
 import { realProcfsSkip } from "./real-procfs.js";
 import { latchResidueQuarantine, resetResidueQuarantineForTests } from "../src/residue-quarantine.js";
-import { nullLogger } from "./helpers.js";
+import { nullLogger, recordingLogger } from "./helpers.js";
 
 type EvalBaseBounds = { leaves?: number; listingBytes?: number; blobBytes?: number };
 const checkExportDescriptors = process.platform === "linux" && !realProcfsSkip("eval grade export file descriptors");
@@ -87,7 +87,7 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
   const results: unknown[] = [];
   const resultBodies: string[] = [];
   const requests: string[] = [];
-  const log = nullLogger();
+  const { logger: log, lines } = recordingLogger();
   let offeredTree = treeSha;
   const client = new WorkerClient("http://worker.invalid", "fixture-join", "test", log, {
     fetch: async (url, init) => {
@@ -108,6 +108,8 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
   let leaksKey = false;
   let duplicateFinding = false;
   let roundedScore = false;
+  // The carrier a native run hands over instead of the grade, when a case sets it.
+  let nativeCarrier: unknown;
   let rubricVersionToken: string | undefined;
   const usage: Record<string, unknown>[] = [];
   const key = "fixture-gateway-credential";
@@ -125,9 +127,10 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
     assert.deepEqual(await fs.readdir(options!.cwd!), ["README.md"]);
     assert.equal(options!.env!.ANTHROPIC_BASE_URL, provider ? "https://gateway.example.test" : undefined);
     assert.equal(options!.env!.ANTHROPIC_API_KEY, provider ? key : undefined);
-    assert.equal(options!.env!.CLAUDE_CODE_OAUTH_TOKEN, provider ? undefined : "fixture-claude-token");
+    assert.equal(options!.env!.CLAUDE_CODE_OAUTH_TOKEN, provider ? undefined : claim.secrets.anthropic_oauth_token);
     assert.equal(options!.model, "sonnet");
-    assert.equal(options!.outputFormat, undefined);
+    // A native grade asks the SDK for the grade schema and reads its carrier; a provider-bound grade asks for none.
+    assert.deepEqual(options!.outputFormat, provider ? undefined : { type: "json_schema", schema: EVAL_GRADE_SCHEMA });
     yield { type: "system", subtype: "init", session_id: "grade", model: observedModel, tools: ["Read", "Grep", "Glob"],
       mcp_servers: [], plugins: [], agents: ["claude", "general-purpose", "statusline-setup"], skills: ["doctor"] };
     const modelUsage = provider ? { [key]: { inputTokens: 3, costUSD: 2 } } : undefined;
@@ -144,8 +147,12 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
     } else if (leaksKey) {
       const escaped = JSON.stringify({ ...grade, findings: [key] }).replace(key, "\\u0066" + key.slice(1));
       yield { type: "result", subtype: "success", is_error: false, result: escaped, modelUsage };
-    } else {
+    } else if (provider) {
       yield { type: "result", subtype: "success", is_error: false, result: JSON.stringify(malformed ? { verdict: "approve" } : grade), modelUsage };
+    } else {
+      // The native result text is prose: only the SDK's carrier is read.
+      yield { type: "result", subtype: "success", is_error: false, result: "Graded. The grade is in the structured output.",
+        structured_output: nativeCarrier ?? (malformed ? { verdict: "approve" } : grade), modelUsage };
     }
   }) as SdkQueryFn;
   const claude = new ClaudeCrossCheck(log, { secretPaths: ["/run/secrets"], queryFn });
@@ -203,6 +210,30 @@ for (const provider of [false, true]) test(`worker fixture grades an unchanged b
     await run();
     assert.equal(calls, 9);
     assert.deepEqual(results.at(-1), { rubric_version: 1, verdict: "unknown", reason: "reviewer_unavailable" });
+  } else {
+    // A native token in the carrier refuses the grade whatever its length or spelling, and reaches neither the posted
+    // body nor a log line. Each case claims its own token.
+    const withEvidence = (text: string) => ({ ...grade, criteria: { ...grade.criteria, tests: { score: 4, evidence: text } } });
+    const cases: Array<[string, string, unknown]> = [];
+    const eight = ["native", "token", "alpha"].join("-");
+    cases.push(["8 or more characters in evidence only", eight, withEvidence(`Observed ${eight} in the export`)]);
+    const other = ["native", "token", "bravo"].join("-");
+    cases.push(["8 or more characters in a finding only", other, { ...grade, findings: [`The export mentions ${other}`] }]);
+    const quoted = ["ab", "cd"].join('"');
+    cases.push(["under 8 characters with a quote, in evidence", quoted, withEvidence(`Observed ${quoted} in the export`)]);
+    offeredTree = treeSha;
+    for (const [name, token, carrier] of cases) {
+      const before: number = calls;
+      claim.secrets.anthropic_oauth_token = token;
+      nativeCarrier = carrier;
+      await run();
+      assert.equal(calls, before + 1, `${name}: the model ran`);
+      assert.deepEqual(results.at(-1), {}, name);
+      const wire = [resultBodies.at(-1)!, JSON.stringify(usage), JSON.stringify(lines)];
+      const escaped = JSON.stringify(token).slice(1, -1);
+      assert.ok(wire.every(text => !text.includes(token) && !text.includes(escaped)), `${name}: the token reached the body, a usage payload or a log line`);
+    }
+    nativeCarrier = undefined;
   }
   assert.deepEqual(await fs.readdir(directory), []);
 });

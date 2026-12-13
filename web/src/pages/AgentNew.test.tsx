@@ -65,14 +65,14 @@ describe("AgentNew — always-visible agent-templates guide link (PRD #57 M3)", 
 });
 
 describe("AgentNew real editor model pins", () => {
-  it("labels both controls, offers all five Codex role models without Other, and explains Default", () => {
+  it("labels both controls, offers all Codex role models without Other, and explains Default", () => {
     renderNew();
     const claude = screen.getByRole("combobox", { name: "Claude model" });
     const codex = screen.getByRole("combobox", { name: "Codex model" });
     expect((claude as HTMLSelectElement).value).toBe("inherit");
     expect((codex as HTMLSelectElement).value).toBe("inherit");
     expect(within(codex).getAllByRole("option").map((option) => option.textContent)).toEqual([
-      "Default · follows lead", "gpt-6-astra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-luna",
+      "Default · follows lead", "gpt-6-astra", "gpt-5.6-sol", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra", "gpt-6-luna",
     ]);
     expect(within(claude).getByRole("option", { name: "Default · follows lead" })).toBeTruthy();
     const help = screen.getByText("Leave a harness on Default so this subagent uses whatever the lead runs on. A schedule with “Use the run's resolved model for subagents too” on overrides these model pins; effort pins are kept.");

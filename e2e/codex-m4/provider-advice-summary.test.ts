@@ -97,7 +97,7 @@ test(PROVIDER_ADVICE_SUMMARY_TITLE, { skip: P_LAYER_SKIP }, async (t) => {
     protocol: "openai_responses" as const, base_url: baseUrl, auth_style: "bearer" as const, credential,
     model_map: {
       default: { model: "gateway/default-model", context_window: 8192 },
-      "gpt-6-sol": { model: "gateway/sol-model", context_window: 32768 },
+      "gpt-6.3-astra": { model: "gateway/astra-model", context_window: 32768 },
       "gpt-6-luna": { model: "gateway/luna-model", context_window: 16384 },
     } };
   const secrets = { provider: rawProvider };
@@ -172,7 +172,7 @@ test(PROVIDER_ADVICE_SUMMARY_TITLE, { skip: P_LAYER_SKIP }, async (t) => {
 
   // (a) The advice pass: the exact option shape review-runner and judge-runner hand runReadOnlyModelPass.
   const advice = (prompt: string) => runReadOnlyModelPass({
-    model: "gpt-6-sol", systemPrompt: "Review the change.", prompt, homeRoot: home, homePrefix: "uzi-review-",
+    model: "gpt-6.3-astra", systemPrompt: "Review the change.", prompt, homeRoot: home, homePrefix: "uzi-review-",
     label: "review", timeoutMs: 60_000, queryFn: refuseClaude as never, denyReason: "read-only", log,
     codex: { runId: "advice-summary-run", claimGeneration: 1, binding, buildHarness: factory },
   });
@@ -203,7 +203,7 @@ test(PROVIDER_ADVICE_SUMMARY_TITLE, { skip: P_LAYER_SKIP }, async (t) => {
 
   // Every model request reached the fake with the bound key only, for the mapped gateway model.
   assert.deepEqual(requests.map(r => r.model),
-    ["gateway/sol-model", "gateway/sol-model", "gateway/luna-model", "gateway/luna-model"]);
+    ["gateway/astra-model", "gateway/astra-model", "gateway/luna-model", "gateway/luna-model"]);
   assert.equal(receipts.length, 4, "no discovery or extra receiver traffic");
   for (const receipt of receipts) {
     assert.equal(receipt.method, "POST");
@@ -218,7 +218,7 @@ test(PROVIDER_ADVICE_SUMMARY_TITLE, { skip: P_LAYER_SKIP }, async (t) => {
   assert.equal(launches, 4);
   assert.equal(configs.length, 4);
   assert.deepEqual(configs.map(c => [c.model, c.model_context_window]), [
-    ["gateway/sol-model", 32768], ["gateway/sol-model", 32768],
+    ["gateway/astra-model", 32768], ["gateway/astra-model", 32768],
     ["gateway/luna-model", 16384], ["gateway/luna-model", 16384],
   ]);
   assert.equal(specs.length, 4);
@@ -230,7 +230,7 @@ test(PROVIDER_ADVICE_SUMMARY_TITLE, { skip: P_LAYER_SKIP }, async (t) => {
   const threads = methods.filter(m => m.method === "thread/start");
   assert.equal(threads.length, 4);
   assert.deepEqual(threads.map(m => [m.params?.model, (m.params?.config as Record<string, unknown>).model_context_window]), [
-    ["gateway/sol-model", 32768], ["gateway/sol-model", 32768],
+    ["gateway/astra-model", 32768], ["gateway/astra-model", 32768],
     ["gateway/luna-model", 16384], ["gateway/luna-model", 16384],
   ]);
   const logins = methods.filter(m => m.method === "account/login/start");

@@ -588,6 +588,12 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **The eval report now says when publication or live-target CI is still pending ([#5100](https://github.com/vtmocanu/uzi/pull/5100), [#5110](https://github.com/vtmocanu/uzi/pull/5110)).**
   `GET /api/evals/{id}/report` adds `publication_reservation_pending` and per-check `awaiting_observation` hints, and the web report also keeps polling while they are set; the CI hint clears at the latest about 10 seconds after the 60-minute deadline.
 
+- **Evals draft review keeps Verify and Confirm available through out-of-order answers ([#5083](https://github.com/vtmocanu/uzi/pull/5083), [#5116](https://github.com/vtmocanu/uzi/pull/5116)).**
+  The draft page follows the verification attempt it shows, including a pending one started elsewhere, and a late `holdouts_disabled` answer to a Confirm no longer blocks the draft once the page has seen newer evidence that holdouts are allowed; server refusals stay authoritative.
+
+- **A startup run whose lock wait expired is no longer failed when the lock timer fires slightly before the wall-clock deadline ([#5130](https://github.com/vtmocanu/uzi/pull/5130), [#5132](https://github.com/vtmocanu/uzi/pull/5132)).**
+  A top-level startup launch round whose timer is due on the monotonic clock but fires before the wall clock reaches the deadline now waits (up to a 50 ms budget) and is retried as a fresh round, instead of failing with "remediation restriction facts unavailable" or "permit-held git lock wait aborted: boundary deadline exceeded"; launch rounds under an enclosing operation such as an eval, and far-early timers, fail as before.
+
 ### Added
 
 - **A preview of the new Overview at /overview/next, decisions first ([#3878](https://github.com/vtmocanu/uzi/pull/3878), [#3952](https://github.com/vtmocanu/uzi/pull/3952)).**
@@ -1001,7 +1007,16 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Granted recipients can use organization-funded Codex providers ([#5028](https://github.com/vtmocanu/uzi/pull/5028), [#5085](https://github.com/vtmocanu/uzi/pull/5085)).**
   Supported runs, judges and cross-checks require a worker with `codex_provider_operator_v1`. Every claim rechecks the grant and frozen binding, without falling back to another credential.
 
+- **GPT-6.3 Astra is available on Codex workers ([#5131](https://github.com/vtmocanu/uzi/pull/5131)).**
+  Codex 0.177.3 adds Astra with verified Standard pricing. Codex runs wait for compatible workers during the rollout.
+
+- **Provider Test now checks that the gateway accepts an effort level ([#5112](https://github.com/vtmocanu/uzi/pull/5112), [#5117](https://github.com/vtmocanu/uzi/pull/5117)).**
+  After a successful auth step it sends one extra request carrying the effort fields the pinned harness sends and reports accepted, rejected, inconclusive or not run, returned only and never stored; pick a level in the web Test or with `uzi provider test --effort`, otherwise your own effort preference is used (organization-key Tests need an explicit level); a Test can take up to about 60 s of gateway time, the bundled web proxy now allows the two Test routes 90 s, and a pass means only that the gateway accepted that one request.
+
 ### Changed
+
+- **Routine dependency updates ([#5126](https://github.com/vtmocanu/uzi/pull/5126), [#5127](https://github.com/vtmocanu/uzi/pull/5127)).**
+  Dependency manifest and image bumps that carry no entry of their own.
 
 - **Routine dependency updates ([#5067](https://github.com/vtmocanu/uzi/pull/5067)).**
   Dependency manifest and image bumps that carry no entry of their own.
@@ -1336,6 +1351,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Plan cross-check checkers now see the lead's issue-comment snapshot ([#3168](https://github.com/vtmocanu/uzi/pull/3168), [#5088](https://github.com/vtmocanu/uzi/pull/5088)).**
   Both checker families receive the creation-time, bot-filtered snapshot as fenced untrusted data, `not supplied` when absent, isolated or over the envelope limit; comments never waive an issue or PRD requirement, change the safety defect rule, or count as owner steering, and code-stage checkers are unchanged.
 
+- **Run environment variables refuse the new Claude CLI controls (Claude Agent SDK 0.3.337) ([#5135](https://github.com/vtmocanu/uzi/pull/5135)).**
+  `USER_TYPE`, `CS_COMPUTE_CONFIG`, `CS_COMPUTE_SANDBOX`, `CS_COMPUTE_ISOLATION_DEFAULT` and `CS_DATA_ROOT` are denied, because the updated CLI reads them as controls.
+
 ### Security
 
 - **A run can no longer rewrite the repo agents its later claims use ([#3913](https://github.com/vtmocanu/uzi/pull/3913), [#3940](https://github.com/vtmocanu/uzi/pull/3940)).**
@@ -1376,6 +1394,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **golang.org/x/net is updated to v0.64.0 in the API and controller ([#5108](https://github.com/vtmocanu/uzi/pull/5108)).**
   Fixes GO-2026-7051 (excessive CPU in IDNA processing) and GO-2026-7052 (excessive CPU in a reverse proxy forwarding many trailers).
+
+- **The `uzi tui` transcript can no longer emit terminal control sequences from character references in untrusted text (38d0394ca).**
+  Markdown rendering now treats `&` literally, so an encoded escape or bidi override in model output shows as text instead of reaching the terminal.
 
 ### Removed
 

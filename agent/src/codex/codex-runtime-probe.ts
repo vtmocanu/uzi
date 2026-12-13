@@ -41,6 +41,8 @@ export const CODEX_HARNESS_CAPABILITY = "codex_harness_v1";
 export const CODEX_RUNTIME_V2_CAPABILITY = "codex_runtime_v2";
 /** This build targets the runtime pinned in codex-package.lock. */
 export const CODEX_RUNTIME_V3_CAPABILITY = "codex_runtime_v3";
+/** This build targets the adopted 0.177.3 runtime. */
+export const CODEX_RUNTIME_V4_CAPABILITY = "codex_runtime_v4";
 
 // Bounded five-member contract, mirrored from CODEX_MEMBERS in codex-package.lock.
 const REQUIRED_MEMBERS = ["bin/codex", "bin/codex-code-mode-host", "codex-package.json", "codex-path/rg", "codex-resources/bwrap"] as const;
@@ -75,10 +77,10 @@ export const CODEX_PROBE_EXPECTATION: {
   readonly version: string;
   readonly lockDigest: Readonly<Record<string, string>>;
 } = {
-  version: "0.172.0",
+  version: "0.177.3",
   lockDigest: {
-    amd64: "63e3b00065ed7f62166d0522e17f663cb866a31d80d03e63365482ed34a1d991",
-    arm64: "faf17b8071927f33346a805dc8cb45de4e08c0d75cf0e5e68cecddca28b8861e",
+    amd64: "385ad23ba6e5c83fecd3dba8e01f03b1aa3f86d183e0828a0e7af8699f0db850",
+    arm64: "a2cc80cb84f729216d0c52304acb358cde6f0899b15306bbc81e995ecee55002",
   },
 };
 

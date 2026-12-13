@@ -25,7 +25,7 @@ import { readFileSync } from "node:fs";
 // Gateway names that the pinned fixture does not mark as built-in Codex models.
 const OFF_MODEL = "corp-reasoner-off";
 const LEVEL_MODEL = "corp-reasoner-level";
-const FIXTURE_BUILTIN = "gpt-5.5";
+const FIXTURE_BUILTINS = ["gpt-5.5", "gpt-6.3-astra"] as const;
 
 const PLAN_CALL = "plan-sub";
 const DONE_CALL = "impl-done";
@@ -228,8 +228,11 @@ test(PROVIDER_EFFORT_OFF_BUILTIN_CONTROL_TITLE, { skip: P_LAYER_SKIP }, async (t
   withLoopback(t);
   const parent = await scratchDir(t, "provider-effort-off-control");
   const fixture = JSON.parse(readFileSync(path.resolve(__dirname, "../../fixtures/provider-effort-wire/codex-builtin-slugs.json"), "utf8")) as { slugs: string[] };
-  assert.ok(fixture.slugs.includes(FIXTURE_BUILTIN), "the control name is a built-in slug per the fixture");
-  for (const [model, injected] of [[FIXTURE_BUILTIN, true], [OFF_MODEL, false]] as const) {
+  for (const model of FIXTURE_BUILTINS) {
+    assert.ok(fixture.slugs.includes(model), `${model} is a built-in slug per the fixture`);
+  }
+  for (const model of [...FIXTURE_BUILTINS, OFF_MODEL]) {
+    const injected = model !== OFF_MODEL;
     const gw = await startGateway(scripted());
     t.after(() => gw.close());
     const run = await runExecutor({ dir: path.join(parent, model), gateway: gw, runId: `control-${model}`, ctx: {},

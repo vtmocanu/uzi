@@ -20,8 +20,8 @@ const CODEX_P_FILE_POLICY_TITLE =
   "codex P file policy: an outside-worktree credential path is denied before the fileop effect on the real protocol while an in-worktree op works";
 
 // Explicit serial conformance controls; independent of runtime model selection.
-export const NATIVE_BYPASS_MODELS = ["gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra"] as const;
-export const POLICY_MODELS = ["gpt-6-astra", "gpt-6.2-sol", "gpt-6.2-astra"] as const;
+export const NATIVE_BYPASS_MODELS = ["gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"] as const;
+export const POLICY_MODELS = ["gpt-6-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"] as const;
 
 export const CODEX_P_NATIVE_ABSENT_TITLES: Readonly<Record<string, string>> = Object.fromEntries(
   NATIVE_BYPASS_MODELS.map(model => [model, `${CODEX_P_NATIVE_ABSENT_TITLE}: ${model}`]));
@@ -50,7 +50,7 @@ export const CODEX_U_TRUST_CONSTRUCTION_TITLE =
 
 /** One evidence title per serial model/scenario case, also consumed by strict completeness. */
 export const NATIVE_PATCH_INERT_TITLES: Readonly<Record<string, string>> = Object.fromEntries(
-  ["gpt-5.6-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra"].flatMap(model =>
+  ["gpt-5.6-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"].flatMap(model =>
     ["fresh", "cold", "cold-no-explicit-selection", "fresh-no-launcher-guard"].map(scenario =>
       [`${model}/${scenario}`, `codex P native patch inert: ${model}/${scenario}`])),
 );
@@ -58,4 +58,5 @@ export const NATIVE_PATCH_INERT_TITLES: Readonly<Record<string, string>> = Objec
 export const CODEX_P_NO_TTL_TITLES = {
   "gpt-6.2-sol": "no TTL overrides: actual pinned binary and provider request for gpt-6.2-sol",
   "gpt-6.2-astra": "no TTL overrides: actual pinned binary and provider request for gpt-6.2-astra",
+  "gpt-6.3-astra": "no TTL overrides: actual pinned binary and provider request for gpt-6.3-astra",
 } as const;

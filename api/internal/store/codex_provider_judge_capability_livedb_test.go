@@ -12,7 +12,7 @@ import (
 
 // PRD #4574 M1: a provider-bound Codex judge is claimable and placeable only on a worker advertising
 // codex_provider_judge_v1 in addition to the full Codex provider set (codex_harness_v1,
-// codex_runtime_v2, codex_runtime_v3, codex_provider_v1). Every test seeds judge rows directly (kind
+// codex_runtime_v2, codex_runtime_v3, codex_runtime_v4, codex_provider_v1). Every test seeds judge rows directly (kind
 // 'judge', target_run_id set, the provider binding set, harness codex); one worker carries only the
 // provider set and one also carries the judge capability, so the judge capability is the ONLY variable.
 // The non-judge Codex provider run is the control proving the clause is scoped to a bound judge.
@@ -22,9 +22,9 @@ const codexProviderJudgeCap = "codex_provider_judge_v1"
 
 var (
 	// cpjBaseCaps is the full Codex provider trio plus codex_provider_v1, without the judge capability.
-	cpjBaseCaps = []string{"codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_provider_v1"}
+	cpjBaseCaps = []string{"codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_runtime_v4", "codex_provider_v1"}
 	// cpjJudgeCaps is cpjBaseCaps plus the judge capability.
-	cpjJudgeCaps = []string{"codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_provider_v1", codexProviderJudgeCap}
+	cpjJudgeCaps = []string{"codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_runtime_v4", "codex_provider_v1", codexProviderJudgeCap}
 )
 
 // boundCodexJudge seeds a Codex provider-bound judge of a fresh cancelled target. age sets

@@ -23,7 +23,7 @@ func seedNativeGrade(t *testing.T, f *cdFix, harness string) (runID, aliasID uui
 	caps := []string{capability.EvalGradeV1}
 	if harness == harnessCodex {
 		aliasID, mode = e.seedStaticAPIKey(t, f.userID, "grader", gradeFixtureKey), codexAuthModeAPIKey
-		caps = append(caps, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3)
+		caps = append(caps, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4)
 	}
 	e.exec("UPDATE workers SET protocol_capabilities=protocol_capabilities || $2::text[] WHERE id=$1", f.workerID, caps)
 	e.exec(`INSERT INTO runs (id, user_id, repo_id, kind, issue_title, issue_description, status, report_only, harness)

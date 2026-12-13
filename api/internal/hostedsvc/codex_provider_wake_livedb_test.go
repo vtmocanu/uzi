@@ -47,7 +47,7 @@ func codexProviderWakeRun(e *wakeEnv) uuid.UUID {
 }
 
 func codexProviderWakeCaps() []string {
-	return []string{"codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_provider_v1"}
+	return []string{"codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_runtime_v4", "codex_provider_v1"}
 }
 
 func assertCodexProviderEphemeral(e *wakeEnv, run uuid.UUID) uuid.UUID {

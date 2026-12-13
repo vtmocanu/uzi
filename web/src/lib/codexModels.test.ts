@@ -19,7 +19,7 @@ describe("codexModels vs fixtures/codex-models/models.json", () => {
 
 
 it("includes both 6.2 models while keeping luna role-only", () => {
-  for (const model of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+  for (const model of ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"]) {
     expect(CODEX_CURATED_MODELS).toContain(model);
     expect(CODEX_ROLE_MODELS).toContain(model);
   }

@@ -4,7 +4,7 @@ import "strings"
 
 // CodexBuiltinEffortSlugsRuntime is the Codex runtime version CodexBuiltinEffortSlugs was captured from. It
 // must equal CODEX_VERSION in agent/codex/codex-package.lock (TestCodexBuiltinEffortSlugsPinMatchesLock).
-const CodexBuiltinEffortSlugsRuntime = "0.172.0"
+const CodexBuiltinEffortSlugsRuntime = "0.177.3"
 
 // CodexBuiltinEffortSlugs are the model names the pinned Codex runtime resolves to a built-in catalog entry
 // (sorted). For such a name Codex injects that entry's default reasoning effort when the caller sends none,
@@ -23,6 +23,7 @@ var CodexBuiltinEffortSlugs = []string{
 	"gpt-6.1-terra",
 	"gpt-6.2-astra",
 	"gpt-6.2-sol",
+	"gpt-6.3-astra",
 	"gpt-daybreak-blue-latest",
 	"gpt-daybreak-red-latest",
 }

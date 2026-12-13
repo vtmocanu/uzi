@@ -25,8 +25,8 @@ func TestProviderReapEngineMatrixLiveDB(t *testing.T) {
 			{"codex-provider-only", []string{"codex_provider_v1"}, false, false},
 			{"codex-no-runtime", []string{"codex_provider_v1", "codex_harness_v1"}, false, false},
 			{"codex-no-harness", []string{"codex_provider_v1", "codex_runtime_v2"}, false, false},
-			{"codex", []string{"codex_provider_v1", "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3"}, false, true},
-			{"both", []string{"claude_provider_v1", "codex_provider_v1", "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3"}, true, true},
+			{"codex", []string{"codex_provider_v1", "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_runtime_v4"}, false, true},
+			{"both", []string{"claude_provider_v1", "codex_provider_v1", "codex_harness_v1", "codex_runtime_v2", "codex_runtime_v3", "codex_runtime_v4"}, true, true},
 		} {
 			t.Run(engine+"/"+tc.name, func(t *testing.T) {
 				fx := newFleetFixture(t)
@@ -119,7 +119,7 @@ func TestProviderRuntimeV3ReapExclusionsLiveDB(t *testing.T) {
 			setWorkerClock(fx, w, now, now)
 			caps := []string{"codex_provider_v1", "codex_harness_v1", "codex_runtime_v2"}
 			if kind == "full-v3" {
-				caps = append(caps, "codex_runtime_v3")
+				caps = append(caps, "codex_runtime_v3", "codex_runtime_v4")
 			}
 			mustExec(fx.ctx, t, fx.pool, "UPDATE workers SET protocol_capabilities=$2 WHERE id=$1", w, caps)
 			if kind == "unregistered" {

@@ -28,7 +28,7 @@ const codexOperatorModelMap = `{"default":{"model":"gateway-default"}}`
 // capability the claim needs except codex_provider_operator_v1, so a Codex organization key must never reach it.
 var codexOperatorFloorCaps = []string{
 	capability.RecoveryArchiveV1, capability.CredentialSwitchV1, capability.RepoAgentSourceV1,
-	capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexProviderV1,
+	capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3, capability.CodexRuntimeV4, capability.CodexProviderV1,
 }
 
 // seedCodexOperatorDefinition creates an organization-funded Codex definition with one revision (the Codex

@@ -1,34 +1,8 @@
 -- +goose Up
 SET LOCAL lock_timeout = '5s';
 
--- Issue #5115 D5: a provider-bound run whose pinned model_provider_revisions row carries ANY per-model `effort`
--- key in its model_map is claimable and placeable only by a worker advertising provider_model_effort_v1. An older
--- worker image would drop the unknown claim key and run the engine at its own default effort. The test is key PRESENCE,
--- not validity: a malformed value (null, "", a number) is refused at write time, but the stored document is not
--- trusted here, so a present key of any value requires the capability (fail closed).
--- fn_provider_effort_protocol_admits(caps, p_provider, p_revision) is the one shared predicate. It admits when the
--- run has no provider binding (p_provider IS NULL), when caps carry the capability, or when the pinned revision has
--- no effort key. A MISSING revision row admits too: the claim path refuses an unresolvable binding by its own checks,
--- and a worker-eligibility predicate must not turn that into a second, silent "no capable worker". Every caller
--- guards with model_provider_key_mode (or model_provider_id) so an unbound run never reaches the lookup.
--- fn_placement_admitting_workers is composed on 00607_placement_codex_provider_operator_capability.sql (which carries
--- every earlier clause); the only change is one standalone conjunct after the provider arm, calling the helper.
--- Down restores the exact 00607 Up placement function first, then drops the helper.
--- Rollback: run Down only with the API stopped or the older image serving: the current image re-applies this
--- migration at boot, and its claim and count queries call the helper, which the dropped function would leave missing.
--- +goose StatementBegin
-CREATE FUNCTION fn_provider_effort_protocol_admits(caps text[], p_provider uuid, p_revision int)
-RETURNS boolean LANGUAGE sql STABLE PARALLEL SAFE AS $$
-    SELECT COALESCE(
-        p_provider IS NULL
-        OR 'provider_model_effort_v1' = ANY(caps)
-        OR NOT EXISTS (SELECT 1 FROM model_provider_revisions v
-                       WHERE v.provider_id = p_provider AND v.revision = p_revision
-                         AND jsonb_path_exists(v.model_map, '$.*.effort')),
-        false)
-$$;
--- +goose StatementEnd
-
+-- Match the 0.177.3 runtime floor used by claim, placement and eval admissions.
+-- Down restores the installed definitions from 00607, 00571 and 00611.
 -- +goose StatementBegin
 CREATE OR REPLACE FUNCTION fn_placement_admitting_workers(
     r runs,
@@ -78,7 +52,7 @@ CREATE OR REPLACE FUNCTION fn_placement_admitting_workers(
       AND (NOT (r.policy_preserve_required OR r.policy_pending_fresh OR (r.policy_outcome_id IS NOT NULL AND r.policy_resolved_at IS NULL) OR r.policy_required_head IS NOT NULL) OR 'provider_policy_hold_v1' = ANY(w.protocol_capabilities))
         AND (NOT (r.kind = 'prompt' AND r.ci_config_guard AND EXISTS (SELECT 1 FROM job_files af WHERE af.run_id = r.id AND af.direction = 'input' AND af.state = 'attached')) OR 'ci_artifacts_v1' = ANY(w.protocol_capabilities))
                  AND (NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
-                      OR ('codex_harness_v1' = ANY(w.protocol_capabilities) AND 'codex_runtime_v2' = ANY(w.protocol_capabilities) AND 'codex_runtime_v3' = ANY(w.protocol_capabilities)))
+                      OR ('codex_harness_v1' = ANY(w.protocol_capabilities) AND 'codex_runtime_v2' = ANY(w.protocol_capabilities) AND 'codex_runtime_v3' = ANY(w.protocol_capabilities) AND 'codex_runtime_v4' = ANY(w.protocol_capabilities)))
                  AND (r.completion_contract_version IS NULL
                       OR NOT (r.harness = 'codex' OR r.codex_material_revision IS NOT NULL OR r.codex_secret_id IS NOT NULL)
                       OR 'codex_completion_interlock_v1' = ANY(w.protocol_capabilities))
@@ -86,7 +60,6 @@ CREATE OR REPLACE FUNCTION fn_placement_admitting_workers(
                  AND (r.model_provider_key_mode IS NULL
                       OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(w.protocol_capabilities)))
                       OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(w.protocol_capabilities) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(w.protocol_capabilities)) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(w.protocol_capabilities)) AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'codex_provider_operator_v1' = ANY(w.protocol_capabilities))))
-                 AND (r.model_provider_key_mode IS NULL OR fn_provider_effort_protocol_admits(w.protocol_capabilities, r.model_provider_id, r.model_provider_revision))
                  -- PRD #3252/#3253: a Claude or Codex lead-lane run with an owner planning value
                  -- requires its harness's phase-models capability. ClaimRun enforces the same clause;
                  -- the kind list is pinned to leadcfg.LeadLane by a test.
@@ -141,13 +114,36 @@ CREATE OR REPLACE FUNCTION fn_placement_admitting_workers(
       ))
       AND (NOT (r.kind = 'cross_check' AND EXISTS (SELECT 1 FROM user_cross_check_pins pin JOIN cross_checks cc ON cc.checker_run_id = r.id WHERE pin.user_id = r.user_id AND pin.stage = cc.stage AND pin.harness = cc.checker_harness AND (pin.model IS NOT NULL OR pin.effort IS NOT NULL))) OR 'cross_check_pins_v1' = ANY(w.protocol_capabilities))
         AND r.required_capabilities <@ (COALESCE(w.capabilities, '{}') || CASE WHEN COALESCE(w.docker_enabled, false) THEN ARRAY['docker'] ELSE ARRAY[]::text[] END)
+$$;
+-- +goose StatementEnd
+
+-- +goose StatementBegin
+CREATE OR REPLACE FUNCTION fn_eval_grade_protocol_admits(caps text[], engine text, provider_bound boolean)
+RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT COALESCE('eval_grade_v1' = ANY(caps) AND (
+        NOT provider_bound OR 'eval_grade_provider_v1' = ANY(caps) AND CASE engine
+            WHEN 'claude' THEN ARRAY['claude_provider_v1', 'claude_provider_judge_v1']::text[] <@ caps
+            WHEN 'codex' THEN ARRAY['codex_provider_v1', 'codex_provider_checker_v1',
+                'codex_harness_v1', 'codex_runtime_v2', 'codex_runtime_v3', 'codex_runtime_v4']::text[] <@ caps
+            ELSE false
+        END
+    ), false);
+$$;
+-- +goose StatementEnd
+
+-- +goose StatementBegin
+CREATE OR REPLACE FUNCTION fn_codex_operator_eval_protocol_admits(caps text[], engine text, provider_key_mode text)
+RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT engine IS DISTINCT FROM 'codex'
+        OR provider_key_mode IS DISTINCT FROM 'operator_key'
+        OR COALESCE(ARRAY['codex_provider_v1', 'codex_harness_v1', 'codex_runtime_v2', 'codex_runtime_v3', 'codex_runtime_v4',
+            'codex_provider_operator_v1', 'codex_provider_operator_eval_v1']::text[] <@ caps, false);
 $$;
 -- +goose StatementEnd
 
 -- +goose Down
 SET LOCAL lock_timeout = '5s';
 
--- Restore the exact 00607 Up placement function (without the effort conjunct), then drop the helper it called.
 -- +goose StatementBegin
 CREATE OR REPLACE FUNCTION fn_placement_admitting_workers(
     r runs,
@@ -263,5 +259,25 @@ $$;
 -- +goose StatementEnd
 
 -- +goose StatementBegin
-DROP FUNCTION fn_provider_effort_protocol_admits(text[], uuid, int);
+CREATE OR REPLACE FUNCTION fn_eval_grade_protocol_admits(caps text[], engine text, provider_bound boolean)
+RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT COALESCE('eval_grade_v1' = ANY(caps) AND (
+        NOT provider_bound OR 'eval_grade_provider_v1' = ANY(caps) AND CASE engine
+            WHEN 'claude' THEN ARRAY['claude_provider_v1', 'claude_provider_judge_v1']::text[] <@ caps
+            WHEN 'codex' THEN ARRAY['codex_provider_v1', 'codex_provider_checker_v1',
+                'codex_harness_v1', 'codex_runtime_v2', 'codex_runtime_v3']::text[] <@ caps
+            ELSE false
+        END
+    ), false);
+$$;
+-- +goose StatementEnd
+
+-- +goose StatementBegin
+CREATE OR REPLACE FUNCTION fn_codex_operator_eval_protocol_admits(caps text[], engine text, provider_key_mode text)
+RETURNS boolean LANGUAGE sql IMMUTABLE PARALLEL SAFE AS $$
+    SELECT engine IS DISTINCT FROM 'codex'
+        OR provider_key_mode IS DISTINCT FROM 'operator_key'
+        OR COALESCE(ARRAY['codex_provider_v1', 'codex_harness_v1', 'codex_runtime_v2', 'codex_runtime_v3',
+            'codex_provider_operator_v1', 'codex_provider_operator_eval_v1']::text[] <@ caps, false);
+$$;
 -- +goose StatementEnd

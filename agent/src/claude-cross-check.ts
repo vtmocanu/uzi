@@ -20,7 +20,10 @@
 
 import { claudeSdkSettings } from "./sdk-plugin-policy.js";
 import path from "node:path";
-import { EVAL_GRADE_BRIEF, EVAL_GRADE_RESULT_LIMIT, InvalidEvalGradeResult, validateEvalGradeResult } from "./eval-grade-contract.js";
+import {
+  EVAL_GRADE_BRIEF, EVAL_GRADE_CARRIER_LIMITS, EVAL_GRADE_REJECTIONS, EVAL_GRADE_RESULT_LIMIT, EVAL_GRADE_SCHEMA, InvalidEvalGradeResult,
+  validateEvalGradeResult, type EvalGradeRejection,
+} from "./eval-grade-contract.js";
 import { extractToolPaths } from "./guardrails.js";
 import { CODE_COVERAGE_LIMITS } from "./code-cross-check-coverage.js";
 import type { ActivitySettle, CheckActivityRecorder } from "./cross-check-activity.js";
@@ -28,7 +31,7 @@ import type { EffortLevel, HookInput, HookJSONOutput, Options as SdkOptions, Spa
 
 import type { ClaimResponse } from "./protocol.js";
 import { PROVIDER_LANE_UNSUPPORTED, resolveProviderModel, sdkCredentialFromBinding, sdkEffortDecision, stripProviderCost, type ProviderEffortNotice } from "./provider-binding.js";
-import { makeTextRedactor, providerKeyForms, redactStrings } from "./redact.js";
+import { makeTextRedactor, providerKeyForms, redactStrings, type TextRedactor } from "./redact.js";
 import type { Logger } from "./log.js";
 import type { Readable } from "node:stream";
 import type { SdkQueryFn } from "./sdk-executor.js";
@@ -62,7 +65,8 @@ export function checkerSurface(structured: boolean): IsolationSurface {
 }
 
 /** The verdict is the result frame's structured_output (serialized) when present, else the final result text; anything larger is malformed.
- *  A provider-bound check sets no outputFormat: its verdict is the raw result text only (providerVerdictText). */
+ *  A provider-bound check or grade sets no outputFormat: its verdict is the raw result text only (providerVerdictText, providerGradeText).
+ *  A vendor grade is the opposite: its structured_output only (vendorGradeText). */
 const MAX_VERDICT_BYTES = 64 * 1024;
 /** A bounded turn budget: a check is a handful of reads, never an open-ended session. */
 const DEFAULT_MAX_TURNS = 60;
@@ -460,6 +464,63 @@ function providerVerdictText(resultFrame: Record<string, unknown>, code: boolean
 }
 
 /**
+ * The forms of each protected value a VENDOR grade's serialization must not carry: the value and its JSON-escaped
+ * spelling (a quote or a backslash in it), at any length. The text redactor skips a value under its length floor, so
+ * the validator's own redaction pass cannot stand in for this check.
+ */
+function vendorGradeForms(values: readonly string[]): string[] {
+  return [...new Set(values.flatMap(value => [value, JSON.stringify(value).slice(1, -1)]).filter(form => form !== ""))];
+}
+
+/**
+ * A VENDOR grade (no provider binding): the SDK-decoded `structured_output` of the result frame, and nothing else. The
+ * frame's `result` is never read, not even for its length. The carrier is walked against EVAL_GRADE_CARRIER_LIMITS
+ * before anything serializes it, and the serialization is checked for the token before the validator reads it. Each
+ * refusal names its class and, once the carrier is serialized, its byte length.
+ */
+function vendorGradeText(frame: Record<string, unknown>, forms: readonly string[], scrub: TextRedactor | undefined): string {
+  const carrier = frame["structured_output"];
+  if (carrier === undefined) throw new InvalidEvalGradeResult("missing_carrier", 0);
+  if (!boundedWalk(carrier, EVAL_GRADE_CARRIER_LIMITS).ok) throw new InvalidEvalGradeResult("shape", 0);
+  let text: unknown;
+  try { text = JSON.stringify(carrier); } catch { throw new InvalidEvalGradeResult("shape", 0); }
+  if (typeof text !== "string") throw new InvalidEvalGradeResult("shape", 0);
+  const bytes = Buffer.byteLength(text);
+  if (bytes > EVAL_GRADE_RESULT_LIMIT) throw new InvalidEvalGradeResult("shape", bytes);
+  for (const form of forms) if (text.includes(form)) throw new InvalidEvalGradeResult("scrub", bytes);
+  return validateEvalGradeResult(text, scrub);
+}
+
+/** A PROVIDER-BOUND grade: the raw `result` text only, whatever else the frame carries, checked for every key form first. */
+function providerGradeText(frame: Record<string, unknown>, forms: readonly string[], scrub: TextRedactor | undefined): string {
+  const text = frame["result"];
+  if (typeof text !== "string") throw new InvalidEvalGradeResult("missing_carrier", 0);
+  const bytes = Buffer.byteLength(text);
+  if (bytes > EVAL_GRADE_RESULT_LIMIT) throw new InvalidEvalGradeResult("shape", bytes);
+  if (forms.some(form => text.includes(form))) throw new InvalidEvalGradeResult("scrub", bytes);
+  return validateEvalGradeResult(text, scrub);
+}
+
+/**
+ * The one record a refused grade leaves in the worker log: the class and the byte length, built from the error's own
+ * two fields (an allowlisted class, a non-negative safe integer) and never from the result. The check covers the
+ * record's own content, `{level, msg, reason, bytes}`: it is written only when no lane form occurs in that content, at
+ * any length, and the logger's own diagnostic redaction leaves it unchanged; a logger with no such redaction is not
+ * given it. The logger adds its own `ts` and base fields to the line, which this check does not cover. Any failure of
+ * the logger is swallowed: it never changes the outcome.
+ */
+function logGradeRejection(log: Logger, error: InvalidEvalGradeResult, forms: readonly string[]): void {
+  try {
+    const reason: EvalGradeRejection = (EVAL_GRADE_REJECTIONS as readonly string[]).includes(error.reason) ? error.reason : "shape";
+    const bytes = Number.isSafeInteger(error.bytes) && error.bytes >= 0 ? error.bytes : 0;
+    const probe = JSON.stringify({ level: "warn", msg: "eval grade result rejected", reason, bytes });
+    if (forms.some(form => probe.includes(form))) return;
+    if (typeof log.redactDiagnostic !== "function" || log.redactDiagnostic(probe) !== probe) return;
+    log.warn("eval grade result rejected", { reason, bytes });
+  } catch { /* a diagnostic never changes the outcome */ }
+}
+
+/**
  * A failure the worker itself classified: a typed class, or an error branded by `crossCheckExecutionError`, read from the
  * class and the brand and never from text. `transport_ended` is not one: it is the absence of a result, which a refusal
  * of the stream explains better.
@@ -584,6 +645,7 @@ export class ClaudeCrossCheck {
     const protectedValues = provider ? providerKeyForms(provider.credential) : [token!];
     for (const value of protectedValues) log.addSecret(value);
     const scrub = grading ? makeTextRedactor(protectedValues) : undefined;
+    const vendorForms = grading && !provider ? vendorGradeForms(protectedValues) : [];
     const gradeUsage = (payload: Record<string, unknown>) => postUsage(scrub ? redactStrings(payload, scrub) : payload);
     const gate: InitGate = { passed: false };
     const abort = new AbortController();
@@ -599,12 +661,14 @@ export class ClaudeCrossCheck {
     let iterator: AsyncIterator<unknown> | undefined;
     let readersStopped = false;
     let queryStarted = false;
-    // Grading needs the original JSON tokens. The SDK's structured output
-    // has already decoded numbers and discarded duplicate members. A provider-bound check
-    // (PRD #4322 D34) needs them too: its raw result text is scanned and masked before any parse,
-    // which the carrier's decoded value would bypass. With no schema the carrier leaves BOTH surface
-    // call sites (the options surface and the run loop's init check) and the read budget.
-    const schema = grading || provider ? undefined : code ? CODE_VERDICT_SCHEMA : PLAN_VERDICT_SCHEMA;
+    // Vendor grading requests the grade schema and reads the SDK-decoded carrier (vendorGradeText), which is
+    // walked against EVAL_GRADE_CARRIER_LIMITS before anything serializes it. A provider-bound check AND a
+    // provider-bound grade request no schema (PRD #4322 D34), so their raw result text is examined for the key
+    // before any parse, which the carrier's decoded value would bypass: a check masks the key through the
+    // provider verdict guard (providerVerdictText), while a grade refuses the whole result when any key form
+    // occurs in it and otherwise validates the original text (providerGradeText). With no schema the carrier
+    // leaves BOTH surface call sites (the options surface and the run loop's init check) and the read budget.
+    const schema = provider ? undefined : grading ? EVAL_GRADE_SCHEMA : code ? CODE_VERDICT_SCHEMA : PLAN_VERDICT_SCHEMA;
     const surface = checkerSurface(schema !== undefined);
     let mapper: ActivityMapper | undefined;
     const budget = grading || code ? new CodeToolBudget(abort, schema !== undefined ? STRUCTURED_OUTPUT_CARRIER : undefined,
@@ -716,17 +780,21 @@ export class ClaudeCrossCheck {
       // A result without a passing init frame means the tool set was never verified.
       if (!gate.passed) throw new CrossCheckConfinementError("no_init");
       if (!resultFrame) throw crossCheckExecutionError("transport_ended");
+      const retriesExhausted = resultFrame["subtype"] === "error_max_structured_output_retries";
       for (const em of mapSdkMessage(resultFrame)) {
         if (em.payload["event"] === "result") {
           resultPosted = true;
           const usage = provider ? stripProviderCost(em) : em;
-          await gradeUsage({ ...usage.payload, is_error: isErrorResult(resultFrame) });
+          // On the retries-exhausted frame a grade's usage payload carries an empty errors[]: the SDK's text for an exhausted
+          // retry (schema-validation messages) is not posted. Another failed grade subtype (error_during_execution,
+          // error_max_turns) still posts the SDK's errors[], as it did before this change.
+          await gradeUsage({ ...usage.payload, ...(grading && retriesExhausted ? { errors: [] } : {}), is_error: isErrorResult(resultFrame) });
         }
       }
-      if (resultFrame["subtype"] === "error_max_structured_output_retries" && typeof resultFrame["is_error"] === "boolean") {
-        // The thrown error carries a fixed message and only the fixed subreason; the SDK's errors[]
-        // text (schema-validation messages) is not copied into the error or the malformed diagnostic.
-        if (grading) throw new InvalidEvalGradeResult();
+      if (retriesExhausted && typeof resultFrame["is_error"] === "boolean") {
+        // The thrown error carries a fixed message and only the fixed subreason, so the SDK's errors[]
+        // text is not copied into it or into the malformed diagnostic; the grading usage payload above clears it.
+        if (grading) throw new InvalidEvalGradeResult("shape", 0);
         throw new CrossCheckMalformedError("cross-check structured output retries exhausted", "structured_output_retries");
       }
       if (isErrorResult(resultFrame)) {
@@ -737,21 +805,19 @@ export class ClaudeCrossCheck {
       if (providerBound) {
         // D34 and D33: the raw result text, guarded (masked) before any validator, and the guarded text is the verdict.
         completedText = providerVerdictText(resultFrame, code, protectedValues);
+      } else if (grading) {
+        // The arm follows the claim, never the frame: a vendor grade has asked for the carrier and reads only it,
+        // a provider-bound grade has asked for none and reads only its result text.
+        completedText = provider ? providerGradeText(resultFrame, protectedValues, scrub) : vendorGradeText(resultFrame, vendorForms, scrub);
       } else {
         const structured = resultFrame["structured_output"];
-        const text = !grading && structured !== undefined ? JSON.stringify(structured) : resultFrame["result"];
-        if (typeof text !== "string" || Buffer.byteLength(text) > (grading ? EVAL_GRADE_RESULT_LIMIT : code ? CODE_COVERAGE_LIMITS.verdictBytes : MAX_VERDICT_BYTES)) {
-          if (grading) throw new InvalidEvalGradeResult();
+        const text = structured !== undefined ? JSON.stringify(structured) : resultFrame["result"];
+        if (typeof text !== "string" || Buffer.byteLength(text) > (code ? CODE_COVERAGE_LIMITS.verdictBytes : MAX_VERDICT_BYTES)) {
           throw new CrossCheckMalformedError("cross-check requires one bounded complete verdict", "result_cap");
         }
-        if (grading) {
-          if (protectedValues.some(value => text.includes(value))) throw new InvalidEvalGradeResult();
-          completedText = validateEvalGradeResult(text, scrub);
-        } else {
-          if (code) validateCodeFindings(text);
-          else validateVerdict(text);
-          completedText = text;
-        }
+        if (code) validateCodeFindings(text);
+        else validateVerdict(text);
+        completedText = text;
       }
       failed = false;
     } catch (err) {
@@ -796,6 +862,14 @@ export class ClaudeCrossCheck {
       } catch (error) {
         failure ??= { error };
       } finally {
+        // The same conditions the outcome checks below weigh, so a record is written only for a grade that will
+        // surface as malformed: a confirmed cleanup, no stdout refusal, a budget not exceeded.
+        const rejected = failure?.error;
+        let withinBudget = true;
+        try { budget?.assertWithinBudget(); } catch { withinBudget = false; }
+        if (grading && nativeClean && !stdoutRefused && rejected instanceof InvalidEvalGradeResult && withinBudget) {
+          logGradeRejection(log, rejected, provider ? protectedValues : vendorForms);
+        }
         for (const value of protectedValues) log.removeSecret(value);
       }
     }

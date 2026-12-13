@@ -124,7 +124,7 @@ func TestCrossCheckDefaultEffortIsALevel(t *testing.T) {
 }
 
 func TestM2ModelWriteBoundaries(t *testing.T) {
-	for _, model := range []string{"gpt-6.2-sol", "gpt-6.2-astra"} {
+	for _, model := range []string{"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"} {
 		for _, raw := range []string{model, " " + model + " "} {
 			if got, err := ValidateFamilyModel("codex", raw); err != nil || got != model {
 				t.Errorf("Codex write %q: %q, %v", raw, got, err)
