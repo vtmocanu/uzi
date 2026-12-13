@@ -76,6 +76,12 @@ describe("chromiumLaunchOptions", () => {
     assert.equal(opts.env.TMPDIR, path.relative(cwd, scratchDir));
   });
 
+  it("passes a short TMPDIR to the worker Chromium byte for byte (no normalizing, no absolutizing)", () => {
+    const short = "./t//a/../b/";
+    const opts = launch.chromiumLaunchOptions({ workerChromium, env: { TMPDIR: short }, cwd: "/w/web", scratchDir: "/w/.uzi/scratch" });
+    assert.equal(opts.env.TMPDIR, short);
+  });
+
   it("leaves an explicit UZI_WEB_BROWSER_CHROMIUM's TMPDIR untouched", () => {
     const longTmp = "/" + "y".repeat(120);
     const opts = launch.chromiumLaunchOptions({
