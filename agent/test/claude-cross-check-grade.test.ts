@@ -382,7 +382,7 @@ describe("a refused grade leaves one record naming its class and bytes", () => {
   });
 
   describe("provider-bound", () => {
-    // Every rejected reply carries MARKER, so a log line that quoted the reply in any form would be seen.
+    // Every rejected reply carries MARKER, so a log line that quoted the whole reply, raw or JSON-escaped, would be seen.
     const plain = canonical(gradeOf({ evidence: MARKER }));
     const cases: Array<[string, string, string]> = [
       ["prose", "I could not grade this proposal: " + MARKER, "not_json"],
