@@ -222,7 +222,14 @@ func (s *Service) ClaimChat(ctx context.Context, wkr store.Worker) (*ChatClaimPa
 	if h := s.claimHooks; h != nil && h.afterChatAssembly != nil {
 		h.afterChatAssembly(ctx, run)
 	}
-	return s.finishChatClaim(ctx, wkr, run, payload)
+	out, err := s.finishChatClaim(ctx, wkr, run, payload)
+	if errors.Is(err, errProviderEffortCapabilityMissing) {
+		// Issue #5115 D5/R1: the final-delivery fence refused (the claimant's registration no longer advertises
+		// provider_model_effort_v1). Nothing was delivered and the finish transaction rolled back, so the chat
+		// settles exactly like the assembly-time refusal above.
+		return nil, s.recoverClaimAssembly(ctx, run, err)
+	}
+	return out, err
 }
 
 // chatFinishOutcome is what one finishChatClaimTx attempt decided.
@@ -300,6 +307,22 @@ func (s *Service) finishChatClaimTx(ctx context.Context, wkr store.Worker, run s
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := store.New(tx)
+	// Issue #5115 D5/R1, the effort-gated final-delivery fence (the run lanes' twin in finishRunClaimTx): an
+	// effort-bearing binding reads the claimant's capabilities under FOR SHARE NOWAIT BEFORE the chat row lock
+	// (worker, then run), so a registration that drops provider_model_effort_v1 cannot slip between this read
+	// and the commit; a held lock is 55P03, which finishChatClaim retries within its bounded attempts. An
+	// effort-less chat takes no new statement. The decision is acted on below, after lockedProviderRefusal.
+	effortBearing := bindingNeedsProviderEffort(binding)
+	var workerCaps []string
+	if effortBearing {
+		workerCaps, err = q.LockWorkerForShareNoWait(ctx, wkr.ID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return chatFinishIdle, nil // the worker is gone: idle, nothing delivered
+		}
+		if err != nil {
+			return chatFinishIdle, err
+		}
+	}
 	locked, err := q.GetRunOwnedByWorkerForUpdate(ctx, store.GetRunOwnedByWorkerForUpdateParams{
 		ID: run.ID, WorkerID: pgconv.UUID(wkr.ID),
 	})
@@ -335,6 +358,12 @@ func (s *Service) finishChatClaimTx(ctx context.Context, wkr store.Worker, run s
 				return chatFinishIdle, nil
 			}
 			return chatFinishParked, nil
+		}
+		if effortBearing && !workerAdvertisesProviderEffort(workerCaps) {
+			// The binding passed the locked re-check, so its map is the locked chat's frozen revision: refuse
+			// before commit. The deferred rollback leaves the claim as ClaimChatRun made it; ClaimChat requeues
+			// it through recoverClaimAssembly, fenced on the claim generation.
+			return chatFinishIdle, errProviderEffortCapabilityMissing
 		}
 	} else if locked.AnthropicSecretID.Valid {
 		disabled, err := q.LockSecretEnablementForShareNowait(ctx, store.LockSecretEnablementForShareNowaitParams{

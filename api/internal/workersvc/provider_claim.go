@@ -307,6 +307,11 @@ func (s *Service) lockedUserKeyRefusal(ctx context.Context, q any, locked store.
 // frozen key mode: an organization-funded Codex run also needs codex_provider_operator_v1, PRD #5028 D4); a
 // profile-bound job also needs claude_provider_isolated_v1 (PRD #4322 M3), and its provider host must still
 // be an operator-listed isolated provider host on port 443, judged after the destination and before the open.
+// A frozen model map carrying a per-model effort key additionally needs provider_model_effort_v1 (issue #5115
+// D5), judged by each arm on the decoded map once it is known and before the open
+// (errProviderEffortCapabilityMissing). That term lives here, not in workerSupportsProvider, because it is keyed
+// on the revision's map, which only the arm has decoded; the run-row-only callers of workerSupportsProvider
+// (the health count, the wake admission) cannot see it.
 //
 // The finisher re-checks the same binding under locks (lockedProviderRefusal) after this open: a
 // rotation between the open and the delivery bumps enablement_rev, so the locked re-check refuses it
@@ -320,16 +325,40 @@ func (s *Service) assembleProviderBinding(ctx context.Context, wkr store.Worker,
 	// table or to the vendor resolver; an unknown or unset mode is stale.
 	switch frozenBindingMode(run) {
 	case providerKeyModeUser:
-		return s.assembleUserKeyBinding(ctx, run)
+		return s.assembleUserKeyBinding(ctx, wkr, run)
 	case providerKeyModeOperator:
-		return s.assembleOperatorBinding(ctx, run)
+		return s.assembleOperatorBinding(ctx, wkr, run)
 	}
 	return nil, staleProviderRefusal("the run's provider binding is incomplete")
 }
 
+// errProviderEffortCapabilityMissing marks a provider claim whose frozen revision's model map carries a
+// per-model `effort` key (providers.ModelMap.HasEffortKey, on the decoded binding being delivered) while the
+// claiming worker does not advertise provider_model_effort_v1 (issue #5115 D5): a worker without it would drop
+// the key and run the model at the wrong effort. It is raised at assembly, before the key is opened, and by the
+// finishers' effort-gated final-delivery fence under a worker-row lock. Each lane settles it its own existing
+// way: the run lanes requeue it like errRunEnvCapabilityMissing (the SQL placement terms keep the worker out of
+// the next claim), the eval grade lane maps it to ErrProviderLaneUnsupported (reviewer_unavailable; a requeued
+// grade could never be claimed again), and chat requeues it in recoverClaimAssembly. Its message carries no
+// secret bytes.
+var errProviderEffortCapabilityMissing = errors.New("worker lacks provider_model_effort_v1 for a provider revision with a per-model effort")
+
+// workerAdvertisesProviderEffort reports whether a worker's protocol capabilities include
+// provider_model_effort_v1.
+func workerAdvertisesProviderEffort(caps []string) bool {
+	return slices.Contains(caps, capability.ProviderModelEffortV1)
+}
+
+// bindingNeedsProviderEffort is the in-memory effort gate of the finishers' final-delivery fence: whether the
+// binding about to be delivered carries a per-model effort key. A revision is immutable and lockedProviderRefusal
+// proves the binding is the locked run's frozen revision, so this is exactly what the worker would receive.
+func bindingNeedsProviderEffort(b *ClaimProviderBinding) bool {
+	return b != nil && b.ModelMap.HasEffortKey()
+}
+
 // assembleUserKeyBinding is the per-user-key arm of assembleProviderBinding: the frozen personal key is
 // opened through the vault.
-func (s *Service) assembleUserKeyBinding(ctx context.Context, run store.Run) (*ClaimProviderBinding, error) {
+func (s *Service) assembleUserKeyBinding(ctx context.Context, wkr store.Worker, run store.Run) (*ClaimProviderBinding, error) {
 	keyID, ok := frozenProviderKeyID(run)
 	if !ok {
 		return nil, staleProviderRefusal("the run's provider binding is incomplete")
@@ -370,6 +399,11 @@ func (s *Service) assembleUserKeyBinding(ctx context.Context, run store.Run) (*C
 	var mm providers.ModelMap
 	if err := json.Unmarshal(rev.ModelMap, &mm); err != nil || providers.ValidateModelMapForEngine(run.Harness, mm) != nil {
 		return nil, fmt.Errorf("%w: the bound provider revision has an invalid model map", errCredentialUnavailable)
+	}
+	// Issue #5115 D5: a per-model effort needs provider_model_effort_v1, judged on the decoded map being
+	// delivered and BEFORE the vault open, so a refusal here reads and decrypts nothing.
+	if mm.HasEffortKey() && !workerAdvertisesProviderEffort(wkr.ProtocolCapabilities) {
+		return nil, errProviderEffortCapabilityMissing
 	}
 	plain, err := secretopen.OpenByIDOfKind(ctx, s.q, s.vlt, s.box, run.UserID, keyID, providerKeyKind(run.Harness))
 	switch {
@@ -467,7 +501,7 @@ func operatorIdentityStale(run store.Run, rev *store.GetOperatorBindingRevisionR
 // (one statement; missing is provider_not_granted), then the destination allowlist, then (PRD #4322 M3, a
 // profile-bound job only) the isolated provider host. Any denial makes zero opens. Then the sealed key is read once, by the exact frozen id, provider and key_rev, and opened once.
 // The opened facts travel with the payload for the finisher's final decision (lockedOperatorRefusal).
-func (s *Service) assembleOperatorBinding(ctx context.Context, run store.Run) (*ClaimProviderBinding, error) {
+func (s *Service) assembleOperatorBinding(ctx context.Context, wkr store.Worker, run store.Run) (*ClaimProviderBinding, error) {
 	custodyID, keyRev, ok := frozenOperatorKey(run)
 	if !ok {
 		return nil, staleProviderRefusal("the run's organization binding is incomplete or not a Claude or Codex binding")
@@ -524,6 +558,11 @@ func (s *Service) assembleOperatorBinding(ctx context.Context, run store.Run) (*
 	var mm providers.ModelMap
 	if err := json.Unmarshal(rev.ModelMap, &mm); err != nil || providers.ValidateModelMapForEngine(run.Harness, mm) != nil {
 		return nil, fmt.Errorf("%w: the bound provider revision has an invalid model map", errCredentialUnavailable)
+	}
+	// Issue #5115 D5: the per-model effort capability, judged on the decoded map being delivered and before
+	// the sealed-key read at step 4, so a refusal here reads and decrypts nothing.
+	if mm.HasEffortKey() && !workerAdvertisesProviderEffort(wkr.ProtocolCapabilities) {
+		return nil, errProviderEffortCapabilityMissing
 	}
 	// 4. The one open. The sink read matches the exact frozen key while it is enabled; a miss is a change.
 	if s.box == nil {

@@ -278,6 +278,13 @@ SELECT (COALESCE(fn_codex_claim_provenance_admits(r, $1::uuid), false)
         ))
         AND (r.kind <> 'eval_grade' OR EXISTS (
             SELECT 1 FROM workers w WHERE w.id = $1 AND fn_eval_grade_run_protocol_admits(w.protocol_capabilities, r.harness, r.model_provider_key_mode IS NOT NULL, r.model_provider_key_mode, r.id)
+        ))
+        -- Issue #5115 D5: a provider run whose pinned revision carries a per-model effort key is admitted only
+        -- for a worker advertising provider_model_effort_v1. A separate conjunct, so it applies to every engine
+        -- and kind alike; a missing worker row refuses (the EXISTS finds nothing).
+        AND (r.model_provider_id IS NULL OR EXISTS (
+            SELECT 1 FROM workers w WHERE w.id = $1
+                 AND fn_provider_effort_protocol_admits(w.protocol_capabilities, r.model_provider_id, r.model_provider_revision)
         )))::boolean AS admitted
 FROM runs r WHERE r.id = $2
 `

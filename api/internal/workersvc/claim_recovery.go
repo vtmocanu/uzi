@@ -242,7 +242,10 @@ func (s *Service) finishRunClaim(ctx context.Context, run store.Run, payload *Cl
 	transient := errors.Is(assemblyErr, store.ErrVaultSealStale) || errors.Is(assemblyErr, errVaultLocked) || errors.Is(assemblyErr, errAutoPoolEmpty) ||
 		errors.Is(assemblyErr, errCustomModelCapabilityMissing) || errors.Is(assemblyErr, errPhaseModelsCapabilityMissing) || errors.Is(assemblyErr, errCrossCheckPinsCapabilityMissing) ||
 		errors.Is(assemblyErr, errReserveHeld) ||
-		errors.Is(assemblyErr, errRunEnvCapabilityMissing) || errors.Is(assemblyErr, errRunEnvStale)
+		errors.Is(assemblyErr, errRunEnvCapabilityMissing) || errors.Is(assemblyErr, errRunEnvStale) ||
+		// Issue #5115 D5: a per-model effort on a worker without provider_model_effort_v1 returns the run to
+		// queued for a capable worker, like the run-environment capability above.
+		errors.Is(assemblyErr, errProviderEffortCapabilityMissing)
 	// errCredentialDisabled is its own non-terminal classification (PRD #1732 D14): neither
 	// transient nor terminal, so it must pass this early return to reach the fenced park. So is
 	// errRunOverrideUnavailable (PRD #3250), which parks on its own hold.
@@ -486,6 +489,17 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		return nil, "", err
 	}
 	defer func() { _ = q.Rollback(ctx) }()
+	// Issue #5115 D5/R1, the effort-gated final-delivery fence. effortBearing is decided in memory from the
+	// payload about to be delivered: a revision is immutable and lockedProviderRefusal proves the binding is
+	// the locked run's frozen revision, so the payload's map is exactly what the worker would receive. Only an
+	// effort-bearing delivery reads the claimant's capabilities, under a worker-row lock taken EARLY (owner,
+	// then worker, then run, the order optInRunFences documents) and acted on LATE, after
+	// lockedProviderRefusal. An effort-less claim takes no new statement. workerCaps is valid only when
+	// haveWorkerCaps: the eval trial's and the enrolled/checkpoint run's FOR UPDATE row is reused, any other
+	// effort-bearing claim takes LockWorkerForShareNoWait below.
+	effortBearing := assemblyErr == nil && payload != nil && bindingNeedsProviderEffort(payload.Secrets.Provider)
+	var workerCaps []string
+	haveWorkerCaps := false
 	var evalClaim lockedEvalTrial
 	if run.Kind == runkind.EvalTrial {
 		live, ok := q.(pgxClaimFinishTx)
@@ -502,6 +516,7 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		if err != nil {
 			return nil, "", err
 		}
+		workerCaps, haveWorkerCaps = worker.ProtocolCapabilities, true
 		evalClaim, err = lockEvalTrial(ctx, live.Queries, worker, run.ID)
 		if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, ErrRunNotOwned) {
 			return nil, "", nil
@@ -519,8 +534,12 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		if !ok {
 			return nil, "", errClaimRecoveryNoTx
 		}
-		if err := optInRunFences(ctx, live, identity.workerID, false); err != nil {
+		fenced, lockedWorker, err := optInRunFencesRow(ctx, live, identity.workerID, false)
+		if err != nil {
 			return nil, "", err
+		}
+		if lockedWorker {
+			workerCaps, haveWorkerCaps = fenced.ProtocolCapabilities, true
 		}
 	} else if live, ok := q.(pgxClaimFinishTx); ok {
 		// A publication-enrolled run locks its worker before the run row, like a checkpoint run;
@@ -532,9 +551,31 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 		if err != nil {
 			return nil, "", err
 		}
-		if err := optInRunFences(ctx, live, identity.workerID, !enrolled); err != nil {
+		fenced, lockedWorker, err := optInRunFencesRow(ctx, live, identity.workerID, !enrolled)
+		if err != nil {
 			return nil, "", err
 		}
+		if lockedWorker {
+			workerCaps, haveWorkerCaps = fenced.ProtocolCapabilities, true
+		}
+	}
+	if effortBearing && !haveWorkerCaps {
+		// No worker-row lock is held yet: take the capability read FOR SHARE NOWAIT, before the checker-lead
+		// lock, the fresh predecessor's lock and the run row, so the order stays owner, worker, run. FOR SHARE
+		// conflicts with RegisterWorker's UPDATE of protocol_capabilities, so a registration change cannot slip
+		// between this read and the commit; 55P03 rolls back into finishRunClaim's bounded retry.
+		live, ok := q.(pgxClaimFinishTx)
+		if !ok {
+			return nil, "", errClaimRecoveryNoTx
+		}
+		caps, err := live.LockWorkerForShareNoWait(ctx, identity.workerID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, "", nil // the worker is gone: idle, nothing delivered
+		}
+		if err != nil {
+			return nil, "", err
+		}
+		workerCaps, haveWorkerCaps = caps, true
 	}
 	// Intrinsic pin failures and every Claude checker claim enter lead-first: the
 	// locked credential re-check may decide the check. The persisted stage selects
@@ -724,6 +765,15 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 				payload, assemblyErr, providerRefusal = nil, errCheckerPinUnavailable, nil
 			}
 		}
+	}
+	// Issue #5115 D5/R1, the ACT half of the effort fence: the binding passed lockedProviderRefusal (so the
+	// payload's map is the locked run's frozen revision), and the claimant's capabilities were read under the
+	// worker-row lock above. A worker without provider_model_effort_v1 is refused before commit and no payload
+	// is delivered, exactly the run-environment capability precedent below: a transient requeue (a fresh claim
+	// goes to refuseFreshAtAssembly, an eval trial to finishEvalClaimRefusal).
+	if effortBearing && haveWorkerCaps && providerRefusal == nil && assemblyErr == nil && payload != nil &&
+		!workerAdvertisesProviderEffort(workerCaps) {
+		payload, assemblyErr, transient = nil, errProviderEffortCapabilityMissing, true
 	}
 	// Provider-bound judges, jobs and eval trials settle refusals without parking.
 	// Its refusal (from assembly, or found by the locked re-check above) settles terminally through

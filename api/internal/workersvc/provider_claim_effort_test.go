@@ -49,8 +49,16 @@ const (
 )
 
 // assembleEffortBinding runs assembleProviderBinding for a run of the given engine and key arm whose frozen
-// revision carries modelMap, and reports how many times the key material was opened.
+// revision carries modelMap, on a worker that advertises provider_model_effort_v1, and reports how many times
+// the key material was opened.
 func assembleEffortBinding(t *testing.T, engine, arm, modelMap string) (*ClaimProviderBinding, int, error) {
+	t.Helper()
+	return assembleEffortBindingFor(t, engine, arm, modelMap, true)
+}
+
+// assembleEffortBindingFor is assembleEffortBinding on a worker that advertises provider_model_effort_v1 only
+// when withEffortCap (every other provider capability the lane needs is always advertised).
+func assembleEffortBindingFor(t *testing.T, engine, arm, modelMap string, withEffortCap bool) (*ClaimProviderBinding, int, error) {
 	t.Helper()
 	run := providerBoundRow(runkind.Issue)
 	run.Harness = engine
@@ -58,6 +66,9 @@ func assembleEffortBinding(t *testing.T, engine, arm, modelMap string) (*ClaimPr
 	if engine == harnessCodex {
 		protocol = providers.ProtocolResponses
 		caps = []string{capability.CodexProviderV1, capability.CodexHarnessV1, capability.CodexRuntimeV2, capability.CodexRuntimeV3}
+	}
+	if withEffortCap {
+		caps = append(caps, capability.ProviderModelEffortV1)
 	}
 	pid := uuid.UUID(run.ModelProviderID.Bytes)
 	box := newBox(t)
@@ -171,6 +182,34 @@ func TestAssembleProviderBindingRefusesMalformedFrozenEffort(t *testing.T) {
 				refusal, ok := isProviderClaimRefusal(err)
 				if !ok || refusal.Reason != holdProviderBindingStale {
 					t.Fatalf("err = %v, want a %s refusal", err, holdProviderBindingStale)
+				}
+			})
+		}
+	}
+}
+
+// A frozen revision carrying a per-model effort is refused with errProviderEffortCapabilityMissing when the
+// claiming worker does not advertise provider_model_effort_v1, on both key arms and both engines, and the key is
+// never opened. The same worker is shipped the effort-less revision of the same provider.
+func TestAssembleProviderBindingRefusesEffortWithoutTheCapability(t *testing.T) {
+	for _, arm := range []string{effortArmUser, effortArmOperator} {
+		for name, tc := range map[string]struct{ engine, effort, plain string }{
+			"claude level": {providers.EngineClaude, `{"haiku":{"model":"gw-h","effort":"high"},"sonnet":{"model":"gw-s"}}`, `{"haiku":{"model":"gw-h"},"sonnet":{"model":"gw-s"}}`},
+			"claude off":   {providers.EngineClaude, `{"haiku":{"model":"gw-h","effort":"off"}}`, `{"haiku":{"model":"gw-h"}}`},
+			"codex level":  {providers.EngineCodex, `{"default":{"model":"gw-d","effort":"low"}}`, `{"default":{"model":"gw-d"}}`},
+			"codex off":    {providers.EngineCodex, `{"default":{"model":"gw-d","effort":"off"}}`, `{"default":{"model":"gw-d"}}`},
+		} {
+			t.Run(arm+"/"+name, func(t *testing.T) {
+				pb, opens, err := assembleEffortBindingFor(t, tc.engine, arm, tc.effort, false)
+				if !errors.Is(err, errProviderEffortCapabilityMissing) || pb != nil {
+					t.Fatalf("binding=%v err=%v, want errProviderEffortCapabilityMissing and no binding", pb, err)
+				}
+				if opens != 0 {
+					t.Fatalf("key opens = %d, want 0 (the refusal precedes the open)", opens)
+				}
+				pb, opens, err = assembleEffortBindingFor(t, tc.engine, arm, tc.plain, false)
+				if err != nil || pb == nil || opens != 1 {
+					t.Fatalf("effort-less revision on the same worker: binding=%v opens=%d err=%v, want a binding, 1 open", pb, opens, err)
 				}
 			})
 		}

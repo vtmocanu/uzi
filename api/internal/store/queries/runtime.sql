@@ -542,6 +542,19 @@ RETURNING *;
 -- sweep, so a run's D11 lease is read against a settled snapshot rather than a torn one.
 SELECT * FROM workers WHERE id = @id FOR UPDATE;
 
+-- name: LockWorkerForShareNoWait :one
+-- Issue #5115 D5/R1 (the effort-gated final-delivery fence): the claim finisher of an EFFORT-BEARING
+-- provider claim reads the claimant's advertised protocol capabilities under a lock that RegisterWorker's
+-- UPDATE of protocol_capabilities (above) cannot slip past, so a registration that drops
+-- provider_model_effort_v1 either committed first (seen here) or waits until the delivery decision commits.
+-- FOR SHARE, not FOR KEY SHARE: a key-share lock does not conflict with an UPDATE of a non-key column, and
+-- FOR UPDATE would clash with the other finishers' W1 FOR KEY SHARE (LockWorkerKeyShareNoWait). NOWAIT
+-- because the caller holds nothing it may block under: a held conflicting lock is 55P03 and the finisher's
+-- bounded whole-transaction retry (finishRunClaimAttempts) handles it. Taken only when no worker-row lock is
+-- already held (optInRunFences and the eval trial path take the row FOR UPDATE, which covers it), and never
+-- for an effort-less claim. No row: the worker is gone.
+SELECT protocol_capabilities FROM workers WHERE id = @id FOR SHARE NOWAIT;
+
 -- name: DeleteWorkerForUser :execrows
 -- A worker whose hibernation cache prune attempt is unsettled (PRD #4206) is not deleted: its
 -- claim fence is the only thing that proves the prune cannot race new work.
@@ -1697,7 +1710,10 @@ WITH checker_template_pins AS MATERIALIZED (
       -- PRD #5028 D4: a Codex run bound to an organization-funded key (mode operator_key) also requires
       -- codex_provider_operator_v1, written inside the Codex arm so a Codex user_key run and every Claude run keep
       -- their predicate. Every site that evaluates this arm carries the term (the peer arm, the worker counts, the
-      -- saturation and reap queries, the stale-wake query, the code cross-check child and the placement function).
+      -- saturation and reap queries, the stale-wake query, the code cross-check child and the placement function),
+      -- except CountOnlineWorkersSatisfyingJobRunner, a deliberate exemption: it only answers whether a
+      -- non-Docker job runner exists, and the provider rung (CountOnlineWorkersSatisfyingProvider) asks the effort
+      -- question before it (see effortNotApplicable in provider_effort_clause_test.go).
       AND (r.model_provider_key_mode IS NULL
            OR (r.harness = 'claude' AND 'claude_provider_v1' = ANY(@worker_protocol_caps::text[]) AND (r.kind <> 'judge' OR 'claude_provider_judge_v1' = ANY(@worker_protocol_caps::text[])) AND (r.kind <> 'cross_check' OR 'claude_provider_checker_v1' = ANY(@worker_protocol_caps::text[])))
            OR (r.harness = 'codex' AND 'codex_provider_v1' = ANY(@worker_protocol_caps::text[]) AND (r.kind <> 'judge' OR 'codex_provider_judge_v1' = ANY(@worker_protocol_caps::text[])) AND (r.kind <> 'cross_check' OR 'codex_provider_checker_v1' = ANY(@worker_protocol_caps::text[])) AND (r.model_provider_key_mode IS DISTINCT FROM 'operator_key' OR 'codex_provider_operator_v1' = ANY(@worker_protocol_caps::text[]))))

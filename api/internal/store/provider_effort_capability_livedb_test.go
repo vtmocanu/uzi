@@ -2,6 +2,7 @@ package store_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -200,4 +201,54 @@ func TestProviderEffortCapabilityLiveDB(t *testing.T) {
 			t.Errorf("after the worker advertises %s: effort run listed=%t, plain run listed=%t, want false, false", providerModelEffortCap, got[effort], got[plain])
 		}
 	})
+}
+
+// ClaimRun applies the effort term to every run kind and claim shape that reaches a provider-bound claim, not
+// only a fresh issue run: an inherited mr_rework (a provider binding frozen from its target), a resumed run (a
+// queued run that already ran once), and a judge. Each is withheld from a worker without the capability, left
+// queued and untouched, and handed to one advertising it. The issue run is the control the rest of this file
+// already covers.
+func TestProviderEffortCapabilityRunKindsLiveDB(t *testing.T) {
+	const effortMap = `{"haiku":{"model":"corp-haiku","effort":"high"}}`
+	oldCaps := []string{claudeProviderCap, claudeProviderJudgeCap}
+	newCaps := append(append([]string(nil), oldCaps...), providerModelEffortCap)
+
+	for _, tc := range []struct {
+		name string
+		seed func(fx *fleetFixture) uuid.UUID
+	}{
+		{"inherited mr_rework", func(fx *fleetFixture) uuid.UUID {
+			target := fx.queuedRun()
+			mustExec(fx.ctx, fx.t, fx.pool, `UPDATE runs SET status = 'cancelled' WHERE id = $1`, target)
+			id := uuid.New()
+			mustExec(fx.ctx, fx.t, fx.pool,
+				`INSERT INTO runs (id, user_id, repo_id, issue_iid, issue_title, issue_description, status, kind, harness, pipeline_ref, mr_iid, target_run_id)
+				 VALUES ($1, $2, $3, NULL, 't', 'd', 'queued', 'mr_rework', 'claude', 'refs/heads/agent/issue-1', 7, $4)`,
+				id, fx.userID, fx.repoID, target)
+			bindRunToProvider(fx, id, "rw-"+uuid.NewString())
+			mustExec(fx.ctx, fx.t, fx.pool, `UPDATE runs SET status_since = now() - interval '1 hour' WHERE id = $1`, id)
+			return id
+		}},
+		{"resumed run", func(fx *fleetFixture) uuid.UUID {
+			id := boundIssue(fx)
+			// A run that ran once and went back to queued: a session, a start and a spent generation. The
+			// claim generation stays 0 so wantQueuedUntouched keeps its meaning.
+			mustExec(fx.ctx, fx.t, fx.pool, `UPDATE runs SET session_id = 'sess-resumed', started_at = now() - interval '2 hours', first_started_at = now() - interval '2 hours' WHERE id = $1`, id)
+			return id
+		}},
+		{"judge", func(fx *fleetFixture) uuid.UUID { return boundJudge(fx, time.Minute) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newFleetFixture(t)
+			run := tc.seed(fx)
+			pinEffortRevision(fx, run, effortMap)
+			old := fx.jobWorker("old", capOf(4), false, oldCaps...)
+			got, err := providerJudgeClaim(fx, old, oldCaps)
+			wantNoClaim(t, got, err, "worker without "+providerModelEffortCap+", effort-bearing "+tc.name)
+			wantQueuedUntouched(fx, run, "after the refused claim")
+			upgraded := fx.jobWorker("upgraded", capOf(4), false, newCaps...)
+			got, err = providerJudgeClaim(fx, upgraded, newCaps)
+			wantClaim(t, got, err, run, "worker advertising "+providerModelEffortCap+", effort-bearing "+tc.name)
+		})
+	}
 }

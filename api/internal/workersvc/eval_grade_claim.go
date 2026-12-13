@@ -294,6 +294,13 @@ func (s *Service) fenceGradeProviderDelivery(ctx context.Context, worker store.W
 	if reason != "" {
 		return &providerClaimRefusal{Reason: reason}
 	}
+	// Issue #5115 D5/R1: the effort fence reuses the worker-row FOR UPDATE above (no new statement). The
+	// binding passed lockedProviderRefusal, so its map is the locked run's frozen revision; a registration that
+	// dropped provider_model_effort_v1 after assembly is refused before commit and settles as
+	// reviewer_unavailable, no payload delivered.
+	if bindingNeedsProviderEffort(payload.Secrets.Provider) && !workerAdvertisesProviderEffort(current.ProtocolCapabilities) {
+		return ErrProviderLaneUnsupported
+	}
 	if _, err := readGradeClaim(ctx, q, worker, run.ID); err != nil {
 		return err
 	}
@@ -319,6 +326,12 @@ func (s *Service) gradeProviderBinding(ctx context.Context, worker store.Worker,
 		return nil, ErrProviderBindingStale
 	}
 	binding, err := s.assembleProviderBinding(ctx, worker, run)
+	if errors.Is(err, errProviderEffortCapabilityMissing) {
+		// Issue #5115 D5: settles as reviewer_unavailable (assembleGradeClaim) like every lane refusal. A
+		// requeue is not available to a grade: readGradePayload requires ClaimGeneration == 1, so a requeued
+		// grade could never be claimed again.
+		return nil, ErrProviderLaneUnsupported
+	}
 	if err != nil {
 		return nil, err
 	}

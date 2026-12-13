@@ -27,6 +27,7 @@ var effortClauseQueries = map[string]int{
 	"ListUnplaceableQueuedRunsForEphemeral": 1, // the job arm; every other kind goes through the placement function
 	"ListSaturationQueuedRunsForEphemeral":  2,
 	"ListStaleHibernationWakes":             1,
+	"HibernationWakeProvenanceAdmits":       1, // the recheck the wake callers run under the locks
 	"ListHibernationWakeDemand":             1, // the chat arm; every other kind goes through the placement function
 	"LockUnservableEphemeralJobWorkers":     1,
 	"LockReapableEphemeralWorkers":          1,
