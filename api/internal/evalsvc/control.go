@@ -324,9 +324,18 @@ func cancelStoppedTrials(ctx context.Context, tx pgx.Tx, q *store.Queries, owner
 		if err := cancelTrial(ctx, tx, q, trialSettlement{eval: row, trial: trials[run.ID], run: run}, workers[uuid.UUID(run.WorkerID.Bytes)], finished); err != nil {
 			return err
 		}
+		if stoppedTrialCancelledHook != nil {
+			if err := stoppedTrialCancelledHook(ctx, tx); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
+
+// stoppedTrialCancelledHook lets a test refuse cancelStoppedTrials after a peer's
+// cancel was written, to prove the caller undoes that write. Nil in production.
+var stoppedTrialCancelledHook func(ctx context.Context, tx pgx.Tx) error
 
 // reconcileBeforeCommitHook lets a test interrupt reconcileStoppedEval after its
 // writes and before the commit. A non-nil error rolls the transaction back.

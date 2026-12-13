@@ -281,6 +281,34 @@ func TestEvalPairedPeerCancelLiveDB(t *testing.T) {
 		}
 	})
 
+	// A refusal after the peer's cancel was written rolls that write back (the savepoint), so the peer is never
+	// left as a cancelled run beside a running trial, while the revoke still commits.
+	t.Run("a refusal after the peer cancel was written rolls the peer back and still revokes", func(t *testing.T) {
+		f := env.newPaired(t)
+		p := f.stoppedPeer(t, true, "failed")
+		env.exec(t, `INSERT INTO eval_publication_settings (eval_id, eval_revision, policy_revision, connection_id,
+			forge_origin, forge_project_id, target_ref)
+			SELECT e.id, e.revision, 0, gen_random_uuid(), 'https://api.github.com', 481100000052, 'refs/heads/main'
+			FROM evals e WHERE e.id = $1`, p.view.ID)
+		before := p.snap(t)
+		refused := errors.New("refused after the peer cancel was written")
+		stoppedTrialCancelledHook = func(context.Context, pgx.Tx) error { return refused }
+		t.Cleanup(func() { stoppedTrialCancelledHook = nil })
+		if _, err := f.svc.Cancel(t.Context(), f.owner, p.view.ID); !errors.Is(err, refused) {
+			t.Fatalf("cancel = %v, want the refusal", err)
+		}
+		if n := env.count(t, `SELECT count(*) FROM eval_publication_settings WHERE eval_id = $1 AND cancelled_at IS NOT NULL`, p.view.ID); n != 1 {
+			t.Fatalf("%d publication settings revoked after the refused cancel, want 1", n)
+		}
+		if got := p.snap(t); got != before {
+			t.Fatalf("a refusal after the peer cancel left a partial write: %+v then %+v", before, got)
+		}
+		p.wantUntouched(t)
+		stoppedTrialCancelledHook = nil
+		p.maintain(t)
+		p.wantCancelled(t)
+	})
+
 	// A stopped paired eval with no running trial has no peer: its cancel must not lock or cancel any run, grade
 	// runs included.
 	t.Run("cancel of a stopped paired eval with only a grading leaves it alone", func(t *testing.T) {
