@@ -40,7 +40,7 @@ class Lead extends StubExecutor {
   constructor(private readonly tellFirst: boolean, private readonly nowCalled: Promise<void> | undefined) { super(nullLogger()); }
   override async run(ctx: RunContext): Promise<ExecutorResult> {
     this.seen = ctx.providerEffortNotice;
-    if (this.tellFirst) ctx.providerEffortNotice?.({ model: "corp-haiku", text: NOTICE });
+    if (this.tellFirst) ctx.providerEffortNotice?.({ model: "corp-haiku", text: NOTICE, effort: "low" });
     if (this.nowCalled) {
       await ctx.reportProgress!({ completed: [], in_progress: ["m1"] }, [{ id: "m1", title: "Write the docs" }] as never);
       ctx.emit({ kind: "tool_use", agent: "lead", payload: { id: "t", name: "Bash", input: { command: "task gate:api", description: "Run the api gate" } } });
@@ -133,7 +133,7 @@ describe("one provider-effort notice per claim across the executor, the Now summ
     assert.deepEqual(out.notices, [NOTICE]);
   });
 
-  it("a claim fenced before the editor pass is not told: the fenced notice is dropped and does not consume the model's once", async () => {
+  it("a claim fenced before the editor pass is not told: the fenced notice is dropped", async () => {
     const out = await drive({ fenceBeforeEditor: true });
     assert.equal(out.nowCalls, 0, "control: the Now pass is off");
     assert.ok(out.editorCalls > 0, "control: the editor pass still made its model call");

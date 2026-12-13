@@ -693,7 +693,7 @@ describe("sdkEffortDecision and providerEffortNoticeOnce", () => {
   it("returns the decision plus the notice for a change, and no notice without one", () => {
     const mapped = sdkEffortDecision(map, "sonnet", "medium", true);
     assert.equal(mapped.effort, "low");
-    assert.deepEqual(mapped.notice, { model: "corp-sonnet", text: MAPPED_NOTICE("medium (uzi default)") });
+    assert.deepEqual(mapped.notice, { model: "corp-sonnet", text: MAPPED_NOTICE("medium (uzi default)"), effort: "low" });
     assert.equal(sdkEffortDecision(map, "sonnet", "medium", false).notice, undefined);
     assert.equal(sdkEffortDecision(map, "sonnet", "low", true).notice, undefined, "the request already is the mapped level");
     assert.equal(sdkEffortDecision(undefined, "sonnet", "medium", true).effort, "medium", "no map: a vendor run");
@@ -711,5 +711,14 @@ describe("sdkEffortDecision and providerEffortNoticeOnce", () => {
     note({ model: "corp-opus", text: "b" });
     note({ model: "corp-sonnet", text: "c" });
     assert.deepEqual(told, ["a", "c"]);
+  });
+  it("the notice sink tells one model again only when the rule sent a different effort for it", () => {
+    const told: string[] = [];
+    const note = providerEffortNoticeOnce((t) => told.push(t));
+    note({ model: "gw", text: "low", effort: "low" });
+    note({ model: "GW", text: "low again", effort: "low" });
+    note({ model: "gw", text: "high", effort: "high" });
+    note({ model: "gw", text: "off", effort: "off" });
+    assert.deepEqual(told, ["low", "high", "off"]);
   });
 });

@@ -233,7 +233,7 @@ import {
 import { createCodexTransport } from "./transport.js";
 import type { CodexNotification } from "./transport.js";
 import { createCodexProviderExecutionAuthority, type CodexBinding, type CodexExecutionAuthority } from "./select.js";
-import { codexModelEffortEntry, codexModelMapHasEffort, codexSlotEffortEntry, providerEffortNoticeOnce, providerEntryEffortDecision, resolveCodexProviderModelSlot, type ProviderEffortNotice } from "../provider-binding.js";
+import { codexModelMapHasEffort, codexSlotEffortEntry, providerEffortNoticeOnce, providerEntryEffortDecision, resolveCodexProviderModelSlot, type ProviderEffortNotice } from "../provider-binding.js";
 import { CODEX_M3B_LOOPBACK_PROVIDER_NAME } from "./config.js";
 import { buildCodexDynamicTools } from "./dynamic-tools.js";
 import { assertResidueQuarantineOpen } from "../residue-quarantine.js";
@@ -4945,7 +4945,7 @@ export class CodexExecutor implements Executor {
           // Issue #5115: the record carries the effort the implement turn will SEND (after the provider model-map
           // rule), the same decision the harness's verify step makes from the request.
           const leadEntry = this.opts.binding.authMode === "provider"
-            ? codexModelEffortEntry(this.opts.binding.providerBinding.model_map, leadModel) : undefined;
+            ? codexSlotEffortEntry(this.opts.binding.providerBinding.model_map, this.providerSlotFor(ctx, "implement")!) : undefined;
           shared.phaseTransition.current = {
             threadId: savedPlanThreadId, model: leadModel,
             effort: providerEntryEffortDecision(leadEntry, rendered.lead.modelReasoningEffort, intended.effortBuiltin === true).effort,
@@ -6244,10 +6244,12 @@ export class CodexExecutor implements Executor {
       };
 
       harness = new CodexHarness({
-        // Issue #5115: the lead's gateway model's map entry decides its turn effort: `off` sends and reports none, a
-        // level replaces uzi's built-in default. A map with no effort entry leaves every turn byte-identical.
+        // Issue #5115: the map entry of the SLOT the request's phase resolves to decides the lead's turn effort
+        // (two slots may share a gateway model at different levels): `off` sends and reports none, a level replaces
+        // uzi's built-in default. A map with no effort entry leaves every turn byte-identical.
         ...(binding.authMode === "provider" && codexModelMapHasEffort(binding.providerBinding.model_map)
-          ? { providerEffortEntry: (model: string) => codexModelEffortEntry(binding.providerBinding.model_map, model) } : {}),
+          ? { providerEffortEntry: (_model: string, request: RunTurnRequest) =>
+              codexSlotEffortEntry(binding.providerBinding.model_map, this.providerSlotFor(ctx, request.phase)!) } : {}),
         admissionReporter: binding.authMode !== "provider" ? this.opts.client.codexAdmissionReporter?.(ctx.runId, ctx.claimGeneration) : undefined,
         registry,
         launchRoot: async (spec) => {

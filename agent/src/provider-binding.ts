@@ -386,6 +386,9 @@ export function sdkProviderEffortEntry(modelMap: EffortModelMap | undefined, mod
 export interface ProviderEffortNotice {
   readonly model: string;
   readonly text: string;
+  /** What the rule made the call send (`off` or the mapped level). Two slots may share a gateway model at different
+   *  levels, so {@link providerEffortNoticeOnce} dedups on the model AND this, never on the model alone. */
+  readonly effort?: string;
 }
 
 /** A {@link ProviderEffortDecision} plus the run notice its `change` asks for. */
@@ -406,7 +409,8 @@ export function providerEntryEffortDecision<E extends string>(
 ): SdkEffortDecision<E> {
   const decision = resolveProviderEffort(entry, requested, requestedIsBuiltin);
   if (decision.change === undefined || entry === undefined) return decision;
-  return { ...decision, notice: { model: entry.model, text: providerEffortNoticeText(entry.model, decision.change) } };
+  const effort = decision.change.kind === "off" ? "off" : decision.change.mapped;
+  return { ...decision, notice: { model: entry.model, text: providerEffortNoticeText(entry.model, decision.change), effort } };
 }
 
 /**
@@ -428,14 +432,17 @@ export function sdkEffortDecision<E extends string>(
 
 /**
  * Issue #5115: a per-claim sink for provider-effort notices. The returned function emits `text` the first time
- * it sees a model (case-insensitively) and ignores every later notice for it, so a claim says it once per model
- * however many turns, phases or subagents call it (a resumed run gets a new claim, which announces again).
+ * it sees a model (case-insensitively) at one effort outcome and ignores every later notice for the same pair, so a
+ * claim says it once per model however many turns, phases or subagents call it (a resumed run gets a new claim,
+ * which announces again). Slots sharing a gateway model at different levels each get their own, truthful notice
+ * rather than the second being hidden by the first; the outcome is the notice's `effort`, never its text, so a
+ * different "requested" wording for the same outcome stays one notice.
  */
 export function providerEffortNoticeOnce(emit: (text: string) => void): (notice: ProviderEffortNotice | undefined) => void {
   const seen = new Set<string>();
   return (notice) => {
     if (notice === undefined) return;
-    const key = notice.model.toLowerCase();
+    const key = `${notice.model.toLowerCase()}\u0000${notice.effort ?? ""}`;
     if (seen.has(key)) return;
     seen.add(key);
     emit(notice.text);
@@ -477,18 +484,6 @@ export function codexSlotEffortEntry(modelMap: CodexEffortModelMap, slot: string
   const entry = modelMap[slot];
   if (entry === undefined) return undefined;
   return codexModelEffortOff(modelMap, entry.model) ? { model: entry.model, effort: "off" } : entry;
-}
-
-/**
- * Issue #5115: the effort entry for gateway model `model` when only the model is known (the lead harness
- * latches its gateway model, not its slot). `off` when any slot naming it is off; otherwise the first slot
- * naming it that carries an effort, else the first slot naming it. Undefined when no slot names it.
- */
-export function codexModelEffortEntry(modelMap: CodexEffortModelMap, model: string): { readonly model: string; readonly effort?: ProviderModelEffort } | undefined {
-  const named = Object.values(modelMap).filter((entry): entry is { readonly model: string; readonly effort?: ProviderModelEffort } => entry?.model === model);
-  if (named.length === 0) return undefined;
-  if (codexModelEffortOff(modelMap, model)) return { model, effort: "off" };
-  return named.find(entry => entry.effort !== undefined) ?? named[0];
 }
 
 /** Whether a Codex model map carries an effort on any slot (a map with none keeps every turn byte-identical to a

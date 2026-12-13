@@ -247,11 +247,13 @@ type CodexCatalogProbe = {
 };
 
 export interface CodexHarnessOptions {
-  /** Issue #5115: the provider map entry the lead's gateway model resolves to (its effort rule). The harness
-   *  applies it to every lead turn: `off` sends no turn/start effort and reports none it did not send, and a
-   *  level replaces a request that is uzi's own built-in default (`RunTurnRequest.effortBuiltin`). Absent for
-   *  a vendor run and for a map with no effort entry, which keeps every turn byte-identical. */
-  readonly providerEffortEntry?: (model: string) => { readonly model: string; readonly effort?: ProviderModelEffort } | undefined;
+  /** Issue #5115: the provider map entry the lead's request resolves to (its effort rule). It is resolved per
+   *  request, from the map SLOT the request's phase uses (`request`), never from the gateway model alone: two
+   *  slots may share a gateway model at different levels. The harness applies it to every lead turn: `off` sends
+   *  no turn/start effort and reports none it did not send, and a level replaces a request that is uzi's own
+   *  built-in default (`RunTurnRequest.effortBuiltin`). Absent for a vendor run and for a map with no effort
+   *  entry, which keeps every turn byte-identical. `model` is the latched gateway model. */
+  readonly providerEffortEntry?: (model: string, request: RunTurnRequest) => { readonly model: string; readonly effort?: ProviderModelEffort } | undefined;
   /** One cell per executor claim, shared with the claim's accountant across all epochs.
    *  Mint current only at approval; model is the canonical rendered implementation model.
    *  A later claim creates a new cell and must not inherit pending transition intent. */
@@ -623,16 +625,16 @@ export class CodexHarness implements RunHarness {
       throw new CodexHarnessError({ category: "transport", message: "codex harness is closed" });
   }
 
-  /** Issue #5115: the lead's latched gateway model resolves to an `off` map entry, so no effort is sent for it. */
-  private leadEffortOff(): boolean {
-    return this.currentModel !== undefined && this.providerEffortEntry?.(this.currentModel)?.effort === "off";
+  /** Issue #5115: the lead request's map slot resolves to an `off` entry, so no effort is sent for it. */
+  private leadEffortOff(request: RunTurnRequest): boolean {
+    return this.currentModel !== undefined && this.providerEffortEntry?.(this.currentModel, request)?.effort === "off";
   }
 
   /** Issue #5115 (D3): the effort the lead's turn/start sends, after the provider model-map rule: the request's
-   *  effort (as rendered, before the rule) and whether uzi chose it itself decide, per the entry of the latched
-   *  gateway model. The one decision the turn sink, the observation report and the phase-transition check share. */
+   *  effort (as rendered, before the rule) and whether uzi chose it itself decide, per the entry of the request's
+   *  own map slot. The one decision the turn sink, the observation report and the phase-transition check share. */
   private leadEffortDecision(request: RunTurnRequest, rendered: RenderedCodexRun): SdkEffortDecision<HarnessEffort> {
-    const entry = this.currentModel !== undefined ? this.providerEffortEntry?.(this.currentModel) : undefined;
+    const entry = this.currentModel !== undefined ? this.providerEffortEntry?.(this.currentModel, request) : undefined;
     return providerEntryEffortDecision(entry, rendered.lead.modelReasoningEffort, request.effortBuiltin === true);
   }
 
@@ -2001,7 +2003,7 @@ export class CodexHarness implements RunHarness {
       const model = decodeObservedModel(response?.model);
       // An `off` slot sends nothing, so the thread's own configured level is not evidence of what was sent. A mapped
       // level that replaced a built-in request is what was sent (the requested effort reports separately).
-      const off = this.leadEffortOff();
+      const off = this.leadEffortOff(request);
       const sent = this.leadEffortDecision(request, rendered).effort;
       const reported = off ? undefined : mapObservedEffort(response?.reasoningEffort);
       const obs: RuntimeConfigObservation = {

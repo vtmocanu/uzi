@@ -11,7 +11,7 @@ import { CodexSelectionError, createCodexProviderExecutionAuthority, selectCodex
 import { buildRunExecutor, type BuildRunExecutorDeps } from "../src/main.js";
 import { codexBuiltinEffortSlug } from "../src/codex/builtin-effort-slugs.js";
 import {
-  codexEffortOffUnenforceableSlug, codexModelEffortEntry, codexSlotEffortEntry, PROVIDER_EFFORT_OFF_UNENFORCEABLE, providerEntryEffortDecision,
+  codexEffortOffUnenforceableSlug, codexSlotEffortEntry, PROVIDER_EFFORT_OFF_UNENFORCEABLE, providerEntryEffortDecision,
 } from "../src/provider-binding.js";
 import { ReviewRunner } from "../src/review-runner.js";
 import { failOriginForReason } from "../src/runner.js";
@@ -51,9 +51,7 @@ describe("the Codex effort rule helpers", () => {
     assert.deepEqual(codexSlotEffortEntry(map, "gpt-6-sol"), { model: "gw-a", effort: "off" });
     assert.deepEqual(codexSlotEffortEntry(map, "gpt-6-luna"), { model: "gw-b", effort: "low" });
     assert.equal(codexSlotEffortEntry(map, "gpt-6-astra"), undefined);
-    assert.deepEqual(codexModelEffortEntry(map, "gw-a"), { model: "gw-a", effort: "off" });
-    assert.deepEqual(codexModelEffortEntry(map, "gw-b"), { model: "gw-b", effort: "low" });
-    assert.equal(codexModelEffortEntry(map, "gw-c"), undefined);
+    assert.deepEqual(codexSlotEffortEntry(map, "default"), { model: "gw-a", effort: "off" });
   });
 
   it("codexEffortOffUnenforceableSlug names the matched slug for an off entry on a built-in name, in any slot", () => {

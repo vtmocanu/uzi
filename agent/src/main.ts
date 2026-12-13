@@ -328,6 +328,39 @@ export interface BuildRunExecutorDeps {
  * NEVER a crash of executeClaim itself.
  */
 /**
+ * The ordered message sink one eval grade posts through: usage frames and provider-effort notices share one
+ * `seq` counter and one post chain, so they land in order. Exported so the chain is testable. `post` sends one
+ * frame; `guard` is the run's output guard check, run before each post.
+ *
+ * Issue #5115: a notice is its own `status` text message (no event or leg fields, so the api's usage fold skips
+ * it). A failed notice never poisons the usage chain: `tail` keeps the outcome it had before the notice, and
+ * the failure is returned to the (best-effort) caller only.
+ */
+export function evalGradeMessageSink(
+  post: (frame: { kind: "status"; agent: string; seq: number; payload: Record<string, unknown> }) => Promise<void>,
+  guard: () => void,
+): { postUsage: (payload: Record<string, unknown>) => Promise<void>; postNotice: (text: string) => Promise<void> } {
+  let seq = 0;
+  let tail: Promise<void> = Promise.resolve();
+  return {
+    postUsage(payload) {
+      guard();
+      const frame = { kind: "status" as const, agent: "eval-grader", seq: ++seq, payload };
+      tail = tail.then(() => post(frame));
+      return tail;
+    },
+    postNotice(text) {
+      guard();
+      const frame = { kind: "status" as const, agent: "eval-grader", seq: ++seq, payload: { text } };
+      const prior = tail;
+      const posted = prior.then(() => post(frame));
+      tail = posted.catch(() => prior);
+      return posted;
+    },
+  };
+}
+
+/**
  * Build one chat session's executor (PRD #39). Exported so the wiring is testable: the real
  * ChatExecutor must get the SAME worker-credential deny set as a run, including a
  * relocated join-token Secret's directory (issue #1761, workerSecretDenyPaths).
@@ -1243,29 +1276,15 @@ async function mainBody(): Promise<void> {
     claim: Parameters<typeof runEvalGrade>[0],
     signal: AbortSignal,
   ) => {
-    let seq = 0;
-    let tail = Promise.resolve();
+    const sink = evalGradeMessageSink(
+      frame => client.postMessages(claim.run_id, [frame], claim.claim_generation, signal),
+      () => currentEvalOutputGuard(claim.run_id)?.check(),
+    );
     await runEvalGrade(claim, {
       client, git, claude: gradeClaude, codex: gradeCodex, log, homeRoot: sdkHomeRoot,
       pairwise: { queryFn: defaultQueryFn, buildCodex: codexAdviceHarnessFactory },
       deadline: Date.parse(claim.eval_grade?.wall_deadline_at ?? ""), signal,
-      postUsage(payload) {
-        currentEvalOutputGuard(claim.run_id)?.check();
-        const frame = { kind: "status" as const, agent: "eval-grader", seq: ++seq, payload };
-        tail = tail.then(() => client.postMessages(claim.run_id, [frame], claim.claim_generation, signal));
-        return tail;
-      },
-      // Issue #5115: a provider-effort notice is its own `status` text message on the same ordered sink: no event
-      // or leg fields, so the api's usage fold skips it. A failed notice never poisons the usage chain: `tail`
-      // keeps the outcome it had before the notice, and the failure is returned to the (best-effort) caller only.
-      postNotice(text) {
-        currentEvalOutputGuard(claim.run_id)?.check();
-        const frame = { kind: "status" as const, agent: "eval-grader", seq: ++seq, payload: { text } };
-        const prior = tail;
-        const posted = prior.then(() => client.postMessages(claim.run_id, [frame], claim.claim_generation, signal));
-        tail = posted.catch(() => prior);
-        return posted;
-      },
+      ...sink,
     });
   };
 

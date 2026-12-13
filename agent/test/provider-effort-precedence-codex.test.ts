@@ -363,6 +363,74 @@ describe("Codex executor paths: precedence details", () => {
   });
 });
 
+// Two map slots may share one gateway model at different levels (the server only requires them to agree on `off`),
+// so the lead's effort comes from its own SLOT, never from "the first slot naming the gateway model".
+describe("Codex executor paths: slots that share a gateway model at different levels", () => {
+  const SHARED = "corp-shared";
+  const builtin: Scenario = { mapped: "low", request: "medium", builtin: true };
+  const REQUESTED = "medium (uzi default)";
+  /** `default` maps `low` and `gpt-6-sol` maps `high`, both on one gateway model; the key order is the test's variable. */
+  const sharedBinding = (order: "default-first" | "sol-first"): ClaimCodexProviderBinding => {
+    const defaultSlot = { model: SHARED, effort: "low" as const, context_window: 65536 };
+    const solSlot = { model: SHARED, effort: "high" as const, context_window: 65536 };
+    return {
+      provider_id: "p-codex", revision: 3, engine: "codex", protocol: "openai_responses", base_url: "https://gw.example.test/v1",
+      auth_style: "bearer", credential: KEY,
+      model_map: order === "default-first" ? { default: defaultSlot, "gpt-6-sol": solSlot } : { "gpt-6-sol": solSlot, default: defaultSlot },
+    };
+  };
+  const coderOn = (slot: string): AgentTemplate => ({ name: "coder", description: "codes", prompt_body: "CODER", tools: null, skills: [], model: slot });
+
+  for (const order of ["default-first", "sol-first"] as const) {
+    it(`the lead sends its own slot's level whichever slot is listed first (${order})`, async () => {
+      const onDefault = await driveExecutor(sharedBinding(order), leadConfig(builtin));
+      assert.deepEqual(leadTurns(onDefault).map((t) => t.effort), ["low"], "the lead on the default slot sends the default slot's level");
+      const onSol = await driveExecutor(sharedBinding(order), leadConfig(builtin, { default_model: "gpt-6-sol" } as ClaimConfig));
+      assert.deepEqual(leadTurns(onSol).map((t) => t.effort), ["high"], "the lead on the gpt-6-sol slot sends that slot's level");
+    });
+
+    it(`a lead and a child on the same slot agree, and a child on the other slot sends its own level (${order})`, async () => {
+      const same = await driveExecutor(sharedBinding(order), leadConfig(builtin, { default_model: "gpt-6-sol" } as ClaimConfig),
+        { agents: [lead, coderOn("gpt-6-sol")], delegateTo: "coder" });
+      assert.deepEqual(leadTurns(same).map((t) => t.effort), ["high"]);
+      assert.deepEqual(same.turns.filter((t) => t.kind === "child").map((t) => t.effort), ["high"], "the child shares the lead's slot, so its level");
+      const other = await driveExecutor(sharedBinding(order), leadConfig(builtin), { agents: [lead, coderOn("gpt-6-sol")], delegateTo: "coder" });
+      assert.deepEqual(leadTurns(other).map((t) => t.effort), ["low"]);
+      assert.deepEqual(other.turns.filter((t) => t.kind === "child").map((t) => t.effort), ["high"]);
+    });
+
+    it(`a plan slot and an implement slot sharing a gateway each send their own level across the phase switch (${order})`, async () => {
+      const planSol = await driveExecutor(sharedBinding(order), leadConfig(builtin, {
+        plan_phase: { model: "gpt-6-sol", effort: "medium", effort_source: "user_planning_default", effort_builtin: true },
+      } as ClaimConfig), { plan: true });
+      assert.deepEqual(leadTurns(planSol).map((t) => t.effort), ["high", "low"], "plan on gpt-6-sol, implement on default");
+      assert.equal(new Set(leadTurns(planSol).map((t) => t.epoch)).size, 2, "plan approval recreated the provider epoch, so the transition record was verified");
+      const implSol = await driveExecutor(sharedBinding(order), leadConfig(builtin, {
+        default_model: "gpt-6-sol",
+        plan_phase: { model: "gpt-6-astra", effort: "medium", effort_source: "user_planning_default", effort_builtin: true },
+      } as ClaimConfig), { plan: true });
+      assert.deepEqual(leadTurns(implSol).map((t) => t.effort), ["low", "high"], "plan on default, implement on gpt-6-sol");
+      assert.equal(new Set(leadTurns(implSol).map((t) => t.epoch)).size, 2);
+    });
+  }
+
+  it("each slot gets its own truthful notice when two slots share a gateway at different levels", async () => {
+    const told: string[] = [];
+    await driveExecutor(sharedBinding("default-first"), leadConfig(builtin), {
+      agents: [lead, coderOn("gpt-6-sol")], delegateTo: "coder", noticeSink: providerEffortNoticeOnce((text) => { told.push(text); }),
+    });
+    assert.deepEqual(told, [MAPPED_NOTICE(SHARED, "low", REQUESTED), MAPPED_NOTICE(SHARED, "high", REQUESTED)]);
+  });
+
+  it("the same slot at the same level is still told once per claim", async () => {
+    const told: string[] = [];
+    await driveExecutor(sharedBinding("default-first"), leadConfig(builtin, { default_model: "gpt-6-sol" } as ClaimConfig), {
+      agents: [lead, coderOn("gpt-6-sol")], delegateTo: "coder", plan: true, noticeSink: providerEffortNoticeOnce((text) => { told.push(text); }),
+    });
+    assert.deepEqual(told, [MAPPED_NOTICE(SHARED, "high", REQUESTED)]);
+  });
+});
+
 // ── advice paths (judge, task review, summary, Now): a real CodexAdviceHarness over a scripted transport ──
 
 interface AdviceTurn { readonly model: string | undefined; readonly effort: string | undefined }
