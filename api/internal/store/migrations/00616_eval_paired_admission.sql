@@ -94,17 +94,17 @@ BEGIN
     IF EXISTS (
         SELECT 1 FROM eval_trials GROUP BY eval_id HAVING count(*) FILTER (WHERE status = 'running') > 1
     ) THEN
-        RAISE EXCEPTION 'refusing to roll back 00615: a paired eval has two running trials; cancel it or wait for its round to finish';
+        RAISE EXCEPTION 'refusing to roll back 00616: a paired eval has two running trials; cancel it or wait for its round to finish';
     END IF;
     IF EXISTS (
         SELECT 1 FROM evals e
         WHERE e.paired AND e.status IN ('failed', 'completed')
           AND EXISTS (SELECT 1 FROM eval_trials t WHERE t.eval_id = e.id AND t.status = 'running')
     ) THEN
-        RAISE EXCEPTION 'refusing to roll back 00615: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel';
+        RAISE EXCEPTION 'refusing to roll back 00616: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel';
     END IF;
     IF EXISTS (SELECT 1 FROM evals WHERE paired AND status = 'draft') THEN
-        RAISE EXCEPTION 'refusing to roll back 00615: an unconfirmed paired draft would lose its mode; delete it or confirm it first';
+        RAISE EXCEPTION 'refusing to roll back 00616: an unconfirmed paired draft would lose its mode; delete it or confirm it first';
     END IF;
 END;
 $$;

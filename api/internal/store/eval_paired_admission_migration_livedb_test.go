@@ -19,9 +19,9 @@ import (
 
 const (
 	pairedIndexRequired          = "eval_trials_one_running_per_candidate_idx is missing, invalid, not ready or not unique; repair the concurrent index before retrying"
-	pairedDownRefusedTwoRunning  = "refusing to roll back 00615: a paired eval has two running trials; cancel it or wait for its round to finish"
-	pairedDownRefusedStoppedPeer = "refusing to roll back 00615: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel"
-	pairedDownRefusedPairedDraft = "refusing to roll back 00615: an unconfirmed paired draft would lose its mode; delete it or confirm it first"
+	pairedDownRefusedTwoRunning  = "refusing to roll back 00616: a paired eval has two running trials; cancel it or wait for its round to finish"
+	pairedDownRefusedStoppedPeer = "refusing to roll back 00616: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel"
+	pairedDownRefusedPairedDraft = "refusing to roll back 00616: an unconfirmed paired draft would lose its mode; delete it or confirm it first"
 	pairedSequentialNotice       = "Each trial uses an ordinary run slot at normal priority."
 )
 
