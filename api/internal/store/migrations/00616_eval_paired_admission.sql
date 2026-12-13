@@ -13,11 +13,16 @@ DO $$
 BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_index i
+        JOIN pg_attribute first_key ON first_key.attrelid = i.indrelid AND first_key.attnum = i.indkey[0]
+        JOIN pg_attribute second_key ON second_key.attrelid = i.indrelid AND second_key.attnum = i.indkey[1]
         WHERE i.indexrelid = to_regclass('eval_trials_one_running_per_candidate_idx')
           AND i.indrelid = 'eval_trials'::regclass
           AND i.indisvalid AND i.indisready AND i.indisunique
+          AND i.indnkeyatts = 2 AND i.indnatts = 2
+          AND first_key.attname = 'eval_id' AND second_key.attname = 'candidate_id'
+          AND pg_get_expr(i.indpred, i.indrelid, true) = 'status = ''running''::text'
     ) THEN
-        RAISE EXCEPTION 'eval_trials_one_running_per_candidate_idx is missing, invalid, not ready or not unique; repair the concurrent index before retrying';
+        RAISE EXCEPTION 'eval_trials_one_running_per_candidate_idx is missing, unusable or has the wrong definition; repair the concurrent index before retrying';
     END IF;
 END;
 $$;
@@ -84,7 +89,8 @@ SET LOCAL lock_timeout = '5s';
 -- Block concurrent writers, then refuse in three cases. (a) An eval with two running
 -- trials is state the restored one-running-per-eval index cannot hold. (b) A stopped
 -- paired eval with a running peer is refused because an older binary could not
--- settle that peer. (c) An unconfirmed paired draft would be confirmed as sequential
+-- settle that peer. The error for a cancelled eval names the running trial because
+-- eval cancel skips that state. (c) An unconfirmed paired draft would be confirmed as sequential
 -- under the revision its owner reviewed as paired. Revisions are not bumped here:
 -- eval_publication_settings.eval_revision joins on evals.revision.
 LOCK TABLE eval_trials, evals IN ACCESS EXCLUSIVE MODE;
@@ -102,6 +108,13 @@ BEGIN
           AND EXISTS (SELECT 1 FROM eval_trials t WHERE t.eval_id = e.id AND t.status = 'running')
     ) THEN
         RAISE EXCEPTION 'refusing to roll back 00616: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM evals e
+        WHERE e.paired AND e.status = 'cancelled'
+          AND EXISTS (SELECT 1 FROM eval_trials t WHERE t.eval_id = e.id AND t.status = 'running')
+    ) THEN
+        RAISE EXCEPTION 'refusing to roll back 00616: a cancelled paired eval still has a running trial; settle the trial before retrying';
     END IF;
     IF EXISTS (SELECT 1 FROM evals WHERE paired AND status = 'draft') THEN
         RAISE EXCEPTION 'refusing to roll back 00616: an unconfirmed paired draft would lose its mode; delete it or confirm it first';

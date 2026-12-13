@@ -226,6 +226,7 @@ Roll back in this order:
 4. Run goose down one version at a time through the paired mode migration (00616) and its index migration (00615). Stop at the older release's head version (the highest migration that release ships). Never go below it. After any step or crash, rediscover the version with `SELECT max(version_id) FROM goose_db_version WHERE is_applied`. The mode migration's Down takes the same locks as Up and refuses, naming the cause, if paired work still blocks rollback. If it refuses, restart this release's API with paired creation off, drain or cancel the remaining work, and repeat from step 2. The index migration's Down then removes the per-candidate index concurrently.
    - `refusing to roll back 00616: a paired eval has two running trials; cancel it or wait for its round to finish`
    - `refusing to roll back 00616: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel`
+   - `refusing to roll back 00616: a cancelled paired eval still has a running trial; settle the trial before retrying`. Maintenance and `uzi eval cancel` skip trial cleanup for an already-cancelled eval, so this state requires operator repair.
    - `refusing to roll back 00616: an unconfirmed paired draft would lose its mode; delete it or confirm it first`
 5. Start the older binaries only at the older release's head version. Unfinished paired evals continue under sequential admission, and the paired flag is forgotten.
 

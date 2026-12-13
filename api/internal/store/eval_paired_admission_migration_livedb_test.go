@@ -18,9 +18,10 @@ import (
 )
 
 const (
-	pairedIndexRequired          = "eval_trials_one_running_per_candidate_idx is missing, invalid, not ready or not unique; repair the concurrent index before retrying"
+	pairedIndexRequired          = "eval_trials_one_running_per_candidate_idx is missing, unusable or has the wrong definition; repair the concurrent index before retrying"
 	pairedDownRefusedTwoRunning  = "refusing to roll back 00616: a paired eval has two running trials; cancel it or wait for its round to finish"
 	pairedDownRefusedStoppedPeer = "refusing to roll back 00616: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel"
+	pairedDownRefusedCancelled   = "refusing to roll back 00616: a cancelled paired eval still has a running trial; settle the trial before retrying"
 	pairedDownRefusedPairedDraft = "refusing to roll back 00616: an unconfirmed paired draft would lose its mode; delete it or confirm it first"
 	pairedSequentialNotice       = "Each trial uses an ordinary run slot at normal priority."
 )
@@ -189,7 +190,7 @@ func (s pairedStandResult) requireDownRefused(t *testing.T, message string) {
 }
 
 func TestEvalPairedAdmissionIndexGuardLiveDB(t *testing.T) {
-	for _, state := range []string{"missing", "invalid"} {
+	for _, state := range []string{"missing", "invalid", "wrong_keys", "wrong_predicate"} {
 		t.Run(state, func(t *testing.T) {
 			s := pairedStand(t, "evpaired_idx_")
 			if err := store.MigrateTo(s.ctx, s.dsn, s.indexVersion); err != nil {
@@ -197,7 +198,8 @@ func TestEvalPairedAdmissionIndexGuardLiveDB(t *testing.T) {
 			}
 			s.requireIndexStage(t, true)
 			mustExec(s.ctx, t, s.pool, `DROP INDEX eval_trials_one_running_per_candidate_idx`)
-			if state == "invalid" {
+			switch state {
+			case "invalid":
 				// Two different evals can each have ordinal 1 running. A concurrent
 				// unique build on ordinal alone fails and leaves an invalid index.
 				for range 2 {
@@ -214,11 +216,24 @@ func TestEvalPairedAdmissionIndexGuardLiveDB(t *testing.T) {
 					WHERE indexrelid='eval_trials_one_running_per_candidate_idx'::regclass`).Scan(&invalid); err != nil || !invalid {
 					t.Fatalf("expected an invalid index: invalid=%t err=%v", invalid, err)
 				}
+			case "wrong_keys":
+				mustExec(s.ctx, t, s.pool, `CREATE UNIQUE INDEX eval_trials_one_running_per_candidate_idx
+					ON eval_trials (candidate_id, eval_id) WHERE status = 'running'`)
+			case "wrong_predicate":
+				mustExec(s.ctx, t, s.pool, `CREATE UNIQUE INDEX eval_trials_one_running_per_candidate_idx
+					ON eval_trials (eval_id, candidate_id)`)
+			}
+			if state == "wrong_keys" || state == "wrong_predicate" {
+				var usable bool
+				if err := s.pool.QueryRow(s.ctx, `SELECT indisvalid AND indisready AND indisunique FROM pg_index
+					WHERE indexrelid='eval_trials_one_running_per_candidate_idx'::regclass`).Scan(&usable); err != nil || !usable {
+					t.Fatalf("expected the wrong index to pass the readiness checks: usable=%t err=%v", usable, err)
+				}
 			}
 			if err := store.MigrateTo(s.ctx, s.dsn, s.version); err == nil || !strings.Contains(err.Error(), pairedIndexRequired) {
 				t.Fatalf("Up did not refuse the %s index: %v", state, err)
 			}
-			s.requireIndexStage(t, state == "invalid")
+			s.requireIndexStage(t, state != "missing")
 			// Rolling back the index stage lets the next attempt rebuild it.
 			if err := store.MigrateDownTo(s.ctx, s.dsn, s.baseline); err != nil {
 				t.Fatal(err)
@@ -317,6 +332,10 @@ func TestEvalPairedAdmissionMigrationLiveDB(t *testing.T) {
 		if err := setRunning(b1); err != nil {
 			t.Fatalf("paired eval must admit the same-ordinal peer: %.300v", err)
 		}
+		var peerStatus string
+		if err := s.pool.QueryRow(s.ctx, `SELECT status FROM eval_trials WHERE id=$1`, b1).Scan(&peerStatus); err != nil || peerStatus != "running" {
+			t.Fatalf("paired peer status = %q, err = %v, want running", peerStatus, err)
+		}
 		refuse("paired next ordinal, same candidate", setRunning(a2), "eval_trials_running_gate")
 		refuse("paired next ordinal, other candidate", setRunning(b2), "eval_trials_running_gate")
 		if _, err := s.pool.Exec(s.ctx, `UPDATE eval_trials SET status='cancelled', finished_at=now() WHERE id=$1`, b1); err != nil {
@@ -349,6 +368,17 @@ func TestEvalPairedAdmissionMigrationLiveDB(t *testing.T) {
 		e := s.seedEval(t, true, "failed", `{}`)
 		s.seedTrial(t, e, e.a, 1, "running")
 		s.requireDownRefused(t, pairedDownRefusedStoppedPeer)
+	})
+
+	t.Run("down_refused_cancelled_with_running_trial", func(t *testing.T) {
+		s := pairedStand(t, "evpaired_dcancel_")
+		if err := store.MigrateTo(s.ctx, s.dsn, s.version); err != nil {
+			t.Fatal(err)
+		}
+		e := s.seedEval(t, true, "running", `{}`)
+		s.seedTrial(t, e, e.a, 1, "running")
+		mustExec(s.ctx, t, s.pool, `UPDATE evals SET status='cancelled', finished_at=now() WHERE id=$1`, e.id)
+		s.requireDownRefused(t, pairedDownRefusedCancelled)
 	})
 
 	t.Run("down_refused_paired_draft", func(t *testing.T) {
