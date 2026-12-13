@@ -69,10 +69,12 @@ DROP INDEX eval_trials_one_running_idx;
 -- +goose Down
 SET LOCAL lock_timeout = '5s';
 
--- Block concurrent writers, then refuse in two cases. (a) An eval with two running
+-- Block concurrent writers, then refuse in three cases. (a) An eval with two running
 -- trials is state the restored one-running-per-eval index cannot hold. (b) A stopped
 -- paired eval with a running peer is refused because an older binary could not
--- settle that peer.
+-- settle that peer. (c) An unconfirmed paired draft would be confirmed as sequential
+-- under the revision its owner reviewed as paired. Revisions are not bumped here:
+-- eval_publication_settings.eval_revision joins on evals.revision.
 LOCK TABLE eval_trials, evals IN ACCESS EXCLUSIVE MODE;
 -- +goose StatementBegin
 DO $$
@@ -88,6 +90,9 @@ BEGIN
           AND EXISTS (SELECT 1 FROM eval_trials t WHERE t.eval_id = e.id AND t.status = 'running')
     ) THEN
         RAISE EXCEPTION 'refusing to roll back 00614: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel';
+    END IF;
+    IF EXISTS (SELECT 1 FROM evals WHERE paired AND status = 'draft') THEN
+        RAISE EXCEPTION 'refusing to roll back 00614: an unconfirmed paired draft would lose its mode; delete it or confirm it first';
     END IF;
 END;
 $$;

@@ -20,6 +20,7 @@ import (
 const (
 	pairedDownRefusedTwoRunning  = "refusing to roll back 00614: a paired eval has two running trials; cancel it or wait for its round to finish"
 	pairedDownRefusedStoppedPeer = "refusing to roll back 00614: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel"
+	pairedDownRefusedPairedDraft = "refusing to roll back 00614: an unconfirmed paired draft would lose its mode; delete it or confirm it first"
 	pairedSequentialNotice       = "Each trial uses an ordinary run slot at normal priority."
 )
 
@@ -284,6 +285,29 @@ func TestEvalPairedAdmissionMigrationLiveDB(t *testing.T) {
 		e := s.seedEval(t, true, "failed", `{}`)
 		s.seedTrial(t, e, e.a, 1, "running")
 		s.requireDownRefused(t, pairedDownRefusedStoppedPeer)
+	})
+
+	t.Run("down_refused_paired_draft", func(t *testing.T) {
+		s := pairedStand(t, "evpaired_d4_")
+		if err := store.MigrateTo(s.ctx, s.dsn, s.version); err != nil {
+			t.Fatal(err)
+		}
+		// A sequential draft must not be what blocks the Down.
+		s.seedEval(t, false, "draft", `{}`)
+		s.seedEval(t, true, "draft", `{}`)
+		s.requireDownRefused(t, pairedDownRefusedPairedDraft)
+	})
+
+	t.Run("down_allowed_sequential_draft", func(t *testing.T) {
+		s := pairedStand(t, "evpaired_d5_")
+		if err := store.MigrateTo(s.ctx, s.dsn, s.version); err != nil {
+			t.Fatal(err)
+		}
+		s.seedEval(t, false, "draft", `{}`)
+		if err := store.MigrateDownTo(s.ctx, s.dsn, s.baseline); err != nil {
+			t.Fatal(err)
+		}
+		s.requireSchema(t, false)
 	})
 
 	t.Run("down_succeeds_restores_old_index", func(t *testing.T) {

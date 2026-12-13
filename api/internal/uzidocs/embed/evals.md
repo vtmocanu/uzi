@@ -210,7 +210,7 @@ The migration adds a database gate on running trials. It keeps one running trial
 
 ### Stop a paired eval and its peer
 
-A claim refusal (for example `configuration_invalidated`) fails a paired eval while the other trial of its round can still be running. Maintenance cancels that peer on a later pass, with no timing bound. `uzi eval cancel <eval-id>` cancels it immediately and always revokes publication authority. If the peer cannot be cancelled yet, the cancel returns 409 (`eval_state_conflict`) after the revoke has committed, and you can run it again. The web Cancel button is offered only for a draft or a running or grading eval, so use the CLI or `POST /api/evals/{id}/cancel` for a stopped eval.
+A claim refusal (for example `configuration_invalidated`) fails a paired eval while the other trial of its round can still be running. Maintenance cancels that peer on a later pass, with no timing bound. `uzi eval cancel <eval-id>` cancels it immediately and revokes publication authority. When the peer cannot be cancelled yet (a state conflict), the cancel still revokes and commits, then returns 409 (`eval_state_conflict`), and you can run it again. Other failures, such as the request timing out while it waits for a lock, roll back the whole cancel, revoke included; run it again. The web Cancel button is offered only for a draft or a running or grading eval, so use the CLI or `POST /api/evals/{id}/cancel` for a stopped eval.
 
 `uzi eval delete <eval-id>` of a paired eval with a running trial is refused with 409 and reason `eval_state_conflict` until that peer is cancelled. Deleting a sequential eval is unchanged.
 
@@ -219,11 +219,12 @@ A claim refusal (for example `configuration_invalidated`) fails a paired eval wh
 Roll back in this order:
 
 1. Turn `UZI_EVAL_PAIRED_ADMISSION_ENABLED` off.
-2. Wait until no paired eval has two running trials and no stopped paired eval has a running peer, or cancel those evals.
+2. Wait until no paired eval has two running trials and no stopped paired eval has a running peer, or cancel those evals. Confirm or delete every unconfirmed paired draft: after the rollback its mode would be gone while its reviewed revision stayed the same.
 3. Stop all API replicas of this release. A running or restarting API of this release applies 00614 again at boot.
 4. Run goose down one version at a time, from the newest applied version down to and including 00614, and stop at the older release's head version (the highest migration that release ships). Never go below it. After any step or crash, rediscover the version with `SELECT max(version_id) FROM goose_db_version WHERE is_applied`. Down takes the same locks as Up and refuses, naming the cause, if step 2 is incomplete:
    - `refusing to roll back 00614: a paired eval has two running trials; cancel it or wait for its round to finish`
    - `refusing to roll back 00614: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel`
+   - `refusing to roll back 00614: an unconfirmed paired draft would lose its mode; delete it or confirm it first`
 5. Start the older binaries only at the older release's head version. Unfinished paired evals continue under sequential admission, and the paired flag is forgotten.
 
 ## Use an organization-funded provider

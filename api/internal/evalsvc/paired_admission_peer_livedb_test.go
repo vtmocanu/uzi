@@ -185,12 +185,60 @@ func TestEvalPairedPeerCancelLiveDB(t *testing.T) {
 		p := f.stoppedPeer(t, true, "failed")
 		before := p.snap(t)
 		interrupted := errors.New("interrupted before commit")
-		reconcileBeforeCommitHook = func(context.Context, pgx.Tx) error { return interrupted }
+		// The hook runs on this goroutine inside reconcileStoppedEval, so it may use t. It checks, before the
+		// interruption, that the cancellation writes were already made in the reconcile's own transaction and
+		// are invisible to an independent session; an error returned from a hook that fired too early would
+		// otherwise leave the peer untouched for the wrong reason. armed keeps the checks to the direct call
+		// below, since the hook stays installed for the maintenance pass that follows.
+		type peerRow struct {
+			RunStatus     string
+			Released      bool
+			TrialStatus   string
+			TrialFinished bool
+			Finalized     bool
+		}
+		type rowQuerier interface {
+			QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+		}
+		readPeer := func(q rowQuerier) (peerRow, error) {
+			var got peerRow
+			err := q.QueryRow(t.Context(), `SELECT r.status, r.claim_released_at IS NOT NULL, t.status, t.finished_at IS NOT NULL,
+				t.usage_finalized_at IS NOT NULL
+				FROM eval_trials t JOIN runs r ON r.id = t.run_id WHERE t.id = $1`, p.b).
+				Scan(&got.RunStatus, &got.Released, &got.TrialStatus, &got.TrialFinished, &got.Finalized)
+			return got, err
+		}
+		armed, hookCalls := false, 0
+		reconcileBeforeCommitHook = func(_ context.Context, tx pgx.Tx) error {
+			if !armed {
+				return interrupted
+			}
+			hookCalls++
+			inside, err := readPeer(tx)
+			if err != nil {
+				t.Errorf("read the peer through the reconcile's transaction: %v", err)
+			} else if want := (peerRow{RunStatus: "cancelled", Released: true, TrialStatus: "cancelled", TrialFinished: true, Finalized: true}); inside != want {
+				t.Errorf("at the hook the reconcile's own transaction sees the peer as %+v, want %+v: the cancellation was not written before the interruption point", inside, want)
+			}
+			outside, err := readPeer(env.pool)
+			if err != nil {
+				t.Errorf("read the peer through an independent session: %v", err)
+			} else if want := (peerRow{RunStatus: "running", TrialStatus: "running"}); outside != want {
+				t.Errorf("at the hook an independent session sees the peer as %+v, want the original %+v", outside, want)
+			}
+			return interrupted
+		}
 		t.Cleanup(func() { reconcileBeforeCommitHook = nil })
 
 		svc := New(env.pool, f.src, f.resolver)
-		if err := svc.reconcileStoppedEval(t.Context(), f.owner, p.view.ID); !errors.Is(err, interrupted) {
+		armed = true
+		err := svc.reconcileStoppedEval(t.Context(), f.owner, p.view.ID)
+		armed = false
+		if !errors.Is(err, interrupted) {
 			t.Fatalf("reconcile = %v, want the interruption", err)
+		}
+		if hookCalls != 1 {
+			t.Fatalf("the before-commit hook ran %d times in the direct reconcile, want 1", hookCalls)
 		}
 		if got := p.snap(t); got != before {
 			t.Fatalf("an interrupted reconcile changed the peer: %+v then %+v", before, got)

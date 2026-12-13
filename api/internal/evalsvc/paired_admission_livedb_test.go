@@ -735,6 +735,42 @@ func TestEvalPairedSpendLiveDB(t *testing.T) {
 				t.Fatalf("EvalSpendThresholdReached ran %d times, want the sequential path's 2", n)
 			}
 		})
+
+		// Confirm opens round 1 itself: the same one-query rule holds there, counted on the traced pool.
+		confirmOn := func(t *testing.T, f *pairedFx, paired, graded bool) *opTracer {
+			t.Helper()
+			pool, tr := tracedPool(env, t)
+			svc := f.pairedOn(pool)
+			draft := f.createWith(t, threshold(f.req(withTrials(f.explicit("a"), 2), withTrials(f.explicit("b"), 2), paired)))
+			if !graded {
+				// A draft frozen without grading: Confirm's graded stop check keys on the stored admission.
+				f.env.exec(t, `UPDATE evals SET grade_config = NULL, admission_summary = admission_summary - 'grading' WHERE id = $1`, draft.ID)
+			}
+			view, err := f.confirm(t.Context(), svc, draft)
+			if err != nil || view.Status != "running" {
+				t.Fatalf("confirm: status=%q err=%v", view.Status, err)
+			}
+			f.wantTrial(t, view.ID, "a", 1, "running", true)
+			if paired {
+				f.wantTrial(t, view.ID, "b", 1, "running", true)
+			}
+			return tr
+		}
+		t.Run("paired graded confirm", func(t *testing.T) {
+			if n := confirmOn(t, env.newPaired(t), true, true).count(spendStmt); n != 1 {
+				t.Fatalf("EvalSpendThresholdReached ran %d times in a paired graded Confirm, want 1", n)
+			}
+		})
+		t.Run("paired not graded confirm", func(t *testing.T) {
+			if n := confirmOn(t, env.newPaired(t), true, false).count(spendStmt); n != 1 {
+				t.Fatalf("EvalSpendThresholdReached ran %d times in a paired not-graded Confirm, want 1", n)
+			}
+		})
+		t.Run("sequential graded confirm", func(t *testing.T) {
+			if n := confirmOn(t, env.newPaired(t), false, true).count(spendStmt); n != 2 {
+				t.Fatalf("EvalSpendThresholdReached ran %d times in a sequential graded Confirm, want the sequential path's 2", n)
+			}
+		})
 	})
 }
 

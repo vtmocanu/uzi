@@ -292,7 +292,11 @@ updates the eval row, which the old index did not do. The claim is not wider.
 
 **Stopped paired eval.** A claim refusal can fail a paired eval while the other
 trial of its round runs. Maintenance cancels that peer on a later pass, and the
-owner's cancel does so at once and always revokes publication authority. Delete
-is refused while the peer runs. Rollback is ordered: flag off, no two running
-trials and no stopped eval with a running peer, API stopped, goose down from
-00614, then the older binaries; Down refuses with a named message otherwise.
+owner's cancel does so at once and revokes publication authority; a peer it
+cannot cancel yet (a state conflict) still lets the revoke commit before the 409,
+while any other failure rolls the whole cancel back. Delete is refused while the
+peer runs. Rollback is ordered: flag off, no two running trials, no stopped eval
+with a running peer and no unconfirmed paired draft (its reviewed revision would
+silently change meaning), API stopped, goose down from the newest version through
+00614 to the older release's head, then the older binaries; Down refuses with a
+named message otherwise.
