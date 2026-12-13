@@ -192,8 +192,8 @@ WHERE owner_user_id = $1 AND status IN ('running', 'grading')
 
 // The Evals nav badge count (#5139): running/grading only. Drafts are excluded (the
 // owner just created them; counting them would blur "in progress"), unlike
-// CountNonTerminalEvalsForOwner, which is the admission capacity check. Served by
-// evals_owner_created_idx (owner-leading).
+// CountNonTerminalEvalsForOwner, which is the admission capacity check. Served by an
+// owner-leading index (the owner/idempotency unique index or evals_owner_created_idx).
 func (q *Queries) CountInProgressEvalsForOwner(ctx context.Context, ownerUserID uuid.UUID) (int64, error) {
 	row := q.db.QueryRow(ctx, countInProgressEvalsForOwner, ownerUserID)
 	var count int64
