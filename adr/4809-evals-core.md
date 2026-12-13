@@ -271,8 +271,8 @@ skew active time. Placement is unchanged. This skew is a residual risk.
 **Rounds.** A round is the not-started trials at the lowest pending ordinal. It
 opens only when no trial of the eval is running and every earlier admitted
 trial's run is terminal with finalized usage, and its trials are admitted in one
-transaction, all or none. The spend threshold is checked once before a round
-opens and never cancels an admitted trial, so a started round can exceed it.
+transaction, all or none. The spend threshold is checked before a round opens
+(and, on graded or holdout evals, on each progression pass) and never cancels an admitted trial, so a started round can exceed it.
 
 **Database gate.** A unique index allows one running trial per candidate for every
 eval. A running-gate trigger replaces the old one-running-per-eval index: a

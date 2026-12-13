@@ -169,7 +169,7 @@ The authenticated API uses `POST /api/evals` to draft. Include a `lead_reviewer`
 
 ## Paired admission
 
-An eval admits one trial at a time by default (sequential admission). Opt in to paired admission to run each round's A and B trials together:
+An eval admits one trial at a time by default (sequential admission). Opt in to paired admission to admit each round's A and B trials together:
 
 ```sh
 uzi eval create --repo <repo-id> --issue 42 --paired \
@@ -187,9 +187,9 @@ The web draft form has a **Run A and B together** checkbox, and the API accepts 
 - **Admission is not start.** Admitting a round makes both trials eligible for workers at the same time. Worker capacity decides when each one actually starts, so with one free slot the second trial waits for a worker.
 - **Sequential mode is unchanged.** A sequential eval still admits one trial at a time.
 
-Two trials of one round hold two run slots and two checkouts of the pinned commit at once, so a paired eval uses twice the slots and disk of a sequential one while a round runs. No disk guard was added for this; see [ADR-4809](../adr/4809-evals-core.md). Both trials can share one worker's CPU and disk, which can skew their active times. Placement is unchanged.
+Two trials of one round can hold two run slots and two checkouts of the pinned commit at once, so a paired eval can use twice the slots and disk of a sequential one while a round runs. No disk guard was added for this; see [ADR-4809](../adr/4809-evals-core.md). Both trials can share one worker's CPU and disk, which can skew their active times. Placement is unchanged.
 
-`--spend-threshold` is checked once, before a round opens, against finalized spend. It never cancels an admitted trial, so a round that has started can take the total above the threshold. The threshold prevents the next round from opening.
+`--spend-threshold` is checked against finalized spend before a round opens; on a graded or holdout eval it is also checked on each progression pass while a round runs. It never cancels an admitted trial, so a round that has started can take the total above the threshold. The threshold prevents the next round from opening.
 
 Pairing changes only how trials are admitted. Grading and holdout admission are unchanged. The comparison fingerprint covers the candidate and reviewer configuration and not the admission mode, so paired and sequential evals of the same configuration, issue and base commit are compared together. See [Compare across evals](#compare-across-evals).
 
@@ -221,10 +221,10 @@ Roll back in this order:
 1. Turn `UZI_EVAL_PAIRED_ADMISSION_ENABLED` off.
 2. Wait until no paired eval has two running trials and no stopped paired eval has a running peer, or cancel those evals.
 3. Stop all API replicas of this release. A running or restarting API of this release applies 00614 again at boot.
-4. Run goose down one version at a time, starting with 00614 and continuing past it. Down takes the same locks as Up and refuses, naming the cause, if step 2 is incomplete:
+4. Run goose down one version at a time, from the newest applied version down to and including 00614, and stop at the older release's head version (the highest migration that release ships). Never go below it. After any step or crash, rediscover the version with `SELECT max(version_id) FROM goose_db_version WHERE is_applied`. Down takes the same locks as Up and refuses, naming the cause, if step 2 is incomplete:
    - `refusing to roll back 00614: a paired eval has two running trials; cancel it or wait for its round to finish`
    - `refusing to roll back 00614: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel`
-5. Start the older binaries. Unfinished paired evals continue under sequential admission, and the paired flag is forgotten.
+5. Start the older binaries only at the older release's head version. Unfinished paired evals continue under sequential admission, and the paired flag is forgotten.
 
 ## Use an organization-funded provider
 
