@@ -128,7 +128,7 @@ func TestEvalTrialWallReplayAfterLoweringLiveDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.svc.SetTrialWallLimit(20 * time.Minute)
+	// Replay through fresh services that only know the lowered limit.
 	for _, db := range []DB{s.env.pool, firstEvalLookupMiss{DB: s.env.pool}} {
 		svc := New(db, s.src, s.resolver)
 		svc.SetTrialWallLimit(20 * time.Minute)

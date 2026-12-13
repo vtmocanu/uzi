@@ -43,10 +43,14 @@ func trialWall(req CreateRequest, limit int64) (int32, error) {
 	if limit < minTrialWallSeconds {
 		return 0, fmt.Errorf("%w: this instance's run timeout is below 30 minutes, so trial_wall_seconds overrides are refused", ErrInvalidRequest)
 	}
-	if v := *req.TrialWallSeconds; v < minTrialWallSeconds || v > limit {
+	v := *req.TrialWallSeconds
+	if v < minTrialWallSeconds || v > limit {
 		return 0, fmt.Errorf("%w: trial_wall_seconds must be from %d to %d seconds", ErrInvalidRequest, minTrialWallSeconds, limit)
 	}
-	return int32(*req.TrialWallSeconds), nil
+	if v > workerTimerMaxWallSeconds { // limit never exceeds this; the explicit bound keeps the int32 conversion provably safe
+		return 0, fmt.Errorf("%w: trial_wall_seconds must be from %d to %d seconds", ErrInvalidRequest, minTrialWallSeconds, limit)
+	}
+	return int32(v), nil
 }
 
 // advanceGradeLocked runs under the same owner and eval locks as trial
