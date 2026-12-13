@@ -661,6 +661,62 @@ describe("EvalNew", () => {
     expect(screen.getByTestId("where").textContent).toBe("/evals/new");
   });
 
+  it("offers Run A and B together unchecked, describes it, and sends no paired field for a sequential eval", async () => {
+    renderForm();
+    await fillValid();
+    const paired = screen.getByRole("checkbox", { name: /^Run A and B together/ }) as HTMLInputElement;
+    expect(paired.checked).toBe(false);
+    const hint = document.getElementById(paired.getAttribute("aria-describedby") ?? "")?.textContent ?? "";
+    expect(hint).toMatch(/each round's A and B trials at the same time/);
+    expect(hint).toMatch(/An administrator must enable paired admission on this instance\./);
+    expect(hint).toMatch(/fixed once the draft is created/);
+    const candidates = screen.getByRole("heading", { name: "Candidates" }).parentElement as HTMLElement;
+    expect(candidates.textContent).toMatch(/Trials run one at a time\./);
+    fireEvent.click(submitButton());
+    await screen.findByText("Eval detail page");
+    const [body] = sentBodies();
+    expect("paired" in body).toBe(false);
+    const created = (await mocked.createEval.mock.results[0].value) as EvalViewData;
+    expect(created.admission_summary.paired).toBe(false);
+  });
+
+  it("sends paired: true when Run A and B together is checked, and says rounds run together", async () => {
+    renderForm();
+    await fillValid();
+    fireEvent.click(screen.getByRole("checkbox", { name: /^Run A and B together/ }));
+    const candidates = screen.getByRole("heading", { name: "Candidates" }).parentElement as HTMLElement;
+    expect(candidates.textContent).toMatch(/Each round runs A's and B's trials together\./);
+    expect(candidates.textContent).not.toMatch(/Trials run one at a time\./);
+    fireEvent.click(submitButton());
+    await screen.findByText("Eval detail page");
+    expect(sentBodies()[0].paired).toBe(true);
+    const created = (await mocked.createEval.mock.results[0].value) as EvalViewData;
+    expect(created.admission_summary.paired).toBe(true);
+    expect(created.admission_summary.capacity_notice).toMatch(/A paired round can hold two run slots at once\.$/);
+  });
+
+  it("explains a paired create refused because paired admission is off, and keeps the form", async () => {
+    ctl.setPairedAdmissionEnabled(false);
+    renderForm();
+    await fillValid();
+    fireEvent.click(screen.getByRole("checkbox", { name: /^Run A and B together/ }));
+    fireEvent.click(submitButton());
+    const alert = await screen.findByText(
+      'Paired admission is not enabled on this instance. Clear "Run A and B together" to admit trials one at a time, or ask an administrator to enable paired admission.',
+    );
+    await waitFor(() => expect(document.activeElement).toBe(alert.parentElement));
+    await expect(mocked.createEval.mock.results[0].value).rejects.toMatchObject({
+      status: 409,
+      body: { reason: "paired_admission_disabled", error: "paired admission is not enabled on this instance" },
+    });
+    expect(screen.getByTestId("where").textContent).toBe("/evals/new");
+    // Clearing the box sends a sequential create, which the instance accepts.
+    fireEvent.click(screen.getByRole("checkbox", { name: /^Run A and B together/ }));
+    fireEvent.click(submitButton());
+    await screen.findByText("Eval detail page");
+    expect("paired" in sentBodies()[1]).toBe(false);
+  });
+
   it("navigates to the eval when a replay answers an eval that is no longer a draft", async () => {
     // The key was already used by a submit that the server confirmed since; it answers that eval.
     const running = { id: "00000000-0000-4000-8000-0000000000aa", status: "running", revision: 2 } as EvalViewData;

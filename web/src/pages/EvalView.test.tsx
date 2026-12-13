@@ -329,6 +329,33 @@ describe("EvalView", () => {
     expect(within(table).queryByText("No run yet")).toBeNull();
   });
 
+  it("shows the frozen admission mode, reading a view without the field as sequential", async () => {
+    const admission = () =>
+      within(screen.getByRole("region", { name: "Limits and spend" })).getByText("Admission").nextElementSibling?.textContent;
+    const running = renderAt("/evals/eval-running");
+    await heading();
+    expect(admission()).toBe("Sequential: one trial at a time");
+    running.unmount();
+
+    const failed = renderAt("/evals/eval-failed");
+    await heading();
+    expect(admission()).toBe("Paired: each round's A and B trials together");
+    // The capacity notice is the server's text, paired sentence included.
+    expect(screen.getByText(/A paired round can hold two run slots at once\./)).toBeTruthy();
+    failed.unmount();
+
+    // An older server sends no paired field: its evals are sequential.
+    mocked.getEval.mockImplementation(async (id, signal) => {
+      const view = await evalsApi.getEval(id, signal);
+      const summary = { ...view.admission_summary };
+      delete summary.paired;
+      return { ...view, admission_summary: summary };
+    });
+    renderAt("/evals/eval-running");
+    await heading();
+    expect(admission()).toBe("Sequential: one trial at a time");
+  });
+
   it("renders the same generic unavailable state for a foreign id and a missing id", async () => {
     const seen: string[] = [];
     for (const id of ["eval-foreign", "00000000-0000-4000-8000-00000000dead"]) {

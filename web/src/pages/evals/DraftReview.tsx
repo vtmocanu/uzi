@@ -247,6 +247,7 @@ function ConfirmPanel({ review, view }: { review: Review; view: EvalView }) {
 
   const text = grading ? statements(grading, revision) : null;
   const statusId = "confirm-status";
+  const paired = view.admission_summary.paired === true;
 
   return (
     <section
@@ -262,6 +263,10 @@ function ConfirmPanel({ review, view }: { review: Review; view: EvalView }) {
       </div>
 
       <div className="space-y-4 px-5 py-5">
+        {/* What confirming starts: the frozen admission mode, chosen at create and not editable here. */}
+        <p data-testid="confirm-admission" className="text-sm text-fg">
+          {paired ? "Admission: paired (A and B together)" : "Admission: sequential (one trial at a time)"}
+        </p>
         {grading && grading.admission_notice && <p className="max-w-prose text-sm text-muted">{grading.admission_notice}</p>}
         {text ? (
           <fieldset className="space-y-3" disabled={loading || review.confirming}>
@@ -297,7 +302,7 @@ function ConfirmPanel({ review, view }: { review: Review; view: EvalView }) {
 
         <div className="flex flex-col gap-3 border-t border-edge pt-4 sm:flex-row sm:items-center sm:justify-between">
           <p id={statusId} role="status" aria-live="polite" className="max-w-prose text-sm text-muted">
-            {blockerText(review, revision)}
+            {blockerText(review, revision, paired)}
           </p>
           <Button
             onClick={review.confirm}
@@ -312,7 +317,7 @@ function ConfirmPanel({ review, view }: { review: Review; view: EvalView }) {
   );
 }
 
-function blockerText(review: Review, revision: number): string {
+function blockerText(review: Review, revision: number, paired: boolean): string {
   switch (review.status.blocker) {
     case "loading":
       return "Loading the latest revision of this draft. Consent opens once it is shown.";
@@ -321,7 +326,9 @@ function blockerText(review: Review, revision: number): string {
     case "consent":
       return `Tick every statement above to confirm revision ${revision}.`;
     default:
-      return "Once confirmed, trials are admitted one at a time. None starts if the spend threshold is already reached.";
+      return paired
+        ? "Once confirmed, each round's A and B trials are admitted together, and a round opens only after the previous round's runs finish. None starts if the spend threshold is already reached."
+        : "Once confirmed, trials are admitted one at a time. None starts if the spend threshold is already reached.";
   }
 }
 

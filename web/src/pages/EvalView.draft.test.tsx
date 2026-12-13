@@ -437,6 +437,65 @@ describe("draft review: ineligible between create and confirm", () => {
   });
 });
 
+describe("draft review: the admission mode", () => {
+  const limits = () => within(screen.getByRole("region", { name: "Limits and spend" }));
+  const admissionFact = () => limits().getByText("Admission").nextElementSibling?.textContent;
+
+  it("shows a sequential draft's mode and keeps the one-at-a-time copy before and after confirming", async () => {
+    const draft = await createDraft({ issue_iid: 61 });
+    expect(draft.admission_summary.paired).toBe(false);
+    renderEval(draft.id);
+    await heading();
+    await waitFor(() => expect(consentBoxes().length).toBeGreaterThan(0));
+    expect(screen.getByTestId("confirm-admission").textContent).toBe("Admission: sequential (one trial at a time)");
+    expect(admissionFact()).toBe("Sequential: one trial at a time");
+    consentAll();
+    expect(screen.getByText(/^Once confirmed, trials are admitted one at a time\./)).toBeTruthy();
+    expect(screen.queryByText(/admitted together/)).toBeNull();
+    fireEvent.click(confirmButton());
+    await screen.findByText("Revision 1 confirmed. The first trial has started; the others follow one at a time.");
+    expect(screen.queryByText(/first round's trials/)).toBeNull();
+    expect((await evalsApi.getEval(draft.id)).trials?.filter((t) => t.run_id)).toHaveLength(1);
+  });
+
+  it("shows a paired draft's mode, says rounds start together, and starts round one's A and B on confirm", async () => {
+    const draft = await createDraft({ issue_iid: 62, trials: [2, 1], paired: true });
+    expect(draft.admission_summary.paired).toBe(true);
+    expect(draft.admission_summary.capacity_notice).toMatch(/ A paired round can hold two run slots at once\.$/);
+    renderEval(draft.id);
+    await heading();
+    await waitFor(() => expect(consentBoxes().length).toBeGreaterThan(0));
+    expect(screen.getByTestId("confirm-admission").textContent).toBe("Admission: paired (A and B together)");
+    expect(admissionFact()).toBe("Paired: each round's A and B trials together");
+    // The server's capacity notice renders as sent, paired sentence included.
+    expect(limits().getByText(/A paired round can hold two run slots at once\./)).toBeTruthy();
+    consentAll();
+    const status = screen.getByText(/^Once confirmed, each round's A and B trials are admitted together/);
+    expect(status.textContent).toMatch(/a round opens only after the previous round's runs finish\./);
+    expect(status.textContent).toMatch(/None starts if the spend threshold is already reached\./);
+    expect(screen.queryByText(/^Once confirmed, trials are admitted one at a time\./)).toBeNull();
+
+    fireEvent.click(confirmButton());
+    await screen.findByText(
+      "Revision 1 confirmed. The first round's trials have started together; later rounds follow once each round finishes.",
+    );
+    expect(screen.queryByText(/the others follow one at a time/)).toBeNull();
+    const started = async () =>
+      ((await evalsApi.getEval(draft.id)).trials ?? []).filter((t) => t.run_id).map((t) => `${t.candidate}${t.ordinal}`);
+    expect(await started()).toEqual(["a1", "b1"]);
+
+    // Round two waits for every round-one run to settle, then holds only A's second trial.
+    ctl.finishTrialRun(draft.id, "a", 1);
+    ctl.finalizeUsage(draft.id, "a", 1);
+    ctl.tick(draft.id);
+    expect(await started()).toEqual(["a1", "b1"]);
+    ctl.finishTrialRun(draft.id, "b", 1);
+    ctl.finalizeUsage(draft.id, "b", 1);
+    ctl.tick(draft.id);
+    expect(await started()).toEqual(["a1", "b1", "a2"]);
+  });
+});
+
 describe("example 1: create 2x2, attach and verify a holdout, confirm", () => {
   it("starts exactly one trial on confirm, admits the rest one at a time, and a stale confirm starts none", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });

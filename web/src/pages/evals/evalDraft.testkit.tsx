@@ -22,6 +22,7 @@ export async function createDraft(
   overrides: Partial<Pick<EvalCreateRequest, "publish" | "issue_iid" | "repo_id" | "spend_threshold_usd">> & {
     trials?: [number, number];
     cross?: boolean;
+    paired?: boolean;
   } = {},
 ): Promise<EvalViewData> {
   const [ta, tb] = overrides.trials ?? [1, 1];
@@ -37,6 +38,7 @@ export async function createDraft(
     ],
     lead_reviewer: { harness: "claude", model: "claude-opus-4-7" },
     ...(overrides.cross ? { cross_reviewer: { harness: "codex", model: "gpt-5.5" } } : {}),
+    ...(overrides.paired ? { paired: true } : {}),
   });
 }
 

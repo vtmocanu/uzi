@@ -26,6 +26,7 @@ describe("evalReasonText", () => {
     "holdout_verification_attempts_exhausted",
     "holdout_placement_busy",
     "instance_intake_paused",
+    "paired_admission_disabled",
   ])("maps %s to its own message and a next step, ignoring the server text", (reason) => {
     const text = evalReasonText(refusal(409, reason));
     expect(text.reason).toBe(reason);

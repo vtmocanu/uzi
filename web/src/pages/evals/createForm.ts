@@ -43,6 +43,8 @@ export interface CreateForm {
   spend: string;
   baseSha: string;
   publish: PublishChoice;
+  /** Admit each round's A and B trials together instead of one trial at a time. */
+  paired: boolean;
 }
 
 const CLAUDE_MODELS: readonly string[] = ["opus", "sonnet", "haiku", "fable"];
@@ -68,6 +70,7 @@ export function emptyForm(): CreateForm {
     spend: "",
     baseSha: "",
     publish: "default",
+    paired: false,
   };
 }
 
@@ -152,6 +155,8 @@ export function buildCreateBody(form: CreateForm): Omit<EvalCreateRequest, "idem
     candidates: [candidate("a", form.a), candidate("b", form.b)],
     lead_reviewer: reviewer(form.lead.harness, form.lead),
     ...(form.cross.enabled ? { cross_reviewer: reviewer(undefined, form.cross) } : {}),
+    // Sequential omits the field entirely: an older server rejects an unknown `paired` key.
+    ...(form.paired ? { paired: true } : {}),
   };
 }
 

@@ -8491,6 +8491,11 @@ export interface EvalAdmissionSummary {
   capacity_notice: string;
   spend_notice: string;
   has_repo_env: boolean;
+  /**
+   * The frozen admission mode: true admits each ordinal round's A and B trials together, false
+   * one trial at a time. Always present on a current server; older servers omit it (sequential).
+   */
+  paired?: boolean;
   provider_revision?: number;
   candidate?: EvalCandidate;
   candidates?: EvalAdmissionCandidate[];
@@ -8625,6 +8630,11 @@ export interface EvalCreateRequest {
   candidates: EvalCandidate[];
   lead_reviewer?: EvalReviewer;
   cross_reviewer?: EvalReviewer;
+  /**
+   * Admit each round's A and B trials together. Send it only when true: an older server rejects
+   * the unknown field, so a sequential create omits it.
+   */
+  paired?: boolean;
 }
 
 /** POST /api/evals/{id}/confirm. */

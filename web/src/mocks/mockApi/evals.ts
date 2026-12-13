@@ -41,7 +41,9 @@ import type {
 import type { Harness, Run, RunStatus } from "../../lib/api";
 import { ApiError } from "../../lib/apiError";
 import {
+  MOCK_EVAL_CAPACITY_NOTICE,
   MOCK_EVAL_DEFAULT_BASE,
+  MOCK_EVAL_PAIRED_CAPACITY_SENTENCE,
   MOCK_EVAL_PATCH,
   MOCK_EVAL_TARGET_REF,
   mockCompletedEvalEvidence,
@@ -149,6 +151,7 @@ let holdoutsEnabled = false;
 let hostingEnabled = true;
 let closedIssues = new Set<string>();
 let cancelConflictNext = false;
+let pairedAdmissionEnabled = true;
 let counter = 0;
 const savedWeightsByOwner = new Map<string, EvalWeights>();
 
@@ -396,6 +399,7 @@ function loadFixtures(seed: "fixtures" | "empty") {
   hostingEnabled = true;
   closedIssues = new Set();
   cancelConflictNext = false;
+  pairedAdmissionEnabled = true;
 }
 loadFixtures("fixtures");
 
@@ -502,6 +506,7 @@ function normalizeCreate(body: EvalCreateRequest): EvalCreateRequest {
     candidates: normalized,
     ...(lead ? { lead_reviewer: lead } : {}),
     ...(cross ? { cross_reviewer: cross } : {}),
+    ...(body.paired ? { paired: true } : {}),
   };
 }
 
@@ -524,6 +529,10 @@ function create(body: EvalCreateRequest, providers: ProviderDTO[]): EvalView {
       throw refuse(409, "eval_idempotency_conflict", "idempotency key was already used for a different request");
     }
     return viewOf(replay);
+  }
+  // admission.go: with the rollout flag off, a paired create that is not a replay is refused.
+  if (req.paired && !pairedAdmissionEnabled) {
+    throw refuse(409, "paired_admission_disabled", "paired admission is not enabled on this instance");
   }
   // The server reads the forge before it takes the owner lock, so a missing repo or a closed issue
   // answers before the request-shape checks that need the lock.
@@ -571,7 +580,11 @@ function create(body: EvalCreateRequest, providers: ProviderDTO[]): EvalView {
       trial_wall_seconds: 3600,
       estimated_spend_usd: estimateSpend(req),
       ...(req.spend_threshold_usd !== undefined ? { spend_threshold_usd: req.spend_threshold_usd } : {}),
-      capacity_notice: "Each trial uses an ordinary run slot at normal priority.",
+      // loadView appends the paired sentence to the stored notice; the mock stores the answered text.
+      capacity_notice: req.paired
+        ? `${MOCK_EVAL_CAPACITY_NOTICE} ${MOCK_EVAL_PAIRED_CAPACITY_SENTENCE}`
+        : MOCK_EVAL_CAPACITY_NOTICE,
+      paired: req.paired === true,
       spend_notice:
         "Only metered costs from prior trials and grades count. Subscription and unreported costs are unknown. The threshold provides no hard cost ceiling.",
       has_repo_env: false,
@@ -678,16 +691,21 @@ function attachBundle(e: MockEval, bundleText: string, imageDigest: string) {
   return version;
 }
 
-// ── Confirm and serial admission ──────────────────────────────────────────────
+// ── Confirm and serial or paired admission ────────────────────────────────────
 
 // NextPendingEvalTrial (store/queries/evals.sql): the next not_started trial by ordinal then label,
-// only while no earlier trial is running, has a non-terminal run, or has unfinalized usage.
-function nextPendingTrial(e: MockEval): MockTrial | undefined {
+// only while no earlier trial is running, has a non-terminal run, or has unfinalized usage. A paired
+// eval admits that trial's whole ordinal round together (A and B, or one trial in a later round of
+// an uneven eval) behind the same gate, so a round opens only after the previous round settled.
+function nextPendingTrials(e: MockEval): MockTrial[] {
   const blocked = e.trials.some(
     (t) => t.status === "running" || (t.run_id !== undefined && (!t.usageFinalized || !t.runTerminal)),
   );
-  if (blocked) return undefined;
-  return orderTrials(e.trials).find((t) => t.status === "not_started" && !t.failure_reason && t.run_id === undefined);
+  if (blocked) return [];
+  const pending = orderTrials(e.trials).filter((t) => t.status === "not_started" && !t.failure_reason && t.run_id === undefined);
+  const first = pending[0];
+  if (!first) return [];
+  return e.summary.paired ? pending.filter((t) => t.ordinal === first.ordinal) : [first];
 }
 
 function admitTrial(e: MockEval, trial: MockTrial) {
@@ -790,8 +808,7 @@ function confirm(id: string, body: EvalConfirmRequest): EvalView {
     stopTrialAdmission(e);
     return viewOf(e);
   }
-  const first = nextPendingTrial(e);
-  if (first) admitTrial(e, first);
+  for (const trial of nextPendingTrials(e)) admitTrial(e, trial);
   return viewOf(e);
 }
 
@@ -1179,6 +1196,11 @@ export const evalMockControls = {
     if (!enabled) for (const e of evals) revokeOpenAttempts(e);
   },
 
+  /** The instance's paired-admission rollout flag (on by default in the mock so the demo can drive it). */
+  setPairedAdmissionEnabled: (enabled: boolean) => {
+    pairedAdmissionEnabled = enabled;
+  },
+
   setHostingEnabled: (enabled: boolean) => {
     hostingEnabled = enabled;
   },
@@ -1232,7 +1254,7 @@ export const evalMockControls = {
     t.cost_usd = usage.costUsd ?? 1.5;
   },
 
-  /** The controller's pass: admit the next trial when the serial gate is clear, else complete a finished eval. */
+  /** The controller's pass: admit the next trial (or paired round) when the gate is clear, else complete a finished eval. */
   tick: (evalId: string) => {
     const e = ownedOrThrow(evalId);
     if (e.status !== "running") return;
@@ -1240,9 +1262,9 @@ export const evalMockControls = {
       stopTrialAdmission(e);
       return;
     }
-    const next = nextPendingTrial(e);
-    if (next) {
-      admitTrial(e, next);
+    const next = nextPendingTrials(e);
+    if (next.length > 0) {
+      for (const trial of next) admitTrial(e, trial);
       return;
     }
     const pending = e.trials.some((t) => t.status === "not_started" && !t.failure_reason);

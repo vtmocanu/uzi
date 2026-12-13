@@ -30,6 +30,14 @@ describe("create form", () => {
     expect(buildCreateBody({ ...filled(), publish: "draft-pr" }).publish).toBe("draft-pr");
   });
 
+  it("sends paired: true only when checked, and no paired key at all for a sequential eval", () => {
+    expect(emptyForm().paired).toBe(false);
+    const sequential = buildCreateBody(filled());
+    expect("paired" in sequential).toBe(false);
+    expect(JSON.stringify(sequential)).not.toMatch(/paired/);
+    expect(buildCreateBody({ ...filled(), paired: true }).paired).toBe(true);
+  });
+
   it("sends only ids and options: provider ids, no cross harness, no empty optionals", () => {
     const f = filled();
     const body = buildCreateBody({
