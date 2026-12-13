@@ -210,6 +210,8 @@ The migration adds a database gate on running trials. It keeps one running trial
 
 ### Stop a paired eval and its peer
 
+The Evals report keeps refreshing while a peer trial is still running after the eval stops.
+
 A claim refusal (for example `configuration_invalidated`) fails a paired eval while the other trial of its round can still be running. Maintenance cancels that peer on a later pass, with no timing bound. `uzi eval cancel <eval-id>` cancels it immediately and revokes publication authority. If cancelling the peer fails, the revoke is normally still committed before the error is returned: 409 (`eval_state_conflict`) when the peer cannot be cancelled yet, or a server error otherwise. A request that ends early (for example it times out while waiting for a lock), or a failure before the peer step, can leave the revoke undone, so an error does not tell you whether it was kept. The revoke is idempotent: after any error, run the cancel again. The web Cancel button is offered only for a draft or a running or grading eval, so use the CLI or `POST /api/evals/{id}/cancel` for a stopped eval.
 
 `uzi eval delete <eval-id>` of a paired eval with a running trial is refused with 409 and reason `eval_state_conflict` until that peer is cancelled. Deleting a sequential eval is unchanged.
@@ -219,9 +221,9 @@ A claim refusal (for example `configuration_invalidated`) fails a paired eval wh
 Roll back in this order:
 
 1. Turn `UZI_EVAL_PAIRED_ADMISSION_ENABLED` off.
-2. Wait until no paired eval has two running trials and no stopped paired eval has a running peer, or cancel those evals. Confirm, cancel or delete every unconfirmed paired draft: after the rollback its mode would be gone while its reviewed revision stayed the same. Only each draft's owner can do this; find them with `SELECT id, owner_user_id FROM evals WHERE paired AND status = 'draft'`.
-3. Stop all API replicas of this release. A running or restarting API of this release reapplies the migrations at boot.
-4. Run goose down one version at a time through the paired mode migration (00615) and its index migration (00614). Stop at the older release's head version (the highest migration that release ships). Never go below it. After any step or crash, rediscover the version with `SELECT max(version_id) FROM goose_db_version WHERE is_applied`. The mode migration's Down takes the same locks as Up and refuses, naming the cause, if step 2 is incomplete. The index migration's Down then removes the per-candidate index concurrently.
+2. Have each owner delete their unconfirmed paired drafts, or confirm them and then wait for the evals to finish or cancel them. Confirm can still admit a pair with the creation flag off. Find the drafts with `SELECT id, owner_user_id FROM evals WHERE paired AND status = 'draft'`.
+3. Immediately before stopping all API replicas of this release, recheck that no paired eval has a running trial. Wait for any remaining trials to finish or cancel their evals. A running or restarting API of this release reapplies the migrations at boot.
+4. Run goose down one version at a time through the paired mode migration (00615) and its index migration (00614). Stop at the older release's head version (the highest migration that release ships). Never go below it. After any step or crash, rediscover the version with `SELECT max(version_id) FROM goose_db_version WHERE is_applied`. The mode migration's Down takes the same locks as Up and refuses, naming the cause, if paired work still blocks rollback. If it refuses, restart this release's API with paired creation off, drain or cancel the remaining work, and repeat from step 2. The index migration's Down then removes the per-candidate index concurrently.
    - `refusing to roll back 00615: a paired eval has two running trials; cancel it or wait for its round to finish`
    - `refusing to roll back 00615: a stopped paired eval still has a running peer; wait for maintenance to cancel it or run uzi eval cancel`
    - `refusing to roll back 00615: an unconfirmed paired draft would lose its mode; delete it or confirm it first`

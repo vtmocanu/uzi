@@ -91,8 +91,13 @@ type peerSnap struct {
 
 func (p *peerFx) snap(t *testing.T) peerSnap {
 	t.Helper()
+	return p.snapFrom(t, t.Context(), p.env.pool)
+}
+
+func (p *peerFx) snapFrom(t *testing.T, ctx context.Context, db store.DBTX) peerSnap {
+	t.Helper()
 	var s peerSnap
-	if err := p.env.pool.QueryRow(t.Context(), `SELECT r.status, r.claim_generation, r.claim_released_at IS NOT NULL, r.updated_at::text,
+	if err := db.QueryRow(ctx, `SELECT r.status, r.claim_generation, r.claim_released_at IS NOT NULL, r.updated_at::text,
 		t.status, t.usage_finalized_at IS NOT NULL, COALESCE(t.finished_at::text, '')
 		FROM eval_trials t JOIN runs r ON r.id = t.run_id WHERE t.id = $1`, p.b).
 		Scan(&s.RunStatus, &s.Generation, &s.Released, &s.RunUpdated, &s.TrialStatus, &s.Finalized, &s.TrialFinished); err != nil {
@@ -144,6 +149,20 @@ func (p *peerFx) maintain(t *testing.T) (*Service, *opTracer) {
 	return svc, tr
 }
 
+// Maintenance visits the shared test database. Count only cancels of this fixture's peer.
+func (p *peerFx) countPeerCancels(tr *opTracer) int {
+	var count int
+	for _, stmt := range tr.named(cancelRunStmt) {
+		for _, arg := range stmt.args {
+			if opArgIs(arg, p.runB) {
+				count++
+				break
+			}
+		}
+	}
+	return count
+}
+
 func TestEvalPairedPeerCancelLiveDB(t *testing.T) {
 	env := newOpEnv(t)
 
@@ -154,14 +173,14 @@ func TestEvalPairedPeerCancelLiveDB(t *testing.T) {
 		p.wantUntouched(t)
 		_, tr := p.maintain(t)
 		settled := p.wantCancelled(t)
-		if n := tr.count(cancelRunStmt); n != 1 {
+		if n := p.countPeerCancels(tr); n != 1 {
 			t.Fatalf("CancelRunServerSide ran %d times in the first pass, want 1", n)
 		}
 		_, tr = p.maintain(t)
 		if again := p.wantCancelled(t); again != settled {
 			t.Fatalf("a second pass changed the peer: %+v then %+v", settled, again)
 		}
-		if n := tr.count(cancelRunStmt); n != 0 {
+		if n := p.countPeerCancels(tr); n != 0 {
 			t.Fatalf("CancelRunServerSide ran %d times in the second pass, want 0", n)
 		}
 	})
@@ -174,8 +193,8 @@ func TestEvalPairedPeerCancelLiveDB(t *testing.T) {
 		p.maintain(t)
 		settled := p.wantCancelled(t)
 		_, tr := p.maintain(t)
-		if again := p.wantCancelled(t); again != settled || tr.count(cancelRunStmt) != 0 {
-			t.Fatalf("a second pass changed the peer (%+v then %+v) or cancelled again (%d statements)", settled, again, tr.count(cancelRunStmt))
+		if again, n := p.wantCancelled(t), p.countPeerCancels(tr); again != settled || n != 0 {
+			t.Fatalf("a second pass changed the peer (%+v then %+v) or cancelled again (%d statements)", settled, again, n)
 		}
 	})
 
@@ -340,7 +359,13 @@ func TestEvalPairedPeerCancelLiveDB(t *testing.T) {
 			FROM evals e WHERE e.id = $1`, p.view.ID)
 		before := p.snap(t)
 		refused := errors.New("refused after the peer cancel was written")
-		stoppedTrialCancelledHook = func(context.Context, pgx.Tx) error { return refused }
+		stoppedTrialCancelledHook = func(ctx context.Context, tx pgx.Tx) error {
+			inside := p.snapFrom(t, ctx, tx)
+			if inside.RunStatus != "cancelled" || inside.TrialStatus != "cancelled" || !inside.Finalized {
+				t.Errorf("the savepoint sees the peer as %+v, want the run and trial cancelled with usage finalized", inside)
+			}
+			return refused
+		}
 		t.Cleanup(func() { stoppedTrialCancelledHook = nil })
 		if _, err := f.svc.Cancel(t.Context(), f.owner, p.view.ID); !errors.Is(err, refused) {
 			t.Fatalf("cancel = %v, want the refusal", err)

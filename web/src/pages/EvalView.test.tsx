@@ -754,7 +754,7 @@ it("polls explicit publication retries, in-progress stages, and published pendin
   expect(mocked.getEval).toHaveBeenCalledTimes(1);
 });
 
-describe("report polling for publication evidence", () => {
+describe("report polling after the eval stops", () => {
   // Serves each report in turn on the 5s poll cadence, then proves polling stopped after the last one.
   async function expectPollsThenSettles(sequence: EvalReport[]) {
     for (const report of sequence) mocked.getEvalReport.mockResolvedValueOnce(report);
@@ -781,6 +781,26 @@ describe("report polling for publication evidence", () => {
     const withStage = (stage: string): EvalReport => ({ ...original, publications: [{ trial_id: published.trial_id, stage }, manual] });
     return { original, published, manual, withCheck, withStage };
   }
+
+  it("keeps polling a stopped paired eval until its running peer is cancelled", async () => {
+    const { original } = await fixture();
+    const stopped: EvalReport = {
+      ...original,
+      status: "failed",
+      admission_summary: { ...original.admission_summary, paired: true },
+      publications: [],
+      publication_reason: "authority_revoked",
+    };
+    const withPeer = (status: "running" | "cancelled"): EvalReport => ({
+      ...stopped,
+      trials: stopped.trials!.map((trial) =>
+        trial.candidate === "a" && trial.ordinal === 1 ? { ...trial, status } : trial,
+      ),
+    });
+    await expectPollsThenSettles([withPeer("running"), withPeer("cancelled")]);
+    const peer = screen.getByRole("rowheader", { name: /A1$/ }).closest("tr")!;
+    expect(within(peer).getByText("Cancelled")).toBeTruthy();
+  });
 
   it("polls while a publication reservation is pending, then settles when it clears", async () => {
     const { original } = await fixture();
