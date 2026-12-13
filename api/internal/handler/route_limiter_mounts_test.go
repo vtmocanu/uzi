@@ -546,6 +546,9 @@ var wantRouteMounts = []routeMount{
 	// throttle the app's own shell; it spends nothing — one indexed user-scoped
 	// count(*), no forge or model call.
 	{"GET", "/api/me/runs/in-progress-count", noLimiter},
+	// noLimiter, same class as the Runs badge count above: AppShell polls it to feed the
+	// Evals nav badge (#5139); one indexed owner-scoped count(*), no forge or model call.
+	{"GET", "/api/me/evals/in-progress-count", noLimiter},
 	// Schedule list/get (PRD #241 M4): owner-scoped reads, no forge → noLimiter.
 	{"GET", "/api/me/schedules/", noLimiter},
 	{"GET", "/api/maintenance/", noLimiter},
