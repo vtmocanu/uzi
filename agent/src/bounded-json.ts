@@ -9,7 +9,8 @@
 //   - an in-memory VALUE (a frame, a batcher payload, a log record): `boundedWalk` walks it
 //     iteratively and stops at the budget.
 //
-// The limits are named constants below, one per use in the plan's table.
+// The limits are named constants below, one per use in the plan's table. The one exception is the eval
+// grade carrier's (EVAL_GRADE_CARRIER_LIMITS), which lives beside the grade schema in eval-grade-contract.ts.
 
 /** The limits of a `boundedWalk`. */
 export interface WalkLimits {
