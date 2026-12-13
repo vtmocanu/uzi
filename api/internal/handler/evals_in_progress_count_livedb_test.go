@@ -138,7 +138,9 @@ func TestEvalsInProgressCountLiveDB(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("passive status = %d, body = %s", rec.Code, rec.Body.String())
 		}
-		// No Set-Cookie at all: not the auth/CSRF pair, nor a browser-slot or any other cookie.
+		// No Set-Cookie at all on the passive response. With this fixture (CookieSecure off) the
+		// browser-slot hook returns before its passive check, so this gates rollingRefresh's
+		// passive skip plus any cookie the route would newly emit, not the browser-slot path.
 		if got := rec.Header().Values("Set-Cookie"); len(got) != 0 {
 			t.Fatalf("passive request set cookies: %v", got)
 		}
