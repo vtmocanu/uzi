@@ -223,6 +223,13 @@ func (h *Handler) mountMeRoutes(r chi.Router, authLimiter *mw.Limiter) {
 		r.Get("/in-progress-count", h.RunsInProgressCount)
 	})
 
+	// Evals-in-progress count for the Evals nav badge (#5139): owner-scoped, RequireUser
+	// so a CLI token can read it. Not behind the eval-service wrapper (plain DB read).
+	r.Route("/me/evals", func(r chi.Router) {
+		r.Use(h.requireUser())
+		r.Get("/in-progress-count", h.EvalsInProgressCount)
+	})
+
 	// The caller's scheduled runs (PRD #241 M4). RequireUser so `uzi schedule
 	// list` works from a CLI token; owner-scoped by the query's user_id filter.
 	r.Route("/me/schedules", func(r chi.Router) {

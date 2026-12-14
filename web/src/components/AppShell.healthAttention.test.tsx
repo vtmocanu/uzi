@@ -24,6 +24,7 @@ vi.mock("../lib/api", () => ({
     // The Runs nav badge (PRD #239) polls /me/runs/in-progress-count on mount; default to
     // zero so these navigation tests assert the nav STRUCTURE without a badge in the way.
     runsInProgressCount: vi.fn().mockResolvedValue({ count: 0 }),
+    evalsInProgressCount: vi.fn().mockResolvedValue({ count: 0 }),
     listSchedules: vi.fn().mockResolvedValue([]),
     // PRD #333 M7 / PRD #1183 M4: AppShell polls the Findings open-count badge on navigation from
     // getFindingsStats().todo (the canonical tally) now, not the deprecated listFindings open_count

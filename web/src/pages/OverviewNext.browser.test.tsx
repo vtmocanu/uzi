@@ -39,6 +39,7 @@ vi.mock("../lib/api", async (importOriginal) => {
       workerUpgradeSummary: vi.fn(),
       getJudgeStats: vi.fn(),
       runsInProgressCount: vi.fn(),
+      evalsInProgressCount: vi.fn(),
       listSchedules: vi.fn(),
       getFindingsStats: vi.fn(),
       getMyRateLimits: vi.fn(),
@@ -96,6 +97,7 @@ beforeEach(() => {
   mockApi.workerUpgradeSummary.mockResolvedValue({ attention: 0, target_release: "0.6.0" });
   mockApi.getJudgeStats.mockResolvedValue({ total: 0, todo: 0, filed: 0, done: 0, dismissed: 0, false_positives: 0 });
   mockApi.runsInProgressCount.mockResolvedValue({ count: 0 });
+  mockApi.evalsInProgressCount.mockResolvedValue({ count: 0 });
   mockApi.listSchedules.mockResolvedValue([]);
   mockApi.getFindingsStats.mockResolvedValue({ total: 0, todo: 0, filed: 0, done: 0, dismissed: 0, false_positives: 0 });
   mockApi.getMyRateLimits.mockResolvedValue({ status: "no_token" } as never);

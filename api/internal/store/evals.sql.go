@@ -185,6 +185,23 @@ func (q *Queries) ConfirmEval(ctx context.Context, arg ConfirmEvalParams) (Eval,
 	return i, err
 }
 
+const countInProgressEvalsForOwner = `-- name: CountInProgressEvalsForOwner :one
+SELECT count(*) FROM evals
+WHERE owner_user_id = $1 AND status IN ('running', 'grading')
+`
+
+// The Evals nav badge count (#5139): running/grading only. Drafts are excluded (the
+// owner just created them; counting them would blur "in progress"), unlike
+// CountNonTerminalEvalsForOwner, which is the admission capacity check. Owner-leading
+// indexes (the owner/idempotency unique index, evals_owner_created_idx) are available
+// to the planner; the plan it picks depends on table size and statistics.
+func (q *Queries) CountInProgressEvalsForOwner(ctx context.Context, ownerUserID uuid.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, countInProgressEvalsForOwner, ownerUserID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countNonTerminalEvalsForOwner = `-- name: CountNonTerminalEvalsForOwner :one
 SELECT count(*) FROM evals
 WHERE owner_user_id = $1 AND status IN ('draft', 'running', 'grading')

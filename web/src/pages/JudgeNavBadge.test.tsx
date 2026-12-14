@@ -52,6 +52,7 @@ vi.mock("../lib/api", () => ({
     // Runs badge would put a second count in this nav and the loose digit matchers
     // here would start measuring the wrong badge.
     runsInProgressCount: vi.fn().mockResolvedValue({ count: 0 }),
+    evalsInProgressCount: vi.fn().mockResolvedValue({ count: 0 }),
     listSchedules: vi.fn().mockResolvedValue([]),
     // PRD #333 M7 / PRD #1183 M4: AppShell now polls the Findings open-count badge from
     // getFindingsStats().todo on navigation; zero counts so these tests assert the nav STRUCTURE
