@@ -278,6 +278,8 @@ describe("create", () => {
     const other = createBody({ trial_wall_seconds: 3600 });
     await mockApi.createEval(other);
     await expectReason(mockApi.createEval({ ...other, trial_wall_seconds: 3601 }), 409, "eval_idempotency_conflict");
+    // The server checks bounds only after the replay: an out-of-range wall under a used key is a conflict.
+    await expectReason(mockApi.createEval({ ...other, trial_wall_seconds: 99999 }), 409, "eval_idempotency_conflict");
   });
 
   it("refuses a non-integer or out-of-int64 trial wall at decode, even under an existing key", async () => {

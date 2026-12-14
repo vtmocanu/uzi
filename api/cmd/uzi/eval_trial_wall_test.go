@@ -73,7 +73,7 @@ func TestEvalTrialTimeLimitRow(t *testing.T) {
 	}{
 		{"five hours", `{"trial_wall_seconds":18000,"max_trials":2}`, "5h0m0s"},
 		{"odd seconds", `{"trial_wall_seconds":1801}`, "30m1s"},
-		{"older server omits the key", `{"max_trials":2}`, ""},
+		{"key absent", `{"max_trials":2}`, ""},
 		{"no summary", ``, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

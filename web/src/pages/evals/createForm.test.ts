@@ -57,6 +57,11 @@ describe("create form", () => {
     }
   });
 
+  it("orders the trial time limit error before the base commit error, as on the page", () => {
+    const errors = validateForm({ ...filled(), trialWallMinutes: "1e", baseSha: "nope" });
+    expect(Object.keys(errors)).toEqual(["trialWall", "baseSha"]);
+  });
+
   it("formats a trial wall exactly, without rounding", () => {
     expect(formatTrialWall(18000)).toBe("5 hours");
     expect(formatTrialWall(7200)).toBe("2 hours");

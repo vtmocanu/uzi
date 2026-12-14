@@ -577,7 +577,8 @@ func renderEval(p *uzicli.Printer, body []byte, opts renderEvalOptions) error {
 		}
 	}
 	// The label is chosen here, never copied from the server, so it needs no sanitizing.
-	// An older server omits the key and gets no row.
+	// A server that predates paired admission omits "paired" and gets no Admission row.
+	// Every eval-capable server sends trial_wall_seconds (2h before per-eval limits existed).
 	var admission struct {
 		Paired           *bool  `json:"paired"`
 		TrialWallSeconds *int64 `json:"trial_wall_seconds"`

@@ -140,12 +140,13 @@ export function validateForm(form: CreateForm): FieldErrors {
   if (spend !== "" && !(Number.isFinite(Number(spend)) && Number(spend) >= 0)) {
     errors.spend = "Enter an amount of zero or more, or leave it empty.";
   }
+  // Keys in field order: submit focuses the first invalid field.
+  if (form.trialWallMinutes.trim() !== "" && parseTrialWallMinutes(form.trialWallMinutes) === null) {
+    errors.trialWall = "Enter a whole number of minutes, at least 30, or leave it empty for the 2-hour default.";
+  }
   const base = form.baseSha.trim();
   if (base !== "" && !FULL_SHA.test(base)) {
     errors.baseSha = "Enter a full commit SHA (40 or 64 hexadecimal characters), or leave it empty for the default branch head.";
-  }
-  if (form.trialWallMinutes.trim() !== "" && parseTrialWallMinutes(form.trialWallMinutes) === null) {
-    errors.trialWall = "Enter a whole number of minutes, at least 30, or leave it empty for the 2-hour default.";
   }
   return errors;
 }
