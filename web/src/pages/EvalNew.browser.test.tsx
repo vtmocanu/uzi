@@ -71,6 +71,36 @@ function renderForm() {
 
 const pairedBox = () => screen.getByRole("checkbox", { name: /^Run A and B together/ }) as HTMLInputElement;
 
+describe("Trial time limit at 390px", () => {
+  it("shows its error and focus for a bad value, then sends the override in seconds", async () => {
+    await page.viewport(WIDTH, 844);
+    renderForm();
+    await screen.findByRole("option", { name: "vtmocanu/uzi" });
+    await userEvent.selectOptions(screen.getByLabelText("Repository"), "repo-uzi");
+    await userEvent.type(screen.getByLabelText("Issue number"), "42");
+    await userEvent.type(within(screen.getByRole("group", { name: /Candidate A/ })).getByLabelText("Model"), "opus");
+    await userEvent.type(within(screen.getByRole("group", { name: /Candidate B/ })).getByLabelText("Model"), "gpt-6-sol");
+    await userEvent.type(within(screen.getByRole("group", { name: "Lead reviewer" })).getByLabelText("Model"), "sonnet");
+
+    const field = screen.getByLabelText("Trial time limit (minutes)") as HTMLInputElement;
+    await userEvent.clear(field);
+    await userEvent.type(field, "1e");
+    await userEvent.click(screen.getByRole("button", { name: "Create draft" }));
+    const error = await screen.findByText(/Enter a whole number of minutes, at least 30/);
+    await expect.element(error).toBeVisible();
+    expect(document.activeElement).toBe(field);
+    expect(field.getAttribute("aria-invalid")).toBe("true");
+    expect(api.createEval).not.toHaveBeenCalled();
+
+    await userEvent.clear(field);
+    await userEvent.type(field, "300");
+    await userEvent.click(screen.getByRole("button", { name: "Create draft" }));
+    await screen.findByText("Eval detail page");
+    const [body] = vi.mocked(api.createEval).mock.calls.map(([b]) => b as EvalCreateRequest);
+    expect(body.trial_wall_seconds).toBe(18000);
+  });
+});
+
 describe.each(["dawn", "ember"])("Run A and B together at %s, 390px", (theme) => {
   it("toggles from its label and the keyboard, rings on focus, fits the viewport, and sends paired: true while checked", async () => {
     await page.viewport(WIDTH, 844);

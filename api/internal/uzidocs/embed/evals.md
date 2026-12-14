@@ -231,6 +231,28 @@ Roll back in this order:
    - `refusing to roll back 00616: an unconfirmed paired draft would lose its mode; delete it or confirm it first`
 5. Start the older binaries only at the older release's head version. Unfinished paired evals continue under sequential admission, and the paired flag is forgotten.
 
+## Trial time limit
+
+Each trial run has a wall-clock limit, 2 hours (7,200 seconds) by default. Set a different limit for one eval when you create it:
+
+```sh
+uzi eval create --repo <repo-id> --issue 42 --trial-wall 5h \
+  --candidate a=claude:<model> --candidate b=codex:<model> --trials 2 \
+  --lead-reviewer claude:<reviewer-model>
+```
+
+`--trial-wall` takes a duration in whole seconds, such as `5h` or `90m`. When you pass it the CLI always sends it, including `2h`. The API accepts `"trial_wall_seconds":18000` (whole seconds) in the `POST /api/evals` body. The web Create eval form has an optional **Trial time limit (minutes)** field with a default of 120; left at 120 or empty it is not sent.
+
+- **Default.** An omitted limit is 7,200 seconds, even when the instance's `RUN_TIMEOUT` is lower.
+- **Bounds.** An explicit limit is at least 1,800 seconds (30 minutes) and at most the lower of [`RUN_TIMEOUT`](./configuration.md) and 24 days (2,073,600 seconds). The 24-day cap is the worker's safe timer limit: it arms a timer for the deadline, which cannot exceed about 24.8 days, less a margin for clock skew between the database and the worker.
+- **Refusals.** A value out of range returns HTTP 400 with reason `invalid_eval_request` and the message `trial_wall_seconds must be from 1800 to <max> seconds`. When `RUN_TIMEOUT` is below 30 minutes every explicit override is refused (`this instance's run timeout is below 30 minutes, so trial_wall_seconds overrides are refused`); an omitted limit still creates at 7,200 seconds.
+- **Frozen at create.** The limit is stored on the eval, in the frozen trial settings and in `admission_summary.trial_wall_seconds`. Each trial run's wall budget and its deadline (claim time plus the limit, stamped at the trial's first claim) use it. A draft keeps its limit even if `RUN_TIMEOUT` is lowered before you confirm it, and it cannot be changed afterward.
+- **Idempotent replay.** The bounds are checked only for new creates, after the idempotency lookup, so a replay with the same key returns the original frozen limit even after an operator lowered `RUN_TIMEOUT`. The same key with a different limit is an idempotency conflict, and an explicit 7200 counts as different from an omitted field.
+- **Where it shows.** `uzi eval get` and `uzi eval report` print a `Trial time limit` row, and the web draft review shows "Trial time limit". The eval page shows "Trial wall time".
+- **Cost.** A longer limit can raise spend, because a stalled or looping trial keeps spending until the limit stops it, and it holds a run slot longer. Usage-limit waits count against the limit ([ADR-4809](../adr/4809-evals-core.md)). Trials run one at a time by default.
+- **Unchanged.** Grading, holdout and pairwise timeouts are not affected.
+- **Older servers.** An API from before this feature rejects `trial_wall_seconds` as an unknown field (HTTP 400), as it does `paired`.
+
 ## Use an organization-funded provider
 
 An admin can fund a Claude or Codex provider with one organization key and grant it to named users or to all users. With a grant, you can use the provider for a candidate or reviewer on that engine. See [Organization key](./providers.md#organization-key).

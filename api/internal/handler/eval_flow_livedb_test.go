@@ -49,6 +49,7 @@ func TestEvalWorkerFlowLiveDB(t *testing.T) {
 		name, status, reason string
 	}{
 		{name: "neutral_artifact", status: "completed"},
+		{name: "trial_wall_override", status: "completed"},
 		{name: "question", status: "failed", reason: "needs_human: question"},
 		{name: "invalidated", status: "failed", reason: "configuration_invalidated"},
 		{name: "revoked_frozen_package", status: "failed", reason: "configuration_invalidated"},
@@ -143,6 +144,8 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 		return svc
 	}
 	fixture.wsvc = newWorkerService(10, 2)
+	// New wires the eval service's trial wall limit from the run timeout.
+	fixture.cfg.RunTimeout = 6 * time.Hour
 	h := New(pool, fixture.q, fixture.cfg, fixture.box, forges, fixture.wsvc, nil, fixture.hub, fixture.settings)
 	lim := mw.NewLimiter(100, time.Minute, nil)
 	router := h.Routes(lim, lim, lim, lim, lim, lim, lim, lim, lim, lim, lim)
@@ -274,9 +277,40 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 	}
 	createEval := func(key string) *httptest.ResponseRecorder {
 		wantForgeCalls = append(wantForgeCalls, "GetIssue(1, 42)", fmt.Sprintf("LookupCommit(1, %q)", evalFlowBase))
+		wall := ""
+		if scenario == "trial_wall_override" {
+			wall = `,"trial_wall_seconds":18000`
+		}
 		body := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"base_sha":%q,"idempotency_key":%q,
-			"candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":2},{"label":"b","harness":"claude","model":"inherit","trials":1}],"lead_reviewer":%s,"spend_threshold_usd":5}`, repo, evalFlowBase, key, reviewer)
+			"candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":2},{"label":"b","harness":"claude","model":"inherit","trials":1}],"lead_reviewer":%s,"spend_threshold_usd":5%s}`, repo, evalFlowBase, key, reviewer, wall)
 		return bearerReqBody(router, http.MethodPost, "/api/evals", ownerToken, body)
+	}
+	// Refused before any forge call, so wantForgeCalls stays unchanged.
+	if scenario == "trial_wall_override" {
+		refuse := func(wall, wantInBody string) {
+			t.Helper()
+			body := fmt.Sprintf(`{"repo_id":%q,"issue_iid":42,"base_sha":%q,"idempotency_key":%q,
+				"candidates":[{"label":"a","harness":"claude","model":"sonnet","trials":1},{"label":"b","harness":"claude","model":"sonnet","trials":1}],
+				"lead_reviewer":%s,"trial_wall_seconds":%s}`, repo, evalFlowBase, "wall-"+uuid.NewString(), reviewer, wall)
+			rec := bearerReqBody(router, http.MethodPost, "/api/evals", ownerToken, body)
+			assertStatus(rec, http.StatusBadRequest)
+			if wantInBody == "" {
+				return
+			}
+			var refusal struct {
+				Error  string `json:"error"`
+				Reason string `json:"reason"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &refusal); err != nil {
+				t.Fatalf("trial_wall_seconds=%s body = %s: %v", wall, rec.Body.String(), err)
+			}
+			if refusal.Reason != "invalid_eval_request" || !strings.Contains(refusal.Error, wantInBody) {
+				t.Fatalf("trial_wall_seconds=%s refusal = %+v, want reason invalid_eval_request and %q", wall, refusal, wantInBody)
+			}
+		}
+		refuse("1799", "from 1800 to 21600 seconds")
+		refuse("21601", "from 1800 to 21600 seconds")
+		refuse(`"1800"`, "")
 	}
 	if scenario == "revoked_frozen_package" {
 		cliMustExec(t, pool, `INSERT INTO repo_tool_profiles(user_id,repo_id,packages) VALUES($1,$2,'["jq"]')`, owner, repo)
@@ -388,6 +422,23 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 	trial, err := fixture.q.GetEvalTrialByRun(ctx, pgconv.UUID(runID))
 	if err != nil || trial.ID != confirmed.Trials[0].ID || !trial.WallDeadlineAt.Time.Equal(claim.EvalTrial.WallDeadlineAt) {
 		t.Fatalf("claimed run did not match the confirmed trial and deadline: %v", err)
+	}
+
+	if scenario == "trial_wall_override" {
+		var budget *int
+		var stamped bool
+		if err := pool.QueryRow(ctx, `SELECT r.budget_wall_seconds,
+			t.wall_deadline_at = r.claimed_at + make_interval(secs => 18000)
+			FROM eval_trials t JOIN runs r ON r.id = t.run_id WHERE t.id = $1`, trial.ID).Scan(&budget, &stamped); err != nil {
+			t.Fatal(err)
+		}
+		if budget == nil || *budget != 18000 || !stamped {
+			got := "NULL"
+			if budget != nil {
+				got = fmt.Sprint(*budget)
+			}
+			t.Fatalf("trial wall override: budget_wall_seconds=%s, wall_deadline_at = claimed_at + 18000s: %t", got, stamped)
+		}
 	}
 
 	runPath := "/runs/" + runID.String()

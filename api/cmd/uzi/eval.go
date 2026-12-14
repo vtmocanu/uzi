@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 	"unicode"
 
 	"github.com/google/uuid"
@@ -46,6 +47,9 @@ type evalCreateRequest struct {
 	// Paired is omitted when false so a sequential create stays valid against an
 	// older server that rejects unknown fields.
 	Paired bool `json:"paired,omitempty"`
+	// TrialWallSeconds nil means the server default; an older server rejects the
+	// field, so it is sent only when --trial-wall is given.
+	TrialWallSeconds *int64 `json:"trial_wall_seconds,omitempty"`
 }
 
 type evalConfirmRequest struct {
@@ -73,12 +77,20 @@ func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	var reviewerSpec, reviewerEffort, reviewerProvider string
 	var crossModel, crossEffort, crossProvider string
 	var noCross bool
+	var trialWall time.Duration
 	cmd := &cobra.Command{
 		Use:   "create",
 		Short: "Create an eval draft for review before confirming",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			req := req
+			if cmd.Flags().Changed("trial-wall") {
+				if trialWall <= 0 || trialWall%time.Second != 0 {
+					return uzicli.Exitf(uzicli.ExitUsage, "--trial-wall must be a positive whole number of seconds, e.g. 5h")
+				}
+				seconds := int64(trialWall / time.Second)
+				req.TrialWallSeconds = &seconds
+			}
 			if cmd.Flags().Changed("publish") && req.Publish != "local" && req.Publish != "draft-pr" {
 				return uzicli.Exitf(uzicli.ExitUsage, "--publish must be local or draft-pr")
 			}
@@ -143,6 +155,7 @@ func newEvalCreateCmd(env Env, gf *globalFlags) *cobra.Command {
 	f.StringVar(&req.IdempotencyKey, "idempotency-key", "", "reuse this key to retry draft creation (defaults to a generated UUID)")
 	f.Float64Var(&threshold, "spend-threshold", 0, "optional spend threshold in USD")
 	f.BoolVar(&req.Paired, "paired", false, "admit each round's A and B trials together (needs an instance with paired admission enabled)")
+	f.DurationVar(&trialWall, "trial-wall", 0, "per-trial time limit, e.g. 5h (server default 2h; at least 30m, at most the instance's run timeout)")
 	return cmd
 }
 
@@ -564,16 +577,23 @@ func renderEval(p *uzicli.Printer, body []byte, opts renderEvalOptions) error {
 		}
 	}
 	// The label is chosen here, never copied from the server, so it needs no sanitizing.
-	// An older server omits the key and gets no row.
+	// A server that predates paired admission omits "paired" and gets no Admission row.
+	// Every eval-capable server sends trial_wall_seconds (2h before per-eval limits existed).
 	var admission struct {
-		Paired *bool `json:"paired"`
+		Paired           *bool  `json:"paired"`
+		TrialWallSeconds *int64 `json:"trial_wall_seconds"`
 	}
-	if len(eval.Admission) > 0 && json.Unmarshal(eval.Admission, &admission) == nil && admission.Paired != nil {
-		mode := "sequential"
-		if *admission.Paired {
-			mode = "paired (A and B together)"
+	if len(eval.Admission) > 0 && json.Unmarshal(eval.Admission, &admission) == nil {
+		if admission.Paired != nil {
+			mode := "sequential"
+			if *admission.Paired {
+				mode = "paired (A and B together)"
+			}
+			rows = append(rows, []string{"Admission", mode})
 		}
-		rows = append(rows, []string{"Admission", mode})
+		if admission.TrialWallSeconds != nil {
+			rows = append(rows, []string{"Trial time limit", (time.Duration(*admission.TrialWallSeconds) * time.Second).String()})
+		}
 	}
 	if eval.FailureReason != "" {
 		rows = append(rows, []string{"Reason", eval.FailureReason})

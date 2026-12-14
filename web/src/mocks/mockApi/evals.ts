@@ -507,6 +507,8 @@ function normalizeCreate(body: EvalCreateRequest): EvalCreateRequest {
     ...(lead ? { lead_reviewer: lead } : {}),
     ...(cross ? { cross_reviewer: cross } : {}),
     ...(body.paired ? { paired: true } : {}),
+    // null or absent is omitted; an explicit value (even the 7200 default) stays so the digest differs.
+    ...(typeof body.trial_wall_seconds === "number" ? { trial_wall_seconds: body.trial_wall_seconds } : {}),
   };
 }
 
@@ -520,7 +522,24 @@ function estimateSpend(req: EvalCreateRequest): number | null {
   return Math.round(total * 100) / 100;
 }
 
+const MOCK_DEFAULT_TRIAL_WALL_SECONDS = 7200;
+const MOCK_MIN_TRIAL_WALL_SECONDS = 1800;
+const MOCK_MAX_TRIAL_WALL_SECONDS = 21600;
+
+// The server decodes trial_wall_seconds into *int64 before the idempotency replay, so a fraction,
+// a string or an out-of-int64 value is a plain 400 and never a replay conflict. This approximates
+// that strict decoding on already parsed JS values: JSON tokens like 1800.0 cannot be told apart
+// from 1800 here.
+function checkTrialWallDecode(body: EvalCreateRequest): void {
+  const v = (body as { trial_wall_seconds?: unknown }).trial_wall_seconds;
+  if (v === undefined || v === null) return;
+  if (typeof v !== "number" || !Number.isFinite(v) || !Number.isInteger(v) || Math.abs(v) >= 2 ** 63) {
+    throw new ApiError(400, "invalid eval request body", { error: "invalid eval request body" });
+  }
+}
+
 function create(body: EvalCreateRequest, providers: ProviderDTO[]): EvalView {
+  checkTrialWallDecode(body);
   const req = normalizeCreate(body);
   const digest = stable(req);
   const replay = evals.find((e) => e.owned && e.idempotencyKey === req.idempotency_key);
@@ -533,6 +552,16 @@ function create(body: EvalCreateRequest, providers: ProviderDTO[]): EvalView {
   // admission.go: with the rollout flag off, a paired create that is not a replay is refused.
   if (req.paired && !pairedAdmissionEnabled) {
     throw refuse(409, "paired_admission_disabled", "paired admission is not enabled on this instance");
+  }
+  // The bounds are checked after the replay and the paired-disabled refusal. The mock's instance
+  // maximum is fixed at 21600 (6 hours); the real one is min(RUN_TIMEOUT, 24 days).
+  if (
+    req.trial_wall_seconds !== undefined &&
+    (req.trial_wall_seconds < MOCK_MIN_TRIAL_WALL_SECONDS || req.trial_wall_seconds > MOCK_MAX_TRIAL_WALL_SECONDS)
+  ) {
+    throw invalid(
+      `trial_wall_seconds must be from ${MOCK_MIN_TRIAL_WALL_SECONDS} to ${MOCK_MAX_TRIAL_WALL_SECONDS} seconds`,
+    );
   }
   // The server reads the forge before it takes the owner lock, so a missing repo or a closed issue
   // answers before the request-shape checks that need the lock.
@@ -577,7 +606,7 @@ function create(body: EvalCreateRequest, providers: ProviderDTO[]): EvalView {
       issue_digest: fakeDigest(`${req.repo_id}#${req.issue_iid}`),
       base_sha: baseSha,
       max_trials: maxTrials,
-      trial_wall_seconds: 3600,
+      trial_wall_seconds: req.trial_wall_seconds ?? MOCK_DEFAULT_TRIAL_WALL_SECONDS,
       estimated_spend_usd: estimateSpend(req),
       ...(req.spend_threshold_usd !== undefined ? { spend_threshold_usd: req.spend_threshold_usd } : {}),
       // loadView appends the paired sentence to the stored notice; the mock stores the answered text.

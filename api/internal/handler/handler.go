@@ -782,6 +782,7 @@ func New(pool *pgxpool.Pool, q *store.Queries, cfg config.Config, box *secretbox
 		hd.evalSvc = evalsvc.New(pool, svc, wsvc)
 		hd.evalSvc.SetGradeAdmission(cfg.EvalGradingEnabled)
 		hd.evalSvc.SetPairedAdmission(cfg.EvalPairedAdmissionEnabled)
+		hd.evalSvc.SetTrialWallLimit(cfg.RunTimeout)
 		wsvc.SetEvalTrialSettler(hd.evalSvc.SettleWorkerTrial)
 		wsvc.SetEvalMaintenance(hd.evalSvc.Maintain)
 		hd.evalArtifact = &evalArtifactRoute{db: pool, ingest: hd.evalSvc.IngestArtifact}
