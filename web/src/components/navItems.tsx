@@ -23,7 +23,7 @@ import {
   SkillIcon,
 } from "./icons";
 
-export type NavBadgeKey = "runs" | "findings" | "schedules" | "workers" | "judge";
+export type NavBadgeKey = "runs" | "findings" | "schedules" | "workers" | "judge" | "evals";
 
 export type NavDef = {
   key: string;
@@ -79,7 +79,7 @@ export const NAV_SECTIONS: NavSection[] = [
       { key: "chat", label: "Chat", to: "/chat", icon: <ChatIcon /> },
       // Evals (PRD #4814): one issue run across candidate configurations. Last in Work: it
       // is an occasional comparison surface built from runs, not a daily lane.
-      { key: "evals", label: "Evals", to: "/evals", icon: <EvalsIcon /> },
+      { key: "evals", label: "Evals", to: "/evals", icon: <EvalsIcon />, badge: "evals" },
     ],
   },
   {

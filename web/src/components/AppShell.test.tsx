@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
-import type { ReactElement } from "react";
+import { useLayoutEffect, type ReactElement } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { AppShell, forgeIcon } from "./AppShell";
@@ -31,6 +31,7 @@ vi.mock("../lib/api", () => ({
     // The Runs nav badge (PRD #239) polls /me/runs/in-progress-count on mount; default to
     // zero so these navigation tests assert the nav STRUCTURE without a badge in the way.
     runsInProgressCount: vi.fn().mockResolvedValue({ count: 0 }),
+    evalsInProgressCount: vi.fn().mockResolvedValue({ count: 0 }),
     listSchedules: vi.fn().mockResolvedValue([]),
     // PRD #333 M7 / PRD #1183 M4: AppShell polls the Findings open-count badge on navigation from
     // getFindingsStats().todo (the canonical tally) now, not the deprecated listFindings open_count
@@ -858,5 +859,157 @@ describe("AppShell sidebar destination sequence (characterization)", () => {
     renderShell("/runs");
     await waitFor(() => expect(mockApi.listRepos).toHaveBeenCalled());
     expect(sequence()).toEqual(collapsedOf(adminExpanded));
+  });
+});
+
+// The Evals nav count badge: the caller's running + grading evals, owner-scoped, so a user
+// switch must never show (or later adopt) another owner's count.
+describe("Evals nav count badge", () => {
+  type Count = { count: number };
+  const settled = <T,>() => {
+    let resolve!: (v: T) => void;
+    let reject!: (e: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  };
+  const signedIn = () => vi.mocked(useAuth)();
+  const as = (u: typeof user | null) => vi.mocked(useAuth).mockReturnValue({ ...signedIn(), user: u });
+  const userB = { ...user, id: "u2" };
+  const shell = () => (
+    <MemoryRouter initialEntries={["/dashboard"]}>
+      <AppShell>
+        <div>content</div>
+      </AppShell>
+    </MemoryRouter>
+  );
+  // The badge text of every Evals nav link currently in the DOM (desktop rail, plus the
+  // mobile drawer once opened); null where the link carries no "in progress" pill.
+  const evalsBadges = () =>
+    [...document.querySelectorAll<HTMLElement>('a[href="/evals"]')].map(
+      (a) => a.querySelector('[aria-label$="in progress"]')?.textContent ?? null,
+    );
+  const flush = () => act(async () => { await Promise.resolve(); });
+
+  it("badges the Evals item at both mounts and hides it at zero", async () => {
+    mockApi.evalsInProgressCount.mockResolvedValue({ count: 3 });
+    renderShell("/dashboard");
+    const desktop = await screen.findByRole("link", { name: /Evals/ });
+    expect((await within(desktop).findByLabelText("3 in progress")).textContent).toBe("3");
+    fireEvent.click(screen.getByRole("button", { name: "Open navigation" }));
+    await waitFor(() => expect(evalsBadges()).toEqual(["3", "3"]));
+  });
+
+  it("renders no badge at zero", async () => {
+    mockApi.evalsInProgressCount.mockResolvedValue({ count: 0 });
+    renderShell("/dashboard");
+    await waitFor(() => expect(mockApi.evalsInProgressCount).toHaveBeenCalledTimes(1));
+    await flush();
+    expect(evalsBadges()).toEqual([null]);
+  });
+
+  it("keeps the same owner's last count when a later poll fails", async () => {
+    mockApi.evalsInProgressCount.mockResolvedValueOnce({ count: 4 }).mockRejectedValue(new Error("network"));
+    renderShell("/dashboard");
+    await waitFor(() => expect(evalsBadges()).toEqual(["4"]));
+    fireEvent.click(screen.getByRole("link", { name: /Runs/ })); // pathname change re-fires the poll
+    await waitFor(() => expect(mockApi.evalsInProgressCount).toHaveBeenCalledTimes(2));
+    await flush();
+    expect(evalsBadges()).toEqual(["4"]);
+  });
+
+  it("hides the previous owner's count in the render that commits the new owner", async () => {
+    const pendingB = settled<Count>();
+    mockApi.evalsInProgressCount.mockResolvedValueOnce({ count: 4 }).mockReturnValueOnce(pendingB.promise);
+    const samples: { userId: string | null; badge: string | null }[] = [];
+    function Probe() {
+      const { user: current } = useAuth();
+      // No deps: samples every commit, after the DOM for that commit exists.
+      useLayoutEffect(() => {
+        samples.push({ userId: current?.id ?? null, badge: evalsBadges()[0] ?? null });
+      });
+      return null;
+    }
+    const tree = () => (
+      <MemoryRouter initialEntries={["/dashboard"]}>
+        <AppShell>
+          <div>content</div>
+        </AppShell>
+        <Probe />
+      </MemoryRouter>
+    );
+    const view = render(tree());
+    await waitFor(() => expect(evalsBadges()).toEqual(["4"]));
+    as(userB);
+    view.rerender(tree());
+    await flush();
+    const firstB = samples.findIndex((x) => x.userId === "u2");
+    expect(firstB).toBeGreaterThan(-1);
+    expect(samples.slice(firstB).map((x) => x.badge)).toEqual(samples.slice(firstB).map(() => null));
+    expect(evalsBadges()).toEqual([null]);
+  });
+
+  it("ignores the previous owner's response after a switch whose own fetch failed", async () => {
+    const pendingA = settled<Count>();
+    mockApi.evalsInProgressCount.mockReturnValueOnce(pendingA.promise).mockRejectedValueOnce(new Error("boom"));
+    const view = render(shell());
+    await waitFor(() => expect(mockApi.evalsInProgressCount).toHaveBeenCalledTimes(1));
+    as(userB);
+    view.rerender(shell());
+    await waitFor(() => expect(mockApi.evalsInProgressCount).toHaveBeenCalledTimes(2));
+    await flush();
+    await act(async () => pendingA.resolve({ count: 7 }));
+    expect(evalsBadges()).toEqual([null]);
+  });
+
+  it("does not let a stale owner response overwrite the current owner's count", async () => {
+    const pendingA = settled<Count>();
+    const pendingB = settled<Count>();
+    mockApi.evalsInProgressCount.mockReturnValueOnce(pendingA.promise).mockReturnValueOnce(pendingB.promise);
+    const view = render(shell());
+    await waitFor(() => expect(mockApi.evalsInProgressCount).toHaveBeenCalledTimes(1));
+    as(userB);
+    view.rerender(shell());
+    await waitFor(() => expect(mockApi.evalsInProgressCount).toHaveBeenCalledTimes(2));
+    await act(async () => pendingB.resolve({ count: 2 }));
+    await waitFor(() => expect(evalsBadges()).toEqual(["2"]));
+    await act(async () => pendingA.resolve({ count: 7 }));
+    expect(evalsBadges()).toEqual(["2"]);
+  });
+
+  it("does not resurrect the first owner's count on A -> B(fails) -> A", async () => {
+    const pendingA2 = settled<Count>();
+    mockApi.evalsInProgressCount
+      .mockResolvedValueOnce({ count: 4 })
+      .mockRejectedValueOnce(new Error("boom"))
+      .mockReturnValueOnce(pendingA2.promise);
+    const view = render(shell());
+    await waitFor(() => expect(evalsBadges()).toEqual(["4"]));
+    as(userB);
+    view.rerender(shell());
+    await waitFor(() => expect(mockApi.evalsInProgressCount).toHaveBeenCalledTimes(2));
+    await flush();
+    as(user);
+    view.rerender(shell());
+    await waitFor(() => expect(mockApi.evalsInProgressCount).toHaveBeenCalledTimes(3));
+    await flush();
+    expect(evalsBadges()).toEqual([null]);
+  });
+
+  it("does not resurrect a count across sign-out and sign-in as the same user", async () => {
+    const pendingA2 = settled<Count>();
+    mockApi.evalsInProgressCount.mockResolvedValueOnce({ count: 4 }).mockReturnValueOnce(pendingA2.promise);
+    const view = render(shell());
+    await waitFor(() => expect(evalsBadges()).toEqual(["4"]));
+    as(null);
+    view.rerender(shell());
+    await flush();
+    as(user);
+    view.rerender(shell());
+    await waitFor(() => expect(mockApi.evalsInProgressCount).toHaveBeenCalledTimes(2));
+    await flush();
+    expect(evalsBadges()).toEqual([null]);
   });
 });

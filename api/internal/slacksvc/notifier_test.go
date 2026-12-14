@@ -1,10 +1,12 @@
 package slacksvc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 	"testing"
@@ -1080,6 +1082,145 @@ func TestNotifierGatedCrossCheckSummaryLine(t *testing.T) {
 				t.Fatalf("lookup not scoped to run and owner: %+v", fs.ccSummaryAsked[0])
 			}
 		})
+	}
+}
+
+// Issue #5146: a revisions_exhausted gate reads the latest summary row and, when it is current
+// (not historical, revise, round > 0), says how many rounds ran and the final check's counts of
+// the known severities. Anything else keeps exactly "revisions exhausted".
+func TestNotifierRevisionsExhaustedCrossCheckLine(t *testing.T) {
+	const exhausted = "Plan cross-check: revisions exhausted"
+	const tail = "; review the findings and the lead's responses in uzi"
+	findings := func(sevs ...string) []byte {
+		items := make([]map[string]string, 0, len(sevs))
+		for _, s := range sevs {
+			items = append(items, map[string]string{"file": "a.go", "severity": s, "summary": "s", "rationale": "r"})
+		}
+		b, err := json.Marshal(map[string]any{"summary": "x", "items": items})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	row := func(verdict string, round int32, hist bool, f []byte) *store.GetLatestPlanCrossCheckSummaryRow {
+		return &store.GetLatestPlanCrossCheckSummaryRow{Verdict: verdict, Round: round, Historical: hist, Findings: f}
+	}
+	for _, tc := range []struct {
+		name, want string
+		sum        *store.GetLatestPlanCrossCheckSummaryRow
+		sumErr     error
+	}{
+		{"counts", "Plan cross-check: checker still requests changes after 5 rounds (2 error, 1 warning findings in the final check)" + tail, row("revise", 5, false, findings("error", "warning", "error")), nil},
+		{"all three severities", "Plan cross-check: checker still requests changes after 4 rounds (1 error, 1 warning, 2 info findings in the final check)" + tail, row("revise", 4, false, findings("info", "warning", "error", "info")), nil},
+		{"empty items", "Plan cross-check: checker still requests changes after 5 rounds" + tail, row("revise", 5, false, findings()), nil},
+		{"no findings", "Plan cross-check: checker still requests changes after 5 rounds" + tail, row("revise", 5, false, nil), nil},
+		{"invalid json", "Plan cross-check: checker still requests changes after 5 rounds" + tail, row("revise", 5, false, []byte("{not json")), nil},
+		{"unknown severity only", "Plan cross-check: checker still requests changes after 5 rounds" + tail, row("revise", 5, false, findings("critical", "ERROR")), nil},
+		{"unknown severity not counted", "Plan cross-check: checker still requests changes after 2 rounds (1 warning findings in the final check)" + tail, row("revise", 2, false, findings("critical", "warning")), nil},
+		{"historical", exhausted, row("revise", 5, true, findings("error")), nil},
+		{"approve verdict", exhausted, row("approve", 5, false, findings("error")), nil},
+		{"failed verdict", exhausted, row("failed", 5, false, findings("error")), nil},
+		{"round zero", exhausted, row("revise", 0, false, findings("error")), nil},
+		{"no row", exhausted, nil, nil},
+		{"lookup error", exhausted, nil, errors.New("db down")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := baseRun("awaiting_approval")
+			owner := uuid.New()
+			fs := &fakeNotifStore{
+				rc:            rc,
+				crossCheckRun: store.Run{ID: rc.ID, UserID: owner, PlanCrossCheckGated: true, Harness: "claude", PlanCrossCheckGateReason: txt("revisions_exhausted")},
+				ccSummary:     tc.sum, ccSummaryErr: tc.sumErr,
+				delivery:  txt("U1"),
+				msg:       store.SlackRunMessage{RunID: rc.ID, ChannelID: "D1", RootTs: "ts1"},
+				planCount: 1,
+			}
+			fp := &fakePoster{dmChannel: "D1"}
+			var logs bytes.Buffer
+			NewNotifier(fs, fp, fixedBase, slog.New(slog.NewTextHandler(&logs, nil))).handle(context.Background(), stateEvent{runID: rc.ID, status: "awaiting_approval"})
+			if logged := strings.Contains(logs.String(), "load gate cross-check findings failed"); logged != (tc.sumErr != nil) {
+				t.Fatalf("lookup-failure log = %v, want %v: %s", logged, tc.sumErr != nil, logs.String())
+			}
+			if len(fp.blocks) != 1 {
+				t.Fatalf("gate must post exactly once: %+v", fp.blocks)
+			}
+			section := fp.blocks[0].sectionText
+			i := strings.Index(section, "Plan cross-check:")
+			if i < 0 {
+				t.Fatalf("no cross-check line: %q", section)
+			}
+			if got, _, _ := strings.Cut(section[i:], "\n"); got != tc.want {
+				t.Fatalf("line %q, want %q", got, tc.want)
+			}
+			if n := strings.Count(section, "Plan cross-check:"); n != 1 {
+				t.Fatalf("want one line, got %d: %q", n, section)
+			}
+			if len(fs.ccSummaryAsked) != 1 || fs.ccSummaryAsked[0].LeadRunID != rc.ID || fs.ccSummaryAsked[0].UserID != owner {
+				t.Fatalf("lookup not scoped to run and owner: %+v", fs.ccSummaryAsked)
+			}
+		})
+	}
+}
+
+// Issue #5146: only the round and severity counts reach Slack. Finding summaries, files,
+// rationales, token-shaped strings and mrkdwn never appear in any block field.
+func TestNotifierRevisionsExhaustedKeepsFindingsOutOfSlack(t *testing.T) {
+	token := "xoxb-" + "1234567890" + "-" + "abcdefghijklmnopqrstuvwx"
+	items := []map[string]string{
+		{"file": "qzxfilemarker.go " + token, "severity": "error", "summary": "QZXSUMMARYMARKER *bold* <!here> " + token, "rationale": "QZXRATIONALEMARKER `code`"},
+		{"file": "qzxfilemarker.go", "severity": "info", "summary": "QZXSUMMARYMARKER <https://example.com|link>", "rationale": "QZXRATIONALEMARKER"},
+	}
+	raw, err := json.Marshal(map[string]any{"summary": "QZXSUMMARYMARKER top", "items": items})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc := baseRun("awaiting_approval")
+	owner := uuid.New()
+	fs := &fakeNotifStore{
+		rc:            rc,
+		crossCheckRun: store.Run{ID: rc.ID, UserID: owner, PlanCrossCheckGated: true, Harness: "claude", PlanCrossCheckGateReason: txt("revisions_exhausted")},
+		ccSummary:     &store.GetLatestPlanCrossCheckSummaryRow{Verdict: "revise", Round: 3, Findings: raw},
+		delivery:      txt("U1"),
+		msg:           store.SlackRunMessage{RunID: rc.ID, ChannelID: "D1", RootTs: "ts1"},
+		planCount:     1,
+	}
+	const want = "Plan cross-check: checker still requests changes after 3 rounds (1 error, 1 info findings in the final check); review the findings and the lead's responses in uzi"
+	forbidden := []string{"QZXSUMMARYMARKER", "qzxfilemarker", "QZXRATIONALEMARKER", "1234567890-abcdefghijklmnopqrstuvwx", "*bold*", "!here", "example.com", "`code`"}
+
+	n := NewNotifier(fs, &fakePoster{dmChannel: "D1"}, fixedBase, nil)
+	serialized, err := json.Marshal(n.openGateBlocks(context.Background(), rc, "https://uzi.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(serialized), want) {
+		t.Fatalf("blocks lack the count line %q: %s", want, serialized)
+	}
+	bareMention := regexp.MustCompile(`(?i)\bhere\b`)
+	for _, f := range forbidden {
+		if strings.Contains(string(serialized), f) {
+			t.Fatalf("finding text %q reached the gate blocks: %s", f, serialized)
+		}
+	}
+	if bareMention.Match(serialized) {
+		t.Fatalf("bare mention text \"here\" reached the gate blocks: %s", serialized)
+	}
+
+	fp := &fakePoster{dmChannel: "D1"}
+	NewNotifier(fs, fp, fixedBase, nil).handle(context.Background(), stateEvent{runID: rc.ID, status: "awaiting_approval"})
+	if len(fp.blocks) != 1 || !strings.Contains(fp.blocks[0].sectionText, want) {
+		t.Fatalf("posted gate lacks %q: %+v", want, fp.blocks)
+	}
+	for _, f := range forbidden {
+		for _, field := range []string{fp.blocks[0].sectionText, fp.blocks[0].contextText, fp.blocks[0].fallback} {
+			if strings.Contains(field, f) {
+				t.Fatalf("finding text %q reached the posted gate: %q", f, field)
+			}
+		}
+	}
+	for _, field := range []string{fp.blocks[0].sectionText, fp.blocks[0].contextText, fp.blocks[0].fallback} {
+		if bareMention.MatchString(field) {
+			t.Fatalf("bare mention text \"here\" reached the posted gate: %q", field)
+		}
 	}
 }
 

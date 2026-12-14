@@ -47,6 +47,7 @@ vi.mock("../lib/api", async (importOriginal) => {
       listConnectionsBackground: vi.fn().mockResolvedValue({ connections: [] }),
       workerUpgradeSummary: vi.fn().mockResolvedValue({ attention: 0, target_release: "0.6.0" }),
       runsInProgressCount: vi.fn().mockResolvedValue({ count: 0 }),
+      evalsInProgressCount: vi.fn().mockResolvedValue({ count: 0 }),
       listSchedules: vi.fn().mockResolvedValue([]),
       listRuns: vi.fn().mockResolvedValue({ runs: [] }),
       getMyRateLimits: vi.fn().mockResolvedValue({ status: "no_token" }),

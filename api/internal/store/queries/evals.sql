@@ -6,6 +6,15 @@ SELECT pg_advisory_xact_lock(1970955638, hashtext(sqlc.arg(owner_user_id)::uuid:
 SELECT count(*) FROM evals
 WHERE owner_user_id = $1 AND status IN ('draft', 'running', 'grading');
 
+-- name: CountInProgressEvalsForOwner :one
+-- The Evals nav badge count (#5139): running/grading only. Drafts are excluded (the
+-- owner just created them; counting them would blur "in progress"), unlike
+-- CountNonTerminalEvalsForOwner, which is the admission capacity check. Owner-leading
+-- indexes (the owner/idempotency unique index, evals_owner_created_idx) are available
+-- to the planner; the plan it picks depends on table size and statistics.
+SELECT count(*) FROM evals
+WHERE owner_user_id = $1 AND status IN ('running', 'grading');
+
 -- name: CreateEval :one
 INSERT INTO evals (
     owner_user_id, repo_id, idempotency_key, issue_iid, issue_title, issue_body,
