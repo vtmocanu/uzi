@@ -318,7 +318,7 @@ uzi job cancel <job-id>
 uzi job list [--limit <n>] [--cursor <cursor>]
 uzi job files <job-id>
 uzi job file get <file-id> [-o <path>]
-uzi eval create --repo <repo-id> --issue <n> --candidate a=<harness>:<model> --candidate b=<harness>:<model> --lead-reviewer <harness>:<model> [--trials <n>] [--effort <label=value>] [--provider-id <label=uuid>] [--base <sha>] [--spend-threshold <usd>] [--paired] [--idempotency-key <key>] [--publish local|draft-pr]
+uzi eval create --repo <repo-id> --issue <n> --candidate a=<harness>:<model> --candidate b=<harness>:<model> --lead-reviewer <harness>:<model> [--trials <n>] [--effort <label=value>] [--provider-id <label=uuid>] [--base <sha>] [--spend-threshold <usd>] [--paired] [--trial-wall <duration>] [--idempotency-key <key>] [--publish local|draft-pr]
 uzi eval publication get --repo <repo-id>
 uzi eval publication configure --repo <repo-id> --revision <n> --draft-pr-enabled=<true|false> [--check <app-id:name>]
 uzi eval publication verify-cleanup <publication-id>
@@ -2346,6 +2346,12 @@ choices.
   `--paired` admits both candidates' trials of each round together instead of one trial at a
   time (the default), and needs an instance with paired admission enabled (a flag-off instance
   refuses with a 409, `paired_admission_disabled`; an older server rejects the unknown field); the draft's `Admission` row shows which mode applies;
+  `--trial-wall <duration>` sets the per-trial time limit (2h when omitted); it must be whole
+  seconds, at least 30m and at most the instance's `RUN_TIMEOUT` (and 24 days), and a
+  `RUN_TIMEOUT` below 30m refuses any override. It is frozen at create and shown as the
+  `Trial time limit` row and `admission_summary.trial_wall_seconds`. An explicit `2h` is sent
+  and is not the same request as omitting the flag, so an `--idempotency-key` retry must
+  repeat the choice; an older server rejects the unknown field;
   `--idempotency-key` makes a retried create return the same draft. Use `--publish local` or
   `--publish draft-pr` to override the repo policy for this eval. Draft publishing requires a
   verified, supported GitHub repository.
