@@ -549,6 +549,12 @@ func protocolFeatures(activeSnapshotEnabled, heldPublicationEnabled, publication
 		// UNCONDITIONALLY: a worker sends the report ONLY after seeing this token, because an older
 		// api 400s the unknown state and field.
 		{workersvc.PlanApprovalExpiryFeature},
+		// Issue #5142: this api serves GET and POST /api/worker/runs/{id}/eval-wall (the worker reads its eval
+		// trial's raised wall deadline and acknowledges the deadline it armed or refused) and marks every
+		// eval trial claim eval_trial.wall_extendable with run_timeout_seconds raised to the largest eval
+		// limit. Advertised UNCONDITIONALLY: a worker calls the routes ONLY after seeing this token, because
+		// an older api answers them 404.
+		{workersvc.EvalWallFeature},
 		// Issue #3607: this api accepts the compact provider policy hold report and the owner
 		// policy Resume. Advertised UNCONDITIONALLY; a worker negotiates the protocol by
 		// registering the same capability, and the claim SQL fences policy-held runs to workers

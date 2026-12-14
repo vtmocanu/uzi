@@ -50,8 +50,9 @@ const (
 	// workerTimerMaxWallSeconds is 24 days. The worker arms a setTimeout for
 	// deadline - Date.now() and refuses a delay over 2^31-1 ms (about 24.8
 	// days), so this ceiling keeps about 20.5 h of margin for clock lag between
-	// the database and the worker.
-	workerTimerMaxWallSeconds = 2_073_600
+	// the database and the worker. The value lives in workersvc.EvalTrialMaxWallSeconds,
+	// which also bounds the in-turn wall every eval trial claim carries.
+	workerTimerMaxWallSeconds = workersvc.EvalTrialMaxWallSeconds
 )
 
 var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)

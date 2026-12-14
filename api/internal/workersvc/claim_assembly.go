@@ -1260,6 +1260,17 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		payload.Config.SkillMaxBytes = frozen.SkillMaxBytes
 		payload.Config.SkillsMaxPerRun = frozen.SkillsMaxPerRun
 	}
+	// Issue #5142: an eval trial's wall may be raised while it runs, and the executor arms its in-turn wall once
+	// from Config.RunTimeoutSeconds, so that wall is the largest limit an eval can carry and the eval timer
+	// stays the only wall. This is outside the frozen-settings block because a legacy eval with NULL settings
+	// has frozen == nil and must carry the marker too. payload.evalSettings is deliberately untouched: the
+	// claim finish compares it with the freshly read frozen settings.
+	if evalTrial {
+		payload.Config.RunTimeoutSeconds = EvalTrialMaxWallSeconds
+		if payload.EvalTrial != nil {
+			payload.EvalTrial.WallExtendable = true
+		}
+	}
 
 	if !isolated && !evalTrial {
 		payload.PrDescription = s.claimPrDescription(ctx, run)

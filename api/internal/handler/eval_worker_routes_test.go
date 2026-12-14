@@ -56,6 +56,8 @@ GET /runs/{id}/cross-checks/plan/latest
 GET /runs/{id}/cross-checks/plan/{round}
 POST /runs/{id}/cross-check-verdict
 GET /runs/{id}/inputs
+GET /runs/{id}/eval-wall
+POST /runs/{id}/eval-wall
 POST /runs/{id}/inputs/ack
 POST /runs/{id}/inputs/applied
 POST /runs/{id}/inputs/included

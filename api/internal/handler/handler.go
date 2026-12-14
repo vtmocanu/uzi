@@ -1464,6 +1464,10 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		r.Get("/runs/{id}/cross-checks/plan/{round}", h.WorkerPlanCrossCheckStatus)
 		r.Post("/runs/{id}/cross-check-verdict", h.WorkerCrossCheckVerdict)
 		r.Get("/runs/{id}/inputs", h.WorkerRunInputs)
+		// Issue #5142: the eval trial's raised wall deadline (read) and the worker's armed/refused
+		// acknowledgement (write). Not lane-allowlisted: only the eval trial of a held claim answers.
+		r.Get("/runs/{id}/eval-wall", h.WorkerRunEvalWallGet)
+		r.Post("/runs/{id}/eval-wall", h.WorkerRunEvalWallAck)
 		r.Post("/runs/{id}/inputs/ack", h.WorkerRunInputsAck)
 		r.Post("/runs/{id}/inputs/applied", h.WorkerRunInputsApplied)
 		// Not lane-allowlisted: an isolated-lane run never includes follow-ups.
