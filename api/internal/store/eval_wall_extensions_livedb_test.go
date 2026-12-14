@@ -469,6 +469,55 @@ func TestEvalWallExtensionDeadlineAuthorizationLiveDB(t *testing.T) {
 			t.Fatalf("a delivery inside one eval: %v", err)
 		}
 	})
+
+	// Each half of "both rows running" and the counter check behind a correct anchor are pinned on their own.
+	t.Run("first_stamp_right_deadline_wrong_counter_retryable", func(t *testing.T) {
+		f := base.at(t)
+		e := f.eval("running", false)
+		tr := f.trial(e, 0, 1, "running")
+		if err := f.inTx(func(tx pgx.Tx) error { return f.appendExt(tx, e, 600) }); err != nil {
+			t.Fatal(err)
+		}
+		// The anchor is right (claim + base + 600); only the counter lags the ledger.
+		wallRequire(t, "deadline folds the total, counter does not", f.stampAt(f.pool, tr, 600, 0), "40001", wallCounterMismatch)
+	})
+
+	t.Run("settling_update_cannot_carry_a_move", func(t *testing.T) {
+		f := base.at(t)
+		e := f.eval("running", false)
+		tr := f.trial(e, 0, 1, "running")
+		f.stamp(tr)
+		err := f.inTx(func(tx pgx.Tx) error {
+			if err := f.appendExt(tx, e, 300); err != nil {
+				return err
+			}
+			_, err := tx.Exec(f.ctx, `UPDATE eval_trials SET status='completed', finished_at=now(),
+				wall_extension_seconds = wall_extension_seconds + 300,
+				wall_deadline_at = wall_deadline_at + make_interval(secs => 300) WHERE id = $1`, tr.id)
+			return err
+		})
+		wallRequire(t, "one UPDATE that settles the trial and moves its deadline", err, "23514", wallMoveRefused)
+		f.wantState("after the refusal", tr, 0)
+	})
+
+	t.Run("reopening_update_cannot_carry_a_move", func(t *testing.T) {
+		f := base.at(t)
+		e := f.eval("running", false)
+		tr := f.trial(e, 0, 1, "running")
+		f.stamp(tr)
+		mustExec(f.ctx, t, f.pool, `UPDATE eval_trials SET status='completed', finished_at=now() WHERE id=$1`, tr.id)
+		err := f.inTx(func(tx pgx.Tx) error {
+			if err := f.appendExt(tx, e, 300); err != nil {
+				return err
+			}
+			_, err := tx.Exec(f.ctx, `UPDATE eval_trials SET status='running', finished_at=NULL,
+				wall_extension_seconds = wall_extension_seconds + 300,
+				wall_deadline_at = wall_deadline_at + make_interval(secs => 300) WHERE id = $1`, tr.id)
+			return err
+		})
+		wallRequire(t, "one UPDATE that reopens a settled trial and moves its deadline", err, "23514", wallMoveRefused)
+		f.wantState("after the refusal", tr, 0)
+	})
 }
 
 // A same-name table in pg_temp or a SET LOCAL search_path schema must not stand in for the ledger,
@@ -928,6 +977,7 @@ type wallSchema struct {
 	appendOnlyFn, appendOnlyTrigger      bool
 	deadlineTrigger                      string
 	deadlineFnConfig, appendOnlyFnConfig []string
+	deadlineFnVolatility                 string
 }
 
 func (m wallMigration) schema() wallSchema {
@@ -945,9 +995,10 @@ func (m wallMigration) schema() wallSchema {
 		COALESCE((SELECT pg_get_triggerdef(t.oid) FROM pg_trigger t
 		          WHERE t.tgrelid = 'eval_trials'::regclass AND t.tgname = 'eval_trials_immutable_deadline'), ''),
 		(SELECT proconfig FROM pg_proc WHERE oid = 'fn_eval_trial_immutable_deadline()'::regprocedure),
-		(SELECT proconfig FROM pg_proc WHERE oid = to_regprocedure('fn_eval_wall_extension_append_only()'))`).
+		(SELECT proconfig FROM pg_proc WHERE oid = to_regprocedure('fn_eval_wall_extension_append_only()')),
+		(SELECT provolatile::text FROM pg_proc WHERE oid = 'fn_eval_trial_immutable_deadline()'::regprocedure)`).
 		Scan(&s.applied, &s.column, &s.extensions, &s.deliveries, &s.appendOnlyFn, &s.appendOnlyTrigger,
-			&s.deadlineTrigger, &s.deadlineFnConfig, &s.appendOnlyFnConfig); err != nil {
+			&s.deadlineTrigger, &s.deadlineFnConfig, &s.appendOnlyFnConfig, &s.deadlineFnVolatility); err != nil {
 		m.t.Fatal(err)
 	}
 	return s
@@ -972,7 +1023,12 @@ func (m wallMigration) requireSchema(up bool) {
 		s.appendOnlyFn == up && s.appendOnlyTrigger == up &&
 		strings.Contains(s.deadlineTrigger, deadlineTrigger) &&
 		wallPinned(s.deadlineFnConfig) == up && wallPinned(s.appendOnlyFnConfig) == up
-	if !up {
+	if up {
+		// VOLATILE is load-bearing: a READ COMMITTED stamp that waited on a row lock while an
+		// extension committed must see that ledger row (fresh snapshot per statement) and
+		// raise 40001. Under STABLE it would commit a short wall.
+		ok = ok && s.deadlineFnVolatility == "v"
+	} else {
 		ok = ok && s.deadlineFnConfig == nil && s.appendOnlyFnConfig == nil
 	}
 	if !ok {

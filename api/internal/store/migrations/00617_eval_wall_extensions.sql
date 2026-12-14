@@ -20,8 +20,10 @@ ALTER TABLE eval_trials
 -- and wall_seconds_after the eval's effective per-trial limit once it was applied.
 -- created_txid is set by the trigger below, never by the writer: it binds a deadline move
 -- to the transaction that appended the row that pays for it.
--- eval_wall_extension_deliveries (one row per extended running trial, per claim
--- generation) records whether the worker holding the claim has been told the new limit.
+-- eval_wall_extension_deliveries (one row per extension and extended running trial,
+-- keyed by (extension_id, trial_id)) records whether the worker holding the claim has
+-- been told the new limit. claim_generation names the claim the row currently targets:
+-- a reclaim re-keys a pending row in place rather than adding a row per generation.
 CREATE TABLE eval_wall_extensions (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     eval_id uuid NOT NULL REFERENCES evals(id) ON DELETE CASCADE,
@@ -54,18 +56,26 @@ CREATE TABLE eval_wall_extension_deliveries (
 CREATE INDEX eval_wall_extension_deliveries_trial_gen_idx
     ON eval_wall_extension_deliveries (trial_id, claim_generation);
 
--- WRITER CONTRACT. Every writer of eval_wall_extensions, test helpers included, holds
--- the eval row lock, then the run row lock of every running trial, runs under READ
--- COMMITTED, and appends at most one ledger row per transaction. The deadline trigger
--- below is written against that contract: it binds a move to the rows its own
--- transaction appended (created_txid), so a move paid for by only one of two rows
--- appended in one transaction is refused.
+-- WRITER CONTRACT. Every product writer of eval_wall_extensions holds the eval row
+-- lock, then the run row lock of every running trial, runs under READ COMMITTED, and
+-- appends at most one ledger row per transaction. After appending it moves every
+-- running stamped trial and then runs the backstop
+--   UPDATE eval_trials SET wall_extension_seconds = wall_extension_seconds
+--   WHERE eval_id = $1 AND status = 'running' AND wall_deadline_at IS NULL
+-- so a concurrent REPEATABLE READ stamper whose snapshot predates the append fails
+-- 40001 instead of committing a short wall (the trigger alone cannot stop it). The run
+-- row lock is load-bearing: the claim holds it until its stamp commits, so an append
+-- cannot slip in after a claim's stamp read the ledger and before it committed. The
+-- deadline trigger below binds a move to the rows its own transaction appended
+-- (created_txid), so a move paid for by only one of two rows appended in one
+-- transaction is refused. Store tests write raw SQL directly and need not lock.
 -- TRIGGER SCOPE. Application writes only. A superuser disabling triggers, TRUNCATE and a
 -- logical restore bypass them.
 
--- The function must stay VOLATILE, never STABLE: the reads below must see the ledger row
--- the writer appended earlier in its own transaction (tests append and move in one
--- transaction and expect the move to be accepted).
+-- The function must stay VOLATILE, never STABLE: each of its statements must take a fresh
+-- snapshot, so a READ COMMITTED stamp that waited on a row lock while an extension
+-- committed sees that committed ledger row and raises 40001. A STABLE function reads the
+-- calling statement's older snapshot and would let that stamp commit a short wall.
 --
 -- SEARCH PATH. The function is SECURITY INVOKER, so unqualified names would resolve
 -- through the caller's search_path, where pg_temp is searched first for relations: a
