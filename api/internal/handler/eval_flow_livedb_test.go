@@ -294,11 +294,22 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 				"lead_reviewer":%s,"trial_wall_seconds":%s}`, repo, evalFlowBase, "wall-"+uuid.NewString(), reviewer, wall)
 			rec := bearerReqBody(router, http.MethodPost, "/api/evals", ownerToken, body)
 			assertStatus(rec, http.StatusBadRequest)
-			if wantInBody != "" && !strings.Contains(rec.Body.String(), wantInBody) {
-				t.Fatalf("trial_wall_seconds=%s body = %s, want it to contain %q", wall, rec.Body.String(), wantInBody)
+			if wantInBody == "" {
+				return
+			}
+			var refusal struct {
+				Error  string `json:"error"`
+				Reason string `json:"reason"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &refusal); err != nil {
+				t.Fatalf("trial_wall_seconds=%s body = %s: %v", wall, rec.Body.String(), err)
+			}
+			if refusal.Reason != "invalid_eval_request" || !strings.Contains(refusal.Error, wantInBody) {
+				t.Fatalf("trial_wall_seconds=%s refusal = %+v, want reason invalid_eval_request and %q", wall, refusal, wantInBody)
 			}
 		}
-		refuse("21601", "21600")
+		refuse("1799", "from 1800 to 21600 seconds")
+		refuse("21601", "from 1800 to 21600 seconds")
 		refuse(`"1800"`, "")
 	}
 	if scenario == "revoked_frozen_package" {

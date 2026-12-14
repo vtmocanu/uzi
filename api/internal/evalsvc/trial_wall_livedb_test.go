@@ -111,11 +111,11 @@ func TestEvalTrialWallLowLimitLiveDB(t *testing.T) {
 		t.Fatalf("explicit 1800 under a 20m limit: %v", err)
 	}
 	omitted, err := s.svc.Create(t.Context(), s.owner, wallReq(s, nil))
-	if err != nil || omitted.AdmissionSummary.TrialWallSeconds != trialWallSeconds {
+	if err != nil || omitted.AdmissionSummary.TrialWallSeconds != 7200 {
 		t.Fatalf("omitted: wall=%d err=%v", omitted.AdmissionSummary.TrialWallSeconds, err)
 	}
 	null, err := s.svc.Create(t.Context(), s.owner, nullWallJSON(t, wallReq(s, nil)))
-	if err != nil || null.AdmissionSummary.TrialWallSeconds != trialWallSeconds {
+	if err != nil || null.AdmissionSummary.TrialWallSeconds != 7200 {
 		t.Fatalf("null: wall=%d err=%v", null.AdmissionSummary.TrialWallSeconds, err)
 	}
 }
@@ -157,7 +157,7 @@ func TestEvalTrialWallConflictsLiveDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	explicitDefault := omittedReq
-	explicitDefault.TrialWallSeconds = ptr64(trialWallSeconds)
+	explicitDefault.TrialWallSeconds = ptr64(7200)
 	if _, err := s.svc.Create(t.Context(), s.owner, explicitDefault); !errors.Is(err, ErrIdempotencyConflict) {
 		t.Fatalf("explicit 7200 against an omitted original: %v", err)
 	}
@@ -168,7 +168,7 @@ func TestEvalTrialWallNullReplaysOmittedLiveDB(t *testing.T) {
 	s.svc.SetTrialWallLimit(6 * time.Hour)
 	omittedReq := wallReq(s, nil)
 	first, err := s.svc.Create(t.Context(), s.owner, omittedReq)
-	if err != nil || first.AdmissionSummary.TrialWallSeconds != trialWallSeconds {
+	if err != nil || first.AdmissionSummary.TrialWallSeconds != 7200 {
 		t.Fatalf("omitted: wall=%d err=%v", first.AdmissionSummary.TrialWallSeconds, err)
 	}
 	replay, err := s.svc.Create(t.Context(), s.owner, nullWallJSON(t, omittedReq))

@@ -74,7 +74,7 @@ func TestTrialWallSetterClamps(t *testing.T) {
 func TestTrialWallFailsClosedBelowThirtyMinutes(t *testing.T) {
 	for _, max := range []int64{0, 1200} {
 		got, err := trialWall(wallRequest(nil), max)
-		if err != nil || got != trialWallSeconds {
+		if err != nil || got != 7200 {
 			t.Fatalf("max %d omitted: got %d, %v", max, got, err)
 		}
 		_, err = trialWall(wallRequest(ptr64(1800)), max)
