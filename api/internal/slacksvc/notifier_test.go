@@ -1195,10 +1195,14 @@ func TestNotifierRevisionsExhaustedKeepsFindingsOutOfSlack(t *testing.T) {
 	if !strings.Contains(string(serialized), want) {
 		t.Fatalf("blocks lack the count line %q: %s", want, serialized)
 	}
+	bareMention := regexp.MustCompile(`(?i)\bhere\b`)
 	for _, f := range forbidden {
 		if strings.Contains(string(serialized), f) {
 			t.Fatalf("finding text %q reached the gate blocks: %s", f, serialized)
 		}
+	}
+	if bareMention.Match(serialized) {
+		t.Fatalf("bare mention text \"here\" reached the gate blocks: %s", serialized)
 	}
 
 	fp := &fakePoster{dmChannel: "D1"}
@@ -1211,6 +1215,11 @@ func TestNotifierRevisionsExhaustedKeepsFindingsOutOfSlack(t *testing.T) {
 			if strings.Contains(field, f) {
 				t.Fatalf("finding text %q reached the posted gate: %q", f, field)
 			}
+		}
+	}
+	for _, field := range []string{fp.blocks[0].sectionText, fp.blocks[0].contextText, fp.blocks[0].fallback} {
+		if bareMention.MatchString(field) {
+			t.Fatalf("bare mention text \"here\" reached the posted gate: %q", field)
 		}
 	}
 }
