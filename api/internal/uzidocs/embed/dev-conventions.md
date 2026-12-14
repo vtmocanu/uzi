@@ -823,9 +823,9 @@ mechanical checks, each narrower than it sounds — worded here exactly so
   until it is mocked. This forces a mock *implementation* to exist, not a
   realistic *scenario* — it says nothing about whether the mocked data
   looks like production. Oldest and strongest layer.
-- **The image builds — CI (PRD #311 M1).** The `build:web-mock` job runs
+- **The image builds — CI (PRD #311 M1).** The `build-web-mock` job runs
   `VITE_UZI_MOCK=1 npm run build` against `web/Dockerfile.mock` on
-  `web/**`/`docs/**` merge requests and on protected refs, `--no-push`
+  `web/**`/`docs/**` pull requests, `push: false`
   with no artifact. So a broken fixture or a mock-only import error can
   no longer silently stop the demo image from building — it only proves
   the build succeeds, not that the result is a good demo.
