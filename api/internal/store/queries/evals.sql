@@ -156,9 +156,11 @@ SELECT * FROM eval_trials WHERE run_id = $1 FOR UPDATE;
 
 -- name: StampEvalTrialDeadline :one
 -- Stamp at first claim so cache preparation and limit waits use the same wall deadline.
-UPDATE eval_trials t SET wall_deadline_at = COALESCE(t.wall_deadline_at,
-    r.claimed_at + make_interval(secs => e.trial_wall_seconds))
-FROM runs r, evals e
+UPDATE eval_trials t
+SET wall_deadline_at = COALESCE(t.wall_deadline_at, r.claimed_at + make_interval(secs => e.trial_wall_seconds + x.total)),
+    wall_extension_seconds = CASE WHEN t.wall_deadline_at IS NULL THEN x.total ELSE t.wall_extension_seconds END
+FROM runs r, evals e,
+     LATERAL (SELECT COALESCE(sum(w.seconds), 0)::int AS total FROM eval_wall_extensions w WHERE w.eval_id = e.id) x
 WHERE t.run_id = r.id AND e.id = t.eval_id AND t.run_id = $1
   AND t.status = 'running' AND r.claimed_at IS NOT NULL
 RETURNING t.wall_deadline_at;
