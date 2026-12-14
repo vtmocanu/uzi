@@ -59,6 +59,9 @@ func TestObjectHeader(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			kind, size, err := ObjectHeader(bytes.NewReader(tt.in))
+			// For the single- and two-byte rows this is a precondition for the
+			// decoded fields; only the largest-size row's error is coverage (the
+			// bits bound tightened to >= rejects it).
 			if err != nil {
 				t.Errorf("err = %v, want nil", err)
 			}
@@ -76,8 +79,9 @@ func TestObjectHeaderRejectsOverflow(t *testing.T) {
 	// A zero continuation byte at shift 67 contributes no bits, so only the shift
 	// bound rejects it; Go defines x<<67 as 0 for uint64.
 	shiftPast64 := append(append([]byte{0xB0}, bytes.Repeat([]byte{0x80}, 9)...), 0x00)
-	// At shift 60 only four bits fit; 0x10 needs a fifth.
-	bitsPast64 := append(append([]byte{0xBF}, bytes.Repeat([]byte{0xFF}, 8)...), 0x10)
+	// At shift 60 only four bits fit; 0x1F needs a fifth. Without the bound its
+	// low four bits would decode to the same ^uint64(0) as the 0x0F row.
+	bitsPast64 := append(append([]byte{0xBF}, bytes.Repeat([]byte{0xFF}, 8)...), 0x1F)
 
 	for name, in := range map[string][]byte{"shift past 64": shiftPast64, "bits past 64": bitsPast64} {
 		t.Run(name, func(t *testing.T) {
