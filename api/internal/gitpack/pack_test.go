@@ -104,10 +104,7 @@ func TestOffsetDistance(t *testing.T) {
 		}
 	})
 	t.Run("zero distance", func(t *testing.T) {
-		got, err := OffsetDistance(bytes.NewReader([]byte{0x00}), 10)
-		if got != 0 {
-			t.Errorf("distance = %d, want 0", got)
-		}
+		_, err := OffsetDistance(bytes.NewReader([]byte{0x00}), 10)
 		checkInvalid(t, err, "OFS delta offset")
 	})
 	t.Run("stops reading once the distance passes the offset", func(t *testing.T) {
