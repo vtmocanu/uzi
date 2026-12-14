@@ -249,12 +249,11 @@ version is a hard `exit 2`, unconditionally.** `gate:repo` runs first inside
 every other component gate from running at all — the same argument that
 already governs `lint:formula`'s ruby fallback above. So a missing shellcheck,
 yamllint or ruby prints a banner naming what to install and exits 0. CI must
-not be able to take that skip: it sets `UZI_LINT_SHELL_REQUIRED`,
-`UZI_LINT_YAML_REQUIRED` and `UZI_LINT_FORMULA_REQUIRED` on the `task
-gate:repo` script line itself (never in a job `variables:` block — GitLab
-ranks pipeline- and project-level variables above a job's own, so a
-same-named manual-pipeline variable would silently displace it), plus a `CI`
-fallback GitLab sets on its own, so the skip is unreachable there.
+not be able to take these missing-tool skips: the `gate:repo` step in
+`.github/workflows/ci.yml` sets the four `UZI_LINT_*_REQUIRED` variables
+(`UZI_LINT_SHELL_REQUIRED`, `UZI_LINT_YAML_REQUIRED`,
+`UZI_LINT_FORMULA_REQUIRED`, `UZI_LINT_ACTIONS_REQUIRED`) in its step `env:`,
+so the skip is unreachable there.
 
 **The version gradient this produces is perverse-looking and is the ruled
 behaviour anyway: a contributor who `brew upgrade`s shellcheck is worse off
@@ -484,27 +483,17 @@ A threshold picked before the current value was known is either below it (vacuou
 above it (blocks every MR on unrelated work); the follow-up chooses one, starting with
 the security-critical packages rather than a global floor.
 
-Four things to know before you quote a figure:
+Before you quote a figure:
 
 - **The Go totals exclude packages with no test files of their own.** Without
   `-coverpkg`, each package is measured only by its own tests and an untested package
   is absent from the profile rather than counted as zero, so the total is an
   over-estimate of module-wide coverage.
-- **The single percentage GitLab shows on an MR is an unweighted mean across the three
-  jobs**, not a repo-wide number — `coverage_array.sum / coverage_array.size` in
-  GitLab's own pipeline model. It weights a 437-block module the same as an
-  11920-block one. Read the per-job numbers.
 - **`scripts/coverage-total.sh` refuses to summarise a profile that measured nothing.**
   A run in which no test executed leaves a one-line profile, and `go tool cover -func`
   reports `total: (statements) 0.0%` for it with rc=0 — a number that reads like
   terrible coverage and is an absence of data. That guard is an instrument check, not a
   threshold: it never compares the percentage to anything.
-- **The retired GitLab pipeline's `coverage:` regexes could not be anchored with `^`** (GitHub Actions has no `coverage:` equivalent). Task runs
-  with `output: prefixed`, so the totals reach the log as `[test:api] total: …`. They
-  also cannot contain a capturing group — GitLab requires all groups to be
-  non-capturing and extracts the number from the matched text itself. Both constraints
-  are counter-intuitive, both fail silently, and both are recorded with their
-  measurements in that file's `.coverage_notes`.
 
 ### `web` test environments: `test.projects`, not a docblock per file
 
