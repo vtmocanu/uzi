@@ -515,10 +515,12 @@ with the bot, so the sender is already `uzi`. Glyph legend:
 - For a [Plan cross-check](./cross-check.md) park, the plan-gate card
   includes `Plan cross-check: <reason>` (for example, changes requested,
   blocked or timed out), with bounded, sanitized reason text. When the
-  automatic revision rounds run out, the line says how many rounds ran and
-  how many error, warning and info findings the final check reported (for
-  example, `checker still requests changes after 5 rounds (2 error, 1
-  warning findings in the final check)`). Checker findings themselves stay
+  automatic revision rounds run out and the final check's result still
+  applies to the presented plan, the line says how many rounds ran and how
+  many error, warning and info findings that check reported (for example,
+  `checker still requests changes after 5 rounds (2 error, 1 warning
+  findings in the final check)`); otherwise it reads `revisions exhausted`.
+  Checker findings themselves stay
   out of Slack, only those counts leave uzi; open the run in uzi or use
   `uzi run get` to read them. Approve, request changes or reject from the current gate card
   as usual; earlier-plan findings do not certify a revised plan.

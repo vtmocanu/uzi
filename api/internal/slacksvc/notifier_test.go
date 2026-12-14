@@ -1,10 +1,12 @@
 package slacksvc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"regexp"
 	"strings"
 	"testing"
@@ -1134,7 +1136,11 @@ func TestNotifierRevisionsExhaustedCrossCheckLine(t *testing.T) {
 				planCount: 1,
 			}
 			fp := &fakePoster{dmChannel: "D1"}
-			NewNotifier(fs, fp, fixedBase, nil).handle(context.Background(), stateEvent{runID: rc.ID, status: "awaiting_approval"})
+			var logs bytes.Buffer
+			NewNotifier(fs, fp, fixedBase, slog.New(slog.NewTextHandler(&logs, nil))).handle(context.Background(), stateEvent{runID: rc.ID, status: "awaiting_approval"})
+			if logged := strings.Contains(logs.String(), "load gate cross-check findings failed"); logged != (tc.sumErr != nil) {
+				t.Fatalf("lookup-failure log = %v, want %v: %s", logged, tc.sumErr != nil, logs.String())
+			}
 			if len(fp.blocks) != 1 {
 				t.Fatalf("gate must post exactly once: %+v", fp.blocks)
 			}
