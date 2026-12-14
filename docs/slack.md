@@ -514,9 +514,13 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   web run view. (The card's **Cancel run** is different: it ends the run.)
 - For a [Plan cross-check](./cross-check.md) park, the plan-gate card
   includes `Plan cross-check: <reason>` (for example, changes requested,
-  blocked or timed out), with bounded, sanitized reason text. Checker
-  findings stay out of Slack; open the run in uzi or use `uzi run get` to
-  read them. Approve, request changes or reject from the current gate card
+  blocked or timed out), with bounded, sanitized reason text. When the
+  automatic revision rounds run out, the line says how many rounds ran and
+  how many error, warning and info findings the final check reported (for
+  example, `checker still requests changes after 5 rounds (2 error, 1
+  warning findings in the final check)`). Checker findings themselves stay
+  out of Slack, only those counts leave uzi; open the run in uzi or use
+  `uzi run get` to read them. Approve, request changes or reject from the current gate card
   as usual; earlier-plan findings do not certify a revised plan.
 - Otherwise only status, repository path, issue number and title, MR link,
   and failure reason ever appear in a message — diff content never leaves

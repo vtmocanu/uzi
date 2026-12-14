@@ -1060,6 +1060,13 @@ func (n *Notifier) openGateBlocks(ctx context.Context, rc store.GetSlackRunConte
 			if crossCheckReason == "planning_diff_refused" && run.PlanCrossCheckDiffRefusal.Valid {
 				crossCheckReason += " (" + run.PlanCrossCheckDiffRefusal.String + ")"
 			}
+			// Issue #5146: say how many rounds ran and what the final check reported (counts
+			// only); without a current revise row the reason stays "revisions exhausted".
+			if crossCheckReason == "revisions_exhausted" {
+				if line := n.exhaustedCrossCheckLine(ctx, run); line != "" {
+					crossCheckReason = line
+				}
+			}
 		}
 		if crossCheckReason == "" && run.PlanCrossCheckGated {
 			crossCheckReason = n.gatedCrossCheckLine(ctx, run)
