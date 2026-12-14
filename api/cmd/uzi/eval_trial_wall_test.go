@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/vtmocanu/uzi/api/internal/uzicli"
@@ -21,13 +22,21 @@ func TestEvalCreateTrialWallFlagControlsRequestBody(t *testing.T) {
 		{"omitted", evalPairedCreateArgs(), ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var raw []byte
+			// The handler runs on the server goroutine: hand the body over a channel.
+			bodies := make(chan []byte, 1)
 			code, _, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
-				raw, _ = io.ReadAll(r.Body)
+				body, _ := io.ReadAll(r.Body)
+				bodies <- body
 				_, _ = io.WriteString(w, `{}`)
 			}, false, tc.args...)
 			if code != uzicli.ExitOK {
 				t.Fatalf("code=%d stderr=%q", code, stderr)
+			}
+			var raw []byte
+			select {
+			case raw = <-bodies:
+			default:
+				t.Fatal("eval create sent no request")
 			}
 			var keys map[string]json.RawMessage
 			if err := json.Unmarshal(raw, &keys); err != nil {
@@ -50,15 +59,15 @@ func TestEvalCreateTrialWallFlagControlsRequestBody(t *testing.T) {
 func TestEvalCreateTrialWallRejectsInvalidDuration(t *testing.T) {
 	for _, value := range []string{"90.5s", "0", "-1h"} {
 		t.Run(value, func(t *testing.T) {
-			sent := false
+			var sent atomic.Bool
 			code, _, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
-				sent = true
+				sent.Store(true)
 				_, _ = io.WriteString(w, `{}`)
 			}, false, evalPairedCreateArgs("--trial-wall="+value)...)
 			if code != uzicli.ExitUsage {
 				t.Fatalf("code=%d want %d stderr=%q", code, uzicli.ExitUsage, stderr)
 			}
-			if sent {
+			if sent.Load() {
 				t.Fatal("an invalid --trial-wall must not reach the server")
 			}
 		})

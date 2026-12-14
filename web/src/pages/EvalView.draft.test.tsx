@@ -442,6 +442,7 @@ describe("draft review: the trial time limit", () => {
     [undefined, "Trial time limit: 2 hours"],
     [18000, "Trial time limit: 5 hours"],
     [1801, "Trial time limit: 30 minutes 1 second"],
+    [7199, "Trial time limit: 1 hour 59 minutes 59 seconds"],
   ])("shows the frozen wall %s exactly", async (wall, text) => {
     const draft = await evalsApi.createEval({
       repo_id: "repo-uzi",
@@ -458,6 +459,9 @@ describe("draft review: the trial time limit", () => {
     await heading();
     await waitFor(() => expect(screen.getByTestId("confirm-trial-wall")).toBeTruthy());
     expect(screen.getByTestId("confirm-trial-wall").textContent).toBe(text);
+    // The Limits and spend card shows the same exact value, never a rounded one.
+    const limitsCard = within(screen.getByRole("region", { name: "Limits and spend" }));
+    expect(limitsCard.getByText("Trial wall time").nextElementSibling?.textContent).toBe(text.replace("Trial time limit: ", ""));
   });
 });
 

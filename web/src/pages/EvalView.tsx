@@ -41,6 +41,7 @@ import {
   useRepoLabels,
 } from "./evals/evalParts";
 import { DraftBanner, DraftReview } from "./evals/DraftReview";
+import { formatTrialWall } from "./evals/createForm";
 import { useEvalSnapshot } from "./evals/useEvalSnapshot";
 import { CandidateEvidence, ReportEvidence, TrialReportCells, reportIsSettled } from "./evals/EvalReportEvidence";
 
@@ -503,14 +504,10 @@ function Trials({ trials, settled, report }: { trials: EvalTrial[]; settled: boo
   );
 }
 
+// Exact, like the draft review's confirm line: a CLI or API limit such as 7199 s must not round.
 function formatWall(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds <= 0) return "Not set";
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.round((seconds % 3600) / 60);
-  if (hours === 0) return minutes === 1 ? "1 minute" : `${minutes} minutes`;
-  const h = hours === 1 ? "1 hour" : `${hours} hours`;
-  if (minutes === 0) return h;
-  return `${h} ${minutes === 1 ? "1 minute" : `${minutes} minutes`}`;
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) return "Not set";
+  return formatTrialWall(seconds);
 }
 
 const usd = (amount: number) =>
