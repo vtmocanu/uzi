@@ -4,6 +4,7 @@ import {
   emptyForm,
   evalModelWarning,
   fingerprint,
+  formatTrialWall,
   keyForSubmit,
   modelSuggestions,
   validateForm,
@@ -36,6 +37,32 @@ describe("create form", () => {
     expect("paired" in sequential).toBe(false);
     expect(JSON.stringify(sequential)).not.toMatch(/paired/);
     expect(buildCreateBody({ ...filled(), paired: true }).paired).toBe(true);
+  });
+
+  it("sends the trial time limit in seconds, trimmed, and omits blank and the 120 minute default", () => {
+    expect(emptyForm().trialWallMinutes).toBe("120");
+    for (const v of ["120", "", "  "]) {
+      expect("trial_wall_seconds" in buildCreateBody({ ...filled(), trialWallMinutes: v })).toBe(false);
+    }
+    expect(buildCreateBody({ ...filled(), trialWallMinutes: " 300 " }).trial_wall_seconds).toBe(18000);
+    expect(buildCreateBody({ ...filled(), trialWallMinutes: "30" }).trial_wall_seconds).toBe(1800);
+  });
+
+  it("rejects a malformed or too small trial time limit and accepts blank and a trimmed number", () => {
+    for (const v of ["29", "0", "1e3", "1.5", "1e", "-60", "9".repeat(400)]) {
+      expect(validateForm({ ...filled(), trialWallMinutes: v }).trialWall).toMatch(/whole number of minutes, at least 30/);
+    }
+    for (const v of ["", " 300 ", "30", "120"]) {
+      expect(validateForm({ ...filled(), trialWallMinutes: v })).toEqual({});
+    }
+  });
+
+  it("formats a trial wall exactly, without rounding", () => {
+    expect(formatTrialWall(18000)).toBe("5 hours");
+    expect(formatTrialWall(7200)).toBe("2 hours");
+    expect(formatTrialWall(5400)).toBe("1 hour 30 minutes");
+    expect(formatTrialWall(1801)).toBe("30 minutes 1 second");
+    expect(formatTrialWall(3601)).toBe("1 hour 1 second");
   });
 
   it("sends only ids and options: provider ids, no cross harness, no empty optionals", () => {

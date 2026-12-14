@@ -45,7 +45,12 @@ export interface CreateForm {
   publish: PublishChoice;
   /** Admit each round's A and B trials together instead of one trial at a time. */
   paired: boolean;
+  /** Per-trial time limit in whole minutes; blank or 120 means the server default. */
+  trialWallMinutes: string;
 }
+
+const DEFAULT_TRIAL_WALL_MINUTES = 120;
+const MIN_TRIAL_WALL_MINUTES = 30;
 
 const CLAUDE_MODELS: readonly string[] = ["opus", "sonnet", "haiku", "fable"];
 
@@ -71,6 +76,7 @@ export function emptyForm(): CreateForm {
     baseSha: "",
     publish: "default",
     paired: false,
+    trialWallMinutes: String(DEFAULT_TRIAL_WALL_MINUTES),
   };
 }
 
@@ -96,7 +102,28 @@ export function evalModelWarning(model: string, harness: Harness, role: "candida
   return warning;
 }
 
-export type FieldErrors = Partial<Record<"repo" | "issue" | "aModel" | "bModel" | "leadModel" | "crossModel" | "spend" | "baseSha", string>>;
+export type FieldErrors = Partial<Record<"repo" | "issue" | "aModel" | "bModel" | "leadModel" | "crossModel" | "spend" | "baseSha" | "trialWall", string>>;
+
+/** Whole minutes of a valid trial time limit field, or null when it is non-blank and invalid. */
+function parseTrialWallMinutes(raw: string): number | null {
+  const v = raw.trim();
+  if (!/^\d{1,7}$/.test(v)) return null;
+  const n = Number(v);
+  return n >= MIN_TRIAL_WALL_MINUTES && Number.isSafeInteger(n * 60) ? n : null;
+}
+
+/**
+ * A trial time limit in seconds as exact hours, minutes and seconds ("1 hour 30 minutes"), with
+ * zero parts omitted and no rounding.
+ */
+export function formatTrialWall(totalSeconds: number): string {
+  const h = Math.floor(totalSeconds / 3600);
+  const m = Math.floor((totalSeconds % 3600) / 60);
+  const s = totalSeconds % 60;
+  const part = (n: number, unit: string) => (n === 0 ? [] : [`${n} ${unit}${n === 1 ? "" : "s"}`]);
+  const parts = [...part(h, "hour"), ...part(m, "minute"), ...part(s, "second")];
+  return parts.length > 0 ? parts.join(" ") : "0 seconds";
+}
 
 export function validateForm(form: CreateForm): FieldErrors {
   const errors: FieldErrors = {};
@@ -116,6 +143,9 @@ export function validateForm(form: CreateForm): FieldErrors {
   const base = form.baseSha.trim();
   if (base !== "" && !FULL_SHA.test(base)) {
     errors.baseSha = "Enter a full commit SHA (40 or 64 hexadecimal characters), or leave it empty for the default branch head.";
+  }
+  if (form.trialWallMinutes.trim() !== "" && parseTrialWallMinutes(form.trialWallMinutes) === null) {
+    errors.trialWall = "Enter a whole number of minutes, at least 30, or leave it empty for the 2-hour default.";
   }
   return errors;
 }
@@ -145,6 +175,7 @@ function reviewer(harness: Harness | undefined, r: { model: string; effort: stri
 export function buildCreateBody(form: CreateForm): Omit<EvalCreateRequest, "idempotency_key"> {
   const spend = form.spend.trim();
   const base = form.baseSha.trim().toLowerCase();
+  const wallMinutes = parseTrialWallMinutes(form.trialWallMinutes);
   return {
     // "Repository default" omits publish, so the repository's publication policy decides.
     ...(form.publish === "default" ? {} : { publish: form.publish }),
@@ -157,6 +188,9 @@ export function buildCreateBody(form: CreateForm): Omit<EvalCreateRequest, "idem
     ...(form.cross.enabled ? { cross_reviewer: reviewer(undefined, form.cross) } : {}),
     // Sequential omits the field entirely: an older server rejects an unknown `paired` key.
     ...(form.paired ? { paired: true } : {}),
+    // Blank or the 120-minute default omits the field: an older server rejects an unknown
+    // `trial_wall_seconds` key, and the server applies the same default when it is absent.
+    ...(wallMinutes !== null && wallMinutes !== DEFAULT_TRIAL_WALL_MINUTES ? { trial_wall_seconds: wallMinutes * 60 } : {}),
   };
 }
 

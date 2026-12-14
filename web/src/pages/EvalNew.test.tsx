@@ -204,6 +204,44 @@ describe("EvalNew", () => {
     expect(created.admission_summary.publication?.mode).toBe("draft_pr");
   });
 
+  it("focuses a malformed trial time limit and sends nothing", async () => {
+    renderForm();
+    await fillValid();
+    const field = screen.getByLabelText<HTMLInputElement>("Trial time limit (minutes)");
+    expect(field.type).toBe("text");
+    expect(field.value).toBe("120");
+    fireEvent.change(field, { target: { value: "" } });
+    fireEvent.change(field, { target: { value: "1e" } });
+    fireEvent.click(submitButton());
+    await screen.findByText(/Enter a whole number of minutes, at least 30/);
+    expect(document.activeElement).toBe(field);
+    expect(mocked.createEval).not.toHaveBeenCalled();
+  });
+
+  it("sends a trial time limit override in seconds", async () => {
+    renderForm();
+    await fillValid();
+    fireEvent.change(screen.getByLabelText("Trial time limit (minutes)"), { target: { value: "300" } });
+    fireEvent.click(submitButton());
+    await screen.findByText("Eval detail page");
+    expect(sentBodies()[0].trial_wall_seconds).toBe(18000);
+  });
+
+  it("omits the trial time limit when it is the default or blank", async () => {
+    renderForm();
+    await fillValid();
+    fireEvent.click(submitButton());
+    await screen.findByText("Eval detail page");
+    expect("trial_wall_seconds" in sentBodies()[0]).toBe(false);
+    cleanup();
+    renderForm();
+    await fillValid("repo-uzi", "43");
+    fireEvent.change(screen.getByLabelText("Trial time limit (minutes)"), { target: { value: "" } });
+    fireEvent.click(submitButton());
+    await waitFor(() => expect(sentBodies()).toHaveLength(2));
+    expect("trial_wall_seconds" in sentBodies()[1]).toBe(false);
+  });
+
   it.each([
     ["Local only", "local"],
     ["Draft PR", "draft-pr"],

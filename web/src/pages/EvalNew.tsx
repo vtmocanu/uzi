@@ -355,6 +355,23 @@ export function EvalNew() {
                 />
               </FieldRow>
               <FieldRow
+                label="Trial time limit (minutes)"
+                id="eval-trialWall"
+                error={errors.trialWall}
+                hint="Default 120 (2 hours). At least 30 minutes; the instance sets the maximum."
+              >
+                <Input
+                  id="eval-trialWall"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="off"
+                  value={form.trialWallMinutes}
+                  aria-invalid={errors.trialWall ? true : undefined}
+                  aria-describedby={errors.trialWall ? "eval-trialWall-error" : "eval-trialWall-hint"}
+                  onChange={(e) => update({ trialWallMinutes: e.target.value })}
+                />
+              </FieldRow>
+              <FieldRow
                 label="Base commit"
                 id="eval-baseSha"
                 error={errors.baseSha}

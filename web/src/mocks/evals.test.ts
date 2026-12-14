@@ -248,7 +248,7 @@ describe("create", () => {
     expect(view.trials?.every((t) => t.status === "not_started" && t.run_id === undefined)).toBe(true);
     expect(view.admission_summary).toMatchObject({
       max_trials: 4,
-      trial_wall_seconds: 3600,
+      trial_wall_seconds: 7200,
       has_repo_env: false,
       grading: { endpoint: "https://api.anthropic.com", max_runs: 4, max_pairwise_runs: 4, rubric_version: 1 },
     });
@@ -258,6 +258,35 @@ describe("create", () => {
     // The draft is readable and listed.
     expect(await mockApi.getEval(view.id)).toEqual(view);
     expect((await mockApi.listEvals()).evals.map((e) => e.id)).toEqual([view.id]);
+  });
+
+  it("stores an explicit trial wall in the summary and refuses one outside 1800 to 21600", async () => {
+    const view = await draft({ trial_wall_seconds: 18000 });
+    expect(view.admission_summary.trial_wall_seconds).toBe(18000);
+    const low = await expectReason(draft({ trial_wall_seconds: 1799 }), 400, "invalid_eval_request");
+    expect(low.message).toBe("invalid_eval_request: trial_wall_seconds must be from 1800 to 21600 seconds");
+    await expectReason(draft({ trial_wall_seconds: 21601 }), 400, "invalid_eval_request");
+    expect((await draft({ trial_wall_seconds: 1800 })).admission_summary.trial_wall_seconds).toBe(1800);
+  });
+
+  it("treats a null trial wall like an omitted one and an explicit 7200 as a different request", async () => {
+    const omitted = createBody();
+    const first = await mockApi.createEval(omitted);
+    const replay = await mockApi.createEval({ ...omitted, trial_wall_seconds: null as unknown as undefined });
+    expect(replay.id).toBe(first.id);
+    await expectReason(mockApi.createEval({ ...omitted, trial_wall_seconds: 7200 }), 409, "eval_idempotency_conflict");
+    const other = createBody({ trial_wall_seconds: 3600 });
+    await mockApi.createEval(other);
+    await expectReason(mockApi.createEval({ ...other, trial_wall_seconds: 3601 }), 409, "eval_idempotency_conflict");
+  });
+
+  it("refuses a non-integer or out-of-int64 trial wall at decode, even under an existing key", async () => {
+    const existing = createBody();
+    await mockApi.createEval(existing);
+    for (const bad of [1800.5, 1e20, "1800"]) {
+      const err = await refusal(mockApi.createEval({ ...existing, trial_wall_seconds: bad as unknown as number }));
+      expect({ status: err.status, body: err.body }).toEqual({ status: 400, body: { error: "invalid eval request body" } });
+    }
   });
 
   it("discloses both grading endpoints and doubles the runs with a cross reviewer", async () => {

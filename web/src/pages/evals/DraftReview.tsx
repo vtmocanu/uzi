@@ -10,6 +10,7 @@ import { useEffect, useRef, type MutableRefObject } from "react";
 import type { EvalGradingConsent, EvalHoldoutMetadata, EvalView } from "../../lib/apiTypes";
 import { Alert, Button, Card, cx } from "../../components/ui";
 import type { ConsentFlag } from "./confirmGates";
+import { formatTrialWall } from "./createForm";
 import { Facts, Mono, SectionHeading } from "./evalParts";
 import { useDraftReview, type DraftReview as Review, type ReviewNotice } from "./useDraftReview";
 
@@ -266,6 +267,9 @@ function ConfirmPanel({ review, view }: { review: Review; view: EvalView }) {
         {/* What confirming starts: the frozen admission mode, chosen at create and not editable here. */}
         <p data-testid="confirm-admission" className="text-sm text-fg">
           {paired ? "Admission: paired (A and B together)" : "Admission: sequential (one trial at a time)"}
+        </p>
+        <p data-testid="confirm-trial-wall" className="text-sm text-fg">
+          Trial time limit: {formatTrialWall(view.admission_summary.trial_wall_seconds)}
         </p>
         {grading && grading.admission_notice && <p className="max-w-prose text-sm text-muted">{grading.admission_notice}</p>}
         {text ? (

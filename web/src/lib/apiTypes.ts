@@ -8635,6 +8635,11 @@ export interface EvalCreateRequest {
    * the unknown field, so a sequential create omits it.
    */
   paired?: boolean;
+  /**
+   * Per-trial wall-clock limit in whole seconds (1800 up to the instance maximum). Omit it for the
+   * 7200 default: an older server rejects the unknown field, so the default create leaves it out.
+   */
+  trial_wall_seconds?: number;
 }
 
 /** POST /api/evals/{id}/confirm. */

@@ -437,6 +437,30 @@ describe("draft review: ineligible between create and confirm", () => {
   });
 });
 
+describe("draft review: the trial time limit", () => {
+  it.each([
+    [undefined, "Trial time limit: 2 hours"],
+    [18000, "Trial time limit: 5 hours"],
+    [1801, "Trial time limit: 30 minutes 1 second"],
+  ])("shows the frozen wall %s exactly", async (wall, text) => {
+    const draft = await evalsApi.createEval({
+      repo_id: "repo-uzi",
+      issue_iid: 70 + (wall ?? 0) % 97,
+      idempotency_key: `wall-${wall ?? "default"}`,
+      candidates: [
+        { label: "a", harness: "claude", model: "opus", trials: 1 },
+        { label: "b", harness: "codex", model: "gpt-5.5", trials: 1 },
+      ],
+      lead_reviewer: { harness: "claude", model: "sonnet" },
+      ...(wall === undefined ? {} : { trial_wall_seconds: wall }),
+    });
+    renderEval(draft.id);
+    await heading();
+    await waitFor(() => expect(screen.getByTestId("confirm-trial-wall")).toBeTruthy());
+    expect(screen.getByTestId("confirm-trial-wall").textContent).toBe(text);
+  });
+});
+
 describe("draft review: the admission mode", () => {
   const limits = () => within(screen.getByRole("region", { name: "Limits and spend" }));
   const admissionFact = () => limits().getByText("Admission").nextElementSibling?.textContent;
