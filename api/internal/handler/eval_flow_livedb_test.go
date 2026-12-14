@@ -433,7 +433,11 @@ func testEvalWorkerFlow(t *testing.T, scenario, terminalStatus, failureReason st
 			t.Fatal(err)
 		}
 		if budget == nil || *budget != 18000 || !stamped {
-			t.Fatalf("trial wall override: budget_wall_seconds=%v, wall_deadline_at = claimed_at + 18000s: %t", budget, stamped)
+			got := "NULL"
+			if budget != nil {
+				got = fmt.Sprint(*budget)
+			}
+			t.Fatalf("trial wall override: budget_wall_seconds=%s, wall_deadline_at = claimed_at + 18000s: %t", got, stamped)
 		}
 	}
 
