@@ -2,6 +2,7 @@ package slacksvc
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -63,6 +64,54 @@ func (n *Notifier) gatedCrossCheckLine(ctx context.Context, run store.Run) strin
 		return fmt.Sprintf("passed after %d %s", s.Round, word)
 	}
 	return ""
+}
+
+// exhaustedCrossCheckLine is the line for a revisions_exhausted gate (issue #5146): the
+// round count and the final check's error/warning/info severity counts from the latest
+// summary row, only when that row is current (not historical, verdict revise, round > 0).
+// Only integers derived from the findings leave this function, never finding text, files or
+// lead prose. Anything else yields "" so the caller keeps "revisions exhausted"; a lookup
+// failure is logged and never fails the notification.
+func (n *Notifier) exhaustedCrossCheckLine(ctx context.Context, run store.Run) string {
+	s, err := n.store.GetLatestPlanCrossCheckSummary(ctx, store.GetLatestPlanCrossCheckSummaryParams{LeadRunID: run.ID, UserID: run.UserID})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return ""
+	case err != nil:
+		n.logf("load gate cross-check findings", err)
+		return ""
+	case s.Historical || s.Verdict != "revise" || s.Round <= 0:
+		return ""
+	}
+	line := fmt.Sprintf("checker still requests changes after %d rounds", s.Round)
+	if counts := crossCheckSeverityCounts(s.Findings); counts != "" {
+		line += " (" + counts + " findings in the final check)"
+	}
+	return line + "; review the findings and the lead's responses in uzi"
+}
+
+// crossCheckSeverityCounts renders the non-zero counts of the known severities in stored
+// findings JSON, or "" when the findings are absent, unparseable or hold none of them.
+func crossCheckSeverityCounts(raw []byte) string {
+	var f struct {
+		Items []struct {
+			Severity string `json:"severity"`
+		} `json:"items"`
+	}
+	if len(raw) == 0 || json.Unmarshal(raw, &f) != nil {
+		return ""
+	}
+	counts := map[string]int{}
+	for _, it := range f.Items {
+		counts[it.Severity]++
+	}
+	var parts []string
+	for _, sev := range []string{"error", "warning", "info"} {
+		if c := counts[sev]; c > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", c, sev))
+		}
+	}
+	return strings.Join(parts, ", ")
 }
 
 // Action IDs on the approval-gate buttons (PRD #25 M4). Distinct namespace from
