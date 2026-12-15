@@ -55,7 +55,7 @@ for (const version of ["2.1.287", "2.1.290"]) {
 // Real offline capture with CLI 2.1.337 (SDK 0.3.337), 2026-12-15, via test/claude-checker-init.probe.ts:
 // `before` is the checker init with the then-production options (cc-plugin-verbs@builtin not yet denied),
 // `after` with it denied. Compatibility evidence only; the live-builder assertions above are the regression test.
-it("the real CLI 2.1.337 init passes only after the verbs builtin is denied", () => {
+it("the recorded CLI 2.1.337 init frames: refused with the verbs builtin loaded, accepted without it", () => {
   const fixtures = JSON.parse(fs.readFileSync(new URL("./fixtures/claude-checker-init-2.1.337.json", import.meta.url), "utf8")) as {
     before: Record<string, unknown>; after: Record<string, unknown>;
   };

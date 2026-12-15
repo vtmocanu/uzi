@@ -1,17 +1,18 @@
 // Outside the gate's *.test.ts glob: real SDK startup is a manual, bounded offline proof.
-// node --import tsx test/claude-checker-init.probe.ts /absolute/native/claude <expected CLI version> <expected SDK version> [/absolute/sdk.mjs]
-// Use the matching SDK/CLI pair to repeat this for deployed and newly pinned releases.
+// TMPDIR=/absolute/dir node --import tsx test/claude-checker-init.probe.ts /absolute/native/claude <expected CLI version> <expected SDK version>
+// It always loads the SDK installed in agent/node_modules, the package whose version it asserts; repeat it after any SDK bump.
 //
 // For each checker schema variant (none, plan, code, grade) it runs three legs against checkerSurface():
-// the unchanged production options must be accepted, and removing ONE isolated builtin denial at a time
-// must be refused with exactly that builtin loaded, proving each denial is load-bearing.
+// the unchanged production options must be accepted, and removing ONE of the listed builtin denials
+// (DENIALS below: plugin-authoring and verbs, the two a CLI loads by default; agents-md is not probed)
+// must be refused with exactly that builtin loaded.
 // Only `{"probe":"ok",...}` as the last line is a pass. The probe root is retained, not removed: the CLI is
-// spawned detached, so its exit cannot be confirmed here; delete the printed root yourself once it is idle.
+// spawned detached, so its exit cannot be confirmed here. Once it is idle, remove the printed root with
+// `chmod -R u+w <root> && rm -rf <root>` (the CLI leaves each home's .uzi-claude-config read-only).
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
 import { buildClaudeCrossCheckOptions, checkerSurface } from "../src/claude-cross-check.js";
 import { CODE_VERDICT_SCHEMA, PLAN_VERDICT_SCHEMA } from "../src/codex/cross-check.js";
 import { EVAL_GRADE_SCHEMA } from "../src/eval-grade-contract.js";
@@ -20,14 +21,17 @@ import { promptStream } from "../src/sdk-messages.js";
 import type { SdkQueryFn } from "../src/sdk-executor.js";
 import { nullLogger } from "./helpers.js";
 
-const [cli, wantCli, wantSdk, sdkPath] = process.argv.slice(2);
+const [cli, wantCli, wantSdk] = process.argv.slice(2);
 if (!cli || !path.isAbsolute(cli)) throw new Error("an explicit absolute native CLI path is required");
 if (!wantCli || !wantSdk) throw new Error("the expected CLI and SDK versions are required");
+// The builder hands the CLI child runnerTmpdir() (UZI_RUNNER_TMPDIR, else TMPDIR); with neither set the child
+// has none and would write to /tmp. An explicit TMPDIR keeps every probe file under the caller's chosen root.
+if (!process.env.TMPDIR) throw new Error("set TMPDIR to an absolute directory for the probe's files");
 // The resolved SDK package, read from the installed node_modules (as the M0 integration test does).
 const sdkPkg = JSON.parse(await fs.readFile(path.join(import.meta.dirname, "..", "node_modules", "@anthropic-ai", "claude-agent-sdk", "package.json"), "utf8")) as { version: string };
 console.log(JSON.stringify({ sdkPackageVersion: sdkPkg.version }));
 assert.equal(sdkPkg.version, wantSdk, "installed SDK package version");
-const sdk = await import(sdkPath ? pathToFileURL(sdkPath).href : "@anthropic-ai/claude-agent-sdk") as { query: SdkQueryFn };
+const sdk = await import("@anthropic-ai/claude-agent-sdk") as { query: SdkQueryFn };
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "claude-init-probe-"));
 console.log(JSON.stringify({ probeRoot: root }));
@@ -36,6 +40,7 @@ const DENIALS = ["cc-plugin-plugin-authoring@builtin", "cc-plugin-verbs@builtin"
 const SCHEMAS: Array<[string, Record<string, unknown> | undefined]> =
   [["none", undefined], ["plan", PLAN_VERDICT_SCHEMA], ["code", CODE_VERDICT_SCHEMA], ["grade", EVAL_GRADE_SCHEMA]];
 let legs = 0;
+let observedCli: unknown;
 for (const [schemaName, outputSchema] of SCHEMAS) {
   for (const removed of [undefined, ...DENIALS]) {
     const home = path.join(root, `${schemaName}-${removed ?? "production"}`);
@@ -52,7 +57,7 @@ for (const [schemaName, outputSchema] of SCHEMAS) {
     options.pathToClaudeCodeExecutable = cli;
     options.abortController = abort;
     options.env = { ...options.env, HTTPS_PROXY: "http://127.0.0.1:9", HTTP_PROXY: "http://127.0.0.1:9" };
-    // The child's effective TMPDIR is whatever the builder handed it (UZI_RUNNER_TMPDIR wins when set).
+    // The child's effective TMPDIR is whatever the builder handed it; this fails when UZI_RUNNER_TMPDIR points elsewhere.
     const childTmp = options.env.TMPDIR;
     assert.ok(childTmp && !path.relative(scratchTmp, path.resolve(childTmp)).startsWith(".."),
       `child TMPDIR ${String(childTmp)} is not under ${scratchTmp}`);
@@ -69,6 +74,7 @@ for (const [schemaName, outputSchema] of SCHEMAS) {
           accepted: refusal === undefined, tools: frame.tools, agents: frame.agents, skills: frame.skills,
           plugins: frame.plugins, mcp_servers: frame.mcp_servers }));
         assert.equal(frame.claude_code_version, wantCli, "reported CLI version");
+        observedCli = frame.claude_code_version;
         if (!removed) assert.equal(refusal, undefined);
         else {
           assert.equal(refusal, "a plugin is loaded");
@@ -85,4 +91,4 @@ for (const [schemaName, outputSchema] of SCHEMAS) {
   }
 }
 assert.equal(legs, 12);
-console.log(JSON.stringify({ probe: "ok", legs, version: wantCli, sdkPackageVersion: sdkPkg.version }));
+console.log(JSON.stringify({ probe: "ok", legs, version: observedCli, sdkPackageVersion: sdkPkg.version }));
