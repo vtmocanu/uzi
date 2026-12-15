@@ -1113,6 +1113,34 @@ can be accepted. Historical refusals cannot be reconstructed if they were not
 observed or durably recorded. Provenance travels with run-log retrieval and
 is deleted with the run's history.
 
+## When a proposal run cannot verify its diff
+
+A scheduled prompt run in [`issues` output mode](./scheduling.md#proposal-output-mr-or-issues)
+whose diff the worker cannot compute stops before pushing a branch or opening a
+merge request and files no proposal. The run fails with
+`fail_origin = prompt_publication_unverified`; web run and board badges show
+**proposal not published: diff unknown**. The failure reason is "Proposal not
+filed: the worker could not compute this prompt run's diff, so it stopped before
+pushing a branch or opening a merge request."
+
+This origin is never judged and is not human-landable. Committed work follows
+normal failed-run custody: there is no branch or merge request for it, but a
+failed run may still get a held recovery ref (see
+[run recovery](./run-recovery.md)).
+
+**Run summary message.** The API stores the run's summary as one transcript
+message authored as `worker`, led by "Run summary (proposal not filed):". The
+text is scrubbed server-side (secrets redacted) and limited to 8 KiB.
+`runs.report_md` stays empty. The message is stored only when the failure
+report carries the message fence (`messages_through_seq`), which the worker
+sends on its journaled and reserve-exhausted terminal paths. A worker without an
+outbox stores the failure type and reason but not the summary. A very small
+operator-set terminal size cap (`WORKER_OUTBOX_TERMINAL_MAX_BYTES`) can drop the
+reason or the summary whole; the failure type always survives.
+
+An older API coerces the new origin to `agent_failure` and drops the summary.
+Mr-mode, legacy and unscheduled prompt runs are unaffected.
+
 ## From the CLI
 
 `uzi run inputs <run-id>` shows the same queue from the terminal — see
