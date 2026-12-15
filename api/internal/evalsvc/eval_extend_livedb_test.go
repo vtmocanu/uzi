@@ -492,8 +492,10 @@ func TestEvalExtendMovesEveryStampedDeadlineLiveDB(t *testing.T) {
 }
 
 // Both workers of a paired eval are checked: the extension is refused while either holds a trial without the
-// capability, and accepted when both advertise it.
+// capability, and accepted when both advertise it. An accepted extension moves both running trials by the same
+// seconds: each deadline and each counter by exactly the request, and each delivery targets its trial's new deadline.
 func TestEvalExtendPairedCapabilityLiveDB(t *testing.T) {
+	const seconds = 3600
 	for _, tc := range []struct {
 		name   string
 		legacy [2]bool
@@ -514,13 +516,36 @@ func TestEvalExtendPairedCapabilityLiveDB(t *testing.T) {
 				f.claim(i, f.worker(caps), 60)
 			}
 			before := f.state()
-			_, err := f.extend(3600, "paired")
+			pair := f.trials[:2]
+			var deadlines [2]time.Time
+			var counters [2]int32
+			for i, trial := range pair {
+				deadlines[i], counters[i] = f.deadline(trial), f.extensionSeconds(trial)
+			}
+			_, err := f.extend(seconds, "paired")
 			if tc.ok {
 				if err != nil {
 					t.Fatalf("extend: %v", err)
 				}
-				if got := len(f.deliveries()); got != 2 {
-					t.Fatalf("deliveries = %d, want 2", got)
+				deliveries := f.deliveries()
+				if len(deliveries) != 2 {
+					t.Fatalf("deliveries = %+v, want one per running trial", deliveries)
+				}
+				targets := map[uuid.UUID]time.Time{}
+				for _, d := range deliveries {
+					targets[d.Trial] = d.Target
+				}
+				for i, trial := range pair {
+					after := f.deadline(trial)
+					if want := deadlines[i].Add(seconds * time.Second); !after.Equal(want) {
+						t.Errorf("trial %d deadline = %v, want exactly %d s past %v = %v", i, after, seconds, deadlines[i], want)
+					}
+					if got, want := f.extensionSeconds(trial), counters[i]+seconds; got != want {
+						t.Errorf("trial %d counter = %d, want %d (was %d)", i, got, want, counters[i])
+					}
+					if target, found := targets[trial]; !found || !target.Equal(after) {
+						t.Errorf("trial %d delivery target = %v (found %v), want its new deadline %v", i, target, found, after)
+					}
 				}
 				return
 			}

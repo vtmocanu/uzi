@@ -121,8 +121,14 @@ func evalExtendKey(named bool, raw string) (string, error) {
 // postEvalExtend sends the extension and retries the SAME key while its outcome is unknown. Only two
 // outcomes are retried, each at most evalExtendRetries times with a bounded wait: a transport failure with
 // no server reason, and the server's eval_extend_contended refusal. Every other refusal is final, because
-// the server decided it. After any attempt whose outcome was unknown, every final failure names the key so
-// the owner re-runs the same request instead of sending a new one.
+// the server decided it.
+//
+// Four classes are ambiguous, meaning the extension may have been recorded: a transport failure and a 5xx
+// (both ExitUnreachable, with or without a server reason), the contended 409, and a 401 or 403 with no
+// server reason (ExitAuth with an empty Reason: a session, CSRF or read-only refusal). A 401 or 403 that
+// carries a reason is the server's own decision. After any ambiguous attempt, every final failure names the
+// key so the owner re-runs the same request instead of sending a new one. Ambiguous does not mean retried:
+// the reasonless 401 or 403 is reported after its one attempt.
 func postEvalExtend(ctx context.Context, env Env, gf *globalFlags, id string, seconds int, key string) ([]byte, error) {
 	path := evalPath + "/" + id + "/extend"
 	req := evalExtendRequest{Seconds: seconds, IdempotencyKey: key}
@@ -138,7 +144,8 @@ func postEvalExtend(ctx context.Context, env Env, gf *globalFlags, id string, se
 		}
 		transport := ee.Code == uzicli.ExitUnreachable
 		contended := ee.Code == uzicli.ExitConflict && ee.Reason == evalExtendContendedReason
-		unknown = unknown || transport || contended
+		authAmbiguous := ee.Code == uzicli.ExitAuth && ee.Reason == ""
+		unknown = unknown || transport || contended || authAmbiguous
 		if ((transport && ee.Reason == "") || contended) && attempt < evalExtendRetries && ctx.Err() == nil {
 			evalExtendSleep(ctx, freshResumeBackoff(ee, attempt))
 			continue

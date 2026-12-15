@@ -430,8 +430,8 @@ func TestEvalExtendDoesNotRetryADecidedRefusal(t *testing.T) {
 		want   []string
 	}{
 		{"invalid request", 400, `{"error":"invalid eval extension body","reason":"invalid_eval_request"}`, uzicli.ExitUsage, []string{"invalid_eval_request"}},
-		{"unauthorized", 401, `{"error":"unauthorized"}`, uzicli.ExitAuth, nil},
-		{"read-only credential", 403, `{"error":"read-only credential"}`, uzicli.ExitAuth, nil},
+		{"unauthorized with a reason", 401, `{"error":"unauthorized","reason":"session_expired"}`, uzicli.ExitAuth, []string{"session_expired"}},
+		{"forbidden with a reason", 403, `{"error":"forbidden","reason":"not_the_owner"}`, uzicli.ExitAuth, []string{"not_the_owner"}},
 		{"not found", 404, `{"error":"eval not found"}`, uzicli.ExitNotFound, nil},
 		{"idempotency conflict", 409, `{"error":"the key was used for a different request","reason":"eval_idempotency_conflict"}`, uzicli.ExitConflict, []string{"eval_idempotency_conflict"}},
 		{"state conflict", 409, `{"error":"the eval is not running","reason":"eval_state_conflict"}`, uzicli.ExitConflict, []string{"eval_state_conflict"}},
@@ -505,6 +505,63 @@ func TestEvalExtendAServerErrorWithAReasonIsNotRetriedButMayHaveCommitted(t *tes
 	}
 	if code != uzicli.ExitUnreachable || !strings.Contains(stderr, "re-run with --idempotency-key "+keys[0]) {
 		t.Errorf("code=%d stderr=%q, want exit %d and the key to re-run with", code, stderr, uzicli.ExitUnreachable)
+	}
+}
+
+// A 401 or 403 with no server reason (a session, CSRF or read-only refusal) says nothing about whether the
+// extension was recorded, so the failure names the key to re-run with. It is reported after its one attempt:
+// only a transport failure and eval_extend_contended are retried. A 401 or 403 that carries a reason is the
+// server's own decision and keeps no hint (TestEvalExtendDoesNotRetryADecidedRefusal).
+func TestEvalExtendAReasonlessAuthRefusalNamesTheKeyAndIsNotRetried(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{"401 with an error and no reason", 401, `{"error":"unauthorized"}`, "eval HTTP 401: unauthorized"},
+		{"403 with an error and no reason", 403, `{"error":"read-only credential"}`, "eval HTTP 403: read-only credential"},
+		{"401 with an empty reason", 401, `{"error":"unauthorized","reason":""}`, "eval HTTP 401: unauthorized"},
+		{"401 with no body", 401, ``, "eval HTTP 401: Unauthorized"},
+		{"403 with a body that is not JSON", 403, `<html>forbidden</html>`, "eval HTTP 403: Forbidden"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			waits := stubEvalExtendSleep(t)
+			server := &evalExtendServer{}
+			code, out, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+				server.record(t, r)
+				writeEvalRefusal(w, tc.status, tc.body)
+			}, false, "extend", evalTestID, "--by", "1h")
+			keys := server.keys()
+			if len(keys) != 1 || len(*waits) != 0 {
+				t.Fatalf("requests=%d waits=%v, want one request and no wait", len(keys), *waits)
+			}
+			if code != uzicli.ExitAuth || out != "" {
+				t.Errorf("code=%d stdout=%q, want the auth exit %d and no stdout; stderr=%q", code, out, uzicli.ExitAuth, stderr)
+			}
+			if want := "the extension may have been recorded; re-run with --idempotency-key " + keys[0]; !strings.Contains(stderr, want) {
+				t.Errorf("stderr lacks %q: %q", want, stderr)
+			}
+			if !strings.Contains(stderr, tc.want) {
+				t.Errorf("stderr lacks the server's answer %q: %q", tc.want, stderr)
+			}
+		})
+	}
+}
+
+// The hint of a reasonless 401 quotes a key the caller named the same way a retried failure does, so the
+// pasted re-run sends the same key.
+func TestEvalExtendAReasonlessAuthRefusalQuotesTheCallersKey(t *testing.T) {
+	server := &evalExtendServer{}
+	code, _, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+		server.record(t, r)
+		writeEvalRefusal(w, http.StatusUnauthorized, `{"error":"unauthorized"}`)
+	}, false, "extend", evalTestID, "--by", "1h", "--idempotency-key", "owner's key")
+	if keys := server.keys(); code != uzicli.ExitAuth || len(keys) != 1 || keys[0] != "owner's key" {
+		t.Fatalf("code=%d keys=%q stderr=%q", code, keys, stderr)
+	}
+	if want := `re-run with --idempotency-key 'owner'\''s key'`; !strings.Contains(stderr, want) {
+		t.Errorf("stderr lacks the shell-quoted key %q: %q", want, stderr)
 	}
 }
 
