@@ -296,14 +296,14 @@ An extension moves each running trial's deadline on the server at once and recor
 
 | State | Meaning |
 |---|---|
-| `pending` | a worker holding a running trial has not acknowledged it yet, or a running trial is queued for a reclaim after its claim was released with nothing delivered, so no worker holds it yet (that trial's own `extension_delivery` reads `pending` too while the extension targets its current claim; one recorded before a further undelivered release shows `pending` only in `wall_extensions`, and the trial shows no `extension_delivery`, until a reclaim delivers the claim) |
+| `pending` | a worker holding a running trial has not acknowledged it yet, or a running trial is queued for a reclaim after its claim was released with nothing delivered, so no worker holds it yet (that trial's own `extension_delivery` reads `pending` too while the extension targets its current claim; one that targets an earlier claim, because the reclaim that committed the newer claim has not delivered it, shows `pending` only in `wall_extensions`, and the trial shows the newest extension that targets its current claim, if any, until a delivered reclaim re-keys or fails it) |
 | `applied` | the workers acknowledged it, or no running trial was waiting for it (an extension that moved no trial reads as applied) |
 | `failed` | a worker refused it, or no worker can acknowledge it any longer |
 
 Only a worker's acknowledgement applies an extension. The server never marks one applied on its own. An extension fails for one of these reasons:
 
 - **The worker refused the deadline.** The trial had already reached the deadline the worker armed or was stopping, the new deadline is more than about 24.8 days ahead of the worker's clock, or the claim has no `wall_extendable` marker (see [Warnings and limits](#warnings-and-limits)).
-- **A worker without `eval_wall_extend_v1` reclaimed the trial.** The reclaim fails the older delivery in place. A reclaim by a worker that advertises it keeps the delivery pending on the new claim, and that worker must acknowledge it.
+- **A worker without `eval_wall_extend_v1` reclaimed the trial.** Once the reclaim is delivered, it fails the older delivery in place. A delivered reclaim by a worker that advertises it keeps the delivery pending on the new claim, and that worker must acknowledge it.
 - **No worker can acknowledge it any longer,** for example because the trial ended or its claim was released first. A `failed` extension is not always a problem: check the trial's own result.
 
 ### How a stopped trial is settled
@@ -317,7 +317,7 @@ A worker that stops a trial at its wall reports `wall_exceeded` together with th
 5. **A report without the stopped-at field** (for example from a worker that predates it): `wall_extension_unapplied` when a delivery is pending or failed, otherwise `wall_exceeded`.
 6. **A wall the API observes expire itself** (the sweep, a worker registering again, a non-wall report on an expired trial): `wall_extension_unapplied` when a delivery is failed, which is to say its worker refused a later extension, otherwise `wall_exceeded`. A pending delivery does not change it.
 
-When a trial is claimed again, the claim re-keys its older pending deliveries to the new claim for a worker that advertises `eval_wall_extend_v1` and fails them for one that does not, so a delivery of a superseded claim never decides a settlement.
+When a trial is claimed again and the claim is delivered, the claim re-keys its older pending deliveries to the new claim for a worker that advertises `eval_wall_extend_v1` and fails them for one that does not. A claim released with nothing delivered re-keys nothing, and a settlement reads only the deliveries keyed to the trial's current claim, so a delivery of a superseded claim never decides a settlement.
 
 ### Retrying safely
 
