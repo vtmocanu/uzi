@@ -26,7 +26,7 @@ if (!cli || !path.isAbsolute(cli)) throw new Error("an explicit absolute native 
 if (!wantCli || !wantSdk) throw new Error("the expected CLI and SDK versions are required");
 // The builder hands the CLI child runnerTmpdir() (UZI_RUNNER_TMPDIR, else TMPDIR); with neither set the child
 // has none and would write to /tmp. An explicit TMPDIR keeps every probe file under the caller's chosen root.
-if (!process.env.TMPDIR) throw new Error("set TMPDIR to an absolute directory for the probe's files");
+if (!process.env.TMPDIR || !path.isAbsolute(process.env.TMPDIR)) throw new Error("set TMPDIR to an absolute directory for the probe's files");
 // The resolved SDK package, read from the installed node_modules (as the M0 integration test does).
 const sdkPkg = JSON.parse(await fs.readFile(path.join(import.meta.dirname, "..", "node_modules", "@anthropic-ai", "claude-agent-sdk", "package.json"), "utf8")) as { version: string };
 console.log(JSON.stringify({ sdkPackageVersion: sdkPkg.version }));
@@ -35,7 +35,7 @@ const sdk = await import("@anthropic-ai/claude-agent-sdk") as { query: SdkQueryF
 
 const root = await fs.mkdtemp(path.join(os.tmpdir(), "claude-init-probe-"));
 console.log(JSON.stringify({ probeRoot: root }));
-const scratchTmp = path.resolve(os.tmpdir());
+const scratchTmp = await fs.realpath(os.tmpdir());
 const DENIALS = ["cc-plugin-plugin-authoring@builtin", "cc-plugin-verbs@builtin"] as const;
 const SCHEMAS: Array<[string, Record<string, unknown> | undefined]> =
   [["none", undefined], ["plan", PLAN_VERDICT_SCHEMA], ["code", CODE_VERDICT_SCHEMA], ["grade", EVAL_GRADE_SCHEMA]];
@@ -58,9 +58,12 @@ for (const [schemaName, outputSchema] of SCHEMAS) {
     options.abortController = abort;
     options.env = { ...options.env, HTTPS_PROXY: "http://127.0.0.1:9", HTTP_PROXY: "http://127.0.0.1:9" };
     // The child's effective TMPDIR is whatever the builder handed it; this fails when UZI_RUNNER_TMPDIR points elsewhere.
+    // Absolute (the CLI starts in options.cwd, not here) and compared by real path, so a symlink cannot escape.
     const childTmp = options.env.TMPDIR;
-    assert.ok(childTmp && !path.relative(scratchTmp, path.resolve(childTmp)).startsWith(".."),
-      `child TMPDIR ${String(childTmp)} is not under ${scratchTmp}`);
+    assert.ok(childTmp && path.isAbsolute(childTmp), `child TMPDIR ${String(childTmp)} is not an absolute path`);
+    const childTmpReal = await fs.realpath(childTmp);
+    const rel = path.relative(scratchTmp, childTmpReal);
+    assert.ok(rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel)), `child TMPDIR ${childTmpReal} is not under ${scratchTmp}`);
     const surface = checkerSurface(outputSchema !== undefined);
     const timer = setTimeout(() => abort.abort(), 45000);
     let observed = false;
@@ -70,7 +73,7 @@ for (const [schemaName, outputSchema] of SCHEMAS) {
         if (frame.type !== "system" || frame.subtype !== "init") continue;
         observed = true;
         const refusal = checkIsolatedInit(msg, surface);
-        console.log(JSON.stringify({ schema: schemaName, removed: removed ?? null, version: frame.claude_code_version,
+        console.log(JSON.stringify({ schema: schemaName, removed: removed ?? null, childTmp: childTmpReal, version: frame.claude_code_version,
           accepted: refusal === undefined, tools: frame.tools, agents: frame.agents, skills: frame.skills,
           plugins: frame.plugins, mcp_servers: frame.mcp_servers }));
         assert.equal(frame.claude_code_version, wantCli, "reported CLI version");
