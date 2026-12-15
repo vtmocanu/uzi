@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import type { Options as SdkOptions } from "@anthropic-ai/claude-agent-sdk";
 import { buildClaudeCrossCheckOptions } from "../src/claude-cross-check.js";
+import { CODE_VERDICT_SCHEMA, PLAN_VERDICT_SCHEMA } from "../src/codex/cross-check.js";
+import { EVAL_GRADE_SCHEMA } from "../src/eval-grade-contract.js";
 import { buildIsolatedSdkOptions, checkIsolatedInit } from "../src/isolated-executor.js";
 import { buildJobSdkOptions, laneJobSurface } from "../src/job-runner.js";
 import { buildSdkEnv } from "../src/sdk-env.js";
@@ -11,17 +13,24 @@ import { nullLogger } from "./helpers.js";
 const surface = { tools: ["Read", "Grep", "Glob"], mcpServers: [], plugins: [], skills: [] };
 const common = { cwd: "/checkout", log: nullLogger(), secretPaths: ["/worker-secret"], gate: { passed: false } };
 
-it("every isolated lane disables the SDK builtin plugin-authoring plugin", () => {
+it("every isolated lane disables the SDK builtin plugin-authoring and verbs plugins", () => {
   const options: SdkOptions[] = [
     ...["plan", "code"].map(stage => buildClaudeCrossCheckOptions({ ...common, homeDir: "/home", oauthToken: "fixture-token", brief: stage })),
+    // The vendor plan check, code check and single-mode grade each build with their own schema.
+    ...[PLAN_VERDICT_SCHEMA, CODE_VERDICT_SCHEMA, EVAL_GRADE_SCHEMA].map(outputSchema => buildClaudeCrossCheckOptions({
+      ...common, homeDir: "/home", oauthToken: "fixture-token", brief: "structured", outputSchema,
+      ...(outputSchema === EVAL_GRADE_SCHEMA ? { grading: true } : {}) })),
     buildIsolatedSdkOptions({ ...common, env: buildSdkEnv({ kind: "oauth", token: "fixture-token" }, "/home"), fetchServer: {} as never, maxTurns: 1 }),
     ...[[], ["product:approved"]].map(names => buildJobSdkOptions({ env: {}, systemPrompt: "job", workDir: "/checkout",
       log: common.log, secretPaths: common.secretPaths, resultServer: {} as never, toolNames: [],
       ...(names.length ? { productSkills: { pluginPath: "/approved-plugin", names } } : {}),
       lane: { surface: laneJobSurface(names), gate: { passed: false }, fetchServer: {} as never } })),
   ];
+  assert.equal(options.length, 8, "checker x5, research, job without and with product skills");
   for (const o of options) {
     assert.equal((o.settings as { enabledPlugins: Record<string, boolean> }).enabledPlugins["cc-plugin-plugin-authoring@builtin"], false);
+    // CLI 2.1.337 (SDK 0.3.337) loads cc-plugin-verbs by default; left on, every isolated init is refused.
+    assert.equal((o.settings as { enabledPlugins: Record<string, boolean> }).enabledPlugins["cc-plugin-verbs@builtin"], false);
     assert.deepEqual(o.settingSources, []);
   }
 });
@@ -42,3 +51,18 @@ for (const version of ["2.1.287", "2.1.290"]) {
     assert.match(checkIsolatedInit({ ...fixtures.before, plugins: [] }, surface)!, /unexpected skills/);
   });
 }
+
+// Real offline capture with CLI 2.1.337 (SDK 0.3.337), 2026-12-15, via test/claude-checker-init.probe.ts:
+// `before` is the checker init with the then-production options (cc-plugin-verbs@builtin not yet denied),
+// `after` with it denied. Compatibility evidence only; the live-builder assertions above are the regression test.
+it("the recorded CLI 2.1.337 init frames: refused with the verbs builtin loaded, accepted without it", () => {
+  const fixtures = JSON.parse(fs.readFileSync(new URL("./fixtures/claude-checker-init-2.1.337.json", import.meta.url), "utf8")) as {
+    before: Record<string, unknown>; after: Record<string, unknown>;
+  };
+  assert.equal(fixtures.before.claude_code_version, "2.1.337");
+  assert.deepEqual(fixtures.before.plugins, [{ name: "cc-plugin-verbs", path: "builtin", source: "cc-plugin-verbs@builtin" }]);
+  assert.equal(checkIsolatedInit(fixtures.before, surface), "a plugin is loaded");
+  assert.equal(checkIsolatedInit(fixtures.after, surface), undefined);
+  // The verbs builtin brings no skill or agent of its own: without it the frame is the accepted surface.
+  assert.equal(checkIsolatedInit({ ...fixtures.before, plugins: [] }, surface), undefined);
+});

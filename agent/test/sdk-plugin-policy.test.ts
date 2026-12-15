@@ -9,6 +9,7 @@ import { claudeSdkSettings } from "../src/sdk-plugin-policy.js";
 
 const agent = fileURLToPath(new URL("../", import.meta.url));
 const plugin = "cc-plugin-privacy@builtin";
+const verbs = "cc-plugin-verbs@builtin";
 
 function propertyName(node: ts.PropertyName): string | undefined {
   return ts.isIdentifier(node) || ts.isStringLiteral(node) ? node.text : undefined;
@@ -118,7 +119,7 @@ it("a future builder without the policy and a later settings overwrite are detec
 
 it("the shared policy preserves settings and cannot be overridden by caller plugin settings", () => {
   assert.throws(() => claudeSdkSettings("/unread/settings.json"), /must be inline/);
-  const cases: Array<Record<string, boolean> | undefined> = [undefined, {}, { [plugin]: true }, { [plugin]: false, "approved-product@local": true }];
+  const cases: Array<Record<string, boolean> | undefined> = [undefined, {}, { [plugin]: true }, { [plugin]: false, "approved-product@local": true }, { [verbs]: true }];
   for (const isolated of [false, true]) {
     for (const existing of cases) {
       const settings = { attribution: { commit: "", pr: "" }, disableSkillShellExecution: true, ...(existing ? { enabledPlugins: existing } : {}) };
@@ -129,6 +130,8 @@ it("the shared policy preserves settings and cannot be overridden by caller plug
       if (existing?.["approved-product@local"]) assert.equal(result.enabledPlugins?.["approved-product@local"], true);
       assert.equal(result.enabledPlugins?.["agents-md@builtin"], isolated ? false : undefined);
       assert.equal(result.enabledPlugins?.["cc-plugin-plugin-authoring@builtin"], isolated ? false : undefined);
+      // CLI 2.1.337: the isolated denial wins over a caller; outside isolation a caller's own entry is preserved.
+      assert.equal(result.enabledPlugins?.[verbs], isolated ? false : existing?.[verbs]);
     }
   }
 });

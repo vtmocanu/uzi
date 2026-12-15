@@ -8,6 +8,8 @@ const DISABLED_BUILTINS = { "cc-plugin-privacy@builtin": false } as const;
 const DISABLED_ISOLATED_BUILTINS = {
   "agents-md@builtin": false,
   "cc-plugin-plugin-authoring@builtin": false,
+  // CLI 2.1.337 (SDK 0.3.337) loads this builtin by default; an isolated init admits only the lane's expected plugins.
+  "cc-plugin-verbs@builtin": false,
 } as const;
 
 /** Preserve caller settings while making the worker's builtin denials authoritative. */
