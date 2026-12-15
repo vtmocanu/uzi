@@ -296,7 +296,7 @@ An extension moves each running trial's deadline on the server at once and recor
 
 | State | Meaning |
 |---|---|
-| `pending` | a worker holding a running trial has not acknowledged it yet, or a running trial is queued for a reclaim after its claim was released with nothing delivered, so no worker holds it yet (that trial's own `extension_delivery` reads `pending` too) |
+| `pending` | a worker holding a running trial has not acknowledged it yet, or a running trial is queued for a reclaim after its claim was released with nothing delivered, so no worker holds it yet (that trial's own `extension_delivery` reads `pending` too while the extension targets its current claim; one recorded before a further undelivered release shows `pending` only in `wall_extensions`, and the trial shows no `extension_delivery`, until a reclaim delivers the claim) |
 | `applied` | the workers acknowledged it, or no running trial was waiting for it (an extension that moved no trial reads as applied) |
 | `failed` | a worker refused it, or no worker can acknowledge it any longer |
 
