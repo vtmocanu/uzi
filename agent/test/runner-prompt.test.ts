@@ -16,6 +16,20 @@ import {
   runner,
 } from "./runner-harness.js";
 
+import {
+  PROPOSAL,
+  assertNoSummaryInMessages,
+  assertNothingPublished,
+  assertUnverifiedBody,
+  countPushes,
+  failedWires,
+  issuesClaim,
+  originRefs,
+  promptClaim as fixturePromptClaim,
+  summaryExecutor,
+  unknownDiff,
+} from "./prompt-diff-unknown-fixture.js";
+
 installHarness();
 
 // A schedule-fired ad-hoc prompt run (PRD #241 Decision 10 / M8): kind="prompt",
@@ -269,5 +283,82 @@ describe("RunRunner — prompt run proposal delivery (PRD #929 M2)", () => {
     )!.body;
     assert.strictEqual(completed.mr_iid, 42);
     assert.ok(!("proposal" in completed), "no proposal key on a normal mr-mode completion");
+  });
+});
+
+// #5157: an issues-mode prompt run files its proposal as a forge issue and must never publish a
+// branch or merge request. When the diff cannot be computed (changedFiles null) the worker used to
+// fail open into the push+MR path; it now stops before publication with a typed failure.
+describe("RunRunner — issues-mode prompt run with an unknown diff (#5157)", () => {
+  for (const withProposal of [true, false]) {
+    it(`issues mode, ${withProposal ? "with" : "without"} a proposal, null diff: no push, no ref, no MR, one typed failure`, async () => {
+      const forge = fakeGitlab();
+      const pushes = countPushes();
+      unknownDiff();
+      const claim = issuesClaim();
+      await runner(summaryExecutor(withProposal), forge.gitlab).execute(claim);
+
+      assertNothingPublished(claim.run_id, pushes, forge);
+      const applied = api.states.filter((s) => s.runId === claim.run_id && s.body.status === "failed");
+      assert.equal(applied.length, 1, "exactly one failed report");
+      assert.equal(api.states.filter((s) => s.runId === claim.run_id && s.body.status === "completed").length, 0);
+      assertUnverifiedBody(applied[0]!.body, true);
+      assertNoSummaryInMessages(claim.run_id);
+    });
+  }
+
+  it("a legacy issues-style prompt run (no output_mode) with a null diff keeps today's push and MR", async () => {
+    const forge = fakeGitlab();
+    const pushes = countPushes();
+    unknownDiff();
+    const claim = fixturePromptClaim({ config: { max_iterations: 5 } });
+    await runner(summaryExecutor(true), forge.gitlab).execute(claim);
+
+    assert.ok(pushes.count() >= 1, "the fail-open push still runs");
+    assert.notEqual(originRefs(claim.run_id), "", "the branch landed on origin");
+    assert.equal(forge.calls.length, 1, "one MR opened");
+    assert.equal(failedWires(claim.run_id).length, 0);
+  });
+
+  it("an unscheduled prompt run (no config) with a null diff keeps today's push and MR", async () => {
+    const forge = fakeGitlab();
+    const pushes = countPushes();
+    unknownDiff();
+    const claim = fixturePromptClaim();
+    await runner(summaryExecutor(false), forge.gitlab).execute(claim);
+
+    assert.ok(pushes.count() >= 1);
+    assert.notEqual(originRefs(claim.run_id), "");
+    assert.equal(forge.calls.length, 1);
+    assert.equal(failedWires(claim.run_id).length, 0);
+  });
+
+  it("output_mode mr with a null diff keeps today's push and MR", async () => {
+    const forge = fakeGitlab();
+    const pushes = countPushes();
+    unknownDiff();
+    const claim = fixturePromptClaim({ config: { output_mode: "mr" } });
+    await runner(summaryExecutor(true), forge.gitlab).execute(claim);
+
+    assert.ok(pushes.count() >= 1);
+    assert.notEqual(originRefs(claim.run_id), "");
+    assert.equal(forge.calls.length, 1);
+    assert.equal(failedWires(claim.run_id).length, 0);
+    const completed = api.states.find((s) => s.runId === claim.run_id && s.body.status === "completed")!.body;
+    assert.equal(completed.mr_iid, 42);
+  });
+
+  it("issues mode with a CONFIRMED-empty diff stays report-only and forwards the proposal", async () => {
+    const forge = fakeGitlab();
+    const pushes = countPushes();
+    git.changedFiles = (async () => []) as typeof git.changedFiles;
+    const claim = issuesClaim();
+    await runner(summaryExecutor(true), forge.gitlab).execute(claim);
+
+    assertNothingPublished(claim.run_id, pushes, forge);
+    assert.equal(failedWires(claim.run_id).length, 0);
+    const completed = api.states.find((s) => s.runId === claim.run_id && s.body.status === "completed")!.body;
+    assert.equal(completed.report_only, true);
+    assert.deepStrictEqual(completed.proposal, PROPOSAL);
   });
 });
