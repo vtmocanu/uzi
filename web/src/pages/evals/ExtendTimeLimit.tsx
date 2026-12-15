@@ -150,6 +150,10 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
   const [discarding, setDiscarding] = useState(false);
   // Names why the stopped view has nothing to extend, so the Close button that takes focus there reads it.
   const stoppedReasonId = useId();
+  // Names what Retry does once the eval is not running (no new extend can start, and a request the server
+  // never recorded is refused), so the Retry button that takes focus when the earlier-request view is
+  // reached from the picker or the discard warning reads it. Running, Retry's own name says enough.
+  const retryNotRunningId = useId();
   const current = effectiveWallSeconds(view);
   // Only a running eval has a trial to extend. Once it is not running no new duration is offered; a
   // request that may have been recorded is still reviewed, retried and discarded here.
@@ -204,7 +208,7 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
           message={
             running
               ? "A new extend is a separate request, so both can add time. Check Extensions under Limits and spend before you start one."
-              : "Discarding only forgets the request here. If the server recorded it, the time was already added: Extensions under Limits and spend shows whether it was."
+              : "Discarding only forgets the request here; it does not undo it. Keep the request and Retry to learn whether the server recorded it."
           }
         />
       </>
@@ -241,7 +245,7 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
             duration, discard it and start a new extend.
           </p>
         ) : (
-          <p>
+          <p id={retryNotRunningId}>
             The eval is no longer running, so no new extend can start. Retry sends the same request: one the server already
             recorded is not added a second time, and one it did not record is refused. To forget this request, discard it.
           </p>
@@ -254,6 +258,7 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
           ref={takeFocus}
           className="h-auto! min-h-9 whitespace-normal py-1.5 text-center"
           disabled={busy}
+          aria-describedby={running ? undefined : retryNotRunningId}
           onClick={extend.retry}
         >
           {busy ? "Retrying…" : "Retry (sends the same request; it will not extend twice)"}

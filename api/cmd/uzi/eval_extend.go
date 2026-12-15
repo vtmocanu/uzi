@@ -51,10 +51,12 @@ func newEvalExtendCmd(env Env, gf *globalFlags) *cobra.Command {
 			"per-request cap, wall ceiling and worker support decide whether the server accepts it: a refusal is " +
 			"a 409 (exit 5) that names its reason (for example eval_extend_over_cap) and, when it has a limit, " +
 			"the limit and the room left.\n\n" +
-			"The command prints the idempotency key to stderr before it sends anything. A request whose outcome is " +
-			"unknown (the connection failed, or the server answered eval_extend_contended) is retried up to twice " +
-			"with the same key, so the time is added once. If it still fails, the extension may have been recorded: " +
-			"re-run with the same --idempotency-key instead of a new request.\n\n" +
+			"The command prints the idempotency key to stderr before it sends anything. It retries up to twice with " +
+			"the same key, so the time is added once, when the connection fails, when the server answers a 5xx or " +
+			"429 that names no reason, or when it answers eval_extend_contended. If it still cannot tell, the " +
+			"extension may have been recorded: re-run with the same --idempotency-key instead of a new request. A " +
+			"5xx or 429 that names a reason, and a 401 or 403 that names none, are not retried but end the same " +
+			"way.\n\n" +
 			"The eval get and eval report commands show the new limit, each extension and whether the worker applied " +
 			"it, and how much of its limit each running trial has used.",
 		Args: cobra.ExactArgs(1),
@@ -119,16 +121,17 @@ func evalExtendKey(named bool, raw string) (string, error) {
 }
 
 // postEvalExtend sends the extension and retries the SAME key while its outcome is unknown. Two kinds of
-// outcome are retried, each at most evalExtendRetries times with a bounded wait: an ExitUnreachable with no
-// server reason (a transport failure, or a 5xx or 429 that names none), and the server's
-// eval_extend_contended refusal. Every other refusal is final, because the server decided it.
+// outcome are retried, with a bounded wait and at most evalExtendRetries retries in all: an
+// ExitUnreachable with no server reason (a transport failure, or a 5xx or 429 that names none), and the
+// server's eval_extend_contended refusal. Every other outcome is final and is not retried.
 //
-// Three kinds of outcome are ambiguous, meaning the extension may have been recorded: a transport failure,
-// a 5xx or a 429 (each an ExitUnreachable, with or without a server reason), the contended 409, and a 401 or 403 with no
-// server reason (ExitAuth with an empty Reason: a session, CSRF or read-only refusal). A 401 or 403 that
-// carries a reason is the server's own decision. After any ambiguous attempt, every final failure names the
-// key so the owner re-runs the same request instead of sending a new one. Ambiguous does not mean retried:
-// the reasonless 401 or 403 is reported after its one attempt.
+// Three kinds of outcome are ambiguous, meaning the extension may have been recorded: an
+// ExitUnreachable, with or without a server reason (a transport failure, a 5xx or a 429), the contended
+// 409, and a 401 or 403 with no server reason (ExitAuth with an empty Reason: a session, CSRF or
+// read-only refusal). A 401 or 403 that carries a reason is the server's own decision. After any
+// ambiguous attempt, every final failure names the key so the owner re-runs the same request instead of
+// sending a new one. Ambiguous does not mean retried: a 5xx or 429 that names a reason, and a reasonless
+// 401 or 403, end the command at once.
 func postEvalExtend(ctx context.Context, env Env, gf *globalFlags, id string, seconds int, key string) ([]byte, error) {
 	path := evalPath + "/" + id + "/extend"
 	req := evalExtendRequest{Seconds: seconds, IdempotencyKey: key}

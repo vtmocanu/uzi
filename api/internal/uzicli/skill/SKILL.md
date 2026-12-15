@@ -2371,9 +2371,10 @@ choices.
 - `uzi eval extend <eval-id> --by <duration>` adds time to the wall-clock limit of every running trial of your
   eval, and to the limit later trials start with (`--by 1h`, `--by 90m` or `--by 1d`; at least 60 seconds).
   Owner only. It prints `idempotency key: <key>` on stderr before it sends anything. When the outcome is
-  unknown (the connection failed, or the server answered `eval_extend_contended`) it retries the same key up
-  to twice, so the time is added once. If it still fails, the error says
-  `the extension may have been recorded; re-run with --idempotency-key <key>`.
+  unknown (the connection failed, the server answered a 5xx or 429 that names no reason, or it answered
+  `eval_extend_contended`) it retries the same key up to twice, so the time is added once. If it still
+  fails, the error says `the extension may have been recorded; re-run with --idempotency-key <key>`; a 5xx
+  or 429 that names a reason, and a 401 or 403 that names none, are not retried but end the same way.
   Re-run with that key, never with a new one: a new key adds the time again. Pass
   `--idempotency-key <key>` to choose the key yourself (up to 100 bytes of printable text).
   Every refusal is a 409 (exit 5) whose message names its reason, and the limit and the room left when it

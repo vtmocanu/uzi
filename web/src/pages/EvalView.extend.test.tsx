@@ -810,9 +810,12 @@ describe("a request that got no clear answer, once the eval is no longer running
   const poll = () => act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
   const review = () => fireEvent.click(within(screen.getByTestId("pending-extend-notice")).getByRole("button", { name: "Review the request" }));
   const closeButton = () => within(dialog()).getByRole("button", { name: "Close" });
-  /** What a screen reader reads after the Close button's name: the text of the element its aria-describedby names. */
-  const closeDescription = () => document.getElementById(closeButton().getAttribute("aria-describedby") ?? "")?.textContent;
+  /** What a screen reader reads after a button's name: the text of the element its aria-describedby names. */
+  const describedText = (button: HTMLElement) => document.getElementById(button.getAttribute("aria-describedby") ?? "")?.textContent;
+  const closeDescription = () => describedText(closeButton());
   const NOT_RUNNING = "The eval is no longer running, so its trials cannot be extended.";
+  const RETRY_NOT_RUNNING =
+    "The eval is no longer running, so no new extend can start. Retry sends the same request: one the server already recorded is not added a second time, and one it did not record is refused. To forget this request, discard it.";
 
   /** Sends a request whose answer is lost, then closes the dialog. Returns the key the request carried. */
   async function sendWithoutAnswer(fault: "network" | "network_after_record"): Promise<string> {
@@ -849,6 +852,9 @@ describe("a request that got no clear answer, once the eval is no longer running
     expect(within(dialog()).getByText(/did not get a clear answer/).textContent).toContain("1 hour");
     expect(within(dialog()).getByText(/The eval is no longer running, so no new extend can start/)).toBeTruthy();
     expect(within(dialog()).getByRole("button", { name: "Discard the earlier request…" })).toBeTruthy();
+    // Retry's name does not say that no new extend can start or that an unrecorded request is refused,
+    // so the explanation is its description.
+    expect(describedText(within(dialog()).getByRole("button", { name: RETRY }))).toBe(RETRY_NOT_RUNNING);
     fireEvent.click(within(dialog()).getByRole("button", { name: RETRY }));
 
     // The server recorded it, so the replay answers 200 and the extension is on screen.
@@ -980,11 +986,13 @@ describe("a request that got no clear answer, once the eval is no longer running
     expect(within(dialog()).getByText(/may\s+already have been recorded/)).toBeTruthy();
     // No new extend can start now, so the warning does not speak of one: it says what discarding does.
     expect(within(dialog()).getByRole("status").textContent).toBe(
-      "Discarding only forgets the request here. If the server recorded it, the time was already added: Extensions under Limits and spend shows whether it was.",
+      "Discarding only forgets the request here; it does not undo it. Keep the request and Retry to learn whether the server recorded it.",
     );
     // Backing out keeps the request.
     fireEvent.click(within(dialog()).getByRole("button", { name: "Keep the earlier request" }));
     expect(document.activeElement).toBe(within(dialog()).getByRole("button", { name: RETRY }));
+    // Focus lands on Retry with no announcement of why nothing new can start, so Retry carries it.
+    expect(describedText(within(dialog()).getByRole("button", { name: RETRY }))).toBe(RETRY_NOT_RUNNING);
     expect(stored()).not.toBeNull();
 
     fireEvent.click(within(dialog()).getByRole("button", { name: "Discard the earlier request…" }));

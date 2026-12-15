@@ -180,6 +180,6 @@ func evalStatusError(status int, body []byte) error {
 		failure.Error += " [" + strings.Join(limits, ", ") + "]"
 	}
 	// Reason is the server's machine-readable code, so a command can branch on it instead of the message
-	// (`uzi eval extend` retries only the one ambiguous refusal, eval_extend_contended).
+	// (`uzi eval extend` retries the one ambiguous refusal, eval_extend_contended, beside reasonless transport failures).
 	return &uzicli.ExitError{Code: code, Err: fmt.Errorf("eval HTTP %d: %s", status, failure.Error), Reason: failure.Reason}
 }
