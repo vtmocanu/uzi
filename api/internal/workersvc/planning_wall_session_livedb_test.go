@@ -240,17 +240,95 @@ func TestPlanningWallRetainEchoLiveDB(t *testing.T) {
 
 	req.ClaimGeneration = &claim.ClaimGeneration
 	req.SessionID = oldSession
+	// A legacy replica overwrites A with B. The re-presentation still echoes A.
+	f.overwritePlanningWallSession(t, id, *oldSession)
 	f.mustPublish(id, req, 1)
+	echo := f.planningWallRow(t, id)
 	f.requeuePlanningWall(t, id)
 	claim = f.claimPlanningWall(t, id, 4)
-	requirePlanningWallOffer(t, "ordinary same-presentation echo", claim, "", true)
+	t.Run("ordinary_same_presentation_echo", func(t *testing.T) {
+		requirePlanningWallOffer(t, "ordinary same-presentation echo", claim, "", true)
+		requireNoPlanningWallSessionProof(t, echo)
+	})
 
-	const session = "planning-wall-new-gate"
-	req.ClaimGeneration = &claim.ClaimGeneration
-	req.SessionID = ptr(session)
-	f.mustPublish(id, req, 1)
+	t.Run("new_plan_publication", func(t *testing.T) {
+		const session = "planning-wall-new-gate"
+		fresh := gateReq(&claim.ClaimGeneration, uid())
+		fresh.PlanMd = ptr("# A new plan")
+		fresh.SessionID = ptr(session)
+		_, applied, rev, err := f.svc.SetStateReport(f.ctx, f.wkr, id, fresh)
+		if err != nil || !applied || rev != 2 {
+			t.Fatalf("new publication: applied=%t revision=%d err=%v, want applied at revision 2", applied, rev, err)
+		}
+		requirePlanningWallSessionProof(t, f.planningWallRow(t, id), session, claim.ClaimGeneration)
+		f.requeuePlanningWall(t, id)
+		requirePlanningWallOffer(t, "new plan publication", f.claimPlanningWall(t, id, 5), session, false)
+	})
+}
+
+func TestPlanningWallAdoptEchoLiveDB(t *testing.T) {
+	f := newGateFix(t, 3)
+	f.liveWorker()
+	id := f.newRun("issue")
+	running := f.obReport(t, id, StateRequest{State: "running", ClaimGeneration: i64(1)})
+	f.extendPlanningWall(t, f.planningWallPark(t, running))
+
+	claim := f.claimPlanningWall(t, id, 2)
+	requirePlanningWallOffer(t, "before the legacy publication", claim, "", true)
+	legacy := gateReq(nil, nil)
+	legacy.SessionID = nil
+	f.mustPublish(id, legacy, 1)
 	f.requeuePlanningWall(t, id)
-	requirePlanningWallOffer(t, "same presentation with a new session", f.claimPlanningWall(t, id, 5), session, false)
+
+	claim = f.claimPlanningWall(t, id, 3)
+	requirePlanningWallOffer(t, "before adoption", claim, "", true)
+	gate := f.row(id)
+	if gate.revision != 1 || gate.presentation != nil || len(f.presentations(id)) != 0 {
+		t.Fatalf("adoption premise: revision=%d presentation=%v, want an id-less gate at revision 1", gate.revision, gate.presentation)
+	}
+	adopt := gateReq(&claim.ClaimGeneration, uid())
+	adopt.AdoptGateRevision = i64(1)
+	f.overwritePlanningWallSession(t, id, *adopt.SessionID)
+	f.mustPublish(id, adopt, 1)
+	if got := f.presentations(id); len(got) != 1 || got[*adopt.PresentationID] != 1 {
+		t.Fatalf("adoption ledger = %v, want the new presentation ID at revision 1", got)
+	}
+	echo := f.planningWallRow(t, id)
+	f.requeuePlanningWall(t, id)
+	requirePlanningWallOffer(t, "existing-gate adoption echo", f.claimPlanningWall(t, id, 4), "", true)
+	requireNoPlanningWallSessionProof(t, echo)
+}
+
+func (f *gateFix) overwritePlanningWallSession(t *testing.T, id uuid.UUID, original string) {
+	t.Helper()
+	const replacement = "planning-wall-legacy-overwrite"
+	before := f.planningWallRow(t, id)
+	if before.SessionID.String != original || !before.SessionID.Valid {
+		t.Fatalf("legacy overwrite premise: session=%v, want original %q", before.SessionID, original)
+	}
+	f.exec(`UPDATE runs SET session_id = $2 WHERE id = $1`, id, replacement)
+	after := f.planningWallRow(t, id)
+	if !after.SessionID.Valid || after.SessionID.String != replacement {
+		t.Fatalf("legacy overwrite: session=%v, want %q", after.SessionID, replacement)
+	}
+	requireNoPlanningWallSessionProof(t, after)
+}
+
+func requireNoPlanningWallSessionProof(t *testing.T, run store.Run) {
+	t.Helper()
+	if run.PlanningWallSessionProofGeneration.Valid || run.PlanningWallSessionProofID.Valid {
+		t.Fatalf("unexpected session proof: generation=%v session=%v", run.PlanningWallSessionProofGeneration, run.PlanningWallSessionProofID)
+	}
+}
+
+func requirePlanningWallSessionProof(t *testing.T, run store.Run, session string, generation int64) {
+	t.Helper()
+	if !run.SessionID.Valid || run.SessionID.String != session ||
+		!run.PlanningWallSessionProofGeneration.Valid || run.PlanningWallSessionProofGeneration.Int64 != generation ||
+		!run.PlanningWallSessionProofID.Valid || run.PlanningWallSessionProofID.String != session {
+		t.Fatalf("stored session=%v proof=(%v,%v), want session %q proven at generation %d",
+			run.SessionID, run.PlanningWallSessionProofGeneration, run.PlanningWallSessionProofID, session, generation)
+	}
 }
 
 func TestPlanningWallBareResumeInvalidatesProofLiveDB(t *testing.T) {
@@ -280,4 +358,330 @@ func TestPlanningWallBareResumeInvalidatesProofLiveDB(t *testing.T) {
 			queued.PlanningWallGeneration, queued.PlanningWallSessionProofGeneration, parked.ClaimGeneration)
 	}
 	requirePlanningWallOffer(t, "second wall resume with same previously proven ID", f.claimPlanningWall(t, id, 3), "", true)
+}
+
+func newPlanningWallFenceFixture(t *testing.T, approved bool) (*gateFix, store.Run) {
+	t.Helper()
+	f := newGateFix(t, 3)
+	f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1, capability.WallParkV1)
+	f.liveWorker()
+	id := f.newRun("issue")
+	if approved {
+		f.mustPublish(id, gateReq(i64(1), uid()), 1)
+		f.obApprove(t, id, 1, 1)
+	}
+	claimContext, err := f.q.GetRunClaimContext(f.ctx, id)
+	if err != nil || claimContext.HumanPlanApproved != approved {
+		t.Fatalf("wall-park premise: applied plan approval=%t err=%v, want %t", claimContext.HumanPlanApproved, err, approved)
+	}
+	running := f.obReport(t, id, StateRequest{State: "running", ClaimGeneration: i64(1)})
+	parked := f.planningWallPark(t, running)
+	f.requirePlanningWallFenceRow(t, parked, "paused", 1, 0)
+	return f, parked
+}
+
+// A worker-originated park keeps ownership and the unreleased generation. Extend
+// clears the hold and queues that same flight, with a marker for planning only.
+func (f *gateFix) requirePlanningWallFenceRow(t *testing.T, run store.Run, status string, generation, marker int64) {
+	t.Helper()
+	if run.Status != status || run.Harness != "claude" || run.ClaimGeneration != generation ||
+		run.WorkerID != pgconv.UUID(f.wkr.ID) || run.ClaimReleasedAt.Valid {
+		t.Fatalf("fence premise: status=%q harness=%q gen=%d worker=%v released=%v, want %s/claude/%d owned by %s with unreleased claim",
+			run.Status, run.Harness, run.ClaimGeneration, run.WorkerID, run.ClaimReleasedAt, status, generation, f.wkr.ID)
+	}
+	if status == "paused" && (!run.HoldReason.Valid || run.HoldReason.String != "budget_exhausted") ||
+		status == "queued" && run.HoldReason.Valid {
+		t.Fatalf("fence premise: status=%q hold_reason=%v", status, run.HoldReason)
+	}
+	if status != "paused" && (run.PlanningWallGeneration.Valid != (marker != 0) || run.PlanningWallGeneration.Int64 != marker) {
+		t.Fatalf("fence premise: planning_wall_generation=%v, want %d (0 means NULL)", run.PlanningWallGeneration, marker)
+	}
+}
+
+func (f *gateFix) requirePlanningWallRowUnchanged(t *testing.T, before store.Run) {
+	t.Helper()
+	after := f.planningWallRow(t, before.ID)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatalf("run row changed: status %q -> %q, session %v -> %v, updated_at %v -> %v, gate revision %d -> %d, refusals (%d,%v) -> (%d,%v)",
+			before.Status, after.Status, before.SessionID, after.SessionID, before.UpdatedAt, after.UpdatedAt,
+			before.GateRevision, after.GateRevision, before.GateRefusalCount, before.GateRefusalGeneration,
+			after.GateRefusalCount, after.GateRefusalGeneration)
+	}
+}
+
+func (f *gateFix) refusePlanningWallReport(t *testing.T, before store.Run, req StateRequest) {
+	t.Helper()
+	run, applied, err := f.svc.SetState(f.ctx, f.wkr, before.ID, req)
+	if applied || (err != nil && !errors.Is(err, ErrStaleClaim)) || (err == nil && run.Status != before.Status) {
+		t.Errorf("SetState(%s): status=%q applied=%t err=%v, want refusal on %s", req.State, run.Status, applied, err, before.Status)
+	}
+	f.requirePlanningWallRowUnchanged(t, before)
+}
+
+func TestPlanningWallLateReportsLiveDB(t *testing.T) {
+	requests := []StateRequest{
+		// A lost-ACK retry can omit require_running while still carrying the old generation.
+		{State: "awaiting_input", OpenQuestionID: ptr("late-question"), SessionID: ptr("late-input-session")},
+		gateReq(nil, uid()),
+	}
+	for _, report := range requests {
+		t.Run(report.State+"_before_extend", func(t *testing.T) {
+			req := report
+			f, parked := newPlanningWallFenceFixture(t, false)
+			req.ClaimGeneration = &parked.ClaimGeneration
+			f.refusePlanningWallReport(t, parked, req)
+		})
+		t.Run(report.State+"_after_extend", func(t *testing.T) {
+			req := report
+			f, parked := newPlanningWallFenceFixture(t, false)
+			f.extendPlanningWall(t, parked)
+			queued := f.planningWallRow(t, parked.ID)
+			f.requirePlanningWallFenceRow(t, queued, "queued", 1, 1)
+			req.ClaimGeneration = &parked.ClaimGeneration
+			f.refusePlanningWallReport(t, queued, req)
+		})
+		t.Run(report.State+"_newer_claim", func(t *testing.T) {
+			req := report
+			f, parked := newPlanningWallFenceFixture(t, false)
+			f.extendPlanningWall(t, parked)
+			claim := f.claimPlanningWall(t, parked.ID, 2)
+			requirePlanningWallOffer(t, "newer claim before its report", claim, "", true)
+			const session = "planning-wall-current-report"
+			req.ClaimGeneration = &claim.ClaimGeneration
+			req.SessionID = ptr(session)
+			reported := f.obReport(t, parked.ID, req)
+			if reported.Status != req.State {
+				t.Fatalf("current report: status=%q, want %q", reported.Status, req.State)
+			}
+			requirePlanningWallSessionProof(t, f.planningWallRow(t, parked.ID), session, claim.ClaimGeneration)
+		})
+	}
+}
+
+func TestPlanningWallHistoricalReportLiveDB(t *testing.T) {
+	f := newGateFix(t, 3)
+	f.liveWorker()
+	id := f.newRun("issue")
+	historical := gateReq(i64(1), uid())
+	current := gateReq(i64(1), uid())
+	f.mustPublish(id, historical, 1)
+	f.mustPublish(id, current, 2)
+	f.requeuePlanningWall(t, id)
+
+	claim := f.claimPlanningWall(t, id, 2)
+	if claim.PlanApproved {
+		t.Fatal("historical report premise: a plan was approved before the planning wall park")
+	}
+	running := f.obReport(t, id, StateRequest{State: "running", ClaimGeneration: &claim.ClaimGeneration})
+	parked := f.planningWallPark(t, running)
+	f.requirePlanningWallFenceRow(t, parked, "paused", 2, 0)
+	f.extendPlanningWall(t, parked)
+	queued := f.planningWallRow(t, id)
+	f.requirePlanningWallFenceRow(t, queued, "queued", 2, 2)
+	ledger := f.presentations(id)
+	if queued.GateRevision != 2 || queued.GatePresentationID != pgconv.UUID(*current.PresentationID) ||
+		len(ledger) != 2 || ledger[*historical.PresentationID] != 1 || ledger[*current.PresentationID] != 2 ||
+		queued.GateRefusalCount != 0 || queued.GateRefusalGeneration.Valid {
+		t.Fatalf("historical report premise: current gate=(%v,%d) history=%v refusals=(%d,%v)",
+			queued.GatePresentationID, queued.GateRevision, ledger, queued.GateRefusalCount, queued.GateRefusalGeneration)
+	}
+
+	// The presentation really is historical, but the wall fence must win before
+	// classification can charge this generation a refusal.
+	historical.ClaimGeneration = &claim.ClaimGeneration
+	f.refusePlanningWallReport(t, queued, historical)
+}
+
+func TestPlanningWallDirectLateReportsLiveDB(t *testing.T) {
+	const session = "planning-wall-direct-report"
+	for _, tc := range []struct {
+		name, status string
+		write        func(*gateFix, store.Run) (int64, error)
+	}{
+		{"SetRunAwaitingInput", "awaiting_input", func(f *gateFix, r store.Run) (int64, error) {
+			return f.q.SetRunAwaitingInput(f.ctx, store.SetRunAwaitingInputParams{
+				ID: r.ID, WorkerID: pgconv.UUID(f.wkr.ID), OpenQuestionID: pgconv.TextOrNull("direct-late-question"),
+				SessionID: pgconv.TextOrNull(session), SessionReportGeneration: pgconv.Int8Ptr(&r.ClaimGeneration),
+			})
+		}},
+		{"SetRunAwaitingApproval", "awaiting_approval", func(f *gateFix, r store.Run) (int64, error) {
+			gen := pgconv.Int8Ptr(&r.ClaimGeneration)
+			return f.q.SetRunAwaitingApproval(f.ctx, store.SetRunAwaitingApprovalParams{
+				ID: r.ID, WorkerID: pgconv.UUID(f.wkr.ID), PlanMd: pgconv.TextOrNull("# Direct report"),
+				ClaimGeneration: gen, SessionID: pgconv.TextOrNull(session), SessionReportGeneration: gen,
+			})
+		}},
+	} {
+		t.Run(tc.name+"_after_extend", func(t *testing.T) {
+			f, parked := newPlanningWallFenceFixture(t, false)
+			f.extendPlanningWall(t, parked)
+			queued := f.planningWallRow(t, parked.ID)
+			f.requirePlanningWallFenceRow(t, queued, "queued", 1, 1)
+			if n, err := tc.write(f, queued); err != nil || n != 0 {
+				t.Errorf("%s on the old flight: rows=%d err=%v, want 0 rows", tc.name, n, err)
+			}
+			f.requirePlanningWallRowUnchanged(t, queued)
+		})
+		t.Run(tc.name+"_newer_claim", func(t *testing.T) {
+			f, parked := newPlanningWallFenceFixture(t, false)
+			f.extendPlanningWall(t, parked)
+			f.claimPlanningWall(t, parked.ID, 2)
+			claimed := f.planningWallRow(t, parked.ID)
+			f.requirePlanningWallFenceRow(t, claimed, "claimed", 2, 1)
+			if n, err := tc.write(f, claimed); err != nil || n != 1 {
+				t.Fatalf("%s on the new flight: rows=%d err=%v, want 1 row", tc.name, n, err)
+			}
+			after := f.planningWallRow(t, parked.ID)
+			if after.Status != tc.status {
+				t.Fatalf("%s after the new claim: status=%q, want %q", tc.name, after.Status, tc.status)
+			}
+			requirePlanningWallSessionProof(t, after, session, claimed.ClaimGeneration)
+		})
+	}
+}
+
+func TestPlanningWallReadoptLiveDB(t *testing.T) {
+	for _, path := range []struct {
+		name    string
+		readopt func(*gateFix, *testing.T, store.Run, bool)
+	}{
+		{"Heartbeat", func(f *gateFix, t *testing.T, r store.Run, _ bool) {
+			f.planningWallHeartbeat(t, r)
+		}},
+		{"FrozenReadoptRunsFromSnapshot", func(f *gateFix, t *testing.T, r store.Run, want bool) {
+			f.planningWallDirectReadopt(t, r, true, want)
+		}},
+		{"ReadoptRunsFromSnapshot", func(f *gateFix, t *testing.T, r store.Run, want bool) {
+			f.planningWallDirectReadopt(t, r, false, want)
+		}},
+	} {
+		t.Run(path.name+"_after_extend", func(t *testing.T) {
+			f, parked := newPlanningWallFenceFixture(t, false)
+			f.extendPlanningWall(t, parked)
+			queued := f.planningWallRow(t, parked.ID)
+			f.requirePlanningWallFenceRow(t, queued, "queued", 1, 1)
+			path.readopt(f, t, queued, false)
+			f.requirePlanningWallRowUnchanged(t, queued)
+		})
+		t.Run(path.name+"_newer_claim", func(t *testing.T) {
+			f, parked := newPlanningWallFenceFixture(t, false)
+			f.extendPlanningWall(t, parked)
+			claim := f.claimPlanningWall(t, parked.ID, 2)
+			f.obReport(t, parked.ID, StateRequest{State: "running", ClaimGeneration: &claim.ClaimGeneration})
+			f.requeuePlanningWall(t, parked.ID)
+			queued := f.planningWallRow(t, parked.ID)
+			f.requirePlanningWallFenceRow(t, queued, "queued", 2, 1)
+			path.readopt(f, t, queued, true)
+			f.requirePlanningWallFenceRow(t, f.planningWallRow(t, parked.ID), "running", 2, 1)
+		})
+	}
+}
+
+func (f *gateFix) planningWallHeartbeat(t *testing.T, run store.Run) {
+	t.Helper()
+	const epoch = int64(1)
+	nonce := uuid.NewString()
+	f.exec(`UPDATE workers SET snapshot_register_nonce = $2, snapshot_epoch = 0 WHERE id = $1`, f.wkr.ID, nonce)
+	if _, err := f.svc.Heartbeat(f.ctx, f.wkr, nil, nil, &ActiveSnapshot{
+		SnapshotEpoch: epoch, RegisterNonce: nonce,
+		Active: []ActiveRunEntry{entry(run.ID, run.ClaimGeneration, "running", false)},
+	}); err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+	worker, err := f.q.GetWorkerByID(f.ctx, f.wkr.ID)
+	if err != nil || worker.SnapshotEpoch != epoch {
+		t.Fatalf("persisted heartbeat: epoch=%d err=%v, want accepted epoch %d", worker.SnapshotEpoch, err, epoch)
+	}
+	f.requirePlanningWallListing(t, run, epoch)
+}
+
+func (f *gateFix) requirePlanningWallListing(t *testing.T, run store.Run, epoch int64) {
+	t.Helper()
+	var gotGen, gotEpoch int64
+	var phase string
+	var pending bool
+	err := f.pool.QueryRow(f.ctx, `SELECT claim_generation, snapshot_epoch, phase, terminal_pending
+		FROM worker_active_runs WHERE worker_id = $1 AND run_id = $2`, f.wkr.ID, run.ID).
+		Scan(&gotGen, &gotEpoch, &phase, &pending)
+	if err != nil || gotGen != run.ClaimGeneration || gotEpoch != epoch || phase != "running" || pending {
+		t.Fatalf("readopt listing: gen=%d epoch=%d phase=%q pending=%t err=%v, want live running/%d at epoch %d",
+			gotGen, gotEpoch, phase, pending, err, run.ClaimGeneration, epoch)
+	}
+}
+
+func (f *gateFix) planningWallDirectReadopt(t *testing.T, run store.Run, frozen, wantReadopt bool) {
+	t.Helper()
+	// Seed the live listing without Heartbeat, which would try to readopt it first.
+	f.exec(`INSERT INTO worker_active_runs (worker_id, run_id, claim_generation, phase, terminal_pending, snapshot_epoch, reported_at)
+		VALUES ($1, $2, $3, 'running', false, 1, now())`, f.wkr.ID, run.ID, run.ClaimGeneration)
+	f.requirePlanningWallListing(t, run, 1)
+
+	tx, err := f.pool.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(f.ctx) }()
+	q := store.New(tx)
+	if err := optInRunFences(f.ctx, q, f.wkr.ID, false); err != nil {
+		t.Fatal(err)
+	}
+	wantRows := 0
+	if wantReadopt {
+		wantRows = 1
+	}
+	if frozen {
+		locks, err := captureWorkerRecoveryLocks(f.ctx, q, f.wkr.ID, []validatedEntry{{runID: run.ID}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ledger, parents, err := locks.parameters()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var targets []store.LockWorkerRecoveryParentsRow
+		if err := json.Unmarshal(ledger, &targets); err != nil {
+			t.Fatal(err)
+		}
+		if len(parents) != 1 || parents[0] != run.ID || len(targets) != 1 ||
+			targets[0].ID != run.ID || targets[0].ClaimGeneration != run.ClaimGeneration {
+			t.Fatalf("readopt lock premise: targets=%s parents=%v, want %s at generation %d", ledger, parents, run.ID, run.ClaimGeneration)
+		}
+		rows, err := q.FrozenReadoptRunsFromSnapshot(f.ctx, store.FrozenReadoptRunsFromSnapshotParams{
+			WorkerID: f.wkr.ID, FrozenTargets: ledger, LockedParentIds: parents,
+		})
+		if err != nil || len(rows) != wantRows {
+			t.Errorf("FrozenReadoptRunsFromSnapshot: rows=%v err=%v, want %d rows", rows, err, wantRows)
+		}
+	} else {
+		rows, err := q.ReadoptRunsFromSnapshot(f.ctx, f.wkr.ID)
+		if err != nil || len(rows) != wantRows {
+			t.Errorf("ReadoptRunsFromSnapshot: rows=%v err=%v, want %d rows", rows, err, wantRows)
+		}
+	}
+	if err := tx.Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPlanningWallApprovedImplementationLiveDB(t *testing.T) {
+	t.Run("existing_report_after_extend", func(t *testing.T) {
+		f, parked := newPlanningWallFenceFixture(t, true)
+		f.extendPlanningWall(t, parked)
+		queued := f.planningWallRow(t, parked.ID)
+		f.requirePlanningWallFenceRow(t, queued, "queued", 1, 0)
+		row := f.obReport(t, parked.ID, StateRequest{
+			State: "awaiting_input", ClaimGeneration: &queued.ClaimGeneration, OpenQuestionID: ptr("implementation-question"),
+		})
+		if row.Status != "awaiting_input" || row.OpenQuestionID.String != "implementation-question" {
+			t.Fatalf("approved implementation report: status=%q question=%v", row.Status, row.OpenQuestionID)
+		}
+	})
+	t.Run("existing_heartbeat_readopt_after_extend", func(t *testing.T) {
+		f, parked := newPlanningWallFenceFixture(t, true)
+		f.extendPlanningWall(t, parked)
+		queued := f.planningWallRow(t, parked.ID)
+		f.requirePlanningWallFenceRow(t, queued, "queued", 1, 0)
+		f.planningWallHeartbeat(t, queued)
+		f.requirePlanningWallFenceRow(t, f.planningWallRow(t, parked.ID), "running", 1, 0)
+	})
 }

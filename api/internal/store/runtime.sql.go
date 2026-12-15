@@ -23598,6 +23598,7 @@ WITH candidates AS MATERIALIZED (
   -- Issue #4838: nor may it revive a publication_forge_auth_rejected hold the owner Resumed (queued,
   -- same worker and generation): the fence holds until the next claim moves claim_generation.
   AND NOT (r.publication_auth_hold_generation IS NOT NULL AND r.publication_auth_hold_generation = r.claim_generation)
+  AND NOT (r.planning_wall_generation IS NOT NULL AND r.planning_wall_generation = r.claim_generation)
   AND (r.policy_outcome_id IS NULL OR r.policy_resolved_at IS NOT NULL)
   AND r.worker_id = $1
   AND r.status = 'queued'
@@ -23677,6 +23678,7 @@ WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AN
   -- Issue #4838: nor may it revive a publication_forge_auth_rejected hold the owner Resumed (queued,
   -- same worker and generation): the fence holds until the next claim moves claim_generation.
   AND NOT (r.publication_auth_hold_generation IS NOT NULL AND r.publication_auth_hold_generation = r.claim_generation)
+  AND NOT (r.planning_wall_generation IS NOT NULL AND r.planning_wall_generation = r.claim_generation)
   AND (r.policy_outcome_id IS NULL OR r.policy_resolved_at IS NOT NULL)
   AND r.worker_id = $1
   AND r.status = 'queued'
@@ -29385,6 +29387,7 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   -- owner's Resume (queued, same worker); a late same-generation report must not move the queued row.
   -- publication_auth_hold_generation = claim_generation is the fence; the next claim lifts it.
   AND NOT (status = 'queued' AND publication_auth_hold_generation IS NOT NULL AND publication_auth_hold_generation = claim_generation)
+  AND NOT (status = 'queued' AND planning_wall_generation IS NOT NULL AND planning_wall_generation = claim_generation)
 `
 
 type SetRunAwaitingApprovalParams struct {
@@ -29599,6 +29602,8 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   AND (policy_outcome_id IS NULL OR policy_resolved_at IS NOT NULL)
   AND id = $5 AND worker_id = $6 AND (kind <> 'cross_check' OR claim_generation > 0)
   AND NOT (status = 'paused' AND COALESCE(hold_reason = 'iteration_budget_exhausted', FALSE))
+  AND NOT (status = 'paused' AND COALESCE(hold_reason = 'budget_exhausted', FALSE))
+  AND NOT (status = 'queued' AND planning_wall_generation IS NOT NULL AND planning_wall_generation = claim_generation)
   AND claim_released_at IS NULL
   AND status NOT IN ('completed', 'failed', 'cancelled')
   -- PRD #1733: a late report from the parking flight must not turn an owner-facing provider hold

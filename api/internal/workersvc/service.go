@@ -5888,9 +5888,10 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			approvalParams.SizeClass = pgtype.Text{}
 			approvalParams.MilestonesCandidate = retainedMilestonesCandidate(decision.retained)
 		}
-		// Only the report can prove a session. A same-gate echo of the withheld
-		// session can re-present the plan without proving a replacement transcript.
-		if decision.class != gateClassRetain || !planningWallNeedsFreshSession(owned) || sessionID != owned.SessionID {
+		// Retaining or adopting an existing presentation can echo an earlier
+		// session. Those reports cannot establish proof, even if a legacy writer
+		// has since changed the session on the row.
+		if decision.class != gateClassRetain && decision.class != gateClassAdopt {
 			approvalParams.SessionReportGeneration = pgconv.Int8Ptr(req.ClaimGeneration)
 		}
 		rows, err = q.SetRunAwaitingApproval(ctx, approvalParams)
