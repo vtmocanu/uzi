@@ -3464,7 +3464,19 @@ UPDATE runs SET
             THEN sqlc.narg('plan_cross_check_diff_refusal')::text
         ELSE runs.plan_cross_check_diff_refusal END,
     status     = 'awaiting_approval',
-    status_since = now(),
+    -- Issue #5155: an owner revision re-presents the gate from awaiting_approval or
+    -- awaiting_input. The elapsed gate interval is banked here, in the same UPDATE that
+    -- restarts the clock, so the owner's think time and the revision turn never count
+    -- against the run's wall budget (SetRunRunning banks the final stretch on approval).
+    -- Keyed on the OLD row (every SET right-hand side sees the pre-update tuple): a first
+    -- presentation from running or claimed banks 0. GREATEST stops this write from moving
+    -- the boundary backwards when it commits after a writer that began later. The WHERE
+    -- clause is unchanged, so every fence still applies.
+    budget_paused_seconds = budget_paused_seconds
+        + CASE WHEN runs.status IN ('awaiting_approval', 'awaiting_input')
+               THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - runs.status_since))::int)
+               ELSE 0 END,
+    status_since = GREATEST(runs.status_since, now()),
     plan_md    = @plan_md,
     -- 🔴 PRD #209 D8 SAFETY FIX, carried in the SAME UPDATE that rewrites plan_md.
     -- plan_source describes the row's BIRTH; plan_md is MUTABLE, and this statement is
@@ -5802,7 +5814,16 @@ WHERE id = @id AND worker_id = @worker_id AND (kind <> 'cross_check' OR claim_ge
 -- window and an owner completion-continue can never resolve the wrong question.
 UPDATE runs SET
     status           = 'awaiting_input',
-    status_since     = now(),
+    -- Issue #5155: bank the elapsed gate interval when the old row was already at a human
+    -- gate (a clarification asked during an owner revision starts from awaiting_approval,
+    -- and a repeated park re-stamps awaiting_input). Keyed on the OLD row, so a park from
+    -- running or claimed banks 0. GREATEST stops this write from moving the boundary
+    -- backwards when it commits after a writer that began later. WHERE is unchanged.
+    budget_paused_seconds = budget_paused_seconds
+        + CASE WHEN runs.status IN ('awaiting_approval', 'awaiting_input')
+               THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - runs.status_since))::int)
+               ELSE 0 END,
+    status_since     = GREATEST(runs.status_since, now()),
     open_question_id = @open_question_id,
     completion_question_at = sqlc.narg('completion_question_at'),
     session_id       = COALESCE(sqlc.narg('session_id'), session_id),
@@ -5863,12 +5884,17 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
 -- budget_paused_seconds exactly as SetRunRunning banks a park->running transition. Postgres
 -- evaluates every SET right-hand side against the OLD row, so status_since is the park entry.
 --
+-- Issue #5155: status_since is GREATEST(runs.status_since, now()), not a plain now(). SetRunAwaitingInput
+-- and SetRunAwaitingApproval now bank the gate interval they leave, so this statement can commit after
+-- a same-gate write that began later and already moved status_since forward; a plain now() would move
+-- the boundary back and the next crediting write would count that span a second time.
+--
 -- Every run_user_inputs subquery binds i.run_id = runs.id: the other runs of the same worker may
 -- share a claim generation and gate revision, and a receipt of another run must never satisfy
 -- this run's predicate.
 UPDATE runs SET
     status                = 'awaiting_approval',
-    status_since          = now(),
+    status_since          = GREATEST(runs.status_since, now()),
     updated_at            = now(),
     open_question_id      = NULL,
     completion_question_at = NULL,

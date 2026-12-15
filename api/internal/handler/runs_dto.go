@@ -597,8 +597,12 @@ func runToDTO(r store.Run, priorityClass string, globalTimeout time.Duration, ex
 	// started. For a PAUSED row `end` is FROZEN at status_since (the park instant), so the figure
 	// does not drift upward while parked (it was banked into budget_paused only at resume, so a
 	// live now would otherwise creep — the #1497 fix). For every other started row `end` is now,
-	// aged client-side. It subtracts only BANKED pause time (budget_paused_seconds is credited at
-	// resume). The sweep and the health arm, which own the kill, run only while status='running'.
+	// aged client-side. It subtracts only BANKED pause time. budget_paused_seconds is credited
+	// when a gate interval ends: at resume, and (issue #5155) at each owner-revision re-present,
+	// where SetRunAwaitingApproval / SetRunAwaitingInput bank the interval they leave. So a row
+	// waiting at awaiting_approval or awaiting_input still counts its open interval in this
+	// figure, and the figure DROPS by that interval at each re-present, then grows again. The
+	// sweep and the health arm, which own the kill, run only while status='running'.
 	// Issue #2004: a TERMINAL run with a finished_at is frozen at that instant, so a completed or
 	// failed run's figure no longer creeps with the wall clock.
 	if r.StartedAt.Valid {
