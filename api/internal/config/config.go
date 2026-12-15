@@ -97,8 +97,8 @@ type Config struct {
 	// admission writer is upgraded).
 	EvalPairedAdmissionEnabled bool
 	// EvalWallExtendEnabled lets the owner extend a running eval's per-trial wall limit
-	// (POST /api/evals/{id}/extend). Enable it only after every API process and every
-	// worker that can claim an eval trial runs a release that carries eval_wall_extend_v1.
+	// (POST /api/evals/{id}/extend). Enable it only after every API and maintenance process
+	// runs this release and trials claimed under the previous release have settled.
 	// While off, an extend that is not a replay answers 409 eval_extend_disabled.
 	EvalWallExtendEnabled bool
 
