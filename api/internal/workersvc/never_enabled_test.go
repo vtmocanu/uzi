@@ -101,7 +101,7 @@ func TestNeverEnabledRepoRefusedBeforeForge(t *testing.T) {
 		fb := &fakeForges{f: &fakeForge{}}
 		svc := New(fs, newBox(t), testParams())
 		svc.SetForges(fb)
-		_, err := svc.CreatePromptRun(ctx, user, repo, uuid.New(), "t", "p", false, false, nil, nil, false, nil, nil)
+		_, err := svc.CreatePromptRun(ctx, user, repo, uuid.New(), "t", "p", false, false, nil, nil, false, nil, nil, "")
 		if !errors.Is(err, ErrRepoNeverEnabled) {
 			t.Fatalf("err = %v, want ErrRepoNeverEnabled", err)
 		}

@@ -1901,6 +1901,7 @@ type Run struct {
 	PublicationAuthHoldGeneration     pgtype.Int8        `json:"publication_auth_hold_generation"`
 	PlanExpiredAt                     pgtype.Timestamptz `json:"plan_expired_at"`
 	ProviderChoice                    pgtype.Text        `json:"provider_choice"`
+	OutputMode                        pgtype.Text        `json:"output_mode"`
 }
 
 type RunCompletionAttempt struct {

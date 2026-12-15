@@ -1159,6 +1159,7 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 			// straight off the run row — not re-derived from the schedule. false for every
 			// run that did not opt in, so omitempty keeps its claim byte-identical to today.
 			OverrideSubagentModel: run.OverrideSubagentModel,
+			OutputMode:            runOutputMode(run),
 			SkillMaxBytes:         s.p.SkillMaxBytes,
 			SkillsMaxPerRun:       s.p.SkillsMaxPerRun,
 			ToolPackages:          toolPackages,
@@ -1755,4 +1756,14 @@ func requireCodexCustomModelCapability(run store.Run, model string, caps []strin
 		return errCustomModelCapabilityMissing
 	}
 	return nil
+}
+
+// runOutputMode is the run's frozen prompt output mode for the claim (#5157); nil when the
+// column is NULL (legacy, unscheduled or CI-repair runs).
+func runOutputMode(run store.Run) *string {
+	if !run.OutputMode.Valid {
+		return nil
+	}
+	v := run.OutputMode.String
+	return &v
 }
