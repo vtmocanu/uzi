@@ -9,6 +9,7 @@ import {
   CodexBoundaryError, CodexExecutionSafetyImpl, createCodexExecutionSafety,
   type BoundarySeams, type ReconcileBeforeBoundary,
 } from "../src/codex/safety.js";
+import { SupervisedChildExitTimeoutError } from "../src/codex/launcher.js";
 import { ExecutionRegistry, newLocalExecutionEpoch, type ReapOutcome, type RegisteredRoot, type RootKind } from "../src/codex/registry.js";
 import type { BoundaryPermit, BoundaryRequest, RaisableDeadline } from "../src/harness.js";
 import { TrustedExecutionRefusal } from "../src/trusted-execution-refusal.js";
@@ -350,6 +351,29 @@ describe("a raise in each stage of the boundary", () => {
     await checked;
   });
 
+  it("an unrelated quiesce failure held until after the boundary's own timer recorded a cut carries no cut", async t => {
+    const gate = defer();
+    let fireTimer: (() => void) | undefined;
+    const { safety } = virtualSafety(t, 82, {
+      quiesce: async () => { await gate.promise; return { kind: "incomplete", errors: [{ category: "protocol", message: "a callback never settled" }] }; },
+      // The boundary's own timer is fired by hand, so the clock has not reached the bound when the quiesce ends.
+      armDeadline: (_request, _ms, fire) => { fireTimer = fire; return () => { fireTimer = undefined; }; },
+    });
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "quiesce");
+      assert.equal(live.cuts.length, 1, "the timer did record a cut at the old deadline");
+      assert.equal(error.wallCut, undefined, "but the failure does not carry it: it is not what ended the step");
+      return true;
+    });
+    await settle();
+    fireTimer!();
+    gate.resolve();
+    await checked;
+  });
+
   it("reap ending before the old deadline: the action then runs past it on the raised deadline", async t => {
     const gate = defer();
     const { safety } = virtualSafety(t, 74, {
@@ -413,13 +437,16 @@ describe("a boundary child follows the raised deadline only when it was launched
   const childRequest = { argv: ["/usr/bin/git", "status"], cwd: "/tmp", env: {}, identity: "worker_pat" as const };
 
   /** A real registry and safety whose child waits for its own deadline argument, in virtual time. The child's root reaps
-   *  clean only on a positive budget, like a real reap that is handed none, and records each budget it was given. */
-  function withChild(t: TestContext, epoch: number) {
+   *  clean only on a positive budget, like a real reap that is handed none, and records each budget it was given. Its wait
+   *  fails with the launcher's typed exit timeout at that deadline, as the real supervisor's does (`stopsAtDeadline: false`
+   *  leaves it running past it), or earlier, for a reason of its own, when `fail` opens. `now` replaces the safety's clock. */
+  function withChild(t: TestContext, epoch: number, over: { stopsAtDeadline?: boolean; now?: () => number } = {}) {
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
     const registry = new ExecutionRegistry(newLocalExecutionEpoch(epoch));
     const budgets: number[] = [];
     const reapBudgets: number[] = [];
     const release = defer();
+    const fail = defer();
     const strictRoot = () => new FakeRoot("boundary_action", async deadlineMs => {
       reapBudgets.push(deadlineMs);
       return deadlineMs > 0 ? { ok: true } : { ok: false, error: { category: "timeout", message: "reap was given no budget" } };
@@ -432,11 +459,14 @@ describe("a boundary child follows the raised deadline only when it was launched
           budgets.push(deadlineMs);
           return Promise.race([
             release.promise.then(() => ({ code: 0 })),
-            new Promise<{ code: number }>((_resolve, reject) => { setTimeout(() => reject(new Error("child wait timed out")), deadline); }),
+            fail.promise.then((): { code: number } => { throw new Error("the child failed for its own reason"); }),
+            new Promise<{ code: number }>((_resolve, reject) => {
+              if (over.stopsAtDeadline !== false) setTimeout(() => reject(new SupervisedChildExitTimeoutError(deadline)), deadline);
+            }),
           ]);
         },
-      }));
-    return { registry, safety, budgets, reapBudgets, release };
+      }), undefined, over.now);
+    return { registry, safety, budgets, reapBudgets, release, fail };
   }
 
   it("a child launched after the raise gets the raised budget and runs to completion past the old deadline", async t => {
@@ -476,9 +506,54 @@ describe("a boundary child follows the raised deadline only when it was launched
     t.mock.timers.tick(100);
     await checked;
     assert.deepEqual(live.cuts, [{ bound: 100 }], "the child's own bound, the one it was launched with");
-    assert.match((failure as Error).message, /child wait timed out/, "the child's own failure, not a cleanup failure that replaced it");
+    assert.ok(failure instanceof SupervisedChildExitTimeoutError, "the child's own typed timeout, not a cleanup failure that replaced it");
     assert.equal(cutOf(failure), live.cuts[0], "the child's failure carries the cut by identity");
     assert.deepEqual(reapBudgets, [400], "the child's reap ran on the raised deadline, not on the spent one");
+  });
+
+  // The cut follows the cause of the child's failure, never the time it is handled at.
+  it("a child that fails for an unrelated reason after its bound passed carries no cut", async t => {
+    const { safety, fail } = withChild(t, 80, { stopsAtDeadline: false });
+    const live = liveDeadline(100);
+    const launched = defer();
+    let failure: unknown;
+    const done = safety.withBoundary(request(live.view), async permit => {
+      const child = await safety.spawnBoundaryProcess(permit, { ...childRequest });
+      launched.resolve();
+      try { await child.completed; } catch (error) { failure = error; throw error; }
+    });
+    const checked = assert.rejects(done);
+    await launched.promise;
+    live.raise(500);
+    await settle();
+    t.mock.timers.tick(150);
+    fail.resolve();
+    await checked;
+    assert.match((failure as Error).message, /the child failed for its own reason/, "the child's own failure");
+    assert.equal(cutOf(failure), undefined, "handled after the child's bound, but not what that bound ended");
+    assert.equal(live.cuts.length, 0, "no cut was recorded for it");
+  });
+
+  it("a child stopped by the supervisor's typed timeout carries its bound's cut, though the safety's clock still reads before the bound", async t => {
+    // The timeout's timer starts from the event loop's cached time, so it can fire before the clock reaches the bound.
+    const { safety } = withChild(t, 81, { now: () => 0 });
+    const live = liveDeadline(100);
+    const launched = defer();
+    let failure: unknown;
+    const done = safety.withBoundary(request(live.view), async permit => {
+      const child = await safety.spawnBoundaryProcess(permit, { ...childRequest });
+      launched.resolve();
+      try { await child.completed; } catch (error) { failure = error; throw error; }
+    });
+    const checked = assert.rejects(done);
+    await launched.promise;
+    live.raise(500);
+    await settle();
+    t.mock.timers.tick(100);
+    await checked;
+    assert.ok(failure instanceof SupervisedChildExitTimeoutError);
+    assert.deepEqual(live.cuts, [{ bound: 100 }], "the child's own bound");
+    assert.equal(cutOf(failure), live.cuts[0], "the typed timeout carries the cut by identity");
   });
 
   it("a child launched before the raise that exits after the old deadline is reaped on the raised one", async t => {

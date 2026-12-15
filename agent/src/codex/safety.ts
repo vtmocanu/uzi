@@ -1218,14 +1218,17 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
     completed = (async (): Promise<{ readonly code: number; readonly softTimedOut?: true }> => {
       let terminal: { readonly code: number } | undefined;
       let terminalError: unknown;
+      // Issue #5142: the refusal this child's own bound threw below, so the catch can tell it from any other failure by identity.
+      let boundRefusal: unknown;
       try {
         if (this.now() >= childDeadlineAt) {
           if (request.recoverableTimeout && !permit.signal.aborted && this.remainingMs(this.currentDeadlineAt) > 0) {
             throw new SupervisedChildExitTimeoutError(request.timeoutMs);
           }
           const message = "boundary process child deadline exceeded during launch";
-          throw capture?.signal.aborted
+          boundRefusal = capture?.signal.aborted
             ? new CaptureOperationRevokedError(message, capture.signal) : new TrustedExecutionRefusal(message);
+          throw boundRefusal;
         }
         terminal = await this.waitChildOrAbort(
           launched,
@@ -1237,8 +1240,13 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
         );
       } catch (error) {
         terminalError = error;
-        if (wallBound !== undefined && !permit.signal.aborted && this.now() >= childDeadlineAt &&
-            typeof error === "object" && error !== null) {
+        // Issue #5142: the child's failure carries its bound's cut only when that bound caused it: the launch refusal above, or
+        // the launcher's typed wait timeout (`SupervisedChildExitTimeoutError`, raised by the wait this child was given
+        // `childDeadlineAt - now` for). Time is never the evidence, in either direction: a Node timer armed from `Date.now()`
+        // was seen to fire while `Date.now()` still read a millisecond short of its bound, so a time test can miss the
+        // bound's own stop; and an unrelated failure handled after that bound is not what the bound ended.
+        if (wallBound !== undefined && !permit.signal.aborted && typeof error === "object" && error !== null &&
+            (error === boundRefusal || error instanceof SupervisedChildExitTimeoutError)) {
           const cut = this.noteWallCut?.(wallBound);
           if (cut !== undefined) {
             try { Object.defineProperty(error, "wallCut", { value: cut, configurable: true }); } catch { /* sealed: unmarked */ }

@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { PassThrough } from "node:stream";
+import { SupervisedChildExitTimeoutError } from "../src/codex/launcher.js";
 import { EvalArtifactUploadUnknownError } from "../src/eval-trial.js";
 import type { RunContext } from "../src/executor.js";
 import { LeadConfigReporter } from "../src/lead-config-report.js";
@@ -239,11 +240,16 @@ describe("a Codex capture follows an extended wall through the second boundary",
 });
 
 /**
- * One flight in which the first boundary child that `pick` selects (by its argv) never exits by itself: the supervisor stops
- * it at the deadline it was launched with, after the owner's later deadline was delivered and armed. Its root reaps clean
- * only on a positive budget, as a real reap handed none does not. The failure must be the wall's, cut at the old deadline.
+ * One flight in which the first boundary child that `pick` selects (by its argv) never exits by itself: the owner's later
+ * deadline is delivered and armed while it runs, and `stop` then ends its wait. `stop` is handed the wait budget the supervisor
+ * gave the child (the time to the deadline it was launched with) and answers how long after that budget the wait fails, and
+ * with what. Its root reaps clean only on a positive budget, as a real reap handed none does not.
  */
-async function heldChildFlight(pick: (argv: readonly string[]) => boolean, wallInMs: number): Promise<void> {
+async function runHeldChild(
+  pick: (argv: readonly string[]) => boolean,
+  wallInMs: number,
+  stop: (waitMs: number) => { readonly afterMs: number; readonly error: Error },
+) {
   const wallMs = Date.now() + wallInMs;
   const original = stamp(wallMs);
   const claim = trialClaim(original);
@@ -268,13 +274,14 @@ async function heldChildFlight(pick: (argv: readonly string[]) => boolean, wallI
           dispose: async () => undefined,
         },
         stdin: new PassThrough(), stdout, stderr,
-        waitChild: deadlineMs => new Promise((_resolve, reject) => {
+        waitChild: waitMs => new Promise((_resolve, reject) => {
+          const { afterMs, error } = stop(waitMs);
           setTimeout(() => {
             // The stopped child's pipes close with it.
             stdout.end();
             stderr.end();
-            reject(new Error("the held child was stopped at its deadline"));
-          }, deadlineMs);
+            reject(error);
+          }, waitMs + afterMs);
         }),
       };
     },
@@ -287,6 +294,13 @@ async function heldChildFlight(pick: (argv: readonly string[]) => boolean, wallI
   assert.ok(Date.now() < wallMs, "the delivery arrived before the child's bound");
   await run;
   assert.ok(held, "a capture child was launched");
+  return { claim, original, delivered, reapBudgets };
+}
+
+/** The launcher stops a child at the deadline it was launched with, and raises its typed exit timeout: the failure must be the wall's. */
+async function heldChildFlight(pick: (argv: readonly string[]) => boolean, wallInMs: number): Promise<void> {
+  const { claim, original, delivered, reapBudgets } = await runHeldChild(pick, wallInMs,
+    waitMs => ({ afterMs: 0, error: new SupervisedChildExitTimeoutError(waitMs) }));
   const last = lastReport(claim.run_id);
   assert.equal(last?.status, "failed");
   assert.equal(last?.failure_reason, "wall_exceeded", "the child's failure carries the cut of the bound that stopped it");
@@ -306,6 +320,19 @@ async function heldChildFlight(pick: (argv: readonly string[]) => boolean, wallI
 describe("a Codex capture child launched before a delivery ends on the bound it was launched with", () => {
   test("stopped at the old deadline after a later one was armed: wall_exceeded at the old deadline, the delivery refused, acknowledged before the report", async () => {
     await heldChildFlight(() => true, 3500);
+  });
+
+  // The child's failure is the wall's by its cause, never by the time it is handled at: a child that fails for another reason
+  // only after the bound it was launched with has passed is not what that bound ended, so the capture keeps its own reason.
+  test("failed for an unrelated reason after the old deadline passed: artifact_capture, with no stop deadline and no upload", async () => {
+    const { claim } = await runHeldChild(() => true, 3500,
+      () => ({ afterMs: 150, error: new Error("the held child failed for its own reason") }));
+    const last = lastReport(claim.run_id);
+    assert.equal(last?.status, "failed");
+    assert.equal(last?.failure_reason, "artifact_capture", "an unrelated failure is not the wall's, however late it is handled");
+    assert.ok(!("eval_wall_stopped_at" in last!));
+    assert.ok(ackBodies(claim.run_id).every(body => !("refused_deadline_at" in body)), "no delivery was refused for a cut that did not happen");
+    assert.equal(hooks.uploads.length, 0);
   });
 });
 
@@ -411,6 +438,41 @@ describe("a Codex failure is the wall's only when it carries the cut, not when a
       deadline.fire();
     } finally {
       release.open();
+    }
+    await run;
+    const last = lastReport(claim.run_id);
+    assert.equal(last?.status, "failed");
+    assert.equal(last?.failure_reason, "artifact_capture");
+    assert.ok(!("eval_wall_stopped_at" in last!));
+    assert.equal(hooks.uploads.length, 0);
+    assert.equal(rig.boundaries.length, 1, "the second boundary never started");
+  });
+
+  test("an unrelated quiescence failure after the boundary's own deadline fired keeps its reason, with no stop deadline", async () => {
+    const wallMs = Date.now() + 3500;
+    const claim = trialClaim(stamp(wallMs));
+    const delivered = stamp(wallMs + 60_000, "789");
+    const deadline = manualDeadline("finalize");
+    const rig = codexRig({ armDeadline: deadline.armDeadline });
+    let accepted: ReturnType<CodexRig["registry"]["reserveLaunch"]> | undefined;
+    // An accepted child turn that never settles: the boundary's quiesce waits on it until the test ends the wait.
+    const executor = codexExecutor(rig, async ctx => {
+      writeWork(ctx);
+      accepted = rig.registry.reserveLaunch("provider");
+      return { branch: ctx.branch };
+    });
+    const run = startRunner(executor).execute(claim);
+    try {
+      await Promise.race([until(() => rig.registry.state() === "closing", "the first boundary to wait in its quiesce"),
+        run.then(() => { throw new Error("execute settled before the quiesce wait"); })]);
+      api.deliverEvalWall(claim.run_id, delivered);
+      await until(() => deadline.armed() >= 2, "the boundary to re-arm for the raised deadline");
+      // The boundary's own timer fires: it records a cut at the raised bound and aborts the permit. Its clock has not passed it.
+      deadline.fire();
+      // Only now does the quiesce end, for a reason of its own: a fault that poisons the registry during the wait.
+      rig.registry.poison({ category: "protocol", message: "an unrelated fault during the quiesce wait" });
+    } finally {
+      if (accepted?.kind === "reserved") rig.registry.cancelReservation(accepted.reservation);
     }
     await run;
     const last = lastReport(claim.run_id);
