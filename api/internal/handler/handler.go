@@ -783,6 +783,13 @@ func New(pool *pgxpool.Pool, q *store.Queries, cfg config.Config, box *secretbox
 		hd.evalSvc.SetGradeAdmission(cfg.EvalGradingEnabled)
 		hd.evalSvc.SetPairedAdmission(cfg.EvalPairedAdmissionEnabled)
 		hd.evalSvc.SetTrialWallLimit(cfg.RunTimeout)
+		wallExtension := evalsvc.WallExtensionConfig{Enabled: cfg.EvalWallExtendEnabled, WallCeiling: cfg.RunWallCeiling}
+		if set != nil {
+			// A nil cache must not become a non-nil interface holding a nil pointer: an unwired cache reads as a cap of 0.
+			wallExtension.Settings = set
+			hd.evalSvc.SetNearLimitPercent(set.HealthNearTimeoutPct)
+		}
+		hd.evalSvc.SetWallExtension(wallExtension)
 		wsvc.SetEvalTrialSettler(hd.evalSvc.SettleWorkerTrial)
 		wsvc.SetEvalMaintenance(hd.evalSvc.Maintain)
 		hd.evalArtifact = &evalArtifactRoute{db: pool, ingest: hd.evalSvc.IngestArtifact}

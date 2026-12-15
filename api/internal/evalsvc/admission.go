@@ -35,7 +35,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 		return View{}, err
 	}
 	key := store.GetEvalByIdempotencyKeyParams{OwnerUserID: ownerID, IdempotencyKey: req.IdempotencyKey}
-	if view, err := replayCreate(ctx, s.db, s.q, key, requestDigest, pairwiseDigest); !errors.Is(err, pgx.ErrNoRows) {
+	if view, err := s.replayCreate(ctx, s.db, s.q, key, requestDigest, pairwiseDigest); !errors.Is(err, pgx.ErrNoRows) {
 		return view, err
 	}
 	if req.Paired && !s.pairedAdmissionEnabled {
@@ -100,7 +100,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 	if err := q.LockEvalOwner(ctx, ownerID); err != nil {
 		return View{}, err
 	}
-	if view, err := replayCreate(ctx, tx, q, key, requestDigest, pairwiseDigest); !errors.Is(err, pgx.ErrNoRows) {
+	if view, err := s.replayCreate(ctx, tx, q, key, requestDigest, pairwiseDigest); !errors.Is(err, pgx.ErrNoRows) {
 		return view, err
 	}
 	if req.LeadReviewer == nil {
@@ -223,7 +223,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 			}
 		}
 	}
-	view, err := loadView(ctx, tx, row)
+	view, err := s.loadView(ctx, tx, row)
 	if err != nil {
 		return View{}, err
 	}
@@ -253,7 +253,7 @@ func (s *Service) replayThenRefuse(ctx context.Context, ownerID uuid.UUID, key s
 	if err := q.LockEvalOwner(ctx, ownerID); err != nil {
 		return View{}, err
 	}
-	if view, err := replayCreate(ctx, tx, q, key, requestDigest, pairwiseDigest); !errors.Is(err, pgx.ErrNoRows) {
+	if view, err := s.replayCreate(ctx, tx, q, key, requestDigest, pairwiseDigest); !errors.Is(err, pgx.ErrNoRows) {
 		return view, err
 	}
 	return View{}, refusal
@@ -287,7 +287,7 @@ func estimateSpend(ctx context.Context, q *store.Queries, ownerID, repoID uuid.U
 	return &total, nil
 }
 
-func replayCreate(ctx context.Context, db store.DBTX, q *store.Queries, key store.GetEvalByIdempotencyKeyParams, requestDigest, pairwiseDigest string) (View, error) {
+func (s *Service) replayCreate(ctx context.Context, db store.DBTX, q *store.Queries, key store.GetEvalByIdempotencyKeyParams, requestDigest, pairwiseDigest string) (View, error) {
 	row, err := q.GetEvalByIdempotencyKey(ctx, key)
 	if err != nil {
 		return View{}, err
@@ -302,7 +302,7 @@ func replayCreate(ctx context.Context, db store.DBTX, q *store.Queries, key stor
 	if summary.RequestDigest != requestDigest {
 		return View{}, ErrIdempotencyConflict
 	}
-	return loadView(ctx, db, row)
+	return s.loadView(ctx, db, row)
 }
 
 func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision int32, confirmGrading, confirmCrossGrading bool, confirmPairwise ...bool) (View, error) {
@@ -401,7 +401,7 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 		if !row.ConfirmedAt.Valid {
 			return View{}, ErrRevisionConflict
 		}
-		return loadView(ctx, tx, row)
+		return s.loadView(ctx, tx, row)
 	}
 	var admission storedAdmission
 	if err := json.Unmarshal(row.AdmissionSummary, &admission); err != nil {
@@ -416,7 +416,7 @@ func (s *Service) Confirm(ctx context.Context, ownerID, id uuid.UUID, revision i
 			return View{}, err
 		}
 		if changed {
-			view, err := loadView(ctx, tx, refreshed)
+			view, err := s.loadView(ctx, tx, refreshed)
 			if err != nil {
 				return View{}, err
 			}
@@ -564,10 +564,10 @@ func (s *Service) getView(ctx context.Context, db store.DBTX, q *store.Queries, 
 	if err != nil {
 		return View{}, mapNotFound(err)
 	}
-	return loadView(ctx, db, row)
+	return s.loadView(ctx, db, row)
 }
 
-func loadView(ctx context.Context, db store.DBTX, row store.Eval) (View, error) {
+func (s *Service) loadView(ctx context.Context, db store.DBTX, row store.Eval) (View, error) {
 	view := View{ID: row.ID, RepoID: row.RepoID, IssueIID: row.IssueIid, Revision: row.Revision, Status: row.Status, FailureReason: row.FailureReason.String}
 	if row.FinishedAt.Valid {
 		view.FinishedAt = &row.FinishedAt.Time
@@ -592,11 +592,17 @@ func loadView(ctx context.Context, db store.DBTX, row store.Eval) (View, error) 
 			publication.BaseSHA = ""
 		}
 	}
-	trials, err := listTrialViews(ctx, db, row)
+	trials, walls, err := listTrialViews(ctx, db, row)
 	if err != nil {
 		return View{}, err
 	}
 	view.Trials = trials
+	if hooks := hooksFrom(ctx); hooks != nil && hooks.afterTrialViews != nil {
+		hooks.afterTrialViews(ctx)
+	}
+	if err := s.attachWallView(ctx, db, row, &view, walls); err != nil {
+		return View{}, err
+	}
 	if row.ConfirmedAt.Valid && row.MaxTrials == 1 {
 		if len(trials) != 1 {
 			return View{}, ErrNotFound

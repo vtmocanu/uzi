@@ -41,23 +41,45 @@ type TrialView struct {
 	CostStatus     *string             `json:"cost_status,omitempty"`
 	CostUSD        *json.Number        `json:"cost_usd,omitempty"`
 	PatchSize      *int64              `json:"patch_size,omitempty"`
+	// TimeLimit is set on a running trial whose wall deadline is stamped: its time limit, how much of it is used
+	// and, while a worker holds it, whether the worker has been told of the owner's latest extension.
+	TimeLimit *TrialTimeLimit `json:"time_limit,omitempty"`
 }
 
-func listTrialViews(ctx context.Context, db store.DBTX, row store.Eval) ([]TrialView, error) {
+// listTrialViews reads the eval's trials with the wall and run state the time limit and the delivery derivation
+// need. The wall states come back in the views' order and carry no JSON; loadView attaches the time limit once
+// it has the rest of the snapshot.
+func listTrialViews(ctx context.Context, db store.DBTX, row store.Eval) ([]TrialView, []trialWallState, error) {
 	const query = `SELECT t.id,c.label,t.ordinal,t.run_id,t.status,t.failure_reason,
-		t.queue_ms,t.active_ms,t.elapsed_ms,t.limit_wait_count,t.cost_status,t.cost_usd::text,t.patch_size
+		t.queue_ms,t.active_ms,t.elapsed_ms,t.limit_wait_count,t.cost_status,t.cost_usd::text,t.patch_size,
+		t.wall_deadline_at,t.wall_extension_seconds,
+		r.status,r.claim_generation,r.claim_released_at,r.stop_kind,r.first_started_at
 		FROM eval_trials t JOIN eval_candidates c ON c.id=t.candidate_id AND c.eval_id=t.eval_id
+		LEFT JOIN runs r ON r.id=t.run_id
 		WHERE t.eval_id=$1 ORDER BY t.ordinal,c.label`
 	rows, err := db.Query(ctx, query, row.ID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (TrialView, error) {
-		var t TrialView
+	type listed struct {
+		view TrialView
+		wall trialWallState
+	}
+	items, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (listed, error) {
+		var item listed
+		t := &item.view
 		var runID pgtype.UUID
 		var cost *string
+		var runStatus, stopKind pgtype.Text
+		var generation pgtype.Int8
+		var released, firstStarted pgtype.Timestamptz
 		err := r.Scan(&t.ID, &t.Candidate, &t.Ordinal, &runID, &t.Status, &t.FailureReason,
-			&t.QueueMS, &t.ActiveMS, &t.ElapsedMS, &t.LimitWaitCount, &t.CostStatus, &cost, &t.PatchSize)
+			&t.QueueMS, &t.ActiveMS, &t.ElapsedMS, &t.LimitWaitCount, &t.CostStatus, &cost, &t.PatchSize,
+			&item.wall.deadline, &item.wall.extensionSeconds,
+			&runStatus, &generation, &released, &stopKind, &firstStarted)
+		if err != nil {
+			return item, err
+		}
 		if t.FailureReason != nil {
 			reason := publicTrialFailureReason(*t.FailureReason)
 			t.FailureReason = &reason
@@ -70,8 +92,20 @@ func listTrialViews(ctx context.Context, db store.DBTX, row store.Eval) ([]Trial
 			value := json.Number(*cost)
 			t.CostUSD = &value
 		}
-		return t, err
+		item.wall.trialID, item.wall.trialStatus = t.ID, t.Status
+		item.wall.runStatus, item.wall.generation = runStatus.String, generation.Int64
+		item.wall.released, item.wall.stopped, item.wall.started = released.Valid, stopKind.Valid, firstStarted.Valid
+		return item, nil
 	})
+	if err != nil {
+		return nil, nil, err
+	}
+	views := make([]TrialView, len(items))
+	walls := make([]trialWallState, len(items))
+	for i, item := range items {
+		views[i], walls[i] = item.view, item.wall
+	}
+	return views, walls, nil
 }
 
 // Trial rows may contain internal diagnostics from claim refusals and older workers.

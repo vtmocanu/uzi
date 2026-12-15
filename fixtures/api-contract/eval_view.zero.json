@@ -14,5 +14,8 @@
     "spend_notice": "",
     "has_repo_env": false,
     "paired": false
-  }
+  },
+  "wall_extensions": null,
+  "effective_trial_wall_seconds": 0,
+  "near_limit_percent": 0
 }

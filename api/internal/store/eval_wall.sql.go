@@ -156,6 +156,33 @@ func (q *Queries) FailStaleEvalWallDeliveries(ctx context.Context, arg FailStale
 	return result.RowsAffected(), nil
 }
 
+const getEvalWallExtensionByKey = `-- name: GetEvalWallExtensionByKey :one
+SELECT id, eval_id, seconds, wall_seconds_after, idempotency_key, created_by, created_at, created_txid FROM eval_wall_extensions WHERE eval_id = $1 AND idempotency_key = $2
+`
+
+type GetEvalWallExtensionByKeyParams struct {
+	EvalID         uuid.UUID `json:"eval_id"`
+	IdempotencyKey string    `json:"idempotency_key"`
+}
+
+// The owner's locked replay: the ledger row an earlier request left under this idempotency key. Read after
+// the eval row lock, so no concurrent append can slip in between this read and the writes that follow.
+func (q *Queries) GetEvalWallExtensionByKey(ctx context.Context, arg GetEvalWallExtensionByKeyParams) (EvalWallExtension, error) {
+	row := q.db.QueryRow(ctx, getEvalWallExtensionByKey, arg.EvalID, arg.IdempotencyKey)
+	var i EvalWallExtension
+	err := row.Scan(
+		&i.ID,
+		&i.EvalID,
+		&i.Seconds,
+		&i.WallSecondsAfter,
+		&i.IdempotencyKey,
+		&i.CreatedBy,
+		&i.CreatedAt,
+		&i.CreatedTxid,
+	)
+	return i, err
+}
+
 const getEvalWallForWorker = `-- name: GetEvalWallForWorker :one
 SELECT w.user_id AS worker_user_id,
        w.snapshot_register_nonce AS worker_register_nonce,
@@ -210,6 +237,129 @@ func (q *Queries) GetEvalWallForWorker(ctx context.Context, arg GetEvalWallForWo
 		&i.AckRequested,
 	)
 	return i, err
+}
+
+const listEvalTrialWallStates = `-- name: ListEvalTrialWallStates :many
+SELECT id, run_id, status, failure_reason, wall_deadline_at, wall_extension_seconds
+FROM eval_trials WHERE eval_id = $1 ORDER BY id
+`
+
+type ListEvalTrialWallStatesRow struct {
+	ID                   uuid.UUID          `json:"id"`
+	RunID                pgtype.UUID        `json:"run_id"`
+	Status               string             `json:"status"`
+	FailureReason        pgtype.Text        `json:"failure_reason"`
+	WallDeadlineAt       pgtype.Timestamptz `json:"wall_deadline_at"`
+	WallExtensionSeconds int32              `json:"wall_extension_seconds"`
+}
+
+// Every trial's wall state for the extend refusals: a trial that already failed its wall, a running trial whose
+// deadline has passed. The caller holds the running trials' rows locked, so their state cannot move under it.
+func (q *Queries) ListEvalTrialWallStates(ctx context.Context, evalID uuid.UUID) ([]ListEvalTrialWallStatesRow, error) {
+	rows, err := q.db.Query(ctx, listEvalTrialWallStates, evalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListEvalTrialWallStatesRow{}
+	for rows.Next() {
+		var i ListEvalTrialWallStatesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.RunID,
+			&i.Status,
+			&i.FailureReason,
+			&i.WallDeadlineAt,
+			&i.WallExtensionSeconds,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listEvalWallExtensionDeliveries = `-- name: ListEvalWallExtensionDeliveries :many
+SELECT d.extension_id, d.trial_id, d.claim_generation, d.target_deadline_at, d.state
+FROM eval_wall_extensions w
+JOIN eval_trials t ON t.eval_id = w.eval_id
+JOIN eval_wall_extension_deliveries d ON d.extension_id = w.id AND d.trial_id = t.id
+WHERE w.eval_id = $1
+ORDER BY w.created_at, w.id, t.id
+`
+
+type ListEvalWallExtensionDeliveriesRow struct {
+	ExtensionID      uuid.UUID          `json:"extension_id"`
+	TrialID          uuid.UUID          `json:"trial_id"`
+	ClaimGeneration  int64              `json:"claim_generation"`
+	TargetDeadlineAt pgtype.Timestamptz `json:"target_deadline_at"`
+	State            string             `json:"state"`
+}
+
+// The delivery rows of every extension and trial of the eval, reached through the ledger and the trial table by
+// the deliveries' (extension_id, trial_id) primary key. It never filters the deliveries by eval_id, which no
+// index serves.
+func (q *Queries) ListEvalWallExtensionDeliveries(ctx context.Context, evalID uuid.UUID) ([]ListEvalWallExtensionDeliveriesRow, error) {
+	rows, err := q.db.Query(ctx, listEvalWallExtensionDeliveries, evalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListEvalWallExtensionDeliveriesRow{}
+	for rows.Next() {
+		var i ListEvalWallExtensionDeliveriesRow
+		if err := rows.Scan(
+			&i.ExtensionID,
+			&i.TrialID,
+			&i.ClaimGeneration,
+			&i.TargetDeadlineAt,
+			&i.State,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listEvalWallExtensions = `-- name: ListEvalWallExtensions :many
+SELECT id, eval_id, seconds, wall_seconds_after, idempotency_key, created_by, created_at, created_txid FROM eval_wall_extensions WHERE eval_id = $1 ORDER BY created_at, id
+`
+
+// The eval's extension ledger, oldest first: the view's wall_extensions.
+func (q *Queries) ListEvalWallExtensions(ctx context.Context, evalID uuid.UUID) ([]EvalWallExtension, error) {
+	rows, err := q.db.Query(ctx, listEvalWallExtensions, evalID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []EvalWallExtension{}
+	for rows.Next() {
+		var i EvalWallExtension
+		if err := rows.Scan(
+			&i.ID,
+			&i.EvalID,
+			&i.Seconds,
+			&i.WallSecondsAfter,
+			&i.IdempotencyKey,
+			&i.CreatedBy,
+			&i.CreatedAt,
+			&i.CreatedTxid,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const lockRunningEvalTrialRuns = `-- name: LockRunningEvalTrialRuns :many
@@ -294,4 +444,16 @@ func (q *Queries) ResolveEvalWallDeliveries(ctx context.Context, arg ResolveEval
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const sumEvalWallExtensionSeconds = `-- name: SumEvalWallExtensionSeconds :one
+SELECT COALESCE(sum(seconds), 0)::bigint AS total FROM eval_wall_extensions WHERE eval_id = $1
+`
+
+// The ledger total: every extension an eval has accepted. Read under the eval row lock, where it cannot move.
+func (q *Queries) SumEvalWallExtensionSeconds(ctx context.Context, evalID uuid.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, sumEvalWallExtensionSeconds, evalID)
+	var total int64
+	err := row.Scan(&total)
+	return total, err
 }
