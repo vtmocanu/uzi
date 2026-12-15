@@ -6211,12 +6211,19 @@ export class CodexExecutor implements Executor {
       // This keeps the worker read-only on the final 0710/2750 provider tree and keeps the
       // command identity out of the dedicated session-reader path. The staging tree is gone before
       // the harness can send initialize or any model-bearing request.
-      const checkProviderPreparation = async (proveSource: boolean): Promise<void> => {
-        try {
-          if (proveSource) await this.epochSourceAdmission?.(true);
-          this.assertCaptureAdmission(revision);
-          this.epochAdmission?.();
-        } catch (error) {
+      const proveProviderSource = async (): Promise<void> => {
+        try { await this.epochSourceAdmission?.(true); }
+        catch (error) {
+          if (error instanceof PlanRevisionRecoveryStoppedError) throw new ProviderLaunchPrevented(error);
+          throw error;
+        }
+      };
+      // Keep this check synchronous with invoking the launcher. Capture can
+      // close admission while the preceding source proof is awaiting I/O.
+      const checkProviderPreparation = (): void => {
+        this.assertCaptureAdmission(revision);
+        try { this.epochAdmission?.(); }
+        catch (error) {
           if (error instanceof PlanRevisionRecoveryStoppedError) throw new ProviderLaunchPrevented(error);
           throw error;
         }
@@ -6228,7 +6235,8 @@ export class CodexExecutor implements Executor {
           // their established control-flow timing and session-operation evidence stay
           // independent of the production launcher staging protocol.
           await this.sessionStore.adopt(storeDir, codexHome).catch(() => undefined);
-          await checkProviderPreparation(true);
+          await proveProviderSource();
+          checkProviderPreparation();
           return providerLaunchRoot(spec, binding.authMode);
         }
         const sessionSeedHome = `${ownedDataRoot}.session-seed`;
@@ -6253,7 +6261,8 @@ export class CodexExecutor implements Executor {
           { destination: "runner-seed" },
         ).catch(() => undefined);
         try {
-          await checkProviderPreparation(true);
+          await proveProviderSource();
+          checkProviderPreparation();
           return await providerLaunchRoot(
             { ...spec, ...(adopted !== undefined && adopted.files > 0 ? { seedSession: true } : {}) },
             binding.authMode,
@@ -6283,7 +6292,7 @@ export class CodexExecutor implements Executor {
             spec = { ...spec, providerBinding: binding.providerBinding, model: slot,
               ...(this.opts.codexExtraCa ? { codexExtraCa: this.opts.codexExtraCa } : {}) };
           }
-          await checkProviderPreparation(false);
+          checkProviderPreparation();
           const root = this.trackProviderRoot(await providerLaunchSeam(spec));
           launched = true;
           return root;

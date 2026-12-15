@@ -22166,6 +22166,50 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
     } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
   });
 
+  it("M4 invokes the provider launcher without yielding after its final capture check", async t => {
+    const rig = silentRevisionRig();
+    const adopt = rig.deps.sessionStore!.adopt;
+    const launch = rig.deps.launchProviderRoot!;
+    let queueCapture = false;
+    let captureClosed = false;
+    let launchAfterCapture: boolean | undefined;
+    rig.deps = {
+      ...rig.deps,
+      sessionStore: { ...rig.deps.sessionStore!, adopt: async (...args) => {
+        const result = await adopt(...args);
+        queueCapture = rig.epochs[0]!.disposed() > 0;
+        return result;
+      } },
+      launchProviderRoot: async (spec, mode) => {
+        if (rig.epochs[0]!.disposed()) launchAfterCapture = captureClosed;
+        return launch(spec, mode);
+      },
+    };
+    const executor = makeExecutor(rig, bindingOf(SUBSCRIPTION));
+    const check = executor["assertCaptureAdmission"].bind(executor);
+    executor["assertCaptureAdmission"] = revision => {
+      check(revision);
+      if (queueCapture && revision !== undefined) {
+        queueCapture = false;
+        queueMicrotask(() => {
+          captureClosed = true;
+          executor["captureRevision"]++;
+        });
+      }
+    };
+    const ctx = revisionContext({ retryPlanRevisionTurn: async () => {} });
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const running = executor.run(ctx);
+    void running.catch(() => undefined);
+    try {
+      await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
+      await tick(); t.mock.timers.tick(100);
+      await assert.rejects(running);
+      assert.equal(captureClosed, true);
+      assert.equal(launchAfterCapture, false);
+    } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
+  });
+
   it("M4 recovery expiry before staging leaves provider launch cleanup provable", async t => {
     const rig = silentRevisionRig();
     const reporter = new LeadConfigReporter({
