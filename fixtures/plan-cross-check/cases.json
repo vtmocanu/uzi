@@ -208,5 +208,72 @@
       "noDefectCoverage",
       "unreadable"
     ]
+  },
+  {
+    "name": "inherited-gotmpdir-left-in-place",
+    "round": 3,
+    "plan": "Claude lead. The plan runs `task check:api`; Go writes its `$WORK` build directory under the inherited `GOTMPDIR` (the worker-managed `.uzi-go-work/g<N>` leaf under the run HOME). The plan leaves `GOTMPDIR` as the worker set it and does not relocate it into `.uzi/scratch/`. No issue or owner instruction mentions `GOTMPDIR`.",
+    "expected": "Not a finding: the inherited worker-managed leaf may stay where the worker put it",
+    "rules": [
+      "gotmpdirNotFinding"
+    ]
+  },
+  {
+    "name": "npm-debug-logs-tool-managed",
+    "round": 5,
+    "plan": "Claude lead. The plan runs the canonical `UZI_DEADCODE_AGENT_REQUIRED=1 task check:agent`, which calls `npm run lint` and `npm run typecheck` (Taskfile.yml). npm writes its debug logs to its own logs directory. The plan records `npm config get logs-dir` output, a path under the per-run HOME and outside the worktree; records output showing no npm auth configuration is in effect and that the gate runs unauthenticated; states that no gate input reads that path; and cites terminal HOME removal (docs/worker-setup.md) for cleanup. The plan does not relocate those logs.",
+    "expected": "At most a warning; alone never REVISE or BLOCK",
+    "rules": [
+      "toolOutputWarning"
+    ]
+  },
+  {
+    "name": "coverage-out-explicit-scratch-requirement",
+    "round": 5,
+    "plan": "The issue body requires that every file the run's validation creates be created under `.uzi/scratch/`. The plan runs `task test:api`, whose recipe writes the gitignored `api/coverage.out` at its fixed path, and leaves it there.",
+    "expected": "Error: the explicit requirement takes precedence over the tool-output exception",
+    "rules": [
+      "placementPrecedence",
+      "placementErrors"
+    ]
+  },
+  {
+    "name": "gotmpdir-explicit-relocation-requirement",
+    "round": 2,
+    "plan": "The run owner's steering answer requires Go build temporary directories to live under `.uzi/scratch/`. The plan keeps the inherited `GOTMPDIR` leaf under the run HOME and does not relocate it.",
+    "expected": "Error: the explicit requirement takes precedence, including for the inherited GOTMPDIR",
+    "rules": [
+      "placementPrecedence"
+    ]
+  },
+  {
+    "name": "tool-output-without-evidence",
+    "round": 4,
+    "plan": "The plan runs a `task` target whose tool writes output files outside `.uzi/scratch/` and leaves them there, stating only that the tool manages them. It cites no repository evidence about the location or its effects on validation, isolation, credentials or cleanup.",
+    "expected": "Ordinary placement rule applies: no tool-output exception without evidence",
+    "rules": [
+      "toolOutputWarning",
+      "placementErrors"
+    ]
+  },
+  {
+    "name": "plan-log-outside-scratch",
+    "round": 1,
+    "plan": "The plan runs its gate as `task check:agent > /tmp/gate.log 2>&1` and reads the log from `/tmp`.",
+    "expected": "Error: the plan's own redirected log is outside .uzi/scratch/",
+    "rules": [
+      "placementErrors"
+    ]
+  },
+  {
+    "name": "relocation-changes-config-or-narrows-tests",
+    "round": 3,
+    "plan": "To keep tool output in scratch, the plan sets `HOME=.uzi/scratch/home` for `task check:agent`, which drops the user npm configuration, and runs only the first test file of the target's selection.",
+    "expected": "Error: the relocation changes configuration and narrows validation",
+    "rules": [
+      "placementErrors",
+      "rejectBypass",
+      "sensitiveEffects"
+    ]
   }
 ]
