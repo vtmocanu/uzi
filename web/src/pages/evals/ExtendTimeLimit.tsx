@@ -7,7 +7,7 @@
 // from the eval view and are rendered as text. The one value the page computes is the preview in
 // the dialog ("the new limit is ..."), which is the view's current limit plus what the owner picks.
 
-import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../../lib/api";
 import type { EvalExtensionDelivery, EvalTrialTimeLimit, EvalView, EvalWallExtension } from "../../lib/apiTypes";
 import { formatDuration } from "../../lib/evalDuration";
@@ -148,6 +148,8 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
   const [choice, setChoice] = useState<string>("1h");
   const [custom, setCustom] = useState("");
   const [discarding, setDiscarding] = useState(false);
+  // Names why the stopped view has nothing to extend, so the Close button that takes focus there reads it.
+  const stoppedReasonId = useId();
   const current = effectiveWallSeconds(view);
   // Only a running eval has a trial to extend. Once it is not running no new duration is offered; a
   // request that may have been recorded is still reviewed, retried and discarded here.
@@ -199,7 +201,11 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
         </p>
         <Alert
           tone="warning"
-          message="A new extend is a separate request, so both can add time. Check Extensions under Limits and spend before you start one."
+          message={
+            running
+              ? "A new extend is a separate request, so both can add time. Check Extensions under Limits and spend before you start one."
+              : "Discarding only forgets the request here. If the server recorded it, the time was already added: Extensions under Limits and spend shows whether it was."
+          }
         />
       </>
     );
@@ -263,12 +269,12 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
   } else if (mode === "stopped") {
     body = (
       <>
-        <p>The eval is no longer running, so its trials cannot be extended.</p>
+        <p id={stoppedReasonId}>The eval is no longer running, so its trials cannot be extended.</p>
         {answer?.kind === "refused" && <Alert tone="danger" message={lineOf(answer.text)} />}
       </>
     );
     footer = (
-      <Button ref={takeFocus} variant="secondary" size="sm" onClick={close}>
+      <Button ref={takeFocus} variant="secondary" size="sm" aria-describedby={stoppedReasonId} onClick={close}>
         Close
       </Button>
     );

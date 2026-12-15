@@ -810,6 +810,9 @@ describe("a request that got no clear answer, once the eval is no longer running
   const poll = () => act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
   const review = () => fireEvent.click(within(screen.getByTestId("pending-extend-notice")).getByRole("button", { name: "Review the request" }));
   const closeButton = () => within(dialog()).getByRole("button", { name: "Close" });
+  /** What a screen reader reads after the Close button's name: the text of the element its aria-describedby names. */
+  const closeDescription = () => document.getElementById(closeButton().getAttribute("aria-describedby") ?? "")?.textContent;
+  const NOT_RUNNING = "The eval is no longer running, so its trials cannot be extended.";
 
   /** Sends a request whose answer is lost, then closes the dialog. Returns the key the request carried. */
   async function sendWithoutAnswer(fault: "network" | "network_after_record"): Promise<string> {
@@ -975,8 +978,9 @@ describe("a request that got no clear answer, once the eval is no longer running
     review();
     fireEvent.click(within(dialog()).getByRole("button", { name: "Discard the earlier request…" }));
     expect(within(dialog()).getByText(/may\s+already have been recorded/)).toBeTruthy();
+    // No new extend can start now, so the warning does not speak of one: it says what discarding does.
     expect(within(dialog()).getByRole("status").textContent).toBe(
-      "A new extend is a separate request, so both can add time. Check Extensions under Limits and spend before you start one.",
+      "Discarding only forgets the request here. If the server recorded it, the time was already added: Extensions under Limits and spend shows whether it was.",
     );
     // Backing out keeps the request.
     fireEvent.click(within(dialog()).getByRole("button", { name: "Keep the earlier request" }));
@@ -987,10 +991,11 @@ describe("a request that got no clear answer, once the eval is no longer running
     fireEvent.click(within(dialog()).getByRole("button", { name: "Discard the earlier request" }));
     expect(stored()).toBeNull();
     // Nothing is left to retry and nothing new can start: the dialog says so and keeps focus inside.
-    expect(within(dialog()).getByText("The eval is no longer running, so its trials cannot be extended.")).toBeTruthy();
+    expect(within(dialog()).getByText(NOT_RUNNING)).toBeTruthy();
     expectNothingNewToStart();
     expect(within(dialog()).queryByRole("button", { name: RETRY })).toBeNull();
     expect(document.activeElement).toBe(closeButton());
+    expect(closeDescription()).toBe(NOT_RUNNING);
     await act(async () => {});
     expect(mocked.extendEval).toHaveBeenCalledTimes(1);
 
@@ -1011,11 +1016,47 @@ describe("a request that got no clear answer, once the eval is no longer running
     await poll();
     await waitFor(() => expect(within(dialog()).queryAllByRole("radio")).toHaveLength(0));
     expectNothingNewToStart();
-    expect(within(dialog()).getByText("The eval is no longer running, so its trials cannot be extended.")).toBeTruthy();
+    expect(within(dialog()).getByText(NOT_RUNNING)).toBeTruthy();
     expect(document.activeElement).toBe(closeButton());
+    // Focus moved here with no announcement of why the picker went, so Close carries the reason.
+    expect(closeDescription()).toBe(NOT_RUNNING);
     fireEvent.click(closeButton());
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(mocked.extendEval).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(await heading());
+  });
+
+  it("keeps the duration picker while a first request is out, though a poll shows the eval grading", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let finish!: (view: EvalViewData) => void;
+    mocked.extendEval.mockImplementationOnce(() => new Promise<EvalViewData>((resolve) => { finish = resolve; }));
+    renderAt();
+    await heading();
+    await send();
+    // A request leaves a tick after the click that starts it, so give it the tick.
+    await act(async () => {});
+    expect(mocked.extendEval).toHaveBeenCalledTimes(1);
+    const key = mocked.extendEval.mock.calls[0][1].idempotency_key;
+    expect(within(dialog()).getAllByRole("radio")).toHaveLength(4);
+
+    startGrading();
+    await poll();
+    await waitFor(() => expect(screen.getAllByText("Grading").length).toBeGreaterThan(0));
+    // The view does not change under a request that is still pending: the picker stays, busy, and the
+    // stopped view's explanation does not replace it.
+    expect(within(dialog()).getByText("Add time to each trial")).toBeTruthy();
+    expect(within(dialog()).getAllByRole("radio")).toHaveLength(4);
+    expect((within(dialog()).getByRole("button", { name: "Extending…" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(within(dialog()).queryByText(NOT_RUNNING)).toBeNull();
+    expect(mocked.extendEval).toHaveBeenCalledTimes(1);
+
+    // The server had recorded it before the eval stopped running, so its answer is a 200 for a grading eval.
+    await act(async () => { finish({ ...(await evalsApi.extendEval(EVAL, { seconds: 3600, idempotency_key: key })), status: "grading" }); });
+    await screen.findByText("Time limit extended by 1 hour. The request had been recorded before the eval stopped running.");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(stored()).toBeNull();
+    expect(screen.queryByTestId("pending-extend-notice")).toBeNull();
+    expect(sentBodies()).toEqual([{ seconds: 3600, idempotency_key: key }]);
+    expect(await ledger()).toHaveLength(1);
   });
 });
