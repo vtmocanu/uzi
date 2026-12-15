@@ -400,19 +400,22 @@ replay check. Turn it on only once every API and maintenance process runs this r
 and trials claimed under the previous release have settled: an old replica accepts an
 early `wall_exceeded`, has no eval-wall routes, and, for an eval that has a recorded
 extension, its base-only stamp at a trial's first claim is refused and retried, stalling
-that owner's claims. Claiming does not check `eval_wall_extend_v1`; extending does, refusing with
-`eval_extend_worker_unsupported` while a worker holding a running trial lacks it.
+that owner's claims. Claiming does not check `eval_wall_extend_v1`; extending does,
+refusing with `eval_extend_worker_unsupported` while a worker holding a running trial
+lacks it.
 
 **Rollback.** The order is: flag off on every replica; finish or cancel until no
 extension belongs to an unfinished eval (draft, running or grading) or to an eval with
 a running trial, where a stopped paired eval's running peer counts and a cancelled
-eval's needs operator repair; stop every API and maintenance process of this release,
-because boot reapplies 00617; goose down stepwise, starting with 00617, and stop at the
-previous release's head version (the highest migration that release ships),
+eval's needs operator repair; complete the steps of any other same-release
+migration's rollback that need this release running (paired admission's steps 1 to
+3); stop every API and maintenance process of this release, because boot reapplies
+00617; goose down stepwise, starting with 00617, and stop at the previous release's
+head version (the highest migration that release ships),
 rediscovering the version each time, and if Down refuses, restart this release with the
 flag off and repeat; start the previous release only at that head. Any other migration
-above that head, one that ships in this same release, is rolled back in turn by its own
-rollback notes. The previous release must never run on 00617: health reports Danger,
+above that head, one that ships in this same release, is rolled back in turn as its own
+notes describe. The previous release must never run on 00617: health reports Danger,
 `setup` refuses and its first claim of a trial of an eval that has a recorded extension
 stalls on `40001`. Down drops finished evals' extension history, so only a backup or
 point-in-time recovery restores it.

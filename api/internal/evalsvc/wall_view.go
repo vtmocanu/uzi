@@ -43,8 +43,9 @@ type TrialTimeLimit struct {
 	// UsedPercent is the whole percent of the limit used so far, from 0 to 100.
 	UsedPercent int  `json:"used_percent"`
 	NearLimit   bool `json:"near_limit"`
-	// ExtensionDelivery is the state of the newest extension at the claim a worker holds now. Absent when no
-	// worker holds the trial or no extension targets its current claim.
+	// ExtensionDelivery is the state of the newest extension at the trial's current claim. Absent when the trial
+	// is not live (no worker holds it and it is not waiting for a reclaim after an undelivered release) or no
+	// extension targets its current claim.
 	ExtensionDelivery string `json:"extension_delivery,omitempty"`
 }
 
