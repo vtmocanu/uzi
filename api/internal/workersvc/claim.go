@@ -252,6 +252,8 @@ type ClaimPayload struct {
 	// "implementing", or "" (a fresh run with no prior phase — omitted). Derived server-side from the
 	// run row by resumePhaseFor; see its doc for the exact table and the awaiting_followup note.
 	ResumePhase string `json:"resume_phase,omitempty"`
+	// PlanningWallFresh tells the worker that this wall resume has no proven replacement session.
+	PlanningWallFresh bool `json:"planning_wall_fresh,omitempty"`
 	// ResumePlanSeq is the run_messages seq of the submitted plan frame the gate is parked on,
 	// carried ONLY when ResumePhase == "awaiting_approval" (PRD #1247 M5, D13: "awaiting_approval with
 	// the submitted plan's seq"), so the worker correlates a buffered approve_plan with the right plan

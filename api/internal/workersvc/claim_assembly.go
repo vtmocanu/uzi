@@ -859,9 +859,13 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// PRD #1247 M5, D13: the server-derived phase a resumed claim RESTORES instead of
 	// re-entering the planning turn. Empty for a fresh run (omitted by omitempty).
 	resumePhase := resumePhaseFor(run, planApproved)
-	sessionID, err := s.reconciledClaimSession(ctx, run)
-	if err != nil {
-		return nil, err
+	planningWallFresh := planningWallNeedsFreshSession(run)
+	var sessionID *string
+	if !planningWallFresh {
+		sessionID, err = s.reconciledClaimSession(ctx, run)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// The submitted plan's seq rides ONLY the awaiting_approval resume (D13: "awaiting_approval
 	// with the submitted plan's seq"), so the query stays off the hot path for every other
@@ -1052,7 +1056,8 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		// GATE by SetRunAwaitingApproval's symmetric auto_approve=false clear — parking a
 		// forceGate ci_fix run for human review clears auto_approve so a restart-requeued
 		// resume re-gates rather than shipping plan_approved=true past no human (runtime.sql).
-		PlanApproved: planApproved,
+		PlanApproved:      planApproved,
+		PlanningWallFresh: planningWallFresh,
 		// PRD #1247 M5 (D13): the server-derived phase to RESTORE on a resume claim, so a run
 		// re-claimed after a held-state credential switch (or any requeue) resumes its held
 		// state — crucially, an UNAPPROVED submitted plan resumes the GATE — instead of

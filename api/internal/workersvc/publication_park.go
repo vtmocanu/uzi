@@ -174,7 +174,8 @@ func (s *Service) parkPublicationForgeUnreachable(ctx context.Context, tx pgx.Tx
 	// fields; every other hold or timed park is unchanged.
 	authHold := workerHold && *req.PublicationHoldReason == publicationHoldForgeAuthRejected
 	parked, err := qtx.ParkRunPublicationForgeUnreachable(ctx, store.ParkRunPublicationForgeUnreachableParams{
-		RetryNotBefore: retry, SessionID: sessionID, ID: run.ID,
+		SessionReportGeneration: pgconv.Int8Ptr(req.ClaimGeneration),
+		RetryNotBefore:          retry, SessionID: sessionID, ID: run.ID,
 		WorkerID: pgconv.UUID(wkr.ID), ClaimGeneration: run.ClaimGeneration,
 		AuthHold:   pgtype.Bool{Bool: authHold, Valid: authHold},
 		KeepHealth: pgtype.Bool{Bool: authHold, Valid: authHold},

@@ -1,0 +1,8 @@
+{
+  "_comment": "Issue #5155. An unfinished planning turn resumed after a wall park without a proven replacement session. The empty resume phase is omitted on the wire.",
+  "planning_wall_fresh": true,
+  "plan_md": null,
+  "plan_source": "agent",
+  "plan_approved": false,
+  "session_id": null
+}

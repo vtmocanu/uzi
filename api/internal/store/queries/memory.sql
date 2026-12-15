@@ -98,6 +98,16 @@ UPDATE runs SET
                THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - status_since))::int)
                ELSE 0 END,
     session_id=COALESCE(sqlc.narg('session_id'), session_id),
+    planning_wall_session_proof_generation = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.arg('claim_generation')::bigint = runs.claim_generation
+         AND sqlc.arg('claim_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.arg('claim_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
+    planning_wall_session_proof_id = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.arg('claim_generation')::bigint = runs.claim_generation
+         AND sqlc.arg('claim_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
     status='recovery_wait', status_since=now(),
     recovery_wait_cause='worker_memory_pressure', recovery_retry_not_before=NULL,
     claim_released_at=now(), released_worker_id=worker_id,

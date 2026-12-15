@@ -10,6 +10,16 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
+// planningWallNeedsFreshSession checks the proof for the exact ID currently stored.
+// A legacy writer can change session_id without changing the last proven pair.
+func planningWallNeedsFreshSession(run store.Run) bool {
+	return run.PlanningWallGeneration.Valid &&
+		(!run.SessionID.Valid || !run.PlanningWallSessionProofID.Valid ||
+			run.PlanningWallSessionProofID.String != run.SessionID.String ||
+			!run.PlanningWallSessionProofGeneration.Valid ||
+			run.PlanningWallSessionProofGeneration.Int64 <= run.PlanningWallGeneration.Int64)
+}
+
 // reconciledClaimSession leaves the durable session in runs for custody/history,
 // but never offers the latest reconciliation's predecessor transcript to a lead.
 // Recovery claims remain fresh until a different session is durably recorded.

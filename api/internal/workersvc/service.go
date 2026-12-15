@@ -5694,8 +5694,8 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		}
 		runningParams.IterationCount = req.IterationCount
 		runningParams.SessionID = sessionID
-		// The report's authenticated claim generation: SetRunRunning confirms a compatible-lane one-claim
-		// Fresh only when it equals the consuming and the current generation (nil from a legacy worker).
+		// Both one-claim Fresh confirmation and planning-wall session proof use the raw
+		// authenticated report generation. A legacy report leaves it NULL.
 		runningParams.FreshConfirmGeneration = pgconv.Int8Ptr(req.ClaimGeneration)
 		runningParams.ID = runID
 		runningParams.WorkerID = pgconv.UUID(wkr.ID)
@@ -5888,6 +5888,11 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			approvalParams.SizeClass = pgtype.Text{}
 			approvalParams.MilestonesCandidate = retainedMilestonesCandidate(decision.retained)
 		}
+		// Only the report can prove a session. A same-gate echo of the withheld
+		// session can re-present the plan without proving a replacement transcript.
+		if decision.class != gateClassRetain || !planningWallNeedsFreshSession(owned) || sessionID != owned.SessionID {
+			approvalParams.SessionReportGeneration = pgconv.Int8Ptr(req.ClaimGeneration)
+		}
 		rows, err = q.SetRunAwaitingApproval(ctx, approvalParams)
 		if err == nil && rows > 0 {
 			// Allocation only when the report was actually applied, in the same transaction.
@@ -5932,9 +5937,10 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			completionQuestionAt = &now
 		}
 		rows, err = q.SetRunAwaitingInput(ctx, store.SetRunAwaitingInputParams{
-			OpenQuestionID:       pgconv.TextOrNull(qid),
-			CompletionQuestionAt: pgconv.TimePtr(completionQuestionAt),
-			SessionID:            sessionID, ID: runID, WorkerID: pgconv.UUID(wkr.ID),
+			OpenQuestionID:          pgconv.TextOrNull(qid),
+			CompletionQuestionAt:    pgconv.TimePtr(completionQuestionAt),
+			SessionReportGeneration: pgconv.Int8Ptr(req.ClaimGeneration),
+			SessionID:               sessionID, ID: runID, WorkerID: pgconv.UUID(wkr.ID),
 		})
 	case "awaiting_followup":
 		// PRD #517 M2/M3 (Decision 3): the interactive-task park. On signal_done an
@@ -6196,6 +6202,7 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		// cleans up. It clears the pending-pause columns (the request is now consumed).
 		rows, err = q.SetRunPaused(ctx, store.SetRunPausedParams{
 			SessionID: sessionID, ID: runID, WorkerID: pgconv.UUID(wkr.ID),
+			SessionReportGeneration: pgconv.Int8Ptr(req.ClaimGeneration),
 		})
 	case "failed":
 		// PRD #1391 Run B M3c (D3): the terminal fence, BEFORE any mutating write (the SetRunFailed /
