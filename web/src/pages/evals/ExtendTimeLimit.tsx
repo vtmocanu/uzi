@@ -149,6 +149,9 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
   const [custom, setCustom] = useState("");
   const [discarding, setDiscarding] = useState(false);
   const current = effectiveWallSeconds(view);
+  // Only a running eval has a trial to extend. Once it is not running no new duration is offered; a
+  // request that may have been recorded is still reviewed, retried and discarded here.
+  const running = view.status === "running";
 
   const customMinutes = parseExtendMinutes(custom);
   const customInvalid = choice === "custom" && custom.trim() !== "" && customMinutes === null;
@@ -163,11 +166,12 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
     if (!busy) onClose();
   };
 
-  // The dialog has three views. Each is keyed below, so a switch mounts new elements: the discard
+  // The dialog has four views. Each is keyed below, so a switch mounts new elements: the discard
   // view's "Discard the earlier request" and the picker's "Extend time limit" are both the last
   // button of a footer, and React would otherwise reuse the one <button> for both, so a second
-  // activation of Discard would press Extend and send a request nobody chose.
-  const mode = intent && discarding ? "discard" : intent ? "intent" : "picker";
+  // activation of Discard would press Extend and send a request nobody chose. The picker stays
+  // while a first try is out, so the view does not change under a request that is still pending.
+  const mode = intent && discarding ? "discard" : intent ? "intent" : running || busy ? "picker" : "stopped";
   // A switch also removes the button that had focus, which leaves focus on <body>, outside the
   // dialog's Tab trap. The control a view marks with takeFocus gets it, and that is never an Extend
   // button. The view shown on open is skipped: Modal's own effect, which runs after this one, records
@@ -225,10 +229,17 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
           or may not have recorded it.
         </p>
         {answer?.kind === "unclear" && <Alert tone="danger" message={lineOf(answer.text)} />}
-        <p>
-          Retry sends the same request, so a request the server already recorded is not added a second time. To add a different
-          duration, discard it and start a new extend.
-        </p>
+        {running ? (
+          <p>
+            Retry sends the same request, so a request the server already recorded is not added a second time. To add a different
+            duration, discard it and start a new extend.
+          </p>
+        ) : (
+          <p>
+            The eval is no longer running, so no new extend can start. Retry sends the same request: one the server already
+            recorded is not added a second time, and one it did not record is refused. To forget this request, discard it.
+          </p>
+        )}
       </>
     );
     footer = (
@@ -242,12 +253,24 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
           {busy ? "Retrying…" : "Retry (sends the same request; it will not extend twice)"}
         </Button>
         <Button variant="secondary" disabled={busy} onClick={() => setDiscarding(true)}>
-          Discard and start a new extend
+          {running ? "Discard and start a new extend" : "Discard the earlier request…"}
         </Button>
         <Button variant="ghost" disabled={busy} onClick={close}>
           Close
         </Button>
       </div>
+    );
+  } else if (mode === "stopped") {
+    body = (
+      <>
+        <p>The eval is no longer running, so its trials cannot be extended.</p>
+        {answer?.kind === "refused" && <Alert tone="danger" message={lineOf(answer.text)} />}
+      </>
+    );
+    footer = (
+      <Button ref={takeFocus} variant="secondary" size="sm" onClick={close}>
+        Close
+      </Button>
     );
   } else {
     body = (

@@ -125,15 +125,21 @@ function EvalViewPage({ id, ownerId }: { id: string; ownerId: string }) {
   const [notice, setNotice] = useState<Notice | null>(null);
   const [extendOpen, setExtendOpen] = useState(false);
   // Issue #5142. The extend response applies at once (the next poll would show it five seconds
-  // later); a request with no clear answer stays remembered under this owner and eval.
+  // later); a request with no clear answer stays remembered under this owner and eval, whatever
+  // the eval does meanwhile: only a definite answer or an explicit discard forgets it.
   const extend = useExtendTimeLimit(id, ownerId, {
     onExtended: (next, seconds) => {
       // Polling can hand off while the request is outstanding, as it can for Cancel.
       if (reportPhaseRef.current) reportSnap.refresh();
       else snap.applyView(next);
+      // The server replays a recorded request with a 200 even after the eval left running, so this
+      // answer can describe an eval whose trials no longer run.
       setNotice({
         tone: "success",
-        text: `Time limit extended by ${formatDuration(seconds)}. Trials now run up to ${formatWall(effectiveWallSeconds(next))}.`,
+        text:
+          next.status === "running"
+            ? `Time limit extended by ${formatDuration(seconds)}. Trials now run up to ${formatWall(effectiveWallSeconds(next))}.`
+            : `Time limit extended by ${formatDuration(seconds)}. The request had been recorded before the eval stopped running.`,
       });
       setExtendOpen(false);
     },
@@ -144,13 +150,6 @@ function EvalViewPage({ id, ownerId }: { id: string; ownerId: string }) {
       refresh();
     },
   });
-  // Only a running eval has a trial to extend, so a request still remembered once it is not running
-  // asks about nothing.
-  const currentStatus = (reportSnap.view ?? snap.view)?.status;
-  const discardExtend = extend.discard;
-  useEffect(() => {
-    if (currentStatus !== undefined && currentStatus !== "running") discardExtend();
-  }, [currentStatus, discardExtend]);
   // Each new notice takes focus: the button that opened the dialog may be gone (a cancelled eval
   // offers no Cancel), and focus must not fall to <body>.
   const noticeRef = useRef<HTMLDivElement>(null);
@@ -170,6 +169,16 @@ function EvalViewPage({ id, ownerId }: { id: string; ownerId: string }) {
     // Clear the one-shot flag from history so a reload or Back does not move focus again.
     navigate({ pathname: location.pathname, search: location.search, hash: location.hash }, { replace: true, state: null });
   }, [arrivedFromCreate, shown, navigate, location.pathname, location.search, location.hash]);
+  // The extend dialog gives focus back to the control that opened it. When the owner discards a
+  // request after the eval stopped running, that control (the notice's Review button) is gone and
+  // no notice follows, so the heading takes focus rather than <body>. This runs after the dialog's
+  // own restore, so it only acts when that restore had nothing to land on.
+  const extendWasOpenRef = useRef(false);
+  useEffect(() => {
+    const active = document.activeElement;
+    if (extendWasOpenRef.current && !extendOpen && (active === null || active === document.body)) headingRef.current?.focus();
+    extendWasOpenRef.current = extendOpen;
+  }, [extendOpen]);
 
   if (snap.unavailable || reportSnap.unavailable) return <Unavailable />;
 
@@ -298,7 +307,8 @@ function EvalViewPage({ id, ownerId }: { id: string; ownerId: string }) {
       {view.status === "draft" && <DraftBanner revision={view.revision} />}
 
       <NearLimitNotice view={view} onExtend={openExtend} />
-      {canExtend && extend.intent && !extendOpen && <PendingExtendNotice intent={extend.intent} onReview={openExtend} />}
+      {/* Not gated on canExtend: a request the server may have recorded is reviewed and retried after the eval left running too. */}
+      {extend.intent && !extendOpen && <PendingExtendNotice intent={extend.intent} onReview={openExtend} />}
 
       <FrozenIdentity view={view} repo={repo} />
       <Candidates candidates={summary.candidates ?? (summary.candidate ? [summary.candidate] : [])} counts={report?.candidate_counts} />
