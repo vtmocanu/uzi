@@ -302,7 +302,7 @@ its output mode and stores it on the run (`runs.output_mode`); every claim or
 reclaim of that run delivers it to the worker as `config.output_mode`. Editing
 or deleting the schedule afterwards does not change an in-flight run's mode.
 CI-repair runs and runs created before this field existed carry none and keep
-today's behavior, as do unscheduled prompt runs. An older API drops the field
+today's behavior. An older API drops the field
 and an older worker ignores it, so both behave as before.
 
 **An unknown diff stops an issues-mode run.** An issues-mode run whose diff the
@@ -310,7 +310,7 @@ worker cannot compute fails with `fail_origin = prompt_publication_unverified`
 before any branch push or merge request, and files no proposal. The failure
 reason reads "Proposal not filed: the worker could not compute this prompt
 run's diff, so it stopped before pushing a branch or opening a merge request."
-`mr`-mode, legacy and unscheduled prompt runs still push and open a merge
+`mr`-mode, CI-repair and legacy prompt runs still push and open a merge
 request. See [the failure origin](./run-activity.md#when-a-proposal-run-cannot-verify-its-diff)
 for the summary message and its limits.
 
