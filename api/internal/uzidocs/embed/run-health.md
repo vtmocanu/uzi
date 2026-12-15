@@ -237,15 +237,18 @@ interactive run, so none is shown or printed afterwards.
 
 ## Running out of time
 
-Before its first completion attempt, a run that reaches its wall-clock deadline
-parks in the non-terminal `paused` status with `hold_reason: budget_exhausted`.
-The park is always enabled and has no expiry.
+An eligible run that reaches its wall-clock deadline before its first
+completion attempt parks as `paused` with `hold_reason: budget_exhausted`.
+The park is always enabled for eligible runs and has no expiry. API jobs
+fail at their wall. Cross-checks and eval trials have separate deadlines.
 **Extend** it with `uzi run extend <run-id> --by 2h` to add time and queue it,
 or **Resume** if it already has time left. **Stop** finalizes completed
 milestones into a merge request on eligible milestone issue runs. **Cancel**
 ends the run. After an earlier completion attempt, a live interlocked
-run can enter `completion_blocked` at the deadline. Use a completion decision
-to continue or stop from that hold. See [Completion holds](run-completion-hold.md).
+run can enter `completion_blocked` at the deadline. Extend the budget
+before choosing **Continue** to resume from that hold. See
+[Deciding on a held run](run-completion-hold.md#deciding-on-a-held-run)
+for the available decisions.
 
 ### Claude planning at the time limit
 
