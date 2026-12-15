@@ -2,7 +2,7 @@
   "lockfile_version": "1",
   "packages": {
     "actionlint": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#actionlint",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#actionlint",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -16,13 +16,13 @@
       }
     },
     "chromium": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#chromium",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#chromium",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
           "outputs": [
             {
-              "path": "/nix/store/z1vn0iz2j8m70psjnr1g1ha570n9dh8y-chromium-158.0.8127.107",
+              "path": "/nix/store/f56fhl6z7g9g71x8vry0zg01b1snpvml-chromium-159.0.8154.58",
               "default": true
             }
           ]
@@ -30,7 +30,7 @@
       }
     },
     "coreutils": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#coreutils",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#coreutils",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -44,7 +44,7 @@
       }
     },
     "dejavu_fonts": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#dejavu_fonts",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#dejavu_fonts",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -58,7 +58,7 @@
       }
     },
     "fd": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#fd",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#fd",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -72,7 +72,7 @@
       }
     },
     "file.out": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#file.out",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#file.out",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -86,7 +86,7 @@
       }
     },
     "fontconfig": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#fontconfig",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#fontconfig",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -101,7 +101,7 @@
       }
     },
     "gcc": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#gcc",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#gcc",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -145,11 +145,11 @@
       }
     },
     "github:NixOS/nixpkgs/nixpkgs-unstable": {
-      "last_modified": "2026-12-03T14:10:04Z",
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18?lastModified=1796307004"
+      "last_modified": "2026-12-11T21:24:11Z",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c?lastModified=1797024251"
     },
     "gnumake": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#gnumake",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#gnumake",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -168,7 +168,7 @@
       }
     },
     "go-task": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#go-task",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#go-task",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -182,7 +182,7 @@
       }
     },
     "jq.bin": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#jq.bin",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#jq.bin",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -197,7 +197,7 @@
       }
     },
     "kubeconform": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#kubeconform",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#kubeconform",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -211,13 +211,13 @@
       }
     },
     "kubernetes-helm": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#kubernetes-helm",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#kubernetes-helm",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
           "outputs": [
             {
-              "path": "/nix/store/92pk0jjivswqmdc49ia2zafwg9d90mm2-kubernetes-helm-4.3.2",
+              "path": "/nix/store/3lrkmbcwzxw8zqi134bv7r9fhfw9dshl-kubernetes-helm-4.3.3",
               "default": true
             }
           ]
@@ -225,7 +225,7 @@
       }
     },
     "lsof": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#lsof",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#lsof",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -239,7 +239,7 @@
       }
     },
     "openssl.bin": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#openssl.bin",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#openssl.bin",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -254,7 +254,7 @@
       }
     },
     "opentofu": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#opentofu",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#opentofu",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -268,7 +268,7 @@
       }
     },
     "perl": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#perl",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#perl",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -287,7 +287,7 @@
       }
     },
     "procps.out": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#procps.out",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#procps.out",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -302,7 +302,7 @@
     },
     "python3": {
       "plugin_version": "0.0.5",
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#python3",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#python3",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -316,7 +316,7 @@
       }
     },
     "python3Packages.pip": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#python3Packages.pip",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#python3Packages.pip",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -335,7 +335,7 @@
       }
     },
     "ripgrep": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#ripgrep",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#ripgrep",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -349,7 +349,7 @@
       }
     },
     "semgrep": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#semgrep",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#semgrep",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -363,7 +363,7 @@
       }
     },
     "shellcheck.bin": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#shellcheck.bin",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#shellcheck.bin",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -378,7 +378,7 @@
       }
     },
     "yamllint": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#yamllint",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#yamllint",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -392,7 +392,7 @@
       }
     },
     "yq-go": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#yq-go",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#yq-go",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -406,7 +406,7 @@
       }
     },
     "zizmor": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#zizmor",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#zizmor",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
@@ -420,18 +420,18 @@
       }
     },
     "zsh": {
-      "resolved": "github:NixOS/nixpkgs/9166c1c574e359658c018c4a8a852ded7e553a18#zsh",
+      "resolved": "github:NixOS/nixpkgs/5845f98838c97f955775009bea141c8e442b692c#zsh",
       "source": "nixpkg",
       "systems": {
         "x86_64-linux": {
           "outputs": [
             {
-              "path": "/nix/store/q7vyygxg58qdiz0pz06c93xrfskb32y0-zsh-5.9.2",
+              "name": "man",
+              "path": "/nix/store/p91bpf7qbbijc73ldj1zafll1076wx0k-zsh-5.9.2-man",
               "default": true
             },
             {
-              "name": "man",
-              "path": "/nix/store/p91bpf7qbbijc73ldj1zafll1076wx0k-zsh-5.9.2-man",
+              "path": "/nix/store/q7vyygxg58qdiz0pz06c93xrfskb32y0-zsh-5.9.2",
               "default": true
             }
           ]
