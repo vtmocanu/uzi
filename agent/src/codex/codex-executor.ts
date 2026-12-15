@@ -171,6 +171,7 @@ import { PhaseSwitchUnverifiedError } from "../phase-switch-unverified.js";
 import {
   CodexHarness,
   CodexResumeError,
+  ProviderLaunchPrevented,
   type CodexPhaseTransitionCell,
   type CodexCatalogEntry,
   type CodexChildSink,
@@ -4186,6 +4187,14 @@ export class CodexExecutor implements Executor {
         if (pending === REASON_SWITCH) throw new CredentialSwitchSignal();
         if (pending === REASON_PAUSE) throw new PauseNowSignal();
       };
+      // At teardown boundaries, give the source hook a chance to observe an owner
+      // verdict that arrived while disposal was consuming the remaining allowance.
+      const checkOwnerVerdictAtRecoveryExpiry = async (): Promise<boolean> => {
+        routeSilentInterruption(false, false);
+        if (remainingSilentWall() > 0) return false;
+        await ctx.beforePlanRevisionTurn?.(observeOwnerWait, remainingSilentWall);
+        return true;
+      };
       let completionAttempted = false;
       const completion = { history: new CompletionHistory(), attempted: () => completionAttempted };
       this.epochAdmission = (checkRecovery = true) => {
@@ -4702,25 +4711,17 @@ export class CodexExecutor implements Executor {
                 if (this.unverifiedEpochRegistries.size)
                   throw new EpochCleanupUnprovenError(epoch!.safety);
               });
-              // Disposal can consume the rest of the meter while an owner verdict arrives.
-              // Let the source hook observe that verdict before stopping on recovery time.
-              routeSilentInterruption(false, false);
-              if (remainingSilentWall() <= 0) {
-                await ctx.beforePlanRevisionTurn?.(observeOwnerWait, remainingSilentWall);
-                routeSilentInterruption(true);
-              }
+              if (await checkOwnerVerdictAtRecoveryExpiry()) routeSilentInterruption(true);
             } else if (humanRevision && silentRevision?.needsRebuild &&
                 (error instanceof CodexCredentialDeferredError || error instanceof CodexInitialCredentialUnavailableError ||
                   (silentRecoveryStop !== undefined && error === silentRecoveryStop))) {
               // Includes half-built replacement registries, not just the predecessor.
               if (this.unverifiedEpochRegistries.size) throw new EpochCleanupUnprovenError(epoch!.safety);
-              if (error === silentRecoveryStop) throw error;
-              // Failed construction cleanup also spends the recovery allowance. A typed
-              // release refusal keeps its vault outcome if that allowance has expired.
-              if (error instanceof CodexInitialVaultLockedError) {
-                routeSilentInterruption(false, false);
-                if (remainingSilentWall() <= 0) throw error;
-              } else routeSilentInterruption();
+              // Verified replacement cleanup can also exhaust the meter while a verdict arrives.
+              if (await checkOwnerVerdictAtRecoveryExpiry()) {
+                if (error === silentRecoveryStop || error instanceof CodexInitialVaultLockedError) throw error;
+                routeSilentInterruption(true);
+              }
               cause = silentRevision.cause;
             }
             if (!humanRevision || !(cause instanceof TransientRecoveryError) ||
@@ -6210,6 +6211,16 @@ export class CodexExecutor implements Executor {
       // This keeps the worker read-only on the final 0710/2750 provider tree and keeps the
       // command identity out of the dedicated session-reader path. The staging tree is gone before
       // the harness can send initialize or any model-bearing request.
+      const proveProviderLaunch = async (): Promise<void> => {
+        try {
+          await this.epochSourceAdmission?.(true);
+          this.assertCaptureAdmission(revision);
+          this.epochAdmission?.();
+        } catch (error) {
+          if (error instanceof PlanRevisionRecoveryStoppedError) throw new ProviderLaunchPrevented(error);
+          throw error;
+        }
+      };
       const providerLaunchSeam: LaunchRootSeam = async (spec) => {
         this.assertCaptureAdmission(revision);
         if (this.providerLaunchInjected()) {
@@ -6217,9 +6228,7 @@ export class CodexExecutor implements Executor {
           // their established control-flow timing and session-operation evidence stay
           // independent of the production launcher staging protocol.
           await this.sessionStore.adopt(storeDir, codexHome).catch(() => undefined);
-          await this.epochSourceAdmission?.(true);
-          this.assertCaptureAdmission(revision);
-          this.epochAdmission?.();
+          await proveProviderLaunch();
           return providerLaunchRoot(spec, binding.authMode);
         }
         const sessionSeedHome = `${ownedDataRoot}.session-seed`;
@@ -6244,9 +6253,7 @@ export class CodexExecutor implements Executor {
           { destination: "runner-seed" },
         ).catch(() => undefined);
         try {
-          await this.epochSourceAdmission?.(true);
-          this.assertCaptureAdmission(revision);
-          this.epochAdmission?.();
+          await proveProviderLaunch();
           return await providerLaunchRoot(
             { ...spec, ...(adopted !== undefined && adopted.files > 0 ? { seedSession: true } : {}) },
             binding.authMode,

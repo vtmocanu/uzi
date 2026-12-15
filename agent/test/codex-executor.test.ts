@@ -22150,7 +22150,8 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
       parkForWall: async () => assert.fail("source expiry reached the wall park"),
     });
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
-    const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx);
+    const executor = makeExecutor(rig, bindingOf(SUBSCRIPTION));
+    const running = executor.run(ctx);
     void running.catch(() => undefined);
     try {
       await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
@@ -22161,6 +22162,7 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
       assert.equal(rig.client.releaseCalls.length, 2);
       assert.equal(rig.providerLaunches(), 1);
       assert.equal(rig.epochs[1]!.transport.turnStartCount, 0);
+      assert.equal((await executor.sealLifetime({})).kind, "sealed", "no provider launch was attempted");
     } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
   });
 
@@ -22198,38 +22200,45 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
       } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
     });
 
-  it("3466 the recovery limit during failed replacement cleanup precedes retry and owner wait", async t => {
-    const rig = silentRevisionRig();
-    const wire = rig.deps.wireFileop!;
-    const effect = rig.deps.launchEffectRoot!;
-    let wires = 0, effects = 0, retries = 0, parks = 0;
-    rig.deps = { ...rig.deps, wireFileop: (...args) => {
-      if (++wires === 2) throw new CodexCredentialDeferredError();
-      return wire(...args);
-    }, launchEffectRoot: async (...args) => {
-      const handle = await effect(...args);
-      if (++effects === 1) return handle;
-      return { ...handle, dispose: async (...disposeArgs) => {
-        const result = await handle.dispose(...disposeArgs);
-        t.mock.timers.tick(revisionRecoveryMs);
-        return result;
+  for (const ownerRejects of [false, true]) {
+    it(`3466 failed replacement cleanup with a spent recovery limit, owner rejects=${ownerRejects}`, async t => {
+      const rig = silentRevisionRig();
+      const wire = rig.deps.wireFileop!;
+      const effect = rig.deps.launchEffectRoot!;
+      let wires = 0, effects = 0, retries = 0, parks = 0;
+      let rejected = false;
+      const rejection = new PlanRejectedError("stop during replacement cleanup", 2);
+      rig.deps = { ...rig.deps, wireFileop: (...args) => {
+        if (++wires === 2) throw new CodexCredentialDeferredError();
+        return wire(...args);
+      }, launchEffectRoot: async (...args) => {
+        const handle = await effect(...args);
+        if (++effects === 1) return handle;
+        return { ...handle, dispose: async (...disposeArgs) => {
+          const result = await handle.dispose(...disposeArgs);
+          rejected = ownerRejects;
+          t.mock.timers.tick(revisionRecoveryMs);
+          return result;
+        } };
       } };
-    } };
-    const ctx = revisionContext({ retryPlanRevisionTurn: async () => { retries++; },
-      parkForWall: async () => { parks++; return "parked"; } });
-    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
-    const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx);
-    void running.catch(() => undefined);
-    try {
-      await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
-      await tick(); t.mock.timers.tick(100);
-      await assert.rejects(running, PlanRevisionRecoveryStoppedError);
-      assert.equal(retries, 1, "spent cleanup cannot enter another backoff or owner wait");
-      assert.equal(parks, 0);
-      assert.equal(rig.providerLaunches(), 1);
-      assert.equal(rig.client.releaseCalls.length, 2);
-    } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
-  });
+      const ctx = revisionContext({
+        beforePlanRevisionTurn: async () => { if (rejected) throw rejection; },
+        retryPlanRevisionTurn: async () => { retries++; },
+        parkForWall: async () => { parks++; return "parked"; } });
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+      const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx);
+      void running.catch(() => undefined);
+      try {
+        await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
+        await tick(); t.mock.timers.tick(100);
+        await assert.rejects(running, ownerRejects ? PlanRejectedError : PlanRevisionRecoveryStoppedError);
+        assert.equal(retries, 1, "spent cleanup cannot enter another backoff or owner wait");
+        assert.equal(parks, 0);
+        assert.equal(rig.providerLaunches(), 1);
+        assert.equal(rig.client.releaseCalls.length, 2);
+      } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
+    });
+  }
 
   for (const failure of ["predecessor", "half-built", "half-built at recovery expiry"] as const)
     it(`3466 unverified ${failure} cleanup is terminal and evicts released credentials`, async t => {
