@@ -1474,6 +1474,27 @@ const GITLEAKS_DEADLINE_MARGIN_MS = 500;
 /** Byte cap on one merge's own-contribution diff fed to `gitleaks stdin`. */
 const CHECKPOINT_SCAN_MAX_MERGE_DIFF_BYTES = 32 * 1024 * 1024;
 
+/**
+ * Issue #5142: the wall cut a Git failure carries, as the `wallCut` property `EvalWall.cutOf` reads. Only a child that a
+ * wall-bound Codex boundary stopped at its own deadline carries one; every other failure answers undefined.
+ */
+function wallCutOf(error: unknown): unknown {
+  return (error as { wallCut?: unknown } | null | undefined)?.wallCut;
+}
+
+/** Issue #5142: `error`, carrying `cut` (when there is one) the way the failure it replaces did. */
+function withWallCut<E extends Error>(error: E, cut: unknown): E {
+  if (cut !== undefined) Object.defineProperty(error, "wallCut", { value: cut, configurable: true });
+  return error;
+}
+
+/**
+ * The verdict of the exact-value object scan ({@link GitCache.scanObjectsForRunEnv}). `wallCut` is set only on an untrusted
+ * verdict that a stopped wall-bound child caused (issue #5142), and only with the cut that failure carried: `trusted` and
+ * `reason` are the same with or without it, so a caller that does not read it is unaffected.
+ */
+type ObjectScanVerdict = { trusted: true; findings: SecretFinding[] } | { trusted: false; reason: string; wallCut?: unknown };
+
 /** issue #1597 M2: why a checkpoint scan is untrusted (run log only; the feed names the class). */
 export type CheckpointScanUntrustedReason =
   | "range_invalid"
@@ -10681,7 +10702,9 @@ export class GitCache {
         { caps: { maxObjects: EVAL_PATH_LIMIT * 2, maxTotalBytes: EVAL_CHANGED_LIMIT + EVAL_METADATA_LIMIT } });
       if (!scan.trusted || scan.findings.length > 0 ||
           containsCredential(patch.stdout)) {
-        throw new Error("eval artifact credential scan refused");
+        // Issue #5142: an untrusted scan caused by a child a wall-bound boundary stopped at its own deadline refuses with that cut,
+        // so the trial's failure still names the bound that ended the scan.
+        throw withWallCut(new Error("eval artifact credential scan refused"), scan.trusted ? undefined : scan.wallCut);
       }
       const pack = await bytes(["pack-objects", "--stdout", "--thin", "--revs", "--quiet",
         "--window=0", "--no-reuse-object", "--no-reuse-delta"],
@@ -22122,7 +22145,7 @@ export class GitCache {
     range: { tip: string; tips?: readonly string[]; excludes: readonly string[]; excludeRemoteTracking?: boolean },
     needles: ReadonlyArray<{ name: string; forms: readonly string[] }>,
     opts: { deadlineMs?: number; maxBytes?: number; caps?: { maxObjects?: number; maxTotalBytes?: number; maxPaths?: number; maxPathBytes?: number } } = {},
-  ): Promise<{ trusted: true; findings: SecretFinding[] } | { trusted: false; reason: string }> {
+  ): Promise<ObjectScanVerdict> {
     return this.scanObjectsGrouped(barePath, range,
       needles.map((n) => ({ label: n.name, forms: n.forms })), opts, RUN_ENV_RULE_ID, "run variable scan");
   }
@@ -22183,14 +22206,16 @@ export class GitCache {
     opts: { deadlineMs?: number; maxBytes?: number; caps?: { maxObjects?: number; maxTotalBytes?: number; maxPaths?: number; maxPathBytes?: number } },
     ruleId: string,
     what: string,
-  ): Promise<{ trusted: true; findings: SecretFinding[] } | { trusted: false; reason: string }> {
+  ): Promise<ObjectScanVerdict> {
     const active = groups
       .map((g) => ({ label: g.label, forms: [...new Set(g.forms)].filter((l) => l.length > 0) }))
       .filter((g) => g.forms.length > 0);
     if (active.length === 0) return { trusted: true, findings: [] };
-    const untrusted = (reason: string): { trusted: false; reason: string } => {
+    // `wallCut` (issue #5142): the cut a stopped wall-bound child's failure carried, handed on because this verdict replaces that
+    // failure. The reason is unchanged.
+    const untrusted = (reason: string, wallCut?: unknown): { trusted: false; reason: string; wallCut?: unknown } => {
       this.log.warn(`${what}: untrusted, not publishing`, { barePath, reason });
-      return { trusted: false, reason };
+      return wallCut === undefined ? { trusted: false, reason } : { trusted: false, reason, wallCut };
     };
     const tips = range.tips ?? [range.tip];
     if (tips.length === 0 || tips.some((t) => !SHA40_RE.test(t)) || !SHA40_RE.test(range.tip) ||
@@ -22222,7 +22247,7 @@ export class GitCache {
         maxPathBytes: opts.caps?.maxPathBytes ?? CHECKPOINT_SCAN_MAX_PATH_BYTES,
         maxCommits: maxObjects,
       }, remaining);
-      if (!pathPass.complete) return untrusted("path_scan_incomplete");
+      if (!pathPass.complete) return untrusted("path_scan_incomplete", pathPass.wallCut);
       const pathFindings: SecretFinding[] = pathPass.hits.map((h) => ({
         file: PATH_WITHHELD, startLine: 0, commit: h.commit, ruleId, attribution: "path_change" as const,
         ...(h.label === undefined ? {} : { variable: h.label }),
@@ -22366,7 +22391,7 @@ export class GitCache {
       const abort = this.boundaryAbortError(err);
       if (abort) throw abort;
       if (err instanceof CheckpointSoftDeadlineError || err instanceof GitBoundaryAbortError) throw err;
-      return untrusted(`scan_failed`);
+      return untrusted(`scan_failed`, wallCutOf(err));
     }
   }
 
@@ -22395,7 +22420,7 @@ export class GitCache {
     active: ReadonlyArray<{ label: string | undefined; forms: readonly string[] }>,
     caps: { maxPaths: number; maxPathBytes: number; maxCommits: number },
     remaining: () => number,
-  ): Promise<{ complete: true; hits: Array<{ label: string | undefined; commit: string }> } | { complete: false }> {
+  ): Promise<{ complete: true; hits: Array<{ label: string | undefined; commit: string }> } | { complete: false; wallCut?: unknown }> {
     const incomplete = { complete: false } as const;
     // A deadline already spent on entry is incomplete before any git work (a zero-commit range never checks the deadline otherwise).
     if (remaining() <= 0) return incomplete;
@@ -22494,7 +22519,9 @@ export class GitCache {
       const abort = this.boundaryAbortError(err);
       if (abort) throw abort;
       if (err instanceof CheckpointSoftDeadlineError || err instanceof GitBoundaryAbortError) throw err;
-      return incomplete;
+      // Issue #5142: a child a wall-bound boundary stopped at its own deadline hands its cut on with the verdict.
+      const wallCut = wallCutOf(err);
+      return wallCut === undefined ? incomplete : { complete: false, wallCut };
     }
   }
 
@@ -31464,11 +31491,9 @@ try {
     // Preserve git's numeric exit code on the wrapped error so a caller can discriminate
     // an expected non-zero status (e.g. `config --unset-all` exit 5 = key absent) from a
     // real failure — the same `.code` idiom `tryGit` reads off the raw execFile error.
-    const failure = new Error(`git ${args.join(" ")} failed: ${gitErrorMessage(err)}`);
     // Issue #5142: a child that a wall-bound Codex boundary stopped at its own deadline carries that bound's cut; the
     // wrapper keeps it, so the eval capture's classification still sees which bound ended the Git step.
-    const wallCut = (err as { wallCut?: unknown } | null | undefined)?.wallCut;
-    if (wallCut !== undefined) Object.defineProperty(failure, "wallCut", { value: wallCut, configurable: true });
+    const failure = withWallCut(new Error(`git ${args.join(" ")} failed: ${gitErrorMessage(err)}`), wallCutOf(err));
     if (isBoundOverflow(err) && !hasChildStderr(err)) BOUND_OVERFLOW_ERRORS.add(failure);
     const code = (err as { code?: unknown }).code;
     if (typeof code === "number") (failure as { code?: number }).code = code;

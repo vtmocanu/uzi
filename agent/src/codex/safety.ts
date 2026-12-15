@@ -861,8 +861,10 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
     // Issue #5142: a raise before this boundary aborted moves the one deadline every later bound reads: the timer is
     // re-armed, `deadlineAt` (read by requireRemaining and the stage budgets) follows, and in the action stage so does
     // `currentDeadlineAt` (child admission and budgets). The permit is never re-minted. A step already running on a
-    // fixed bound (the reconcile, the reap, a child launched before the raise, for its own wait) keeps it; a child's
-    // post-exit dispose and reap follow `currentDeadlineAt`.
+    // fixed bound (the reconcile, the reap, a child launched before the raise, for its own wait) keeps it. A child's
+    // post-exit dispose and reap run on `postExitDeadlineAt` (startOwnedProcess): `currentDeadlineAt` for a non-reaper child;
+    // for a reaper child `min(ownedDeadlineAt, currentDeadlineAt)`, where `ownedDeadlineAt` was fixed at its admission
+    // (the live deadline then, or the closed reaper deadline if that was earlier).
     const unsubscribeRaise = raisable?.subscribe(next => {
       if (boundaryAbort.signal.aborted || authorityAbort.signal.aborted || !(next > deadlineAt)) return;
       deadlineAt = next;
@@ -1144,9 +1146,10 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
     }
     const reaperRequest = isClosedReaperRequest(request) ? request : undefined;
     const ownedDeadlineAt = Math.min(this.currentDeadlineAt, reaperRequest ? closedReaperDeadline(request) : Infinity);
-    // Issue #5142: the bound a child's post-exit dispose and reap run on. A reaper child keeps the closed reaper deadline
-    // it was admitted under; any other child follows the boundary's live deadline alone, so a child launched before a raise
-    // that then ends on its old bound is still disposed and reaped on the raised one, not on a spent budget.
+    // Issue #5142: the bound a child's post-exit dispose and reap run on. A reaper child keeps the bound it was admitted
+    // under (`ownedDeadlineAt`, never beyond the live deadline); any other child follows the boundary's live deadline
+    // alone, so a child launched before a raise that then ends on its old bound is still disposed and reaped on the
+    // raised one, not on a spent budget.
     const postExitDeadlineAt = (): number =>
       reaperRequest ? Math.min(ownedDeadlineAt, this.currentDeadlineAt) : this.currentDeadlineAt;
     const reservation = capture ? this.captureReserve!(reaperRequest) : this.registry.reserveLaunch("boundary_action", reaperRequest);

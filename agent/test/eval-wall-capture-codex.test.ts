@@ -238,68 +238,93 @@ describe("a Codex capture follows an extended wall through the second boundary",
   });
 });
 
+/**
+ * One flight in which the first boundary child that `pick` selects (by its argv) never exits by itself: the supervisor stops
+ * it at the deadline it was launched with, after the owner's later deadline was delivered and armed. Its root reaps clean
+ * only on a positive budget, as a real reap handed none does not. The failure must be the wall's, cut at the old deadline.
+ */
+async function heldChildFlight(pick: (argv: readonly string[]) => boolean, wallInMs: number): Promise<void> {
+  const wallMs = Date.now() + wallInMs;
+  const original = stamp(wallMs);
+  const claim = trialClaim(original);
+  const delivered = stamp(wallMs + 60_000, "789");
+  const launched = latch();
+  const reapBudgets: number[] = [];
+  let held = false;
+  const rig = codexRig({
+    boundaryProcess: request => {
+      if (held || !pick(request.argv)) return undefined;
+      held = true;
+      launched.open();
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      return {
+        root: {
+          kind: "boundary_action",
+          reap: async budgetMs => {
+            reapBudgets.push(budgetMs);
+            return budgetMs > 0 ? { ok: true } : { ok: false, error: { category: "timeout", message: "reap was given no budget" } };
+          },
+          dispose: async () => undefined,
+        },
+        stdin: new PassThrough(), stdout, stderr,
+        waitChild: deadlineMs => new Promise((_resolve, reject) => {
+          setTimeout(() => {
+            // The stopped child's pipes close with it.
+            stdout.end();
+            stderr.end();
+            reject(new Error("the held child was stopped at its deadline"));
+          }, deadlineMs);
+        }),
+      };
+    },
+  });
+  hooks.stateGate = async body => { if (body.status === "failed") hooks.events.push("report failed"); };
+  const run = startRunner(codexExecutor(rig)).execute(claim);
+  await Promise.race([launched.opened, run.then(() => { throw new Error("execute settled before the selected capture child launched"); })]);
+  api.deliverEvalWall(claim.run_id, delivered);
+  await until(() => ackBodies(claim.run_id).length > 0, "the delivery to be armed and acknowledged as held");
+  assert.ok(Date.now() < wallMs, "the delivery arrived before the child's bound");
+  await run;
+  assert.ok(held, "a capture child was launched");
+  const last = lastReport(claim.run_id);
+  assert.equal(last?.status, "failed");
+  assert.equal(last?.failure_reason, "wall_exceeded", "the child's failure carries the cut of the bound that stopped it");
+  assert.equal(last?.eval_wall_stopped_at, original, "that bound is the old deadline, by its own string, not the armed one");
+  const lastAck = ackBodies(claim.run_id).at(-1);
+  assert.equal(lastAck?.armed_deadline_at, original, "armed: the cut's own deadline");
+  assert.equal(lastAck?.refused_deadline_at, delivered, "refused: the later deadline that was not honoured");
+  assert.deepEqual(api.evalWallRows(claim.run_id), [{ target: delivered, state: "failed" }]);
+  const ack = hooks.events.indexOf(`ack armed=${original} refused=${delivered}`);
+  const report = hooks.events.indexOf("report failed");
+  assert.ok(ack >= 0 && report > ack, `the refusal is acknowledged before the report; events: ${JSON.stringify(hooks.events)}`);
+  assert.equal(hooks.uploads.length, 0);
+  assert.equal(reapBudgets.length, 1);
+  assert.ok(reapBudgets[0]! > 30_000, `the child was reaped on the raised deadline's budget, not on the spent one (${reapBudgets[0]} ms)`);
+}
+
 describe("a Codex capture child launched before a delivery ends on the bound it was launched with", () => {
   test("stopped at the old deadline after a later one was armed: wall_exceeded at the old deadline, the delivery refused, acknowledged before the report", async () => {
-    const wallMs = Date.now() + 3500;
-    const original = stamp(wallMs);
-    const claim = trialClaim(original);
-    const delivered = stamp(wallMs + 60_000, "789");
-    const launched = latch();
-    const reapBudgets: number[] = [];
-    let held = false;
-    const rig = codexRig({
-      // The first Git child of the capture hangs until the supervisor stops it at the deadline it was launched with.
-      boundaryProcess: () => {
-        if (held) return undefined;
-        held = true;
-        launched.open();
-        const stdout = new PassThrough();
-        const stderr = new PassThrough();
-        return {
-          // Its root reaps clean only on a positive budget, as a real reap handed none does not.
-          root: {
-            kind: "boundary_action",
-            reap: async budgetMs => {
-              reapBudgets.push(budgetMs);
-              return budgetMs > 0 ? { ok: true } : { ok: false, error: { category: "timeout", message: "reap was given no budget" } };
-            },
-            dispose: async () => undefined,
-          },
-          stdin: new PassThrough(), stdout, stderr,
-          waitChild: deadlineMs => new Promise((_resolve, reject) => {
-            setTimeout(() => {
-              // The stopped child's pipes close with it.
-              stdout.end();
-              stderr.end();
-              reject(new Error("the held child was stopped at its deadline"));
-            }, deadlineMs);
-          }),
-        };
-      },
-    });
-    hooks.stateGate = async body => { if (body.status === "failed") hooks.events.push("report failed"); };
-    const run = startRunner(codexExecutor(rig)).execute(claim);
-    await Promise.race([launched.opened, run.then(() => { throw new Error("execute settled before a capture child launched"); })]);
-    api.deliverEvalWall(claim.run_id, delivered);
-    await until(() => ackBodies(claim.run_id).length > 0, "the delivery to be armed and acknowledged as held");
-    assert.ok(Date.now() < wallMs, "the delivery arrived before the child's bound");
-    await run;
-    assert.ok(held, "a capture child was launched");
-    const last = lastReport(claim.run_id);
-    assert.equal(last?.status, "failed");
-    assert.equal(last?.failure_reason, "wall_exceeded", "the child's failure carries the cut of the bound that stopped it");
-    assert.equal(last?.eval_wall_stopped_at, original, "that bound is the old deadline, by its own string, not the armed one");
-    const lastAck = ackBodies(claim.run_id).at(-1);
-    assert.equal(lastAck?.armed_deadline_at, original, "armed: the cut's own deadline");
-    assert.equal(lastAck?.refused_deadline_at, delivered, "refused: the later deadline that was not honoured");
-    assert.deepEqual(api.evalWallRows(claim.run_id), [{ target: delivered, state: "failed" }]);
-    const ack = hooks.events.indexOf(`ack armed=${original} refused=${delivered}`);
-    const report = hooks.events.indexOf("report failed");
-    assert.ok(ack >= 0 && report > ack, `the refusal is acknowledged before the report; events: ${JSON.stringify(hooks.events)}`);
-    assert.equal(hooks.uploads.length, 0);
-    assert.equal(reapBudgets.length, 1);
-    assert.ok(reapBudgets[0]! > 30_000, `the child was reaped on the raised deadline's budget, not on the spent one (${reapBudgets[0]} ms)`);
+    await heldChildFlight(() => true, 3500);
   });
+});
+
+// The credential scan of the capture swallows a child's failure into an untrusted verdict, which the capture then refuses
+// with an error of its own. The refusal still names the bound that ended the scan, so the trial's failure is the wall's.
+describe("a Codex capture's credential scan child launched before a delivery ends on the bound it was launched with", () => {
+  const has = (...words: string[]) => (argv: readonly string[]): boolean => words.every(word => argv.includes(word));
+  const children: ReadonlyArray<readonly [string, (argv: readonly string[]) => boolean]> = [
+    ["the path pass's commit listing", has("rev-list", "--parents")],
+    ["the path pass's diff reader", has("diff-tree", "--stdin", "--no-replace-objects")],
+    ["the object pass's listing", has("rev-list", "--objects")],
+    ["the object pass's size check", has("cat-file", "--batch-check", "--no-replace-objects")],
+    ["the object pass's reader", has("cat-file", "--batch", "--no-replace-objects")],
+  ];
+  for (const [label, pick] of children) {
+    test(`${label}: stopped at the old deadline after a later one was armed: wall_exceeded at the old deadline, the delivery refused`, async () => {
+      await heldChildFlight(pick, 4500);
+    });
+  }
 });
 
 describe("a Codex failure is the wall's only when it carries the cut, not when a cut was recorded first", () => {
