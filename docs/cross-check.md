@@ -286,7 +286,8 @@ for placement (#5160). An explicit placement requirement from the issue, a PRD
 it links, or the run owner (verified through owner steering) always wins. When
 the worker sets `GOTMPDIR` for a Claude run, leaving that worker-managed leaf
 under the run HOME in place is not a finding: the worker cleans it up, and the
-plan need not move it. Incidental output that a tool or a canonical `task`
+plan need not move it, though a demonstrated effect of the plan's own use of it
+is still judged. Incidental output that a tool or a canonical `task`
 recipe writes to its own existing location, such as npm debug logs, is at most
 a warning and alone never justifies REVISE or BLOCK, but only when repository
 evidence shows the output is tool-managed and its location preserves
