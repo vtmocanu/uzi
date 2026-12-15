@@ -1,6 +1,8 @@
 import { codexRig } from "./runner-codex-sinks-fixture.js";
 import { CredentialSwitchOpLedger } from "../src/credential-switch-op-ledger.js";
 import { freshClaim, newApi, until } from "./gate-revision-harness.js";
+import { providerFixture } from "./plan-revision-provider-fixture.js";
+import { executeToGate, executeUntilItEnds, sendWallOnceSessionStored } from "./planning-wall-park-flight.js";
 import type { ApplyScript } from "./fake-api.js";
 import { acquireWorkerLifetime } from "../src/authority-lock.js";
 import { AuthorityRuntime } from "../src/authority-runtime.js";
@@ -782,6 +784,46 @@ describe("issue #1783 M2 P-resume-after-park / P-late-create", { skip: !HAS_PROC
       assert.deepEqual(bound, [predecessor], "the late container binds the predecessor, never the successor");
     });
   }
+});
+
+// ─── issue #5155: a planning-phase wall park, the owner's Extend, and the reclaim ─────────────
+//
+// A run the wall dropped mid planning turn parks (capture-first) instead of failing. After the owner's Extend its reclaim
+// holds no plan, so it enters planning (resume_phase ""): in attempt-path mode that is a fresh `<key>.attempt-<id>` clone, so the
+// session the parked turn reported cannot resolve from there. It is dropped and SAID so (cwd_changed_attempt_path), the lead
+// re-plans from a fresh session, and the plan reaches its human gate: nothing is failed and nothing is parked a second time.
+
+describe("issue #5155 planning-phase wall park, reclaimed in attempt-path mode", { skip: !HAS_PROCFS }, () => {
+  it("the reclaim after an Extend drops the session with cwd_changed_attempt_path and re-plans to the gate", async () => {
+    const iid = 515550;
+    api.modelWallParkRow = true;
+    const claim = gitlabClaim(iid, { claim_generation: 1, auto_approve: false });
+    const runId = claim.run_id;
+    sendWallOnceSessionStored(runId);
+    const first = providerFixture("claude", () => ({ hang: true }));
+    await executeUntilItEnds(wired(() => ({ executor: first.executor, homeDir })), claim);
+
+    assert.equal(first.starts.length, 1, "the planning turn the wall dropped");
+    assert.equal(api.wallParkRequests.length, 1, "one wall_park report");
+    assert.equal((await client.getRunOwnership(runId)).status, "paused", "the api applied the park to the running row");
+    assert.ok(!api.states.some((s) => s.runId === runId && (s.body.status === "failed" || s.body.status === "completed")), "nothing terminal");
+    assert.equal(api.sessionOf(runId), "session-1", "the parked turn's session is the one the row stored");
+
+    api.extendRun(runId);
+    const reclaim = api.claimFromState(claim);
+    assert.equal(reclaim.resume_phase, "");
+    assert.equal(reclaim.session_id, "session-1");
+    const second = providerFixture("claude", () => ({ plan: "# Plan after the extension" }));
+    const gate = await executeToGate(wired(() => ({ executor: second.executor, homeDir })), reclaim);
+
+    assert.equal(second.starts.length, 1, "one provider turn re-planned");
+    assert.equal(second.starts[0]!.resume, undefined, "the earlier session is not resumed: the attempt path changed the cwd");
+    const reasons = api.messages(runId).map((m) => (m.payload as { reason?: string }).reason).filter(Boolean);
+    assert.ok(reasons.includes("cwd_changed_attempt_path"), `the feed says why: ${JSON.stringify(reasons)}`);
+    assert.equal(gate.plan_md, "# Plan after the extension", "the re-plan reached the human gate");
+    assert.equal(api.wallParkRequests.length, 1, "the reclaim did not park again");
+    assert.ok(!api.states.some((s) => s.runId === runId && (s.body.status === "failed" || s.body.status === "completed")), "still nothing terminal");
+  });
 });
 
 // ─── P-resume-unverified ───────────────────────────────────────────────────────────────────

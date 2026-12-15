@@ -469,6 +469,11 @@ export class FakeApi {
   /** Issue #5155: opt in to the api's row rule for the wall-park endpoint (see the handler): an applied park
    *  moves a `running` row to `paused` / `budget_exhausted`; any other row refuses and answers its own status. */
   modelWallParkRow = false;
+  /** Issue #5155: the session id the run row stores. An accepted `running` or `awaiting_approval` report that carries
+   *  one stores it (SetRunRunning and SetRunAwaitingApproval in api/internal/store/queries/runtime.sql). A wall park
+   *  reports none and leaves it as it was (SetRunWallPark keeps session_id with COALESCE), so a reclaim after a
+   *  park resumes the last session an earlier report stored. Read through {@link sessionOf} and {@link claimFromState}. */
+  private readonly sessionByRun = new Map<string, string>();
   private wallParkLoseFirstReply = false;
   private wallParkCommitted = false;
   readonly ownershipRequests: string[] = [];
@@ -1460,6 +1465,69 @@ export class FakeApi {
     });
   }
 
+  /** Issue #5155: the session id the run row stores (see sessionByRun), undefined when no report stored one. */
+  sessionOf(runId: string): string | undefined {
+    return this.sessionByRun.get(runId);
+  }
+
+  /** Issue #5155: the hold_reason of the run row the ownership model holds (set by an applied wall park). */
+  holdReasonOf(runId: string): string | undefined {
+    return this.ownershipByRun.get(runId)?.holdReason;
+  }
+
+  /** Issue #5155: settle the run's pending `wall` pause inputs, as SetRunWallPark and ExtendAndResumeWallPark do in
+   *  their consumed_wall CTEs (api/internal/store/queries/runtime.sql): only a `pause` row whose body is exactly
+   *  `wall`, and only one not yet applied. Both statements also clear pause_mode, which is why a pending pause is
+   *  derived from the unapplied rows (see claimFromState) and kept in no field of its own. */
+  private settleWallInputs(runId: string): void {
+    const applied = this.appliedByRun.get(runId) ?? new Set<number>();
+    for (const row of this.inputsByRun.get(runId) ?? []) if (row.kind === "pause" && row.body === "wall") applied.add(row.id);
+    this.appliedByRun.set(runId, applied);
+  }
+
+  /** Issue #5155: the owner's Extend on a `budget_exhausted` wall park, as ExtendAndResumeWallPark applies it: the
+   *  parked row (paused, hold_reason budget_exhausted) becomes `queued` with its hold cleared and the pending `wall`
+   *  input settled. It refuses (here: throws) any other row, as the statement matches no row. The extension's budget
+   *  arithmetic is not modelled: the park reply's totals come from setWallParkResponse. */
+  extendRun(runId: string): void {
+    const owned = this.ownershipByRun.get(runId);
+    if (owned?.httpStatus !== 200 || owned.status !== "paused" || owned.holdReason !== "budget_exhausted")
+      throw new Error(`extendRun: run ${runId} is not a budget_exhausted wall park (status ${owned?.status}, hold ${owned?.holdReason})`);
+    this.setOwnershipStatus(runId, "queued", owned.generation);
+    this.settleWallInputs(runId);
+  }
+
+  /** Issue #5155: the claim the server assembles when it offers a run for the next time after a PLANNING-phase wall
+   *  park and an Extend (see extendRun). It carries the next claim generation and the session the row stores, with
+   *  resume_phase "" (resumePhaseFor in api/internal/workersvc/claim_assembly.go answers "" for a run holding no plan)
+   *  last_seq at the run's recorded message high-water mark (the worker continues numbering there; a restarted count would
+   *  be taken for duplicates), and pause_pending/pause_mode only while an unapplied `pause` input remains. Everything else is `base`'s. Only that
+   *  planning-phase case is modelled, so a run holding a stored plan throws; the fake does not model the server's
+   *  fresh-restart rule, so the saved session is always offered. The row is re-offered as `claimed`. */
+  claimFromState(base: ClaimResponse, overrides: Partial<ClaimResponse> = {}): ClaimResponse {
+    const runId = base.run_id;
+    const owned = this.ownershipByRun.get(runId);
+    if (owned?.httpStatus !== 200 || owned.status !== "queued")
+      throw new Error(`claimFromState: run ${runId} is not queued (status ${owned?.status})`);
+    if (this.storedPlanByRun.has(runId)) throw new Error(`claimFromState: run ${runId} holds a plan; only the planning-phase reclaim is modelled`);
+    const { pause_pending: _pending, pause_mode: _mode, session_id: _session, ...rest } = base;
+    const applied = this.appliedByRun.get(runId) ?? new Set<number>();
+    const pause = (this.inputsByRun.get(runId) ?? []).filter((row) => row.kind === "pause" && !applied.has(row.id)).at(-1);
+    const session = this.sessionByRun.get(runId);
+    const generation = (owned.generation ?? base.claim_generation ?? 0) + 1;
+    this.receiptGeneration.set(runId, generation);
+    this.setOwnershipStatus(runId, "claimed", generation);
+    return {
+      ...rest,
+      claim_generation: generation,
+      resume_phase: "",
+      last_seq: Math.max(0, ...this.messages(runId).map((m) => m.seq)),
+      ...(session !== undefined ? { session_id: session } : {}),
+      ...(pause !== undefined ? { pause_pending: true, pause_mode: pause.body ?? "milestone" } : {}),
+      ...overrides,
+    };
+  }
+
   /** PRD #1733: ack this run's typed provider-outage park with `status` (and `hold_reason`), e.g.
    *  the api's `paused` + `provider_unavailable` hold. Other reports are acked as usual. */
   ackTypedParkAs(runId: string, status: string, holdReason?: string): void {
@@ -2438,6 +2506,9 @@ export class FakeApi {
         if (rowStatus === "paused") return send(res, 200, { run: { id: runId, status: "paused" } });
         if (rowStatus !== "running") return send(res, 409, { run: { id: runId, status: rowStatus } });
         this.setOwnershipStatus(runId, "paused", json.claim_generation as number, undefined, "budget_exhausted");
+        // SetRunWallPark also settles the run's pending `wall` pause input (its consumed_wall CTE) and clears
+        // pause_mode, so the next claim is neither handed the stale request nor seeded with it.
+        this.settleWallInputs(runId);
         return send(res, 200, { run: { id: runId, status: "paused" } });
       }
       if (this.wallParkHttpStatus !== 200 && this.wallParkHttpStatus !== 409) {
@@ -2802,6 +2873,9 @@ export class FakeApi {
     this.lastRecordedStatus.set(runId, body.status);
     // Issue #4939: a give-up report clears the stamp and leaves the row in the status it held (the api's SetRunCredentialSwitchFailed).
     if (body.status !== "credential_switch_failed") this.rowStatusByRun.set(runId, body.status);
+    // Issue #5155: an accepted running or awaiting_approval report stores the session it carries (see sessionByRun).
+    if ((body.status === "running" || body.status === "awaiting_approval") && typeof body.session_id === "string" && body.session_id !== "")
+      this.sessionByRun.set(runId, body.session_id);
     if (handoffFlag !== undefined) {
       this.handoffRequests.push({ runId, flag: handoffFlag, body: structuredClone(body), outcome: "applied" });
       // The api's flip: an applied S3 moves the ownership row to awaiting_approval at its generation.
@@ -2818,6 +2892,11 @@ export class FakeApi {
       // paused, queued, limit_wait, pool_wait and recovery_wait rows, so those keep their status.
       if (this.modelCrossCheckRunningRule && owned?.httpStatus === 200 && owned.status !== undefined &&
         RUNNING_REPORT_SOURCES.has(owned.status))
+        this.ownershipByRun.set(runId, { ...owned, status: "running" });
+      // Issue #5155 (opt-in, modelWallParkRow): the one source the wall-park model needs, `claimed` -> `running`
+      // (SetRunRunning). An `awaiting_approval` row is deliberately left alone: the api lets only a running report
+      // after a consumed approval move it, and this model carries no approval.
+      else if (this.modelWallParkRow && owned?.httpStatus === 200 && owned.status === "claimed")
         this.ownershipByRun.set(runId, { ...owned, status: "running" });
     }
     // Issue #4917 (opt-in, modelCrossCheckRunningRule): an ACCEPTED awaiting_approval report moves the
