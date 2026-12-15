@@ -108,13 +108,13 @@ import type {
   IterationParkOutcome,
   WallParkRefresh,
 } from "./executor.js";
-import { PlanRejectedError, SecretRemediationStoppedError } from "./executor.js";
+import { PlanRejectedError, PlanRevisionReplacedError, SecretRemediationStoppedError } from "./executor.js";
 import type { InPlaceSwitchSite } from "./executor.js";
 import { acquireCodexOperationScope, codexOperationAuthorityIdentity } from "./codex-operation-scope.js";
 import { type CodexOperationController, type CodexOperationWaitPolicy } from "./codex-operation-controller.js";
 import { CodexOperationAdmissionError } from "./client.js";
 import { transientOwnershipReadCause } from "./ownership-read-transient.js";
-import { PLAN_REVISION_RETRY_FEATURE, PlanRevisionRecovery, PlanRevisionRecoveryStoppedError, type PlanRevisionRetryPolicy } from "./plan-revision-retry.js";
+import { OwnerRevisionAdmissionTimeout, PLAN_REVISION_RETRY_FEATURE, PlanRevisionRecovery, PlanRevisionRecoveryStoppedError, type PlanRevisionRetryPolicy } from "./plan-revision-retry.js";
 import { checkPlan, type CheckedHumanGate, type CheckedPlanDecision, type PlanCrossCheckTiming } from "./plan-cross-check-gate.js";
 import { gatedPlanPresentation } from "./checked-plan.js";
 import { captureSemanticSources, parseSemanticEnrollment } from "./semantic-plan.js";
@@ -18367,13 +18367,28 @@ export class RunRunner {
             ...(source ? { source } : {}) }, operationSignal, check,
           async () => { await revisionRecovery?.proveDispatchSource(source, check, kind === "root"); check(); });
         } catch (error) {
-          check();
+          const timeout = error instanceof OwnerRevisionAdmissionTimeout ? error
+            : operationSignal.reason instanceof OwnerRevisionAdmissionTimeout ? operationSignal.reason : undefined;
+          if (timeout) {
+            // The expired operation signal would mask newer controls in check().
+            if (steering.isCancelled()) throw new Error("run cancelled");
+            if (steering.claimFence() !== undefined || flight.claimGeneration !== (claim.claim_generation ?? 0))
+              throw new StaleClaimError();
+            if (flight.active?.shuttingDown || this.shuttingDownGlobal || this.shutdownSignal.signal.aborted)
+              throw new Error("worker shutdown during Codex operation admission");
+            // A source check may already have consumed the verdict before the wait expired.
+            if (error instanceof PlanRejectedError || error instanceof PlanRevisionReplacedError ||
+                (error instanceof PlanRevisionRecoveryStoppedError && !(error instanceof OwnerRevisionAdmissionTimeout))) throw error;
+            revisionRecovery?.assertDispatchSource(source, kind === "root");
+          } else {
+            check();
+          }
           if (error instanceof CodexOperationAdmissionError) {
             if (error.reason === "authority_lost") throw new StaleClaimError();
             if (error.reason === "stale_source")
               throw new PlanRevisionRecoveryStoppedError("plan revision dispatch lost its source");
           }
-          throw error;
+          throw timeout ?? error;
         } finally { unsubscribe(); }
         permit();
         check();

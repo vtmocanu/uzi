@@ -62,6 +62,7 @@ import { isParkAnswer, parkRunEnabled, parkRunEligible, PARK_RUN_CONTINUATION } 
 import { ownedSummaryFactories, ownedSummaryHarnesses, summaryCallDeadlines, summaryOwnership, type SummaryOwnership } from "./summary-ownership.js";
 import { MaintenanceBudget } from "../maintenance-budget.js";
 import { chunkedTimeout } from "../chunked-timeout.js";
+import { OwnerRevisionAdmissionTimeout, PlanRevisionRecoveryStoppedError } from "../plan-revision-retry.js";
 import { CI_EVIDENCE_READ, readCIEvidence, ciEvidencePrompt } from "../ci-evidence-tools.js";
 import { PolicyContextRefusal, TrustedExecutionRefusal } from "../trusted-execution-refusal.js";
 import { checkedImplementationContext, nextAutomaticRound, validateCheckedPlanBundle } from "../checked-plan.js";
@@ -361,6 +362,8 @@ function isCommandCacheEnvKey(key: string): boolean {
 
 const DEFAULT_IDLE_MS = 5 * 60 * 1000;
 const DEFAULT_WALL_MS = 60 * 60 * 1000;
+const OWNER_REVISION_RECOVERY_MS = 60 * 60 * 1000;
+const OWNER_REVISION_ADMISSION_MS = 60 * 60 * 1000;
 // Issue #1600: the precision/race allowance a refused-park re-drive is armed with when the server's
 // remaining budget has (nearly) run out. The budget fields are whole seconds and the refusal raced
 // the deadline, so a zero-or-negative remainder would otherwise re-trip and re-capture at once. Kept
@@ -2023,6 +2026,8 @@ function firstSkillName(args: unknown): string | undefined {
 export interface CodexExecutorDeps {
   /** Monotonic clock for relative deadlines; absolute predicates still use Date.now. */
   readonly timeoutNow?: () => number;
+  /** Deadline override for a human revision waiting to dispatch a root turn. */
+  readonly ownerRevisionAdmissionMs?: number;
   /** Initial release budget; defaults to six attempts and a 2000ms base (8000ms cap). */
   readonly initialCredentialAttempts?: number;
   readonly initialCredentialBaseDelayMs?: number;
@@ -2305,6 +2310,9 @@ interface ProviderEpoch {
  * value lifts `remainingMs` by the delta, a smaller or equal one never shortens it.
  */
 interface RunWall {
+  /** Human revision turns leave the local run budget intact. */
+  exempt?: boolean;
+  checkRevisionRecovery?: () => void;
   remainingMs: number;
   maxServedMs: number;
   /** The claim-time wall: the refused-park fallback when the server sent no budget. */
@@ -4138,22 +4146,41 @@ export class CodexExecutor implements Executor {
       this.liveRolloutSave = saveRollout;
       const wallMs = this.deps.wallMs ?? (ctx.config?.run_timeout_seconds ? ctx.config.run_timeout_seconds * 1000 : DEFAULT_WALL_MS);
       const wall: RunWall = { remainingMs: wallMs, maxServedMs: wallMs, claimMs: wallMs };
+      let silentRecoveryRemainingMs = OWNER_REVISION_RECOVERY_MS;
+      let silentRecoveryStop: PlanRevisionRecoveryStoppedError | undefined;
       let silentRevision: { cause: TransientRecoveryError; needsRebuild: boolean; checkedAt: number; ownerWaiting?: boolean } | undefined;
       const chargeSilentRecovery = (): void => {
         if (!silentRevision?.needsRebuild || silentRevision.ownerWaiting) return;
         const now = Date.now();
-        wall.remainingMs -= Math.max(0, now - silentRevision.checkedAt);
+        silentRecoveryRemainingMs -= Math.max(0, now - silentRevision.checkedAt);
         silentRevision.checkedAt = now;
       };
       const remainingSilentWall = (): number => {
         chargeSilentRecovery();
-        return Math.max(0, wall.remainingMs);
+        return Math.max(0, silentRecoveryRemainingMs);
       };
       const observeOwnerWait: PlanRevisionOwnerWaitObserver = waiting => {
         if (!silentRevision?.needsRebuild) return;
         if (waiting) chargeSilentRecovery();
         else silentRevision.checkedAt = Date.now();
         silentRevision.ownerWaiting = waiting;
+      };
+      wall.checkRevisionRecovery = () => {
+        if (remainingSilentWall() > 0) return;
+        if (!silentRecoveryStop) {
+          const text = "plan revision recovery reached its time limit; this attempt stopped and its work is kept";
+          silentRecoveryStop = new PlanRevisionRecoveryStoppedError(text);
+          ctx.emit({ kind: "status", agent: "worker", payload: { text } });
+        }
+        throw silentRecoveryStop;
+      };
+      const routeSilentInterruption = (expired = false): void => {
+        if (!silentRevision?.needsRebuild && !expired) return;
+        if (expired) silentRecoveryRemainingMs = 0;
+        const pending = this.pendingInterruption(ctx, pauseNow, wall);
+        if (pending === REASON_CANCEL) throw new Error(REASON_CANCEL);
+        if (pending === REASON_SWITCH) throw new CredentialSwitchSignal();
+        if (pending === REASON_PAUSE) throw new PauseNowSignal();
       };
       let completionAttempted = false;
       const completion = { history: new CompletionHistory(), attempted: () => completionAttempted };
@@ -4164,12 +4191,10 @@ export class CodexExecutor implements Executor {
         // Capture continuation adds this fence. Ordinary epoch startup retains its
         // established approval/installer interruption routing.
         if (this.captureRevision === 0 && !silentRevision) return;
-        chargeSilentRecovery();
         if (ctx.cancelRequested?.()) throw new Error(REASON_CANCEL);
         if (ctx.claimFenced?.() || lifecycleSignal.aborted) throw new CodexRequestFailure("parent_abort");
         const pending = this.pendingInterruption(ctx, pauseNow, wall);
         if (pending === REASON_CANCEL) throw new Error(REASON_CANCEL);
-        if (silentRevision && pending === REASON_WALL) throw this.tripError(REASON_WALL, pauseNow.capture(), 0);
         if (silentRevision && pending === REASON_PAUSE) throw new PauseNowSignal();
         if (pauseNow.vaultLock.latched) throw new CodexCredentialDeferredError();
         if (pauseNow.pending || ((epochIndex > 0 || this.captureRevision > 0 || silentRevision !== undefined)
@@ -4180,8 +4205,8 @@ export class CodexExecutor implements Executor {
         const outcome = await ctx.beforePlanRevisionTurn?.(
           silentRevision?.needsRebuild ? observeOwnerWait : undefined,
           silentRevision?.needsRebuild ? remainingSilentWall : undefined);
-        if (outcome === "wall") throw this.tripError(REASON_WALL, pauseNow.capture(), 0);
-        // Ownership probes await network I/O; check controls afterwards.
+        // Ownership probes await network I/O; check controls before honoring expiry.
+        if (outcome === "wall") silentRecoveryRemainingMs = 0;
         this.epochAdmission?.();
       };
       this.assertCaptureAdmission(setupRevision);
@@ -4611,46 +4636,22 @@ export class CodexExecutor implements Executor {
         // turn and every revision turn each get one nudge and one owner park.
         let nudged = false;
         let fallbackUsed = false;
-        const routeSilentInterruption = async (): Promise<{ kind: "walled" } | { kind: "held"; reason: string } | undefined> => {
-          if (!silentRevision?.needsRebuild) return;
-          chargeSilentRecovery();
-          if (ctx.cancelRequested?.()) throw new Error(REASON_CANCEL);
-          const pending = this.pendingInterruption(ctx, pauseNow, wall);
-          if (pending === REASON_CANCEL) throw new Error(REASON_CANCEL);
-          if (pending === REASON_PAUSE) throw new PauseNowSignal();
-          if (pending !== REASON_WALL) return;
-          if (ctx.completionInterlock && (completion.attempted() || completion.history.priorAttempt)) {
-            if (await routeHold(REASON_WALL, true, { allowDegradedCapture: true })) return { kind: "held", reason: REASON_WALL };
-            return { kind: "walled" };
-          }
-          const outcome = await this.parkAtWall(ctx, { completedCount: 0 }, beforeReapingSink, pauseNow, pauseNow.capture(), wall, completion);
-          silentRevision.checkedAt = Date.now();
-          if (outcome === "held") return { kind: "held", reason: REASON_WALL };
-          if (outcome === "parked") return { kind: "walled" };
-          if (outcome === "unwired") throw this.tripError(REASON_WALL, pauseNow.capture(), 0);
-          return;
-        };
         // `round` counts clarification rounds only; the prose-only recovery below has its own budget.
         for (let round = 0; ; ) {
           let turn: Awaited<ReturnType<CodexExecutor["driveTurnWithWallPark"]>>;
           try {
-            const stopped = await routeSilentInterruption();
-            if (stopped) return stopped;
+            routeSilentInterruption();
             // Recovery carries measured-silence readiness into an owner replacement.
             // Debit its allowance before every reconstruction, including credential failures.
             if (humanRevision) {
               const outcome = await ctx.beforePlanRevisionTurn?.(
                 silentRevision?.needsRebuild ? observeOwnerWait : undefined,
                 silentRevision?.needsRebuild ? remainingSilentWall : undefined);
-              if (outcome === "wall") {
-                const stopped = await routeSilentInterruption();
-                if (stopped) return stopped;
-                continue;
-              }
+              routeSilentInterruption(outcome === "wall");
             }
             if (humanRevision && silentRevision?.needsRebuild) {
               await recreateEpochAfterReap();
-              chargeSilentRecovery();
+              routeSilentInterruption();
               silentRevision.needsRebuild = false;
             }
             if (policyPlanPending && ownerBatch === undefined) {
@@ -4684,11 +4685,6 @@ export class CodexExecutor implements Executor {
             planningTurnRan = true;
             turn = await this.driveTurnWithWallPark(ctx, epoch!.harness, epoch!.registry, reducer, "plan", planningPrompt, epoch!.resumeSessionId, idleMs, wall, epoch!.buildPhaseBroker, shared.selection.current, shared.repoInstructions, { completedCount: 0 }, shared.scrubProjected, beforeReapingSink, pauseNow, recreateEpochAfterReap, completion, undefined, onPolicyPlanFirstEvent, undefined, undefined, false, !humanRevision, humanRevision);
           } catch (error) {
-            if (silentRevision?.needsRebuild && error instanceof CodexTurnTripError && error.message === REASON_WALL) {
-              const stopped = await routeSilentInterruption();
-              if (stopped) return stopped;
-              continue;
-            }
             let cause = error;
             if (humanRevision && error instanceof TransientRecoveryError && error.idleStallKind === "zero_evidence") {
               silentRevision = { cause: error, needsRebuild: true, checkedAt: Date.now() };
@@ -4699,17 +4695,13 @@ export class CodexExecutor implements Executor {
                 if (this.unverifiedEpochRegistries.size)
                   throw new EpochCleanupUnprovenError(epoch!.safety);
               });
-              chargeSilentRecovery();
-              const stopped = await routeSilentInterruption();
-              if (stopped) return stopped;
+              routeSilentInterruption();
             } else if (humanRevision && silentRevision?.needsRebuild &&
                 (error instanceof CodexCredentialDeferredError || error instanceof CodexInitialCredentialUnavailableError)) {
               // Includes half-built replacement registries, not just the predecessor.
               if (this.unverifiedEpochRegistries.size) throw new EpochCleanupUnprovenError(epoch!.safety);
-              // Failed construction cleanup can itself spend the wall. Route it
-              // before another backoff or an exhausted owner wait.
-              const stopped = await routeSilentInterruption();
-              if (stopped) return stopped;
+              // Failed construction cleanup also spends the recovery allowance.
+              routeSilentInterruption();
               cause = silentRevision.cause;
             }
             if (!humanRevision || !(cause instanceof TransientRecoveryError) ||
@@ -4719,10 +4711,7 @@ export class CodexExecutor implements Executor {
               const outcome = await ctx.retryPlanRevisionTurn(cause,
                 silentRevision?.needsRebuild ? observeOwnerWait : undefined,
                 silentRevision?.needsRebuild ? remainingSilentWall : undefined);
-              if (outcome === "wall") {
-                const stopped = await routeSilentInterruption();
-                if (stopped) return stopped;
-              }
+              if (outcome === "wall") routeSilentInterruption(true);
             } catch (rejected) {
               // Only identity rejection denotes unsupported recovery. Controls and
               // replacement-revise exceptions must retain their own routing.
@@ -4847,6 +4836,10 @@ export class CodexExecutor implements Executor {
             payload: automatic ? { automatic: true, cross_check_round: automaticRound } : { round: revisions } });
           // The revise turn resumes the plan thread, which holds the plan being revised.
           let reviseTurn: Awaited<ReturnType<typeof drivePlan>>;
+          wall.exempt = !automatic;
+          silentRecoveryRemainingMs = OWNER_REVISION_RECOVERY_MS;
+          silentRecoveryStop = undefined;
+          if (silentRevision) silentRevision.checkedAt = Date.now();
           try {
             if (reapedSinceLastPersist && !silentRevision?.needsRebuild) await recreateEpochAfterReap();
             reviseTurn = await drivePlan(verdict.automatic === true
@@ -4868,6 +4861,7 @@ export class CodexExecutor implements Executor {
             throw new TrustedExecutionRefusal("codex plan turn produced no plan on revision");
           }
           verdict = await retryHeldSwitch("plan_gate_revision", () => ctx.gatePlan!(planMd!, planResult.rejectedMilestones ?? planResult.milestones, beginPlanSummary(), settles, planResult.semanticSubmission));
+          wall.exempt = false;
           silentRevision = undefined;
         }
         if (verdict.kind === "reject") throw new PlanRejectedError(verdict.reason, verdict.sourceGateRevision);
@@ -6484,7 +6478,7 @@ export class CodexExecutor implements Executor {
    *       (the harness represents a provider terminal failure as DATA, never double-thrown);
    *   (d) a clean terminal → `finish({kind:"terminal"})`, else exhausted → `finish({exhausted})`.
    * Idle runs only without admitted callbacks; events re-arm it when none are in flight.
-   * The wall arms at turn start and disarms in finally.
+   * Charged turns arm the wall at start and disarm it in finally.
    */
   private async driveCodexTurn(
     ctx: RunContext,
@@ -6580,7 +6574,7 @@ export class CodexExecutor implements Executor {
     let wallTimer: ReturnType<typeof chunkedTimeout> | undefined;
     // A spent budget already tripped REASON_WALL via pendingInterruption above, so only arm it when
     // time remains.
-    if (wall.remainingMs > 0) {
+    if (!wall.exempt && wall.remainingMs > 0) {
       wallTimer = chunkedTimeout(() => trip(REASON_WALL), wall.remainingMs, { now: this.deps.timeoutNow, unref: true });
     }
 
@@ -6602,6 +6596,7 @@ export class CodexExecutor implements Executor {
     // signal, and the harness reads an abort of it as an owner stop (watchdog/cancel), not as a
     // clean end of the turn. A separate controller cancels only the delegations.
     const effectsAbort = new AbortController();
+    let admissionTimer: ReturnType<typeof chunkedTimeout> | undefined;
     try {
       harness.useBroker(buildPhaseBroker(phase, AbortSignal.any([turnAbort.signal, effectsAbort.signal])));
       if (tripReason) throw this.tripError(tripReason, tripToken!, processedEvents, tripRetryClassification);
@@ -6613,7 +6608,7 @@ export class CodexExecutor implements Executor {
         if (tripReason) throw this.tripError(tripReason, tripToken!, processedEvents, tripRetryClassification);
         turnAbort.signal.throwIfAborted();
         if (ctx.cancelRequested?.()) throw new Error(REASON_CANCEL);
-        if (accountAdmissionActive() && (ctx.claimFenced?.() || ctx.terminalLifecycleSignal?.aborted))
+        if ((wall.exempt || accountAdmissionActive()) && (ctx.claimFenced?.() || ctx.terminalLifecycleSignal?.aborted))
           throw new CodexRequestFailure("parent_abort");
         turnAuthority?.assertCurrent();
         this.assertSwitchAdmission();
@@ -6621,25 +6616,49 @@ export class CodexExecutor implements Executor {
         if (registry.state() !== "open") throw new CodexRequestFailure("parent_abort");
         assertResidueQuarantineOpen("provider_turn");
       };
+      let admissionExpired = false;
+      let admissionWait: AbortController | undefined;
+      // All preparation passes for this dispatch share the first pass's deadline.
+      const expireAdmission = (): void => {
+        admissionExpired = true;
+        try {
+          checkDispatch();
+          admissionWait?.abort(new OwnerRevisionAdmissionTimeout());
+        } catch (error) {
+          admissionWait?.abort(error);
+        }
+      };
       const dispatch = {
         prepare: async (): Promise<void> => {
           startupResumed = !accountAdmissionActive();
           armIdle();
           sourceGuard = undefined;
           checkDispatch();
+          if (admissionExpired) throw new OwnerRevisionAdmissionTimeout();
+          if (wall.exempt && !admissionTimer) {
+            admissionTimer = chunkedTimeout(expireAdmission, this.deps.ownerRevisionAdmissionMs ?? OWNER_REVISION_ADMISSION_MS,
+              { now: this.deps.timeoutNow, unref: true });
+          }
           const waiting = new AbortController();
+          admissionWait = waiting;
           this.rootAdmissionWaits.add(waiting);
           try {
             sourceGuard = await ctx.prepareCodexRootDispatch?.(
               AbortSignal.any([turnAbort.signal, waiting.signal]), checkDispatch);
-          } finally { this.rootAdmissionWaits.delete(waiting); }
+          } finally {
+            admissionWait = undefined;
+            this.rootAdmissionWaits.delete(waiting);
+          }
           sourceGuard?.();
           checkDispatch();
+          if (admissionExpired) waiting.signal.throwIfAborted();
         },
         check: (): boolean => {
           const valid = sourceGuard?.();
           checkDispatch();
+          if (admissionExpired) throw new OwnerRevisionAdmissionTimeout();
           if (valid === false) return false;
+          admissionTimer?.cancel();
           startupResumed = true;
           armIdle();
           return true;
@@ -6781,7 +6800,8 @@ export class CodexExecutor implements Executor {
       unsubscribeCallbacks();
       if (idleTimer) clearTimeout(idleTimer);
       wallTimer?.cancel();
-      wall.remainingMs -= Date.now() - wallArmedAt;
+      admissionTimer?.cancel();
+      if (!wall.exempt) wall.remainingMs -= Date.now() - wallArmedAt;
       if (ctx.signal) ctx.signal.removeEventListener("abort", onCancel);
       if (pauseNow.activeTurnTrip === trip) pauseNow.activeTurnTrip = undefined;
       if (vaultLock.activeTurnTrip === trip) vaultLock.activeTurnTrip = undefined;
@@ -6831,15 +6851,16 @@ export class CodexExecutor implements Executor {
     }
     if (pauseNow.switchSeq > pauseNow.handledSwitchSeq) return REASON_SWITCH;
     if (pauseNow.pending) return REASON_PAUSE;
-    if (wall.remainingMs <= 0) return REASON_WALL;
+    if (wall.exempt) wall.checkRevisionRecovery?.();
+    else if (wall.remainingMs <= 0) return REASON_WALL;
     return undefined;
   }
 
   /**
-   * Issue #2099: the between-retries backoff. Sleeps `totalMs` (capped at the remaining wall) in
-   * short slices, DEBITING the elapsed time from the run-wide wall (the wall is disarmed between
-   * turns, so this is the only place the wait is charged), and ends early on a ctx.signal abort that
-   * fires DURING the wait, a sticky cancel, a pending pause-now generation, or a spent wall. A
+   * Issue #2099: the between-retries backoff sleeps in short slices. For charged turns the
+   * remaining run wall caps the wait and each slice debits it. Backoff ends early on a ctx.signal
+   * abort that fires DURING the wait, a sticky cancel, a pending pause-now generation, or a spent
+   * wall on a charged turn. A
    * signal already aborted at entry (a stale pause the gate let through) does not end the wait.
    * The caller re-runs its interruption gate afterwards.
    */
@@ -6849,15 +6870,15 @@ export class CodexExecutor implements Executor {
     const watch = ctx.signal !== undefined && !ctx.signal.aborted;
     if (watch) ctx.signal!.addEventListener("abort", onAbort, { once: true });
     try {
-      let remaining = Math.min(totalMs, Math.max(0, wall.remainingMs));
+      let remaining = wall.exempt ? totalMs : Math.min(totalMs, Math.max(0, wall.remainingMs));
       while (remaining > 0) {
-        if (aborted || ctx.cancelRequested?.() || pauseNow.pending || wall.remainingMs <= 0) return;
+        if (aborted || ctx.cancelRequested?.() || pauseNow.pending || (!wall.exempt && wall.remainingMs <= 0)) return;
         const slice = Math.min(TRANSIENT_BACKOFF_SLICE_MS, remaining);
         const before = Date.now();
         await new Promise<void>((resolve) => setTimeout(resolve, slice));
         // A backward wall-clock step must never credit either budget.
         const elapsed = Math.max(0, Date.now() - before);
-        wall.remainingMs -= elapsed;
+        if (!wall.exempt) wall.remainingMs -= elapsed;
         // Timers can wake before the requested slice in this clock's millisecond
         // resolution. Charge both counters the same elapsed time, or a wall-capped
         // wait can finish with wall budget left and start another provider turn.
@@ -7048,7 +7069,7 @@ export class CodexExecutor implements Executor {
           // The turn disarmed its wall timer. Charge only this candidate's post-idle
           // capture/hold waits so a budget spent there still takes the wall route.
           const now = Date.now();
-          wall.remainingMs -= Math.max(0, now - recoveryCheckedAt);
+          if (!wall.exempt) wall.remainingMs -= Math.max(0, now - recoveryCheckedAt);
           recoveryCheckedAt = now;
           if (ctx.cancelRequested?.()) throw new Error(REASON_CANCEL);
           const reason = this.pendingInterruption(ctx, pauseNow, wall);

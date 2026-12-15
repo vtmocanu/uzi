@@ -6,7 +6,9 @@ import { spawn } from "node:child_process";
 import { PassThrough } from "node:stream";
 import path from "node:path";
 import { WorkerClient, CodexOperationAdmissionError } from "../src/client.js";
-import type { RunContext } from "../src/executor.js";
+import { PlanRejectedError, PlanRevisionReplacedError, type RunContext } from "../src/executor.js";
+import { OwnerRevisionAdmissionTimeout, PlanRevisionRecoveryStoppedError } from "../src/plan-revision-retry.js";
+import { StaleClaimError } from "../src/runner.js";
 import { commitInTree, trackedFile } from "./runner-codex-sinks-fixture.js";
 import { it } from "node:test";
 import { api, client, fakeGitlab, installHarness, runner, runnerWith } from "./runner-harness.js";
@@ -480,6 +482,135 @@ for (const control of ["cancel", "shutdown", "reject"] as const)
       assert.equal(reads, 2);
     } finally { r.shutdown(); await done; }
   });
+
+
+for (const control of ["cancel", "fence", "shutdown", "replace", "reject", "bare timeout",
+  "generic recovery stop", "generic recovery stop with timeout"] as const) {
+  it(`M4 runner revision admission preserves ${control} at the timeout boundary`, async t => {
+    enable();
+    const clock = new AdmissionClock();
+    const timeout = new OwnerRevisionAdmissionTimeout();
+    const recoveryStop = new PlanRevisionRecoveryStoppedError("fixture recovery stop");
+    const hasRecoveryStop = control === "generic recovery stop" || control === "generic recovery stop with timeout";
+    const deadline = new AbortController();
+    const fixture = providerFixture("codex", n => ({ plan: n === 1 ? "# retained source" : "# replacement" }),
+      false, { subscription: true });
+    const claim = freshClaim(7, { config: { plan_max_revisions: 3 },
+      secrets: { forge_pat: "fixture-forge-pat", codex: fixture.credential } });
+    const id = claim.run_id;
+    const reads: CodexOperationRequest[] = [];
+    let releaseSleep: (() => void) | undefined;
+    const failures: { error: unknown; oldApplied: boolean; starts: number; gates: number }[] = [];
+    let oldInputId: number;
+    let context!: RunContext;
+    t.mock.method(client, "checkCodexOperationAdmission", async (_id: string, request: CodexOperationRequest) => {
+      reads.push(structuredClone(request));
+      return reads.length === 2 ? {
+        decision: "wait", ...request, class: "overload",
+        episode_id: "00000000-0000-4000-8000-000000000091",
+        server_now: new Date(0).toISOString(), eligible_at: new Date(1000).toISOString(),
+      } : { decision: "admit", operation_id: request.operation_id, claim_generation: request.claim_generation };
+    });
+    const original = fixture.executor.run.bind(fixture.executor);
+    t.mock.method(fixture.executor, "run", async (ctx: RunContext) => {
+      context = ctx;
+      const prepare = ctx.prepareCodexRootDispatch!;
+      let preparations = 0;
+      ctx.prepareCodexRootDispatch = async (signal, check, kind) => {
+        if (++preparations !== 2) return prepare(signal, check, kind);
+        check();
+        try {
+          // Exercise the runner's checks even when the caller's guard allowed the wait.
+          return await prepare(AbortSignal.any([signal, deadline.signal]), () => {}, kind);
+        } catch (error) {
+          failures.push({
+            error, oldApplied: api.isApplied(id, oldInputId), starts: fixture.starts.length, gates: gates(id).length,
+          });
+          throw error;
+        }
+      };
+      return original(ctx);
+    });
+    const r = runner(fixture.executor, fakeGitlab().gitlab, undefined, {
+      codexOperationWaitPolicy: { now: () => clock.now, sleep: async (_ms, signal) => {
+        // Hold the real controller's unwind while the input poller routes a concurrent control.
+        await new Promise<void>(resolve => { releaseSleep = resolve; });
+        if (hasRecoveryStop) throw recoveryStop;
+        signal.throwIfAborted();
+      } },
+    });
+    const done = r.execute(claim);
+    try {
+      assert.ok(await until(() => gates(id).length === 1), "initial plan gate persisted");
+      const source = structuredClone(gates(id)[0]!);
+      const [old] = send(id, row("revise_plan", "old feedback"));
+      oldInputId = old!.id;
+      assert.ok(await until(() => !!releaseSleep), "revision reached the admission cooldown");
+      assert.deepEqual(reads[1]?.source, {
+        gate_revision: 1, presentation_id: source.presentation_id, revision_input_id: old!.id,
+      });
+      assert.equal(fixture.starts.length, 1);
+      assert.equal(failures.length, 0);
+      if (control !== "generic recovery stop") deadline.abort(timeout);
+      let replacementId: number | undefined;
+      if (control === "shutdown") r.shutdown();
+      else if (control === "fence") {
+        api.setInputClaimGeneration(id, 8);
+        send(id, row("follow_up", "trigger claim fence"));
+        assert.ok(await until(() => context.claimFenced?.() === true), "real input poll fenced the flight");
+      } else if (control === "cancel") {
+        send(id, row("cancel"));
+        assert.ok(await until(() => context.cancelRequested?.() === true), "real input poll recorded cancel");
+      } else if (control === "replace" || control === "reject") {
+        const [verdict] = send(id, control === "replace" ? row("revise_plan", "successor feedback")
+          : row("reject_plan", "owner rejection at timeout"));
+        assert.ok(await until(() => api.isAcked(id, verdict!.id)), "real input poll routed the verdict");
+        if (control === "replace") replacementId = verdict!.id;
+      }
+      assert.equal(failures.length, 0, "control reached the flight before the admission catch");
+      assert.equal(api.isApplied(id, oldInputId), false);
+      assert.deepEqual(gates(id), [source]);
+      clock.advance(1000);
+      releaseSleep!();
+      assert.ok(await until(() => failures.length === 1), "runner admission catch settled");
+      const [caught] = failures;
+      assert.ok(caught);
+      const { error, ...atCatch } = caught;
+      assert.deepEqual(atCatch, { oldApplied: false, starts: 1, gates: 1 });
+      switch (control) {
+        case "cancel": assert.ok(error instanceof Error && error.message === "run cancelled", String(error)); break;
+        case "fence": assert.ok(error instanceof StaleClaimError, String(error)); break;
+        case "shutdown": assert.ok(error instanceof Error &&
+          error.message === "worker shutdown during Codex operation admission", String(error)); break;
+        case "replace":
+          assert.ok(error instanceof PlanRevisionReplacedError, String(error));
+          assert.equal(error.verdict.inputId, replacementId);
+          assert.ok(await until(() => gates(id).length === 2), "replacement obtained its own admission");
+          assert.equal(reads[2]?.source?.revision_input_id, replacementId);
+          assert.match(fixture.starts[1]!.prompt, /successor feedback/);
+          assert.doesNotMatch(fixture.starts[1]!.prompt, /old feedback/);
+          break;
+        case "reject":
+          assert.ok(error instanceof PlanRejectedError, String(error));
+          assert.equal(error.reason, "owner rejection at timeout");
+          break;
+        case "bare timeout": assert.equal(error, timeout); break;
+        case "generic recovery stop":
+        case "generic recovery stop with timeout": assert.equal(error, recoveryStop); break;
+      }
+      assert.equal(api.isApplied(id, oldInputId), control === "replace",
+        "the old receipt settles as superseded only with the replacement presentation");
+      assert.deepEqual(gates(id)[0], source);
+      assert.equal(fixture.starts.length, control === "replace" ? 2 : 1);
+      assert.equal(reads.length, control === "replace" ? 3 : 2);
+    } finally {
+      deadline.abort(timeout);
+      releaseSleep?.();
+      r.shutdown();
+      await done;
+    }
+  });
+}
 
 // Retained reviewer/tester/auditor repros: invalidate both sides of the awaited proof.
 for (const boundary of ["source proof", "final guard"] as const)

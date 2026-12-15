@@ -21,6 +21,13 @@ export class PlanRevisionRecoveryStoppedError extends Error {
   }
 }
 
+export class OwnerRevisionAdmissionTimeout extends PlanRevisionRecoveryStoppedError {
+  constructor() {
+    super("plan revision dispatch admission timed out");
+    this.name = "OwnerRevisionAdmissionTimeout";
+  }
+}
+
 type Report = (request: StateRequest) => Promise<StateAck>;
 interface Source { revision: number; request: StateRequest; report: Report }
 interface Active {

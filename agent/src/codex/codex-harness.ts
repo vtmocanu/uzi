@@ -2116,7 +2116,8 @@ export class CodexHarness implements RunHarness {
     const sentEffort = this.leadEffortDecision(request, rendered).effort;
     if (sentEffort !== undefined) params.effort = sentEffort;
     // Retry only preparation when negotiation invalidates an unsent permit.
-    // Cancellation and the run wall bound this wait; no provider attempt is started.
+    // Cancellation and the executor's run wall or owner revision admission deadline
+    // bound preparation before any provider attempt starts.
     do {
       await dispatch?.prepare();
       signal.throwIfAborted();
