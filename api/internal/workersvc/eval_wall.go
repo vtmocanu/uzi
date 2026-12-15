@@ -143,9 +143,10 @@ func (s *Service) AckEvalWall(ctx context.Context, wkr store.Worker, runID uuid.
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := store.New(tx)
-	// Worker, then lockEvalTrial's owner, eval, usage, run and trial locks. The owner's extend writer takes only
-	// the eval row, then the run rows, then the trial rows: no worker, owner or usage lock. The order the two
-	// share is the eval row before any run row, which is what serializes this acknowledgement with an extend.
+	// Worker, then lockEvalTrial's owner, eval, usage, run and trial locks. The owner's extend writer
+	// (evalsvc.Extend) takes the same order: the settings admission lock, the assigned workers in id order, the
+	// owner, the eval row, usage, the run rows in id order, then the trial rows. Sharing the eval row before any
+	// run row is what serializes this acknowledgement with an extend.
 	worker, err := q.GetWorkerForUpdate(ctx, wkr.ID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrStaleClaim

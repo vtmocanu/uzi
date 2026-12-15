@@ -23,7 +23,8 @@ ALTER TABLE eval_trials
 -- eval_wall_extension_deliveries (one row per extension and extended running trial,
 -- keyed by (extension_id, trial_id)) records whether the worker holding the claim has
 -- been told the new limit. claim_generation names the claim the row currently targets:
--- a reclaim re-keys a pending row in place rather than adding a row per generation.
+-- a reclaim by a worker advertising eval_wall_extend_v1 re-keys a pending row in place
+-- rather than adding a row per generation; any other reclaimer fails it in place.
 CREATE TABLE eval_wall_extensions (
     id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     eval_id uuid NOT NULL REFERENCES evals(id) ON DELETE CASCADE,
@@ -59,7 +60,8 @@ CREATE INDEX eval_wall_extension_deliveries_trial_gen_idx
 -- WRITER CONTRACT. Every product writer of eval_wall_extensions holds the eval row
 -- lock, then the run row lock of every running trial, runs under READ COMMITTED, and
 -- appends at most one ledger row per transaction. After appending it moves every
--- running stamped trial and then runs the backstop
+-- locked, stamped, still-running trial whose deadline has not passed (an expired one
+-- is left for its sweep) and then runs the backstop
 --   UPDATE eval_trials SET wall_extension_seconds = wall_extension_seconds
 --   WHERE eval_id = $1 AND status = 'running' AND wall_deadline_at IS NULL
 -- so a concurrent REPEATABLE READ stamper whose snapshot predates the append fails
