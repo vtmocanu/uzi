@@ -166,6 +166,70 @@ describe("EvalWall cuts", () => {
     assert.equal(refused.extend(D1, iso(D1)), "refused");
     assert.equal(refused.extensionSeen, true, "a refused later delivery is still an extension the report must settle");
   });
+
+  // The timer of a later deadline can fire while a step that ended at its own earlier bound is still being cleaned up; the
+  // failure that carries the step's cut reaches the caller only after that. These pin what the wall does with the plain stop
+  // the timer latched first.
+  test("a plain stop during a hold does not lift it: the acknowledgement stays at the confirmed deadline until the hold ends", () => {
+    const { wall } = wallAt(D0);
+    const release = wall.hold();
+    wall.extend(D1, iso(D1, "456"));
+    wall.fire("timer");
+    assert.equal(wall.stopDeadlineString, iso(D1, "456"), "the stop is the armed deadline");
+    assert.equal(wall.ackable.text, iso(D0, "123"), "but nothing past the confirmed deadline is acknowledgeable yet");
+    assert.equal(wall.cutLatched, false);
+    const expired = wallAt(D0).wall;
+    expired.hold();
+    expired.extend(D1, iso(D1, "456"));
+    assert.equal(expired.latch("dispatch"), iso(D1, "456"));
+    assert.equal(expired.ackable.text, iso(D0, "123"), "a latch without a timer is held back the same way");
+    release();
+    assert.equal(wall.ackable.text, iso(D1, "456"), "with no holder left a stopped wall acknowledges the deadline it stopped at");
+  });
+
+  test("a carried cut earlier than a plain stop replaces it: the stop and the acknowledgement name the cut's pair", () => {
+    const { wall } = wallAt(D0);
+    wall.hold();
+    wall.extend(D1, iso(D1, "456"));
+    wall.fire("timer");
+    const cut = wall.recordCut("git_scope", D0);
+    wall.latchCut(cut);
+    assert.equal(wall.cutLatched, true);
+    assert.equal(wall.stopDeadlineString, iso(D0, "123"), "the step ended at its own bound, before the timer of the later one");
+    assert.equal(wall.latchSite, "git_scope");
+    assert.equal(wall.ackable.text, iso(D0, "123"));
+    assert.equal(wall.deadlineString, iso(D1, "456"), "the armed deadline itself is not rewritten");
+    assert.equal(wall.extend(D2, iso(D2)), "refused");
+    wall.latchCut(wall.recordCut("other", D1));
+    assert.equal(wall.stopDeadlineString, iso(D0, "123"), "the first cut latched wins");
+    assert.equal(wall.ackable.text, iso(D0, "123"));
+  });
+
+  test("a carried cut equal to a plain stop keeps the stop as it is and names the acknowledgement", () => {
+    const { wall } = wallAt(D0);
+    wall.hold();
+    wall.extend(D1, iso(D1, "456"));
+    wall.fire("timer");
+    assert.equal(wall.ackable.text, iso(D0, "123"));
+    wall.latchCut(wall.recordCut("quiesce", D1));
+    assert.equal(wall.stopDeadlineString, iso(D1, "456"));
+    assert.equal(wall.latchSite, "timer", "the stop did not move");
+    assert.equal(wall.cutLatched, true);
+    assert.equal(wall.ackable.text, iso(D1, "456"), "a step that ended at the deadline the wall stopped at honoured it");
+  });
+
+  test("a cut that is earlier than a plain stop by its sub-millisecond digits alone still replaces it", () => {
+    const { wall } = wallAt(D0);
+    wall.hold();
+    wall.extend(D1, iso(D1, "456"));
+    wall.fire("timer");
+    // Date.parse cannot tell these two apart, so only the sub-millisecond comparison can order them.
+    const earlierInTheMillisecond = parseWallDeadline(iso(D1, "123")) ?? assert.fail("fixture deadline must parse");
+    assert.equal(earlierInTheMillisecond.ms, D1);
+    wall.latchCut(new EvalWallCutError("quiesce", earlierInTheMillisecond));
+    assert.equal(wall.stopDeadlineString, iso(D1, "123"));
+    assert.equal(wall.ackable.text, iso(D1, "123"));
+  });
 });
 
 describe("EvalWall raisable view", () => {
@@ -278,6 +342,79 @@ describe("EvalWallPoller after a capture cut", () => {
     await pollerFor(wall, transport).tick();
     assert.deepEqual(state.acks, [{ armedDeadlineAt: iso(D1, "456") }]);
   });
+
+  test("a plain stop at the current deadline during a hold is never acknowledged as armed there; the earlier cut that arrives after it refuses it", async () => {
+    const { wall } = wallAt(D0);
+    wall.hold();
+    wall.extend(D1, iso(D1));
+    wall.fire("timer");
+    const { state, transport } = transportFor({ deadlineAt: iso(D1), ackRequested: true });
+    const under = pollerFor(wall, transport);
+    await under.tick();
+    assert.deepEqual(state.acks, [{ armedDeadlineAt: iso(D0, "123") }], "the hold still names the old deadline as armed, and refuses nothing");
+    wall.latchCut(wall.recordCut("git_scope", D0));
+    await under.tick();
+    assert.deepEqual(state.acks, [
+      { armedDeadlineAt: iso(D0, "123") },
+      { armedDeadlineAt: iso(D0, "123"), refusedDeadlineAt: iso(D1) },
+    ], "armed: the cut's own deadline; refused: the later one it stopped before");
+  });
+
+  // With no cut to name it, the end of the capture's hold is the only moment a stop that was held back can be acknowledged;
+  // waiting for the next regular tick could let the report of that stop overtake it.
+  test("the end of the hold on a stopped wall that no cut named acknowledges the deadline it stopped at at once", async () => {
+    const { wall } = wallAt(D0);
+    const release = wall.hold();
+    wall.extend(D1, iso(D1));
+    wall.fire("timer");
+    const { state, transport } = transportFor({ deadlineAt: iso(D1), ackRequested: true });
+    const under = pollerFor(wall, transport);
+    under.start();
+    try {
+      await under.tick();
+      assert.deepEqual(state.acks, [{ armedDeadlineAt: iso(D0, "123") }]);
+      release();
+      await settle();
+      assert.deepEqual(state.acks, [{ armedDeadlineAt: iso(D0, "123") }, { armedDeadlineAt: iso(D1) }]);
+    } finally {
+      under.stop();
+    }
+  });
+
+  test("the end of a hold that moves nothing sends nothing: the wall is not stopped, or a cut already named the acknowledgement", async () => {
+    const running = wallAt(D0).wall;
+    const releaseRunning = running.hold();
+    running.extend(D1, iso(D1));
+    const cut = wallAt(D0).wall;
+    const releaseCut = cut.hold();
+    cut.extend(D1, iso(D1));
+    cut.latchCut(cut.recordCut("git_scope", D0));
+    for (const [wall, release] of [[running, releaseRunning], [cut, releaseCut]] as const) {
+      const { state, transport } = transportFor({ deadlineAt: iso(D1), ackRequested: true });
+      const under = pollerFor(wall, transport);
+      under.start();
+      try {
+        await under.tick();
+        const before = { polls: state.polls, acks: state.acks.length };
+        release();
+        await settle();
+        assert.deepEqual({ polls: state.polls, acks: state.acks.length }, before);
+      } finally {
+        under.stop();
+      }
+    }
+  });
+
+  test("a plain stop at the current deadline, then a cut at that same deadline, is acknowledged as armed there", async () => {
+    const { wall } = wallAt(D0);
+    wall.hold();
+    wall.extend(D1, iso(D1));
+    wall.fire("timer");
+    wall.latchCut(wall.recordCut("quiesce", D1));
+    const { state, transport } = transportFor({ deadlineAt: iso(D1), ackRequested: true });
+    await pollerFor(wall, transport).tick();
+    assert.deepEqual(state.acks, [{ armedDeadlineAt: iso(D1) }]);
+  });
 });
 
 describe("EvalWallPoller.syncNow", () => {
@@ -330,5 +467,22 @@ describe("EvalWallPoller.syncNow", () => {
     failing.state.pollError = new Error("api down");
     await pollerFor(wallAt(D0).wall, failing.transport).syncNow(25);
     assert.equal(failing.state.polls >= 1, true);
+  });
+
+  test("sends the acknowledgement the last delivery owes before it reads, so a read that fails cannot keep it back", async () => {
+    const { wall } = wallAt(D0);
+    const release = wall.hold();
+    wall.extend(D1, iso(D1));
+    const { state, transport } = transportFor({ deadlineAt: iso(D1), ackRequested: true });
+    const under = pollerFor(wall, transport);
+    await under.tick();
+    assert.deepEqual(state.acks, [{ armedDeadlineAt: iso(D0, "123") }], "answered at the confirmed deadline while the capture held it");
+    // The capture has honoured D1 since, and the API is not answering reads.
+    wall.sync(D1);
+    release();
+    state.pollError = new Error("api down");
+    await under.syncNow();
+    assert.deepEqual(state.acks, [{ armedDeadlineAt: iso(D0, "123") }, { armedDeadlineAt: iso(D1) }]);
+    assert.equal(state.polls, 2, "the read was still attempted");
   });
 });

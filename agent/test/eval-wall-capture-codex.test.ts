@@ -13,6 +13,7 @@ import { SupervisedChildExitTimeoutError } from "../src/codex/launcher.js";
 import { EvalArtifactUploadUnknownError } from "../src/eval-trial.js";
 import type { RunContext } from "../src/executor.js";
 import { LeadConfigReporter } from "../src/lead-config-report.js";
+import type { ClaimResponse } from "../src/protocol.js";
 import { codexRig, FakeCodexExecutor, manualDeadline, type CodexRig } from "./runner-codex-sinks-fixture.js";
 import {
   ackBodies, assertAckedBeforeUpload, assertCompleted, holdCapture, hooks, installCaptureHarness, lastReport, latch, startRunner,
@@ -239,21 +240,37 @@ describe("a Codex capture follows an extended wall through the second boundary",
   });
 });
 
+/** A stopped child's cleanup the test holds: `reaping` opens when its root begins to reap, and the reap ends when `release` opens. */
+interface HeldCleanup {
+  readonly reaping: ReturnType<typeof latch>;
+  readonly release: ReturnType<typeof latch>;
+  /** Runs once the reap has begun and the flight is waiting on it, with the claim and the deadline already delivered. */
+  readonly meanwhile: (claim: ClaimResponse, wallMs: number) => Promise<void>;
+}
+
+/** How many reads of the eval-wall route the api has answered for the run. */
+const wallReads = (runId: string): number =>
+  api.evalWallRequests.filter(request => request.runId === runId && request.method === "GET").length;
+
 /**
  * One flight in which the first boundary child that `pick` selects (by its argv) never exits by itself: the owner's later
  * deadline is delivered and armed while it runs, and `stop` then ends its wait. `stop` is handed the wait budget the supervisor
  * gave the child (the time to the deadline it was launched with) and answers how long after that budget the wait fails, and
- * with what. Its root reaps clean only on a positive budget, as a real reap handed none does not.
+ * with what. Its root reaps clean only on a positive budget, as a real reap handed none does not. A `cleanup` holds that reap
+ * (the last thing the stopped child's step does before its failure travels up) while the test does `meanwhile`. The first
+ * delivery is `deliveredAfterMs` past the original deadline.
  */
 async function runHeldChild(
   pick: (argv: readonly string[]) => boolean,
   wallInMs: number,
   stop: (waitMs: number) => { readonly afterMs: number; readonly error: Error },
+  cleanup?: HeldCleanup,
+  deliveredAfterMs = 60_000,
 ) {
   const wallMs = Date.now() + wallInMs;
   const original = stamp(wallMs);
   const claim = trialClaim(original);
-  const delivered = stamp(wallMs + 60_000, "789");
+  const delivered = stamp(wallMs + deliveredAfterMs, "789");
   const launched = latch();
   const reapBudgets: number[] = [];
   let held = false;
@@ -269,6 +286,8 @@ async function runHeldChild(
           kind: "boundary_action",
           reap: async budgetMs => {
             reapBudgets.push(budgetMs);
+            cleanup?.reaping.open();
+            await cleanup?.release.opened;
             return budgetMs > 0 ? { ok: true } : { ok: false, error: { category: "timeout", message: "reap was given no budget" } };
           },
           dispose: async () => undefined,
@@ -292,6 +311,14 @@ async function runHeldChild(
   api.deliverEvalWall(claim.run_id, delivered);
   await until(() => ackBodies(claim.run_id).length > 0, "the delivery to be armed and acknowledged as held");
   assert.ok(Date.now() < wallMs, "the delivery arrived before the child's bound");
+  if (cleanup) {
+    try {
+      await Promise.race([cleanup.reaping.opened, run.then(() => { throw new Error("execute settled before the stopped child was reaped"); })]);
+      await cleanup.meanwhile(claim, wallMs);
+    } finally {
+      cleanup.release.open();
+    }
+  }
   await run;
   assert.ok(held, "a capture child was launched");
   return { claim, original, delivered, reapBudgets };
@@ -320,6 +347,83 @@ async function heldChildFlight(pick: (argv: readonly string[]) => boolean, wallI
 describe("a Codex capture child launched before a delivery ends on the bound it was launched with", () => {
   test("stopped at the old deadline after a later one was armed: wall_exceeded at the old deadline, the delivery refused, acknowledged before the report", async () => {
     await heldChildFlight(() => true, 3500);
+  });
+
+  // Verification row: a step capped at D0 fails there, its cleanup is held past D1's delivery, and D2 is delivered and armed
+  // while it is held. The failure still carries D0's cut, so the trial stops at D0 and the NEWEST deadline is the one refused;
+  // the api settles both deliveries as failed, and no acknowledgement ever claims either of them as armed.
+  test("stopped at the old deadline while its cleanup is held past a second delivery: armed D0, refused the newest, both deliveries failed", async () => {
+    const reaping = latch();
+    const release = latch();
+    let newest = "";
+    const { claim, original, delivered } = await runHeldChild(() => true, 3500,
+      waitMs => ({ afterMs: 0, error: new SupervisedChildExitTimeoutError(waitMs) }),
+      {
+        reaping, release,
+        meanwhile: async (held, wallMs) => {
+          newest = stamp(wallMs + 120_000, "790");
+          const readsBefore = wallReads(held.run_id);
+          api.deliverEvalWall(held.run_id, newest);
+          // The poller reads and applies one delivery at a time: the first read that starts after this one is made sees it, and the
+          // pass of that read has ended (the deadline armed) before the next read begins.
+          await until(() => wallReads(held.run_id) >= readsBefore + 2, "a full poll pass to arm the newest delivery");
+          assert.ok(!hooks.events.includes("report failed"), "nothing was reported while the cleanup was held");
+          const acks = ackBodies(held.run_id);
+          assert.ok(acks.length > 0 && acks.every(body => body.armed_deadline_at === stamp(wallMs) && !("refused_deadline_at" in body)),
+            `the held capture only ever claimed the old deadline as armed: ${JSON.stringify(acks)}`);
+        },
+      });
+    assert.notEqual(newest, delivered);
+    const last = lastReport(claim.run_id);
+    assert.equal(last?.status, "failed");
+    assert.equal(last?.failure_reason, "wall_exceeded");
+    assert.equal(last?.eval_wall_stopped_at, original, "the stop is the child's own bound, by its own string");
+    const acks = ackBodies(claim.run_id);
+    assert.equal(acks.at(-1)?.armed_deadline_at, original, "armed: the cut's own deadline");
+    assert.equal(acks.at(-1)?.refused_deadline_at, newest, "refused: the newest deadline, which was never honoured");
+    assert.ok(acks.every(body => body.armed_deadline_at !== delivered && body.armed_deadline_at !== newest),
+      `no acknowledgement claims a later deadline as armed: ${JSON.stringify(acks)}`);
+    assert.deepEqual(api.evalWallRows(claim.run_id), [{ target: delivered, state: "failed" }, { target: newest, state: "failed" }]);
+    const ack = hooks.events.indexOf(`ack armed=${original} refused=${newest}`);
+    const report = hooks.events.indexOf("report failed");
+    assert.ok(ack >= 0 && report > ack, `the refusal is acknowledged before the report; events: ${JSON.stringify(hooks.events)}`);
+    assert.equal(hooks.uploads.length, 0);
+  });
+
+  // The timer of the later deadline fires while the stopped child's cleanup is still held: the wall latches a plain stop at the
+  // later deadline before any failure reaches the capture. The later deadline was armed while the child ran but the capture was
+  // holding it back, and a stop does not release it: until a failure arrives, the api is told the old deadline is the armed one.
+  // Which deadline the trial then stops at depends on which abort the failure carries (the cut of the child's own bound, or the
+  // later deadline's timer), so the end state is only held to be consistent: the report names what the last acknowledgement armed.
+  test("the later deadline's own timer fires while a stopped child's cleanup is held: no acknowledgement claims it as armed before the failure arrives, and the report matches the last one", async () => {
+    const reaping = latch();
+    const release = latch();
+    const afterMs = 900;
+    const { claim, original, delivered } = await runHeldChild(() => true, 3500,
+      waitMs => ({ afterMs: 0, error: new SupervisedChildExitTimeoutError(waitMs) }),
+      {
+        reaping, release,
+        meanwhile: async (held, wallMs) => {
+          await until(() => Date.now() > wallMs + afterMs + 150, "the later deadline to pass while the cleanup is held");
+          // The poller keeps reading through it: a full pass begins and ends after the timer has fired.
+          const readsBefore = wallReads(held.run_id);
+          await until(() => wallReads(held.run_id) >= readsBefore + 2, "polls after the later deadline fired");
+          assert.ok(!hooks.events.includes("report failed"), "nothing was reported while the cleanup was held");
+          const acks = ackBodies(held.run_id);
+          assert.ok(acks.length > 0 && acks.every(body => body.armed_deadline_at === stamp(wallMs) && !("refused_deadline_at" in body)),
+            `nothing past the confirmed deadline was claimed as armed while the cleanup was held: ${JSON.stringify(acks)}`);
+        },
+      }, afterMs);
+    const last = lastReport(claim.run_id);
+    assert.equal(last?.status, "failed");
+    assert.equal(last?.failure_reason, "wall_exceeded");
+    const lastAck = ackBodies(claim.run_id).at(-1);
+    assert.ok(last?.eval_wall_stopped_at === original || last?.eval_wall_stopped_at === delivered, `the stop names one of the two deadlines: ${String(last?.eval_wall_stopped_at)}`);
+    assert.equal(lastAck?.armed_deadline_at, last?.eval_wall_stopped_at, "the report names the deadline the last acknowledgement armed");
+    assert.deepEqual(api.evalWallRows(claim.run_id), [{ target: delivered, state: lastAck?.refused_deadline_at === delivered ? "failed" : "applied" }]);
+    const ack = hooks.events.lastIndexOf(`ack armed=${String(lastAck?.armed_deadline_at)} refused=${String(lastAck?.refused_deadline_at ?? "none")}`);
+    assert.ok(ack >= 0 && hooks.events.indexOf("report failed") > ack, `the last acknowledgement precedes the report; events: ${JSON.stringify(hooks.events)}`);
+    assert.equal(hooks.uploads.length, 0);
   });
 
   // The child's failure is the wall's by its cause, never by the time it is handled at: a child that fails for another reason

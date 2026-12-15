@@ -273,10 +273,13 @@ function scriptedTransport(initial: { deadlineAt: string; ackRequested: boolean 
     supported: true,
     reply: initial as { deadlineAt: string; ackRequested: boolean } | undefined,
     pollGate: undefined as Promise<void> | undefined,
+    /** A read that never answers by itself and ends only when its own signal aborts, as a real request does. */
+    pollHangsUntilAborted: false,
     ackError: undefined as Error | undefined,
     pollError: undefined as Error | undefined,
     polls: [] as AbortSignal[],
     acks: [] as Array<{ armedDeadlineAt: string; refusedDeadlineAt?: string }>,
+    ackSignals: [] as AbortSignal[],
     ackOutcome: "acked" as "acked" | "stale",
   };
   const transport: EvalWallTransport = {
@@ -284,12 +287,19 @@ function scriptedTransport(initial: { deadlineAt: string; ackRequested: boolean 
     async poll(signal) {
       state.polls.push(signal);
       if (state.pollGate) await state.pollGate;
+      if (state.pollHangsUntilAborted) {
+        await new Promise<never>((_resolve, reject) => {
+          if (signal.aborted) reject(signal.reason);
+          else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+      }
       if (state.pollError) throw state.pollError;
       return state.reply;
     },
-    async ack(request) {
+    async ack(request, signal) {
       if (state.ackError) throw state.ackError;
       state.acks.push({ ...request });
+      state.ackSignals.push(signal);
       return state.ackOutcome;
     },
   };
@@ -450,6 +460,133 @@ describe("EvalWallPoller", () => {
     assert.deepEqual(state.acks, []);
     await under.tick();
     assert.equal(state.polls.length, 1);
+  });
+
+  describe("a sync point", () => {
+    /** A held wall whose first delivery was answered at the old deadline. `confirm` is the capture honouring it since. */
+    async function answeredHeld(warn?: (message: string, fields: Record<string, unknown>) => void) {
+      const own = iso(T0 + 1000);
+      const { wall } = wallAt(T0 + 1000, own, true);
+      wall.hold();
+      const rig = scriptedTransport({ deadlineAt: EXACT, ackRequested: true });
+      const under = poller(wall, rig.transport, warn);
+      await under.tick();
+      assert.deepEqual(rig.state.acks, [{ armedDeadlineAt: own }], "answered at the deadline the hold names");
+      const confirm = () => {
+        wall.sync(EXACT_MS);
+        assert.equal(wall.ackable.text, EXACT, "the capture has honoured the delivery");
+      };
+      return { wall, under, own, confirm, ...rig };
+    }
+
+    test("sends the acknowledgement it owes before it reads, and aborts, not abandons, a read that hangs when its budget ends", async () => {
+      const warnings: string[] = [];
+      const { under, state, confirm } = await answeredHeld((message, fields) => warnings.push(`${message} ${String(fields.error)}`));
+      // A regular pass is stuck in its read, and so is every read after it; the capture confirms the delivery meanwhile.
+      state.pollHangsUntilAborted = true;
+      const regular = under.tick();
+      assert.equal(state.polls.length, 2);
+      assert.equal(state.polls[1]?.aborted, false);
+      confirm();
+      const started = Date.now();
+      await under.syncNow(80);
+      const elapsed = Date.now() - started;
+      assert.deepEqual(state.acks.at(-1), { armedDeadlineAt: EXACT }, "the owed acknowledgement went out although no read ever answers");
+      assert.equal(state.polls.length, 3, "the regular read, then the sync's own");
+      assert.ok(state.polls.slice(1).every(signal => signal.aborted), "every read of the sync point is aborted by the time it returns");
+      assert.ok(elapsed >= 60 && elapsed < 1500, `returned at its own budget (${elapsed} ms)`);
+      await regular;
+      assert.deepEqual(warnings, [], "ending a read is not a failure to report");
+    });
+
+    test("cancels a regular pass in flight instead of waiting its read out, so the sync keeps its budget", async () => {
+      const { under, state, confirm } = await answeredHeld();
+      state.pollHangsUntilAborted = true;
+      const regular = under.tick();
+      confirm();
+      const sync = under.syncNow(60_000);
+      assert.equal(state.polls[1]?.aborted, true, "the regular read was cancelled the moment the sync began");
+      // The sync's own read answers as soon as it is made.
+      state.pollHangsUntilAborted = false;
+      state.reply = { deadlineAt: EXACT, ackRequested: false };
+      const started = Date.now();
+      await sync;
+      await regular;
+      assert.ok(Date.now() - started < 1500, "the sync ran on its budget, not behind the regular read");
+      assert.deepEqual(state.acks.at(-1), { armedDeadlineAt: EXACT });
+      assert.equal(state.polls.length, 3);
+      assert.equal(state.polls[2]?.aborted, true, "ended with the sync that made it");
+    });
+
+    test("one request is in flight at a time: the sync starts no request while the cancelled one is still settling", async () => {
+      const { under, state, confirm } = await answeredHeld();
+      let finish!: () => void;
+      state.pollGate = new Promise<void>(resolve => { finish = resolve; });
+      const regular = under.tick();
+      confirm();
+      const sync = under.syncNow(60_000);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      assert.equal(state.polls.length, 2, "a transport slow to honour the abort still has the only request open");
+      assert.equal(state.acks.length, 1);
+      state.pollGate = undefined;
+      finish();
+      await Promise.all([regular, sync]);
+      assert.deepEqual(state.acks.at(-1), { armedDeadlineAt: EXACT });
+      assert.equal(state.polls.length, 3);
+    });
+
+    test("stop() ends a sync at once and aborts its requests", async () => {
+      const { under, state } = await answeredHeld();
+      state.pollHangsUntilAborted = true;
+      const sync = under.syncNow(60_000);
+      assert.equal(state.polls.length, 2);
+      assert.equal(state.polls[1]?.aborted, false);
+      const started = Date.now();
+      under.stop();
+      assert.equal(state.polls[1]?.aborted, true);
+      await sync;
+      assert.ok(Date.now() - started < 1500, "returned without waiting for the budget");
+    });
+
+    test("a flush that fails does not stop the read, and is logged once", async () => {
+      const warnings: string[] = [];
+      const { wall, under, state, confirm } = await answeredHeld((message, fields) => warnings.push(`${message} ${String(fields.error)}`));
+      confirm();
+      const later = iso(EXACT_MS + 60_000);
+      state.reply = { deadlineAt: later, ackRequested: true };
+      state.ackError = new Error("503 unavailable");
+      await under.syncNow();
+      assert.equal(wall.deadlineString, later, "the later deadline was still read and armed");
+      assert.equal(warnings.length, 1, `one line for a failure that repeats within the pass: ${JSON.stringify(warnings)}`);
+      await under.tick();
+      assert.equal(warnings.length, 1, "and not again on the next pass");
+    });
+
+    test("an acknowledgement the API answered is not sent again, even when it answered that the claim is stale", async () => {
+      for (const outcome of ["acked", "stale"] as const) {
+        const { wall } = wallAt(T0 + 1000, iso(T0 + 1000), true);
+        const { state, transport } = scriptedTransport({ deadlineAt: EXACT, ackRequested: true });
+        state.ackOutcome = outcome;
+        const under = poller(wall, transport);
+        await under.tick();
+        await under.tick();
+        await under.syncNow();
+        assert.deepEqual(state.acks, [{ armedDeadlineAt: EXACT }], outcome);
+      }
+    });
+
+    test("a failed acknowledgement is retried by the next pass before it reads", async () => {
+      const { wall } = wallAt(T0 + 1000, iso(T0 + 1000), true);
+      const { state, transport } = scriptedTransport({ deadlineAt: EXACT, ackRequested: true });
+      const under = poller(wall, transport);
+      state.ackError = new Error("503 unavailable");
+      await under.tick();
+      assert.deepEqual(state.acks, []);
+      state.ackError = undefined;
+      state.pollError = new Error("api down");
+      await under.tick();
+      assert.deepEqual(state.acks, [{ armedDeadlineAt: EXACT }], "retried although the read failed");
+    });
   });
 
   test("the interval ticks on its own, unref'd, and stops with stop()", async () => {
