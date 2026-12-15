@@ -218,6 +218,13 @@ async function raceDeadline<T>(work: Promise<T>, ms: number): Promise<T | undefi
  * from any non-disposed state and `disposed` reachable from any state. Admission
  * (new launch/callback reservations) is open ONLY in the `open` state.
  */
+/** Issue #5142: how a quiesce wait follows a raisable boundary deadline: `remainingMs()` is what is left of the live
+ *  deadline when a raise lands, and `subscribe` reports each raise (the registry reads the remaining time, not the value). */
+export interface QuiesceDeadlineRaise {
+  subscribe(listener: (deadlineAt: number) => void): () => void;
+  remainingMs(): number;
+}
+
 export class ExecutionRegistry {
   private readonly epochValue: LocalExecutionEpoch;
   private currentState: RegistryState = "open";
@@ -625,7 +632,7 @@ export class ExecutionRegistry {
    * errors }` and POISONS the epoch. A clean pass returns `{ kind: "quiescent", epoch }`
    * with the frozen epoch.
    */
-  async quiesceChildren(deadlineMs: number): Promise<ChildQuiescence> {
+  async quiesceChildren(deadlineMs: number, raise?: QuiesceDeadlineRaise): Promise<ChildQuiescence> {
     if (this.currentState === "disposed") {
       return { kind: "incomplete", errors: [{ category: "protocol", message: "quiesceChildren: registry disposed" }] };
     }
@@ -662,7 +669,7 @@ export class ExecutionRegistry {
     this.currentState = "closing";
     const settled = (): boolean => this.launches.size === 0 && this.inFlightCallbackCount() === 0;
     if (!settled() && !this.poisoned && deadlineMs > 0) {
-      await this.waitForSettlement(deadlineMs);
+      await this.waitForSettlement(deadlineMs, raise);
     }
     // The wait is over (settled, poisoned mid-wait, or the deadline elapsed): drop the
     // waiter so a late settle/poison signal after this point is a no-op.
@@ -710,20 +717,32 @@ export class ExecutionRegistry {
   /** Bounded wait resolved either by {@link maybeSignalQuiesce} (all accepted work
    *  settled, or the epoch poisoned) or by the `deadlineMs` timer. The timer is
    *  `unref`'d so a pending quiesce never keeps the process alive. */
-  private waitForSettlement(deadlineMs: number): Promise<void> {
+  private waitForSettlement(deadlineMs: number, raise?: QuiesceDeadlineRaise): Promise<void> {
     return new Promise<void>((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
-      this.quiesceWaiter = () => {
-        if (timer) clearTimeout(timer);
-        resolve();
-      };
-      if (deadlineMs > 0) {
+      let unsubscribe: (() => void) | undefined;
+      const arm = (ms: number): void => {
         timer = setTimeout(() => {
           this.quiesceWaiter = undefined;
+          unsubscribe?.();
           resolve();
-        }, deadlineMs);
+        }, ms);
         timer.unref?.();
-      }
+      };
+      this.quiesceWaiter = () => {
+        if (timer) clearTimeout(timer);
+        unsubscribe?.();
+        resolve();
+      };
+      if (deadlineMs > 0) arm(deadlineMs);
+      // Issue #5142: a deadline raised while accepted work is still settling re-arms the wait, so that work may finish
+      // after the old deadline. The subscription ends with the wait (settled, poisoned or timed out): a raise after
+      // that leaves the next boundary alone.
+      unsubscribe = raise?.subscribe(() => {
+        if (this.quiesceWaiter === undefined) return;
+        if (timer) clearTimeout(timer);
+        arm(Math.max(1, raise.remainingMs()));
+      });
     });
   }
 

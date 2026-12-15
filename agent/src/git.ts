@@ -473,6 +473,9 @@ const RECOVERY_TIMER_REARM_BUDGET_MS = 50;
 export interface ExtendableDeadline {
   readonly deadline: number;
   expirySignal(): AbortSignal;
+  /** Called with the typed error a scope raises when this deadline passed and the deadline value it ended on, so the
+   *  owner can record that cut and recognise the error by identity later. The error's class and message are untouched. */
+  noteExpiry?(error: Error, site: string, deadline: number): void;
 }
 
 /** The live part of an extendable recovery scope: `live()` is its current deadline; `cap` is the fixed, non-extendable
@@ -480,6 +483,8 @@ export interface ExtendableDeadline {
 interface RecoveryExtendable {
   readonly live: () => number;
   readonly cap: number;
+  /** See {@link ExtendableDeadline.noteExpiry}; kept by nested operations that follow the same live deadline. */
+  readonly note?: (error: Error, site: string, deadline: number) => void;
 }
 
 /** execFile's timeout is an unsigned 32-bit integer of milliseconds. */
@@ -6591,11 +6596,13 @@ export class GitCache {
       const source = opts?.extendableDeadline;
       if (source) {
         expiry = source.expirySignal();
-        extendable = { live: () => source.deadline, cap: Infinity };
+        extendable = { live: () => source.deadline, cap: Infinity,
+          ...(source.noteExpiry ? { note: (error: Error, site: string, at: number) => source.noteExpiry!(error, site, at) } : {}) };
       }
     } else if (parent.extendable && requestedDeadline >= parent.deadline) {
       const inherited = parent.extendable;
-      extendable = { live: () => Math.min(requestedDeadline, inherited.live()), cap: Math.min(requestedDeadline, inherited.cap) };
+      extendable = { live: () => Math.min(requestedDeadline, inherited.live()), cap: Math.min(requestedDeadline, inherited.cap),
+        ...(inherited.note ? { note: inherited.note } : {}) };
     }
     if (!extendable) deadline = Math.min(deadline, parent?.deadline ?? Infinity);
     const timeout = new AbortController();
@@ -6610,7 +6617,11 @@ export class GitCache {
     let timer: ReturnType<typeof setTimeout> | undefined;
     let detachExpiry: (() => void) | undefined;
     if (extendable) {
-      const expire = (): void => timeout.abort(new RecoveryDeadlineExhaustedError());
+      const expire = (): void => {
+        const error = new RecoveryDeadlineExhaustedError();
+        extendable!.note?.(error, "git_scope", extendable!.live());
+        timeout.abort(error);
+      };
       if (expiry) {
         if (expiry.aborted) expire();
         else {
@@ -6723,7 +6734,11 @@ export class GitCache {
     // An extendable scope's deadline can move after a child starts, so its native timeout carries only the fixed cap
     // and the budget: the scope's abort stops the child at the live deadline. A spawn after that deadline is refused here.
     const extendable = operation.extendable;
-    if (extendable && Date.now() >= extendable.live()) throw new RecoveryDeadlineExhaustedError();
+    if (extendable && Date.now() >= extendable.live()) {
+      const error = new RecoveryDeadlineExhaustedError();
+      extendable.note?.(error, "git_scope", extendable.live());
+      throw error;
+    }
     // Native execFile requires an unsigned integer timeout. Rounding down also
     // keeps the per-operation cap within the absolute remaining budget.
     const remaining = Math.floor(Math.min((extendable ? extendable.cap : operation.deadline) - Date.now(),

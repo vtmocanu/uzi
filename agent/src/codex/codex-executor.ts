@@ -1068,13 +1068,14 @@ export function createRunLaneInstallerReconcile(
       const cancellation = AbortSignal.any([signal, authoritySignal,
         ...[request.checkpointStop?.signal].filter((s): s is AbortSignal => s !== undefined),
         ...[cause ? MaintenanceBudget.signal() : undefined].filter((s): s is AbortSignal => s !== undefined)]);
+      const remaining = () => Math.max(0, Math.min(deadlineAt - now(),
+        cause ? (MaintenanceBudget.current()?.remainingMs() ?? Infinity) : Infinity));
+      // Issue #5142: `deadlineExhausted` tells a raisable deadline this refusal is the reconcile's own deadline running out.
       const refused = (): ReconcileOutcome => ({ kind: "blocked", errors: [{
         category: cause ? (authoritySignal.aborted ? "authorization" : "timeout") : "protocol",
         message: cause && authoritySignal.aborted ? "codex dependency install reconcile refused: lifecycle cancelled"
           : "codex dependency install did not settle before reconcile",
-      }] });
-      const remaining = () => Math.max(0, Math.min(deadlineAt - now(),
-        cause ? (MaintenanceBudget.current()?.remainingMs() ?? Infinity) : Infinity));
+      }], ...(remaining() === 0 ? { deadlineExhausted: true as const } : {}) });
       if (cause && cancellation.aborted) return refused();
       if (!await settle(deadlineAt, cancellation, remaining)) {
         if (request.checkpointStop?.signal.aborted && !signal.aborted && remaining() > 0) {

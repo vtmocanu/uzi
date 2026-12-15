@@ -1,6 +1,6 @@
 import { currentEvalOutputGuard, EvalOutputGuardError, validateEvalOutputGuard, withEvalOutputGuard } from "./eval-output-guard.js";
 import { EvalArtifactUploadUnknownError, EvalTrialError, evalPublicationScanProof, validateEvalClaim, type EvalArtifact, type EvalPublicationScanInputs } from "./eval-trial.js";
-import { EVAL_WALL_EXTEND_FEATURE, EVAL_WALL_POLL_MS, EvalWall, EvalWallPoller, parseWallDeadline } from "./eval-wall.js";
+import { EVAL_WALL_EXTEND_FEATURE, EVAL_WALL_POLL_MS, EVAL_WALL_SYNC_MS, EvalWall, EvalWallPoller, parseWallDeadline } from "./eval-wall.js";
 import { evalBaseRefusalText, type EvalBaseAdmission } from "./eval-base-bounds.js";
 import { RUN_ENV_FORM_CHARS_MAX, RUN_ENV_FORMS_OVER_BUDGET, multiLineSecretVariables, runEnvClaimForms, type RunEnvClaimForms, type ScanNeedle } from "./run-env-forms.js";
 import { redactPorcelainLine, hitVariableNames, resolveScanNeedles, scanCoversCandidate, scanRunEnvRange, FORMS_OVER_BUDGET, patchScanVerdict, type NeedleResolution, type RunEnvScanVerdict } from "./run-env-scan.js";
@@ -125,7 +125,7 @@ import { expectedSemanticPark, type SemanticPark } from "./semantic-park.js";
 import { sameCompletionPending, type CompletionPending } from "./completion-pending.js";
 import type { BoundedCoverageTestTransport } from "./plan-contract-review.js";
 import type { PlanCrossCheckStateRequest, PlanCrossCheckDiffRefusal } from "./client.js";
-import type { BoundaryPermit, BoundaryRequest, BoundarySink, BoundaryStep, CredentialFreeCaptureContext, GracefulShutdownCheckpoint, SafeBoundary } from "./harness.js";
+import type { BoundaryPermit, BoundaryRequest, BoundarySink, BoundaryStep, CredentialFreeCaptureContext, GracefulShutdownCheckpoint, RaisableDeadline, SafeBoundary } from "./harness.js";
 import { SinkGate } from "./sink-gate.js";
 import { ATTEMPT_ID_RE, ATTEMPT_SEPARATOR, cloneKeyOf, isWithinPath } from "./attempt-path.js";
 import type { LeftReason, RunProcessReap } from "./run-procs.js";
@@ -2045,27 +2045,45 @@ async function reapThenMayDropCaches(executor: Executor, runLog: Logger): Promis
  * one `unverified`; both block every caller. An already non-quiescent verdict keeps its state and
  * processes and gains the cause in its detail. The reap's killed pids join `killed` either way.
  */
-function foldAttributedReap(outcome: QuiesceRunOutcome, reap: RunProcessReap | { failure: string }): QuiesceRunOutcome {
-  const folded = foldAttributedReapVerdict(outcome, reap);
+function foldAttributedReap(
+  outcome: QuiesceRunOutcome, reap: RunProcessReap | { failure: string }, cutAt?: number,
+): QuiesceRunOutcome {
+  const folded = foldAttributedReapVerdict(outcome, reap, cutAt);
   if ("failure" in reap || reap.left.length === 0) return folded;
   const classes = [...new Set(reap.left.map((pid) => reap.leftReasons?.[pid]).filter((c): c is LeftReason => c !== undefined))];
   return classes.length > 0 ? { ...folded, leftClasses: classes } : folded;
 }
 
-function foldAttributedReapVerdict(outcome: QuiesceRunOutcome, reap: RunProcessReap | { failure: string }): QuiesceRunOutcome {
+/**
+ * Issue #5142: the reap stopped only because the deadline `cutAt` passed: it names no survivor, failed no read and
+ * reports no incompleteness but the deadline's own (an unconfirmed join, the pass or helper time budget). Anything
+ * else, a named pid or another reason, is a verdict about the run, not about the clock.
+ */
+function attributedReapDeadlineCut(reap: RunProcessReap | { failure: string }, cutAt: number | undefined): boolean {
+  if (cutAt === undefined || "failure" in reap || reap.complete || reap.left.length > 0 || Date.now() < cutAt) return false;
+  return (reap.incompleteReasons ?? []).every((reason) => reason === "time_budget" || reason === "helper_timeout");
+}
+
+function foldAttributedReapVerdict(
+  outcome: QuiesceRunOutcome, reap: RunProcessReap | { failure: string }, cutAt?: number,
+): QuiesceRunOutcome {
   const killed = "failure" in reap ? [] : reap.killed;
   const cause = attributedReapCause(reap);
   const prior = outcome.process;
+  // The deadline-cut marker survives only while every cause of the verdict is the deadline: a reap that names a
+  // survivor or failed for another reason makes the whole verdict final, whatever the prior half said.
+  const cutOnly = cause === undefined || attributedReapDeadlineCut(reap, cutAt);
   if (!prior) {
     if (!cause) return outcome;
-    return { ...outcome, process: { state: cause.state, processes: [], killed, detail: cause.detail } };
+    return { ...outcome, process: { state: cause.state, processes: [], killed, detail: cause.detail, ...(cutOnly ? { deadlineCut: true as const } : {}) } };
   }
   const merged = [...killed, ...prior.killed];
   if (!cause) return { ...outcome, process: { ...prior, killed: merged } };
   if (prior.state === "quiescent") {
-    return { ...outcome, process: { state: cause.state, processes: [], killed: merged, detail: cause.detail } };
+    return { ...outcome, process: { state: cause.state, processes: [], killed: merged, detail: cause.detail, ...(cutOnly ? { deadlineCut: true as const } : {}) } };
   }
-  return { ...outcome, process: { ...prior, killed: merged, detail: `${prior.detail}; ${cause.detail}` } };
+  const { deadlineCut: priorCut, ...rest } = prior;
+  return { ...outcome, process: { ...rest, killed: merged, detail: `${prior.detail}; ${cause.detail}`, ...(priorCut && cutOnly ? { deadlineCut: true as const } : {}) } };
 }
 
 /**
@@ -8222,11 +8240,9 @@ export class RunRunner {
         }
         await this.phasePreflightHandoff(claim, flight, undefined, executionRejection);
         cancel.signal.throwIfAborted();
-        // Artifact capture bounds itself by one fixed deadline, so the wall is frozen here: a deadline the api delivers
-        // from now on is refused (acknowledged with `refused_deadline_at`) instead of acknowledged as honoured. The wall's
-        // timer and its stop deadline are untouched.
-        evalWall!.seal();
-        await this.finishEvalTrial(flight, evalTrial.base_sha, verdict.admission, evalWall!.deadline,
+        // Artifact capture follows the wall in place: a deadline the api delivers from now on is armed while capture runs, and
+        // acknowledged once the capture's bounds have been shown to honour it (see finishEvalTrial).
+        await this.finishEvalTrial(flight, evalTrial.base_sha, verdict.admission, evalWall!, evalWallPoller,
           [...fetchSecrets, ...runScopedSecrets, this.joinToken ?? ""]);
         return;
       }
@@ -11571,8 +11587,25 @@ export class RunRunner {
     throw err;
   }
 
+  /**
+   * Issue #5142: the artifact capture and upload of an eval trial, bounded by the trial's live wall.
+   *
+   * Every bound here follows `wall` in place: the Git scope, the quiescence passes, the Codex boundary and the upload read
+   * the deadline the wall holds now, so work the owner's extension made room for is done and uploaded. A deadline that is
+   * armed while capture runs is not acknowledged at once: `wall.hold()` keeps the acknowledgement at the last deadline every
+   * bound is known to honour, and it advances at two sync points: after the first boundary returned (every step of it ran
+   * and finished), and right before the upload (one bounded poll that applies a late delivery, then the acknowledgement,
+   * before any byte is sent). From the second on the only work left is the upload itself, which follows the live deadline.
+   *
+   * A failure is the wall's own only when it CARRIES a cut by identity (`wall.cutOf`): a bound of this capture that expired
+   * records the cut, and the typed error, abort reason or boundary error that bound raised names it. Whether any cut was
+   * recorded, or when the wall's timer fired, decides nothing: an unrelated failure keeps its own reason. A carried cut is
+   * latched at its own deadline, which can be earlier than the current one (a step bounded before the extension arrived), so
+   * the report names that deadline and the later delivery is refused.
+   */
   private async finishEvalTrial(
-    flight: RunFlight, base: string, admission: EvalBaseAdmission, deadline: number, credentials: readonly string[],
+    flight: RunFlight, base: string, admission: EvalBaseAdmission, wall: EvalWall, poller: EvalWallPoller | undefined,
+    credentials: readonly string[],
   ): Promise<void> {
     const { executor, result, worktreePath } = flight;
     if (result?.walled) throw new EvalTrialError("wall_exceeded");
@@ -11581,41 +11614,58 @@ export class RunRunner {
     const signal = AbortSignal.any([flight.cancel.signal, flight.steering.terminalLifecycleSignal(), this.shutdownSignal.signal]);
     const guard = currentEvalOutputGuard(flight.runId);
     let artifactAcknowledged = false;
+    const releaseHold = wall.hold();
     try {
-      const remaining = () => Math.max(0, deadline - Date.now());
-      if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
+      const remaining = () => Math.max(0, wall.deadline - Date.now());
+      // A step that finds the live deadline already passed fails with the cut it records, so that failure is the wall's own.
+      const wallStop = (site: string) => wall.recordCut(site, wall.deadline);
+      if (remaining() === 0) throw wallStop("eval_entry");
+      // The one wall-bound view every boundary and quiescence pass of this capture follows.
+      const live = wall.raisable("eval_artifact");
       let artifact: EvalArtifact | undefined;
       let scanInputs: EvalPublicationScanInputs | undefined;
-      await this.withCodexBoundaryOnly(executor, { boundary: "finalize", deadlineMs: remaining() }, async permit => {
+      await this.withCodexBoundaryOnly(executor,
+        { boundary: "finalize", deadlineMs: remaining(), raisableDeadline: wall.raisable("finalize") }, async permit => {
         const boundSignal = permit ? AbortSignal.any([signal, permit.signal]) : signal;
-        artifact = await this.git.withRecoveryOperation(boundSignal, deadline, async () => {
-          await this.quiesceOrBlockSink(flight, executor, "eval_artifact", { deadlineAt: deadline, stop: { signal: boundSignal } });
+        artifact = await this.git.withRecoveryOperation(boundSignal, wall.deadline, async () => {
+          await this.quiesceOrBlockSink(flight, executor, "eval_artifact",
+            { deadlineAt: wall.deadline, liveDeadline: live, stop: { signal: boundSignal } });
           return this.git.captureEvalArtifact(worktreePath, base, admission, credentials, inputs => { scanInputs = inputs; });
-        });
+        }, undefined, wall.extendable ? { extendableDeadline: wall } : undefined);
       });
       if (!artifact) throw new EvalTrialError("artifact_capture");
       const captured: EvalArtifact = artifact;
+      // Sync point 1: the first boundary returned, so every bound in it honoured the deadlines armed up to now.
+      wall.sync(wall.deadline);
       // Leave time to recheck the claim boundary, flush usage and attempt the upload.
       const scanBudget = Math.min(10_000, remaining() - 15_000);
       const scanProof = "patch" in captured && scanInputs && scanBudget > 0 &&
         await this.git.scanEvalPublication(scanInputs, AbortSignal.any([signal, AbortSignal.timeout(scanBudget)]))
         ? evalPublicationScanProof(flight.runId, flight.claimGeneration, captured)
         : undefined;
-      if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
+      if (remaining() === 0) throw wallStop("eval_scan");
       signal.throwIfAborted();
-      await this.withCodexBoundaryOnly(executor, { boundary: "finalize", deadlineMs: remaining() }, async permit => {
-        const boundSignal = AbortSignal.any([signal, AbortSignal.timeout(remaining()), ...(permit ? [permit.signal] : [])]);
+      await this.withCodexBoundaryOnly(executor,
+        { boundary: "finalize", deadlineMs: remaining(), raisableDeadline: wall.raisable("finalize") }, async permit => {
+        const boundSignal = AbortSignal.any([signal, wall.expirySignal(), ...(permit ? [permit.signal] : [])]);
         const flushed = guard ? await flight.batcher.flushOwned(boundSignal) : await flight.batcher.flushOwnedMessages(boundSignal);
-        if (!flushed) throw new EvalTrialError(remaining() === 0 ? "wall_exceeded" : "eval_usage_unacknowledged");
+        if (!flushed) throw remaining() === 0 ? wallStop("eval_flush") : new EvalTrialError("eval_usage_unacknowledged");
         await this.quiesceOrBlockSink(flight, executor, "eval_artifact", {
-          processOnly: true, deadlineAt: deadline, stop: { signal: boundSignal },
+          processOnly: true, deadlineAt: wall.deadline, liveDeadline: live, stop: { signal: boundSignal },
         });
         if (guard) await flight.batcher.close(boundSignal);
-        if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
-        await flight.evalLeadConfig?.awaitPending(AbortSignal.any([
-          boundSignal, AbortSignal.timeout(Math.min(remaining(), 5_000)),
-        ]));
-        if (remaining() === 0) throw new EvalTrialError("wall_exceeded");
+        if (remaining() === 0) throw wallStop("eval_close");
+        await flight.evalLeadConfig?.awaitPending(AbortSignal.any([boundSignal, AbortSignal.timeout(5_000)]));
+        if (remaining() === 0) throw wallStop("eval_pending");
+        boundSignal.throwIfAborted();
+        // Sync point 2: apply a delivery that arrived since the last poll, honour everything armed so far, and have the
+        // acknowledgement recorded before the upload can end the trial. Bounded and best effort: the next tick covers a miss.
+        const syncBound = () => Math.min(EVAL_WALL_SYNC_MS, remaining());
+        await poller?.syncNow(syncBound());
+        wall.sync(wall.deadline);
+        releaseHold();
+        await poller?.syncNow(syncBound());
+        if (remaining() === 0) throw wallStop("eval_sync");
         boundSignal.throwIfAborted();
         guard?.check();
         await this.client.uploadEvalArtifact(flight.runId, flight.claimGeneration, captured, boundSignal, scanProof);
@@ -11632,10 +11682,20 @@ export class RunRunner {
           throw actionError;
         }
       }
-      if (error instanceof EvalTrialError || error instanceof EvalOutputGuardError ||
-          error instanceof EvalArtifactUploadUnknownError) throw error;
+      if (error instanceof EvalOutputGuardError || error instanceof EvalArtifactUploadUnknownError) throw error;
+      // A later deadline was delivered and this failure carries the cut a bound of this capture ended on: the trial stops at
+      // that cut's own deadline, and the delivery (armed or not) is acknowledged or refused against it before the report.
+      const cut = wall.extensionSeen ? wall.cutOf(error) : undefined;
+      if (cut !== undefined) {
+        wall.latchCut(cut);
+        await poller?.syncNow();
+        throw cut;
+      }
+      if (error instanceof EvalTrialError) throw error;
       flight.runLog.warn("eval artifact capture or upload failed", { error: flight.redactText(errMessage(error)) });
       throw new EvalTrialError("artifact_capture");
+    } finally {
+      releaseHold();
     }
   }
 
@@ -20820,7 +20880,7 @@ export class RunRunner {
     flight: RunFlight,
     executor: Executor,
     site: string,
-    opts: { processOnly?: boolean; keepClone?: boolean; deadlineAt?: number; stop?: CheckpointStop } = {},
+    opts: { processOnly?: boolean; keepClone?: boolean; deadlineAt?: number; stop?: CheckpointStop; liveDeadline?: RaisableDeadline } = {},
   ): Promise<void> {
     const q = await this.quiesceRun(flight, executor, {
       mode: "own",
@@ -20828,12 +20888,16 @@ export class RunRunner {
       processOnly: opts.processOnly,
       ...(opts.deadlineAt !== undefined ? { deadlineAt: opts.deadlineAt } : {}),
       ...(opts.stop !== undefined ? { stop: opts.stop } : {}),
+      ...(opts.liveDeadline !== undefined ? { liveDeadline: opts.liveDeadline } : {}),
     });
     if (!q.blocked) return;
     // Keep the clone and its recovery journal: the terminal finally must not retire a tree a
     // surviving process may still be writing. The bare tracking ref is untouched (no fetch-back).
     if (opts.keepClone !== false) flight.preserveRecoveryClone = true;
-    throw new RunResidueBlockedError(q.outcome.process?.detail ?? "not quiescent");
+    const blocked = new RunResidueBlockedError(q.outcome.process?.detail ?? "not quiescent");
+    // Issue #5142: only a refusal the proof itself attributes to a wall cut carries one.
+    if (q.wallCut !== undefined) blocked.wallCut = q.wallCut;
+    throw blocked;
   }
 
   /**
@@ -21158,8 +21222,12 @@ export class RunRunner {
       /** issue #3980: absolute deadline of a bounded Claude gate checkpoint; absent = unchanged behaviour. */
       deadlineAt?: number;
       /** Terminal preservation lane stop: aborted = refuse queued gate admission and start no further step; absent = unchanged behaviour. */
-      stop?: CheckpointStop },
-  ): Promise<{ outcome: QuiesceRunOutcome; blocked: boolean }> {
+      stop?: CheckpointStop;
+      /** Issue #5142: the live deadline of an eval trial's wall. Each pass runs under the deadline `current()` returned when it
+       *  started; a pass that ends only because that deadline passed (and listed no process) runs again once the deadline has
+       *  moved later, and one that does not names the cut it ended on. Absent = `deadlineAt` is fixed, unchanged behaviour. */
+      liveDeadline?: RaisableDeadline },
+  ): Promise<{ outcome: QuiesceRunOutcome; blocked: boolean; wallCut?: unknown }> {
     // issue #3644 plan 3.4 (a): until the restore's seed returns, P's processes, clone and HOME belong to the other incarnation.
     // Refuse before any kill, settle, scan or reap; every caller reads a blocked proof as "not quiescent" and keeps what it holds.
     // Callers reachable while the guard is armed (restorePredecessor is set from route selection to the seed's success):
@@ -21196,25 +21264,50 @@ export class RunRunner {
     }
     try { return await flight.sinkGate.run(async () => {
       MaintenanceBudget.current()?.check();
+      const live = opts.liveDeadline;
+      // One pass of the proof under the deadline `d`. Returns undefined when the pass ended only on `d` (a deadline cut that
+      // listed no process) and the live deadline has since moved later: the caller then runs the proof again under the new
+      // one, and nothing of this pass (flags, latch, warnings) was applied. Every other result is final.
+      const runPass = async (d: number | undefined): Promise<{ outcome: QuiesceRunOutcome; blocked: boolean; wallCut?: unknown } | undefined> => {
       const deadlineExpired = (): boolean =>
-        (opts.deadlineAt !== undefined && Date.now() >= opts.deadlineAt) || opts.stop?.signal.aborted === true;
-      const deadlineBlocked = (reap?: RunProcessReap | { failure: string }): { outcome: QuiesceRunOutcome; blocked: boolean } => {
-        flight.runLog.warn("run quiescence not attempted: the gate checkpoint deadline is exhausted or its stop is aborted", { site: opts.site });
-        if (!executor.safety) flight.evidenceJoinFailed = true;
+        (d !== undefined && Date.now() >= d) || opts.stop?.signal.aborted === true;
+      // The marker the proof layers set on a verdict that only the deadline caused (see ProcessQuiescence.deadlineCut). It
+      // never leaves the pass: a caller that follows no live deadline sees the verdicts it always saw.
+      const stripCut = (o: QuiesceRunOutcome): QuiesceRunOutcome => {
+        if (o.process?.deadlineCut === undefined) return o;
+        const { deadlineCut: _cut, ...rest } = o.process;
+        return { ...o, process: rest };
+      };
+      // A live pass ended on the deadline alone: undefined = run again (the deadline moved), else the cut that ended it.
+      const cutDisposition = (o: QuiesceRunOutcome): "rerun" | { wallCut?: unknown } => {
+        const p = o.process;
+        if (live === undefined || p?.state !== "unverified" || p.deadlineCut !== true || p.processes.length > 0) return {};
+        if (live.current() > d!) return "rerun";
+        return { wallCut: live.cut(d!) };
+      };
+      const deadlineBlocked = (reap?: RunProcessReap | { failure: string }): { outcome: QuiesceRunOutcome; blocked: boolean; wallCut?: unknown } | undefined => {
+        const stopped = opts.stop?.signal.aborted === true;
         const base: QuiesceRunOutcome = {
-          process: { state: "unverified", processes: [], killed: [], detail: "gate checkpoint deadline exhausted" },
+          process: { state: "unverified", processes: [], killed: [], detail: "gate checkpoint deadline exhausted", ...(stopped ? {} : { deadlineCut: true as const }) },
           docker: { state: "not_wired", removed: [], detail: "gate checkpoint deadline exhausted" },
         };
-        return { outcome: reap ? foldAttributedReap(base, reap) : base, blocked: true };
+        const folded = reap ? foldAttributedReap(base, reap, d) : base;
+        const disposition = cutDisposition(folded);
+        if (disposition === "rerun") return undefined;
+        flight.runLog.warn("run quiescence not attempted: the gate checkpoint deadline is exhausted or its stop is aborted", { site: opts.site });
+        if (!executor.safety) flight.evidenceJoinFailed = true;
+        // A stop that fired names its own reason (an eval wall's expiry carries the cut); a deadline cut names the one it ended on.
+        const wallCut = live === undefined ? undefined : stopped ? opts.stop!.signal.reason as unknown : disposition.wallCut;
+        return { outcome: stripCut(folded), blocked: true, ...(wallCut === undefined ? {} : { wallCut }) };
       };
       if (deadlineExpired()) return deadlineBlocked();
-      await executor.closeAndSettlePlanSummary?.(opts.deadlineAt === undefined
+      await executor.closeAndSettlePlanSummary?.(d === undefined
         ? MaintenanceBudget.current()?.remainingMs()
-        : Math.max(0, Math.min(MaintenanceBudget.current()?.remainingMs() ?? Infinity, opts.deadlineAt - Date.now())));
+        : Math.max(0, Math.min(MaintenanceBudget.current()?.remainingMs() ?? Infinity, d - Date.now())));
       MaintenanceBudget.current()?.check();
-      await this.settleGuardedCommands(executor, opts.deadlineAt === undefined
+      await this.settleGuardedCommands(executor, d === undefined
         ? MaintenanceBudget.current()?.remainingMs()
-        : Math.max(0, Math.min(MaintenanceBudget.current()?.remainingMs() ?? Infinity, opts.deadlineAt - Date.now())));
+        : Math.max(0, Math.min(MaintenanceBudget.current()?.remainingMs() ?? Infinity, d - Date.now())));
       // killAgentTree only signals the agent's own tree (no new long work), so it runs even when
       // the deadline expired during the settle; once expired, the attributed reap and quiesceImpl
       // below are not started (an already-run reap is only folded into the blocked outcome).
@@ -21248,18 +21341,21 @@ export class RunRunner {
         executor.reapAttributedProcesses
       ) {
         try {
-          attributedReap = opts.deadlineAt === undefined
+          attributedReap = d === undefined
             ? await executor.reapAttributedProcesses()
-            : await executor.reapAttributedProcesses({ deadlineAt: opts.deadlineAt });
+            : await executor.reapAttributedProcesses({ deadlineAt: d });
         } catch (err) {
           attributedReap = { failure: errMessage(err) };
         }
       }
-      const fold = (o: QuiesceRunOutcome): QuiesceRunOutcome => (attributedReap ? foldAttributedReap(o, attributedReap) : o);
+      const fold = (o: QuiesceRunOutcome): QuiesceRunOutcome => (attributedReap ? foldAttributedReap(o, attributedReap, d) : o);
       const clonePath = opts.clonePath ?? (flight.predecessorCapture ? flight.worktreePath : undefined) ?? flight.attempt?.clonePath ?? flight.worktreePath;
       if (!clonePath) {
         const noClone = fold({ process: undefined, docker: { state: "not_wired", removed: [], detail: "no clone to quiesce" } });
-        return { outcome: noClone, blocked: noClone.process !== undefined && noClone.process.state !== "quiescent" };
+        const disposition = cutDisposition(noClone);
+        if (disposition === "rerun") return undefined;
+        return { outcome: stripCut(noClone), blocked: noClone.process !== undefined && noClone.process.state !== "quiescent",
+          ...(disposition.wallCut === undefined ? {} : { wallCut: disposition.wallCut }) };
       }
       const { cloneKey, canonicalPath } = cloneKeyOf(clonePath);
       // issue #1783 M2: an attempt clone's own PATH footprint is its attempt path alone: the key's
@@ -21294,7 +21390,7 @@ export class RunRunner {
           otherClaimInFlight: [...this.executionTails.keys()].some((id) => id !== flight.runId),
           site: opts.site,
           ...(opts.protectedMarkers?.length ? { protectedMarkers: opts.protectedMarkers } : {}),
-          ...(opts.deadlineAt === undefined ? {} : { deadlineAt: opts.deadlineAt }),
+          ...(d === undefined ? {} : { deadlineAt: d }),
         });
       } catch (err) {
         if (opts.propagateControl && canonicalRecoveryInterruption(err)) throw err;
@@ -21305,6 +21401,12 @@ export class RunRunner {
       }
       MaintenanceBudget.current()?.check();
       outcome = fold(outcome);
+      // Issue #5142: the whole proof ended on the deadline alone and named no process. If the live deadline moved while it
+      // ran, run it again under the new one before anything of this pass is applied; any verdict that lists a process (a
+      // survivor, an unreadable one) or fails for another reason is final here and goes through the tail below unchanged.
+      const disposition = cutDisposition(outcome);
+      if (disposition === "rerun") return undefined;
+      outcome = stripCut(outcome);
       if (!executor.safety) {
         if (outcome.process?.state === "quiescent") {
           if (!this.requiresCodexTerminalProof(flight, executor)) flight.evidenceProcessJoined = executor;
@@ -21344,7 +21446,13 @@ export class RunRunner {
           removed: outcome.docker.removed,
         });
       }
-      return { outcome, blocked };
+      return { outcome, blocked, ...(disposition.wallCut === undefined ? {} : { wallCut: disposition.wallCut }) };
+      };
+      // Each pass runs under the deadline in force when it starts; only a proven deadline cut with a later live deadline loops.
+      for (;;) {
+        const result = await runPass(live === undefined ? opts.deadlineAt : live.current());
+        if (result !== undefined) return result;
+      }
     }, opts.stop); } catch (error) {
       if (opts.stop?.signal.aborted && (error instanceof CheckpointSoftDeadlineError || error instanceof GitBoundaryAbortError)) {
         // The stop refused or forfeited the gate wait, or fired during/after the gated body (whose result is then discarded):
@@ -21354,7 +21462,7 @@ export class RunRunner {
         return { outcome: {
           process: { state: "unverified", processes: [], killed: [], detail: "terminal preservation stop" },
           docker: { state: "not_wired", removed: [], detail: "terminal preservation stop" },
-        }, blocked: true };
+        }, blocked: true, ...(opts.liveDeadline === undefined ? {} : { wallCut: opts.stop.signal.reason as unknown }) };
       }
       if (!this.cancellationExpired(flight) && !MaintenanceBudget.current()?.signal.aborted) throw error;
       flight.preserveRecoveryClone = true;

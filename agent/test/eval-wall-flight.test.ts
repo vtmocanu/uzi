@@ -396,7 +396,7 @@ describe("a wall that is not extended, or cannot be", () => {
     assert.equal(last?.eval_wall_stopped_at, claimText, "the delivery during the drain did not move the stop");
   });
 
-  test("a delivery during artifact capture is refused until the capture honours live bounds", async () => {
+  test("a delivery during the artifact upload is armed and acknowledged, not refused: the upload follows the live wall", async () => {
     const wallMs = Date.now() + 8000;
     const claimText = stamp(wallMs);
     const claim = trialClaim(claimText, true);
@@ -411,13 +411,13 @@ describe("a wall that is not extended, or cannot be", () => {
     try {
       await Promise.race([upload.opened, run.then(() => { throw new Error("execute settled before the artifact upload") })]);
       api.deliverEvalWall(claim.run_id, delivered);
-      await until(() => api.evalWallRows(claim.run_id).every(row => row.state === "failed"), "the delivery to be refused");
+      await until(rowsApplied(claim.run_id, 1), "the delivery to be acknowledged while the upload is in flight");
     } finally {
       release.open();
     }
     await run;
     assert.deepEqual(evalWallBodies(claim.run_id, "POST").map(request => request.body), [{
-      claim_generation: 1, register_nonce: NONCE, armed_deadline_at: claimText, refused_deadline_at: delivered,
+      claim_generation: 1, register_nonce: NONCE, armed_deadline_at: delivered,
     }]);
     assertCompleted(claim.run_id);
   });

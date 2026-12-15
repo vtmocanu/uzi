@@ -1,0 +1,475 @@
+// Issue #5142 (D10.6): a Codex boundary whose deadline the owner raises while it runs. The boundary follows the live
+// deadline in place (one timer, one permit, the same permit.signal), a step that already runs on a fixed bound keeps it,
+// and a failure carries the cut of the bound that ended it, by identity, only when that bound is what ended it.
+// Virtual time: Date and setTimeout are mocked and advanced by hand, so no test sleeps and none races suite load.
+import assert from "node:assert/strict";
+import { describe, it, type TestContext } from "node:test";
+import { PassThrough } from "node:stream";
+import {
+  CodexBoundaryError, CodexExecutionSafetyImpl, createCodexExecutionSafety,
+  type BoundarySeams, type ReconcileBeforeBoundary,
+} from "../src/codex/safety.js";
+import { ExecutionRegistry, newLocalExecutionEpoch, type ReapOutcome, type RegisteredRoot, type RootKind } from "../src/codex/registry.js";
+import type { BoundaryPermit, BoundaryRequest, RaisableDeadline } from "../src/harness.js";
+import { TrustedExecutionRefusal } from "../src/trusted-execution-refusal.js";
+
+const settle = () => new Promise<void>(resolve => setImmediate(resolve));
+
+function defer<T = void>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(res => { resolve = res; });
+  return { promise, resolve };
+}
+
+/** A raisable deadline the test moves by hand; every cut a boundary reports is recorded and returned as a token. */
+function liveDeadline(initial: number) {
+  let current = initial;
+  const listeners = new Set<(deadlineAt: number) => void>();
+  const cuts: Array<{ bound: number }> = [];
+  const view: RaisableDeadline = {
+    current: () => current,
+    subscribe: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
+    cut: bound => { const token = { bound }; cuts.push(token); return token; },
+  };
+  return {
+    view, cuts,
+    listeners: () => listeners.size,
+    raise(to: number) { current = to; for (const listener of listeners) listener(to); },
+  };
+}
+
+/** The cut a failure carries: the boundary error's own, or its action error's. */
+function cutOf(error: unknown): unknown {
+  const named = error as { wallCut?: unknown; actionError?: unknown };
+  return named.wallCut ?? (named.actionError as { wallCut?: unknown } | undefined)?.wallCut;
+}
+
+const quiescentSeams = (epoch: number, over: Partial<BoundarySeams> = {}): BoundarySeams => ({
+  quiesce: async () => ({ kind: "quiescent", epoch }),
+  reap: async (_request, closedEpoch) => ({ kind: "observed_empty", evidence: "supervisor_echild", epoch: closedEpoch }),
+  dispose: async () => ({ kind: "disposed" }),
+  spawnRoot: async () => { throw new Error("no root is spawned here"); },
+  ...over,
+});
+
+const request = (live: RaisableDeadline | undefined, deadlineMs = 100): BoundaryRequest => ({
+  boundary: "finalize", deadlineMs, ...(live ? { raisableDeadline: live } : {}),
+});
+
+function virtualSafety(t: TestContext, epoch: number, over: Partial<BoundarySeams> = {}, reconcile?: ReconcileBeforeBoundary) {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  const registry = new ExecutionRegistry(newLocalExecutionEpoch(epoch));
+  return { registry, safety: new CodexExecutionSafetyImpl(registry, quiescentSeams(epoch, over), reconcile) };
+}
+
+class FakeRoot implements RegisteredRoot {
+  constructor(readonly kind: RootKind, private readonly reapImpl: (d: number) => Promise<ReapOutcome> = async () => ({ ok: true })) {}
+  reap(d: number): Promise<ReapOutcome> { return this.reapImpl(d); }
+  async dispose(): Promise<void> {}
+}
+
+describe("a boundary follows a raised deadline in place", () => {
+  it("re-arms its one timer, keeps the same permit.signal object, and runs past the old deadline", async t => {
+    const { safety } = virtualSafety(t, 61);
+    const live = liveDeadline(100);
+    const entered = defer();
+    const release = defer();
+    let before: AbortSignal | undefined;
+    let permitSeen: BoundaryPermit | undefined;
+    const done = safety.withBoundary(request(live.view), async permit => {
+      permitSeen = permit;
+      before = permit.signal;
+      entered.resolve();
+      await release.promise;
+      return "finished";
+    });
+    await entered.promise;
+    assert.equal(live.listeners(), 1);
+    live.raise(500);
+    t.mock.timers.tick(150);
+    assert.equal(permitSeen!.signal.aborted, false, "the old deadline passed without aborting the permit");
+    assert.equal(permitSeen!.signal, before, "the permit signal is the same object after the raise");
+    release.resolve();
+    assert.equal(await done, "finished");
+    assert.equal(live.cuts.length, 0, "nothing was cut");
+    assert.equal(live.listeners(), 0, "the subscription ends with the boundary");
+  });
+
+  it("the raised deadline is still a hard one: it aborts the permit and the failure carries that bound's cut", async t => {
+    const { safety } = virtualSafety(t, 62);
+    const live = liveDeadline(100);
+    const entered = defer();
+    const done = safety.withBoundary(request(live.view), async permit => {
+      entered.resolve();
+      await new Promise<void>(resolve => permit.signal.addEventListener("abort", () => resolve(), { once: true }));
+      throw permit.signal.reason ?? new Error("aborted");
+    });
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "action");
+      assert.deepEqual(live.cuts, [{ bound: 500 }], "one cut, at the raised deadline");
+      assert.equal(error.wallCut, live.cuts[0], "the boundary error carries that exact cut");
+      return true;
+    });
+    await entered.promise;
+    live.raise(500);
+    t.mock.timers.tick(499);
+    await settle();
+    t.mock.timers.tick(1);
+    await checked;
+  });
+
+  it("without a raise the old deadline is the cut", async t => {
+    const { safety } = virtualSafety(t, 63);
+    const live = liveDeadline(100);
+    const entered = defer();
+    const done = safety.withBoundary(request(live.view), async permit => {
+      entered.resolve();
+      await new Promise<void>(resolve => permit.signal.addEventListener("abort", () => resolve(), { once: true }));
+      throw permit.signal.reason ?? new Error("aborted");
+    });
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.deepEqual(live.cuts, [{ bound: 100 }]);
+      assert.equal(error.wallCut, live.cuts[0]);
+      return true;
+    });
+    await entered.promise;
+    t.mock.timers.tick(100);
+    await checked;
+  });
+
+  it("a raise after the boundary returned, or after its own timer fired, moves nothing", async t => {
+    const arms: Array<{ ms: number; cancelled: boolean }> = [];
+    const { safety } = virtualSafety(t, 64, {
+      armDeadline: (_request, ms, fire) => {
+        const entry = { ms, cancelled: false };
+        arms.push(entry);
+        const timer = setTimeout(fire, ms);
+        return () => { entry.cancelled = true; clearTimeout(timer); };
+      },
+    });
+    const live = liveDeadline(100);
+    await safety.withBoundary(request(live.view), async () => undefined);
+    assert.equal(live.listeners(), 0);
+    const armed = arms.length;
+    live.raise(900);
+    t.mock.timers.tick(1000);
+    assert.equal(arms.length, armed, "a raise after the boundary returned arms nothing");
+
+    const second = liveDeadline(100);
+    const entered = defer();
+    const aborted = defer();
+    const done = safety.withBoundary(request(second.view), async permit => {
+      entered.resolve();
+      permit.signal.addEventListener("abort", () => aborted.resolve(), { once: true });
+      await aborted.promise;
+    });
+    const checked = assert.rejects(done, CodexBoundaryError);
+    await entered.promise;
+    t.mock.timers.tick(100);
+    await aborted.promise;
+    const armedAfterFire = arms.length;
+    second.raise(900);
+    assert.equal(arms.length, armedAfterFire, "a raise after the timer fired re-arms nothing");
+    await checked;
+  });
+
+  it("refuses a raisable deadline together with a checkpoint stop or a graceful shutdown checkpoint", async t => {
+    const { safety } = virtualSafety(t, 65);
+    const live = liveDeadline(100);
+    const stop = { signal: new AbortController().signal, now: Date.now } as never;
+    await assert.rejects(safety.withBoundary({ ...request(live.view), checkpointStop: stop }, async () => undefined), TrustedExecutionRefusal);
+    const shutdown = { stopSignal: new AbortController().signal, deadlineAt: 1000 } as never;
+    await assert.rejects(safety.withBoundary({ ...request(live.view), gracefulShutdownCheckpoint: shutdown }, async () => undefined), TrustedExecutionRefusal);
+    assert.equal(live.listeners(), 0, "refused before anything subscribed");
+  });
+});
+
+describe("a raise in each stage of the boundary", () => {
+  it("queue wait: a deadline raised while the boundary queued is its entry deadline", async t => {
+    const { safety } = virtualSafety(t, 66);
+    const holdA = defer();
+    const aEntered = defer();
+    const a = safety.withBoundary({ boundary: "finalize", deadlineMs: 100_000 }, async () => { aEntered.resolve(); await holdA.promise; });
+    await aEntered.promise;
+    const live = liveDeadline(100);
+    let ran = false;
+    const b = safety.withBoundary(request(live.view), async () => { ran = true; });
+    await settle();
+    t.mock.timers.tick(150);
+    live.raise(1000);
+    holdA.resolve();
+    await a;
+    await b;
+    assert.equal(ran, true, "past its old deadline while queued, it ran on the raised one");
+    assert.equal(live.cuts.length, 0);
+  });
+
+  it("queue wait, control: without the raise the queued boundary expires before it starts", async t => {
+    const { safety } = virtualSafety(t, 67);
+    const holdA = defer();
+    const aEntered = defer();
+    const a = safety.withBoundary({ boundary: "finalize", deadlineMs: 100_000 }, async () => { aEntered.resolve(); await holdA.promise; });
+    await aEntered.promise;
+    const live = liveDeadline(100);
+    const b = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(b, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.errors[0]?.message, "codex boundary expired in the acquisition queue");
+      return true;
+    });
+    await settle();
+    t.mock.timers.tick(150);
+    holdA.resolve();
+    await a;
+    await checked;
+  });
+
+  it("quiesce wait: accepted work that settles after the old deadline ends the real registry wait clean", async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const registry = new ExecutionRegistry(newLocalExecutionEpoch(68));
+    const reservation = registry.reserveLaunch("provider");
+    assert.equal(reservation.kind, "reserved");
+    const safety = createCodexExecutionSafety(registry, async () => new FakeRoot("boundary_action"));
+    const live = liveDeadline(100);
+    let ran = false;
+    const done = safety.withBoundary(request(live.view), async () => { ran = true; });
+    await settle();
+    t.mock.timers.tick(40);
+    live.raise(500);
+    t.mock.timers.tick(160);
+    await settle();
+    if (reservation.kind === "reserved") registry.cancelReservation(reservation.reservation);
+    await done;
+    assert.equal(ran, true);
+    assert.equal(live.cuts.length, 0);
+  });
+
+  it("quiesce wait, control: the same work held past an unraised deadline is the wall's cut", async t => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const registry = new ExecutionRegistry(newLocalExecutionEpoch(69));
+    assert.equal(registry.reserveLaunch("provider").kind, "reserved");
+    const safety = createCodexExecutionSafety(registry, async () => new FakeRoot("boundary_action"));
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "quiesce");
+      assert.equal(error.wallCut, live.cuts[0]);
+      assert.equal(live.cuts[0]?.bound, 100);
+      return true;
+    });
+    await settle();
+    t.mock.timers.tick(100);
+    await checked;
+  });
+
+  it("quiesce incomplete for another reason is not the wall's: the raised deadline has not passed, so no cut is carried", async t => {
+    const gate = defer();
+    const { safety } = virtualSafety(t, 70, {
+      quiesce: async () => { await gate.promise; return { kind: "incomplete", errors: [{ category: "protocol", message: "a callback never settled" }] }; },
+    });
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.wallCut, undefined);
+      return true;
+    });
+    await settle();
+    live.raise(500);
+    t.mock.timers.tick(150);
+    gate.resolve();
+    await checked;
+  });
+
+  it("reconcile ending before the old deadline: the boundary still runs on the raised deadline afterwards", async t => {
+    const gate = defer();
+    const { safety } = virtualSafety(t, 71, {}, async () => { await gate.promise; return { kind: "ready" }; });
+    const live = liveDeadline(100);
+    const entered = defer();
+    const release = defer();
+    const done = safety.withBoundary(request(live.view), async permit => {
+      entered.resolve();
+      await release.promise;
+      assert.equal(permit.signal.aborted, false);
+      return "ok";
+    });
+    await settle();
+    live.raise(500);
+    t.mock.timers.tick(90);
+    gate.resolve();
+    await entered.promise;
+    t.mock.timers.tick(200);
+    release.resolve();
+    assert.equal(await done, "ok");
+    assert.equal(live.cuts.length, 0);
+  });
+
+  it("reconcile crossing the old deadline keeps its fixed bound: a refusal that names the deadline carries the OLD cut", async t => {
+    const gate = defer();
+    const { safety } = virtualSafety(t, 72, {}, async () => {
+      await gate.promise;
+      return { kind: "blocked", errors: [{ category: "timeout", message: "did not settle before reconcile" }], deadlineExhausted: true };
+    });
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "reconcile");
+      assert.deepEqual(live.cuts, [{ bound: 100 }], "the bound the reconcile ran on, not the raised one");
+      assert.equal(error.wallCut, live.cuts[0]);
+      return true;
+    });
+    await settle();
+    live.raise(500);
+    t.mock.timers.tick(120);
+    gate.resolve();
+    await checked;
+  });
+
+  it("an unrelated reconcile refusal held until after the boundary's own timer recorded a cut carries no cut", async t => {
+    const gate = defer();
+    const { safety } = virtualSafety(t, 73, {}, async () => {
+      await gate.promise;
+      return { kind: "blocked", errors: [{ category: "protocol", message: "dependency install did not settle" }] };
+    });
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "reconcile");
+      assert.equal(live.cuts.length, 1, "the timer did record a cut at the old deadline");
+      assert.equal(error.wallCut, undefined, "but the refusal does not carry it: it is not what ended the step");
+      return true;
+    });
+    await settle();
+    t.mock.timers.tick(100);
+    gate.resolve();
+    await checked;
+  });
+
+  it("reap ending before the old deadline: the action then runs past it on the raised deadline", async t => {
+    const gate = defer();
+    const { safety } = virtualSafety(t, 74, {
+      reap: async (_request, epoch) => { await gate.promise; return { kind: "observed_empty", evidence: "supervisor_echild", epoch }; },
+    });
+    const live = liveDeadline(100);
+    const entered = defer();
+    const release = defer();
+    const done = safety.withBoundary(request(live.view), async permit => {
+      entered.resolve();
+      await release.promise;
+      assert.equal(permit.signal.aborted, false);
+      return "ok";
+    });
+    await settle();
+    live.raise(500);
+    t.mock.timers.tick(90);
+    gate.resolve();
+    await entered.promise;
+    t.mock.timers.tick(300);
+    release.resolve();
+    assert.equal(await done, "ok");
+  });
+
+  it("reap incomplete before its bound for an unrelated reason carries no cut", async t => {
+    const { safety } = virtualSafety(t, 76, {
+      reap: async () => ({ kind: "incomplete", errors: [{ category: "tool", message: "a root did not reap" }] }),
+    });
+    const live = liveDeadline(100);
+    await assert.rejects(safety.withBoundary(request(live.view), async () => assert.fail("must not run")), (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.wallCut, undefined);
+      return true;
+    });
+    assert.equal(live.cuts.length, 0);
+  });
+
+  it("reap crossing the old deadline keeps its fixed bound: incomplete there carries the OLD cut", async t => {
+    const gate = defer();
+    const { safety } = virtualSafety(t, 75, {
+      reap: async () => { await gate.promise; return { kind: "incomplete", errors: [{ category: "timeout", message: "reap timed out" }] }; },
+    });
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "reap");
+      assert.deepEqual(live.cuts, [{ bound: 100 }]);
+      assert.equal(error.wallCut, live.cuts[0]);
+      return true;
+    });
+    await settle();
+    live.raise(500);
+    t.mock.timers.tick(120);
+    gate.resolve();
+    await checked;
+  });
+});
+
+describe("a boundary child follows the raised deadline only when it was launched after the raise", () => {
+  const childRequest = { argv: ["/usr/bin/git", "status"], cwd: "/tmp", env: {}, identity: "worker_pat" as const };
+
+  /** A real registry and safety whose child waits for its own deadline argument, in virtual time. */
+  function withChild(t: TestContext, epoch: number) {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const registry = new ExecutionRegistry(newLocalExecutionEpoch(epoch));
+    const budgets: number[] = [];
+    const release = defer();
+    const safety = createCodexExecutionSafety(registry, async () => new FakeRoot("boundary_action"), undefined, undefined,
+      async (_request, deadlineMs) => ({
+        root: new FakeRoot("boundary_action"),
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        waitChild: async deadline => {
+          budgets.push(deadlineMs);
+          return Promise.race([
+            release.promise.then(() => ({ code: 0 })),
+            new Promise<{ code: number }>((_resolve, reject) => { setTimeout(() => reject(new Error("child wait timed out")), deadline); }),
+          ]);
+        },
+      }));
+    return { registry, safety, budgets, release };
+  }
+
+  it("a child launched after the raise gets the raised budget and runs to completion past the old deadline", async t => {
+    const { safety, budgets, release } = withChild(t, 77);
+    const live = liveDeadline(100);
+    const entered = defer();
+    const done = safety.withBoundary(request(live.view), async permit => {
+      entered.resolve();
+      await settle();
+      const child = await safety.spawnBoundaryProcess(permit, { ...childRequest });
+      await child.completed;
+    });
+    await entered.promise;
+    live.raise(500);
+    await settle();
+    t.mock.timers.tick(200);
+    release.resolve();
+    await done;
+    assert.ok(budgets[0]! > 100 && budgets[0]! <= 500, `launch budget ${budgets[0]} follows the raised deadline`);
+    assert.equal(live.cuts.length, 0);
+  });
+
+  it("a child launched before the raise keeps its bound, and its failure there carries that bound's cut", async t => {
+    const { safety } = withChild(t, 78);
+    const live = liveDeadline(100);
+    const launched = defer();
+    let failure: unknown;
+    const done = safety.withBoundary(request(live.view), async permit => {
+      const child = await safety.spawnBoundaryProcess(permit, { ...childRequest });
+      launched.resolve();
+      try { await child.completed; } catch (error) { failure = error; throw error; }
+    });
+    const checked = assert.rejects(done);
+    await launched.promise;
+    live.raise(500);
+    await settle();
+    t.mock.timers.tick(100);
+    await checked;
+    assert.deepEqual(live.cuts, [{ bound: 100 }], "the child's own bound, the one it was launched with");
+    assert.equal(cutOf(failure), live.cuts[0], "the child's failure carries the cut by identity");
+  });
+});
