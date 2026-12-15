@@ -237,16 +237,57 @@ interactive run, so none is shown or printed afterwards.
 
 ## Running out of time
 
-If nobody extends it in time, a run's wall-clock deadline doesn't fail it —
-the run parks (`hold_reason: budget_exhausted`) instead and waits for its
-owner, the same non-terminal `paused` status [a requested
-pause](run-pause.md) uses. It is never failed for the clock alone, and the
-park has no expiry — there's no setting that brings back the old
-fail-at-the-timeout behavior. From there: **extend** it (`uzi run extend
-<run-id> --by 2h`, which both adds time and resumes it in one step),
-**stop** it (`uzi run stop <run-id>`, milestone issue runs only —
-finalizes the milestones already done into a merge request), or **cancel**
-it (`uzi run cancel <run-id>`).
+A run that reaches its wall-clock deadline parks in the non-terminal
+`paused` status with `hold_reason: budget_exhausted`. The park has no expiry.
+**Extend** it with `uzi run extend <run-id> --by 2h` to add time and queue it,
+or **Resume** if it already has time left. **Stop** finalizes completed
+milestones into a merge request on eligible milestone issue runs. **Cancel**
+ends the run. See [Pausing and resuming a run](run-pause.md).
+
+### Claude planning at the time limit
+
+Claude can park during planning. If a wall request is already pending when
+the worker reclaims a run, it attempts the park before the next planning turn.
+If the API refuses the park because you extended in time, the worker retries
+the same prompt in the same conversation and counts the extension once.
+
+After a confirmed planning park, **Extend** or **Resume** with time left
+starts a fresh Claude conversation on the next claim for an unapproved
+run. The run log says the earlier conversation was dropped. With no
+submitted plan, planning restarts from the run's source. After a park during an owner revision,
+the submitted plan can be shown again in the new conversation or revised
+using pending feedback. An approval already applied before resuming
+preserves the session for normal implementation recovery.
+
+During a mixed-version rollout, an older API handling resume or claim can
+miss the conversation reset. An older worker ignores the fresh-context
+status field. If `main` advanced and the worker has no hint that a prior
+attempt ran, it can set aside the checkpoint.
+
+### Wall time for owner plan revisions
+
+Claude and Codex suspend the worker's local run wall for owner-requested
+revisions, including admitted model turns. Cancel and pause controls still
+apply. Initial planning and automatic checker revisions spend wall time.
+The server credits time from plan presentation to approval while the run
+stays at the gate or in a clarification wait, including a cross-check
+clarification that returns to the gate.
+
+An ordinary clarification answer returns the run to `running`. A reclaimed
+revision can also enter `running`. The server wall runs in that state. An
+exit to a completion or unsettled credential-switch hold can leave the
+preceding wait uncredited. If the answer's state report is lost, the row
+can stay at the question and a later
+presentation can credit the extra time in your favor. The displayed time
+used can drop when a revised plan is shown because the server has just
+credited the preceding gate interval. Each crediting write rounds its
+interval to whole seconds. A pending wall request carried across a gate
+can still stop the flight with recovery retained.
+
+Codex gives silent revision recovery a separate 60-minute budget and
+each new revision dispatch a 60-minute deadline for admission. These
+limits can stop an attempt with work kept and the run still non-terminal.
+See [Temporary account admission waits](rate-limits.md#temporary-account-admission-waits).
 
 ## Queue priority
 
@@ -378,8 +419,9 @@ Owner surfaces show `waiting for account cooldown` with
 `account_cooldown_eligible_at`, including finite per-run recovery spread.
 Health `waiting_account_cooldown` changes neither lifecycle nor worker queue
 reason. Required blocked work can explain the wait; optional background advice
-cannot label an otherwise working root blocked. Waiting uses existing wall or
-whole-call deadlines, without model processing, progress or productivity.
+cannot label an otherwise working root blocked. Ordinary waits use existing
+wall or whole-call deadlines. Owner revision dispatches use their own
+admission deadline. Waiting records no model processing, progress or productivity.
 
 Current ownership, positive claim generation, credential binding and revision
 source must match an accepted active snapshot with a 45-second lease.

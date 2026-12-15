@@ -1430,7 +1430,7 @@ their I/O/WAL costs remain; production-volume cost and lock duration are
 unknown. Down restores the old issue-only index, drops the linked-task lookup
 index and drops the link column, irreversibly losing continuation provenance.
 
-Status is a linear state machine:
+The run state machine includes these transitions:
 
 ```
 queued → claimed → running ⇄ awaiting_input (ask_user, PRD #88) → awaiting_approval ⟲ (revise, PRD #41) → running → completed
@@ -1441,6 +1441,7 @@ queued → claimed → running ⇄ awaiting_input (ask_user, PRD #88) → awaiti
    ↳ (resumed turn came back empty) → recovery_wait → queued, on a capped backoff, no lifetime cap
    ↳ (interactive task, clean signal_done) → awaiting_followup, no auto-resume — wound down by run stop or idle timeout
    ↳ (owner or lead pause) → paused → queued, resume on demand (no limit on count) → running
+   ↳ (wall limit during planning or execution) → paused (budget_exhausted) → queued (Extend or Resume with headroom) → claimed
    ↳ cancel with no live poller → cancelled directly (server-side)
 ```
 
@@ -1454,15 +1455,11 @@ side pins too). The agent additionally collapses its per-kind behaviour into a
 `RUN_KIND_PROFILES` table (`agent/src/run-kind.ts`). Adding another kind follows the
 checklist in `api/internal/runkind/doc.go`.
 
-`running ⇄ awaiting_input` can fire twice over — once **pre-run**, ending the
-planning turn with a question instead of a plan, and again **mid-run**, at any
-point in the implement ⇄ review loop after approval — and the two resolve
-differently, so the single edge above is a simplification. **Mid-run**
-explicitly re-reports `running` (the next implement/review iteration does
-so) before continuing the loop it paused. **Pre-run** does not: nothing is
-reported between the answer and the planning turn's next move, and if that
-move is a plan, the run goes straight to `awaiting_approval` — the literal
-chain in the diagram above, with no intervening `running`.
+`running ⇄ awaiting_input` covers questions during planning and after
+approval. After an ordinary answer, the worker reports `running`. During an
+owner revision of a cross-checked plan, clarification settlement returns to
+`awaiting_approval` and keeps the revise pending. A reclaimed revision can
+also enter `running`.
 
 - **running → limit_wait** (PRDs #35/#2360, waiting on by default with per-user
   and per-run overrides) — a recognized Claude or Codex subscription usage-window
@@ -1746,17 +1743,48 @@ chain in the diagram above, with no intervening `running`.
   [adr/1225-structural-completion-interlock-invariants.md](adr/1225-structural-completion-interlock-invariants.md)
   for the negative-space invariants a future edit could break silently.
 
-- **running → paused (wall park)** ([PRD #1497](prds/1497-park-at-wall.md)) — a third,
-  distinct reason a run reaches `paused`: a run that hits its wall-clock deadline
-  (`RUN_TIMEOUT` plus any extension) parks instead of failing, `hold_reason=
-  'budget_exhausted'`, on a pushed checkpoint where possible. The sweep asks a live,
-  `wall_park_v1`-capable worker to capture and park; it parks the row itself when
-  the worker is dead, incapable, or has not parked within a fixed grace, fencing
-  that worker's old flight out. The owner extends (resumes with the granted time),
-  stops (milestone issue runs only — finalizes the completed milestones into a
-  merge request), or cancels; the park has no expiry and the behavior is not
-  configurable. Both harnesses park; none fails at the wall. See
-  [docs/run-pause.md](docs/run-pause.md) and [docs/run-health.md](docs/run-health.md).
+- **Wall park during planning or execution** ([PRD #1497](prds/1497-park-at-wall.md))
+  moves an eligible run at its wall deadline to `paused` with
+  `hold_reason='budget_exhausted'`, on a pushed checkpoint where possible.
+  The sweep asks a live `wall_park_v1` worker to capture and park. It parks
+  the row itself when the worker is dead, incapable or past the grace period,
+  fencing the old flight. Claude planning also checks for a pending wall on
+  reclaim before the next provider turn. If an extension causes the park to
+  be refused, the worker re-drives the same prompt and session, applying the
+  extension once. A sticky wall carried across a gate can stop the flight with
+  recovery retained. The built-in park has no expiry. Extend queues the run
+  with extra time, and Resume can queue it with existing headroom. Stop can finalize
+  completed milestones into a merge request on eligible issue runs. Cancel
+  ends the run. See [Run health](docs/run-health.md#running-out-of-time).
+
+  On Extend or Resume of a confirmed wall park, the server records the
+  parked claim generation for Claude runs without an approved plan, including
+  autopilot with no plan. An approval applied before resume preserves normal
+  session recovery. The server withholds the prior session from claims and
+  retained handoffs. A session can be offered again once a strictly newer,
+  authenticated claim explicitly saves that exact session ID. Legacy reports,
+  gate echoes and old-writer changes cannot establish or borrow that proof.
+  The server refuses late gate and question reports and readoption from the
+  parked flight while the resumed run is queued. A compatible worker uses
+  `planning_wall_fresh` as evidence of prior execution for checkpoint
+  lineage and starts Claude in a fresh conversation, retaining the submitted
+  plan for re-presentation or revision. An older worker ignores the field.
+  If `main` advanced and the lineage hint is missing, checkpoint selection
+  can set the checkpoint aside. An older API handling resume or claim remains
+  a rollout gap.
+
+  Both workers suspend their local wall for owner revisions. Server gate
+  writes bank the elapsed `awaiting_approval` or `awaiting_input` interval
+  when presenting the next plan or question, settling a cross-check
+  clarification, or returning to `running`. They round per write to whole
+  seconds, so the displayed used time can drop at re-presentation. The server
+  charges continuations in `running`, including after ordinary answers or
+  some reclaims. A transition from a question to a completion hold can leave
+  the question interval unbanked. A lost answer state report can let a later
+  presentation credit extra time.
+  Initial planning and automatic checker revisions charge the run wall.
+  Codex bounds silent recovery and pre-dispatch admission separately.
+  See [Codex account admission waits](docs/rate-limits.md#temporary-account-admission-waits).
 
 - **Affinity holds through a worker roll** ([PRD #1030](prds/done/1030-worker-resume-durability.md)).
   The fix distinguishes a **roll** (sets `draining_since`, keeps the worker row)
@@ -2301,7 +2329,7 @@ chain in the diagram above, with no intervening `running`.
   issue #3859, [docs/run-recovery-wait.md](docs/run-recovery-wait.md#unwitnessed-continuation-hold)); a running run older than `RUN_TIMEOUT` (default 6h)
   **parks** — non-terminal `paused`, `hold_reason='budget_exhausted'` — and asks
   its owner to extend or stop it, never failed for the clock alone (PRD #1497,
-  see the **running → paused (wall park)** entry above); a worker whose
+  see **Wall park during planning or execution** above); a worker whose
   heartbeat is stale past `WORKER_HEARTBEAT_STALE`
   (default 45s) is marked offline and its eligible runs re-queued within the
   owner recovery episode's `RUN_MAX_REQUEUES` allowance, incrementing lifetime
