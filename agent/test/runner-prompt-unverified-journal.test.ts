@@ -278,7 +278,7 @@ describe("issues-mode prompt run with an unknown diff: terminal delivery (#5157)
     assertNoSummaryInMessages(claim.run_id);
   });
 
-  it("reserve exhausted with a pending message tail: the refused send carries origin and the fence, and nothing is published", async () => {
+  it("reserve exhausted, refused messages_pending: the refused send carries origin and the fence, and nothing is published", async () => {
     // Accepted limit R1 (pre-existing for every terminal kind): an unapplied 409 on the
     // unjournaled send is not retried. This pins only that nothing is pushed or opened and that
     // the refused body still carries the type and the fence; that the api appends no summary on
@@ -300,11 +300,11 @@ describe("issues-mode prompt run with an unknown diff: terminal delivery (#5157)
 
     assertNothingPublished(claim.run_id, pushes, forge);
     const wires = failedWires(claim.run_id);
-    assert.ok(wires.length >= 1, "the failed report was sent");
-    for (const w of wires) {
-      assert.equal(w.fail_origin, PROMPT_PUBLICATION_UNVERIFIED);
-      assert.equal(typeof w.messages_through_seq, "number", "the unjournaled send carries the fence");
-    }
+    assert.equal(wires.length, 1, "the refused unjournaled send is not retried (accepted limit R1)");
+    const [only] = wires;
+    assert.ok(only);
+    assertUnverifiedBody(only, true);
+    assert.equal(only.messages_through_seq, stopStatusSeq(claim.run_id), "the unjournaled send is fenced at the emitted tail");
     assertNoSummaryInMessages(claim.run_id);
   });
 
