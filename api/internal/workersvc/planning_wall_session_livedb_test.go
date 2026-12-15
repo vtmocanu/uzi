@@ -129,8 +129,10 @@ func TestPlanningWallSessionProvenanceLiveDB(t *testing.T) {
 	const replacement = "planning-wall-Y"
 	f.exec(`UPDATE runs SET session_id = $2 WHERE id = $1`, id, legacy) // old API replica
 	claim := f.claimPlanningWall(t, id, 2)
-	requirePlanningWallOffer(t, "old replica overwrite after Extend", claim, "", true)
-	requirePlanningWallFixture(t, claim)
+	t.Run("old_replica_overwrite_after_extend", func(t *testing.T) {
+		requirePlanningWallOffer(t, "old replica overwrite after Extend", claim, "", true)
+		requirePlanningWallFixture(t, claim)
+	})
 
 	row := f.obReport(t, id, StateRequest{State: "running", SessionID: ptr(legacy)})
 	if !row.SessionID.Valid || row.SessionID.String != legacy || row.PlanningWallSessionProofGeneration.Valid || row.PlanningWallSessionProofID.Valid {
@@ -139,7 +141,9 @@ func TestPlanningWallSessionProvenanceLiveDB(t *testing.T) {
 	}
 	f.requeuePlanningWall(t, id)
 	claim = f.claimPlanningWall(t, id, 3)
-	requirePlanningWallOffer(t, "generation-less same-worker report", claim, "", true)
+	t.Run("generationless_same_worker_report", func(t *testing.T) {
+		requirePlanningWallOffer(t, "generation-less same-worker report", claim, "", true)
+	})
 
 	row = f.obReport(t, id, StateRequest{
 		State: "running", SessionID: ptr("planning-wall-\x00Y"), ClaimGeneration: &claim.ClaimGeneration,
@@ -155,7 +159,10 @@ func TestPlanningWallSessionProvenanceLiveDB(t *testing.T) {
 
 	f.exec(`UPDATE runs SET session_id = $2 WHERE id = $1`, id, legacy) // old API replica
 	f.requeuePlanningWall(t, id)
-	requirePlanningWallOffer(t, "X1 cannot borrow Y's proof", f.claimPlanningWall(t, id, 5), "", true)
+	claim = f.claimPlanningWall(t, id, 5)
+	t.Run("overwrite_after_newer_proof", func(t *testing.T) {
+		requirePlanningWallOffer(t, "X1 cannot borrow Y's proof", claim, "", true)
+	})
 }
 
 func TestPlanningWallUnmarkedClaimLiveDB(t *testing.T) {
@@ -913,13 +920,19 @@ func TestPlanningWallCodexKeepsSessionLiveDB(t *testing.T) {
 	for _, resume := range planningWallResumePaths {
 		t.Run(resume.name, func(t *testing.T) {
 			f := newGateFix(t, 3)
-			f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1, capability.WallParkV1, capability.CodexHarnessV1)
+			f.setCaps(codexPlanningCaps(capability.InputReceiptsV1, capability.GateRevisionV1, capability.WallParkV1)...)
 			f.liveWorker()
 			id := f.newRun("issue")
+			// Start at the first claim so Codex's generation-bound worker provenance is recorded.
+			f.exec("UPDATE runs SET status = 'queued', worker_id = NULL, claim_generation = 0 WHERE id = $1", id)
 			env := codexTestEnv{ctx: f.ctx, q: f.q, box: f.svc.box, exec: f.exec}
 			key := env.seedStaticAPIKey(t, f.userID, "planning-wall-codex", codexToken("fixture-key"))
 			if err := f.svc.FreezeCodexBinding(f.ctx, f.userID, id, key, codexAuthModeAPIKey); err != nil {
 				t.Fatalf("freeze Codex binding: %v", err)
+			}
+			firstClaim := f.claimPlanningWall(t, id, 1)
+			if firstClaim.Secrets.Codex == nil {
+				t.Fatal("initial claim is missing the Codex binding")
 			}
 			const session = "codex-planning-wall-session"
 			running := f.obReport(t, id, StateRequest{State: "running", SessionID: ptr(session), ClaimGeneration: i64(1)})
