@@ -262,7 +262,10 @@ describe("time used and delivery", () => {
     ctl.settleExtensionDeliveries(EVAL, "failed");
     await act(async () => { await vi.advanceTimersByTimeAsync(5_000); });
     await within(trialTable()).findByText("The worker did not apply the extension. This trial may stop at its earlier limit.");
-    expect(limitsCard().getByText(/Not applied by every worker\./)).toBeTruthy();
+    // The ledger only knows the extension was not confirmed: the server also marks it failed when a
+    // delivery can no longer be acknowledged, so it must not say a worker refused it.
+    expect(limitsCard().getByText(/Not confirmed by every worker\./)).toBeTruthy();
+    expect(limitsCard().queryByText(/Not applied by every worker/)).toBeNull();
   });
 
   it("shows a delivery state it does not know as itself, never as nothing, and tolerates a server without the fields", async () => {
@@ -452,6 +455,39 @@ describe("a refused extend", () => {
     await send();
     expect(await alertText()).toBe("That request was already used for a different duration. Choose a duration and start a new extend.");
     expect(stored()).toBeNull();
+  });
+
+  it("reads a request the server found malformed as an answer: says so and forgets the request", async () => {
+    const detail = "invalid_eval_request: seconds must be from 60 to 2147483647";
+    mocked.extendEval.mockRejectedValueOnce(new ApiError(400, detail, { error: detail, reason: "invalid_eval_request" }));
+    renderAt();
+    await heading();
+    await send();
+    expect(await alertText()).toBe(
+      "The eval request was not accepted: seconds must be from 60 to 2147483647. Review the form, then try again.",
+    );
+    // Definite: nothing is remembered, no retry is on offer, and another duration can be sent.
+    expect(stored()).toBeNull();
+    expect(within(dialog()).queryByRole("button", { name: RETRY })).toBeNull();
+    expect((within(dialog()).getByRole("button", { name: "Extend time limit" }) as HTMLButtonElement).disabled).toBe(false);
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Close" }));
+    expect(screen.queryByTestId("pending-extend-notice")).toBeNull();
+    expect(mocked.extendEval).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens again without the refusal an earlier opening drew", async () => {
+    ctl.setWallExtendEnabled(false);
+    renderAt();
+    await heading();
+    fireEvent.click(extendButtons()[0]);
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Extend time limit" }));
+    expect(await alertText()).toContain("Extending a trial's time limit is turned off on this instance.");
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // Nothing has been sent since, so nothing is refused.
+    fireEvent.click(extendButtons()[0]);
+    expect(within(dialog()).queryByRole("alert")).toBeNull();
+    expect(mocked.extendEval).toHaveBeenCalledTimes(1);
   });
 
   it("treats a 404 as an answer: nothing is left to retry", async () => {
@@ -649,6 +685,69 @@ describe("a request that got no clear answer", () => {
     expect(secondKey).not.toBe(firstKey);
     // The earlier request had been recorded, so both extensions are in the ledger.
     expect((await ledger())?.map((x) => x.seconds)).toEqual([3600, 7200]);
+  });
+
+  it("sends nothing when Discard the earlier request is activated twice", async () => {
+    ctl.queueExtendFaults("network_after_record");
+    renderAt();
+    await heading();
+    await send("1 hour");
+    await alertText();
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Discard and start a new extend" }));
+    const discard = within(dialog()).getByRole("button", { name: "Discard the earlier request" });
+    // A double click: the second activation reaches the button the first one used.
+    fireEvent.click(discard);
+    fireEvent.click(discard);
+    // A request leaves a tick after the click that starts it, so give one the tick.
+    await act(async () => {});
+    expect(mocked.extendEval).toHaveBeenCalledTimes(1);
+    // The picker is back and idle: the owner has chosen nothing yet.
+    expect((within(dialog()).getByRole("button", { name: "Extend time limit" }) as HTMLButtonElement).disabled).toBe(false);
+    expect(stored()).toBeNull();
+    expect(await ledger()).toHaveLength(1);
+  });
+
+  it("keeps focus inside the dialog when it moves between its views", async () => {
+    ctl.queueExtendFaults("network_after_record");
+    renderAt();
+    await heading();
+    fireEvent.click(extendButtons()[0]);
+    // Opening is the dialog shell's: it takes focus, and the picker shown on open does not.
+    expect(document.activeElement).toBe(dialog());
+
+    // The picker gives way to the earlier request, which has the retry.
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Extend time limit" }));
+    await alertText();
+    expect(document.activeElement).toBe(within(dialog()).getByRole("button", { name: RETRY }));
+
+    // To the discard warning, whose safe way out takes focus.
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Discard and start a new extend" }));
+    expect(document.activeElement).toBe(within(dialog()).getByRole("button", { name: "Keep the earlier request" }));
+
+    // Back to the earlier request.
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Keep the earlier request" }));
+    expect(document.activeElement).toBe(within(dialog()).getByRole("button", { name: RETRY }));
+
+    // Through the warning to the picker: its chosen duration, never a button that would send.
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Discard and start a new extend" }));
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Discard the earlier request" }));
+    const chosen = within(dialog()).getByRole("radio", { name: "1 hour" });
+    expect((chosen as HTMLInputElement).checked).toBe(true);
+    expect(document.activeElement).toBe(chosen);
+    expect(dialog().contains(document.activeElement)).toBe(true);
+  });
+
+  it("opens again on the earlier request without the answer that was shown with it", async () => {
+    ctl.queueExtendFaults("network_after_record");
+    renderAt();
+    await heading();
+    await send();
+    await alertText();
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Close" }));
+    fireEvent.click(within(screen.getByTestId("pending-extend-notice")).getByRole("button", { name: "Review the request" }));
+    // The request is still on offer to retry; what the last try answered is not repeated as if it were new.
+    expect(within(dialog()).getByRole("button", { name: RETRY })).toBeTruthy();
+    expect(within(dialog()).queryByRole("alert")).toBeNull();
   });
 
   it("forgets a request once the eval is no longer running", async () => {

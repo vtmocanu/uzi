@@ -236,6 +236,8 @@ function EvalViewPage({ id, ownerId }: { id: string; ownerId: string }) {
   const canExtend = view.status === "running";
   const openExtend = () => {
     setNotice(null);
+    // The last answer belongs to the dialog that drew it; a dialog opened again starts clean.
+    extend.clearAnswer();
     setExtendOpen(true);
   };
 

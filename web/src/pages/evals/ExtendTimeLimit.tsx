@@ -7,7 +7,7 @@
 // from the eval view and are rendered as text. The one value the page computes is the preview in
 // the dialog ("the new limit is ..."), which is the view's current limit plus what the owner picks.
 
-import { useCallback, useRef, useState, type ReactNode } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../../lib/api";
 import type { EvalExtensionDelivery, EvalTrialTimeLimit, EvalView, EvalWallExtension } from "../../lib/apiTypes";
 import { formatDuration } from "../../lib/evalDuration";
@@ -54,6 +54,8 @@ export interface ExtendControl {
   retry: () => void;
   /** Forgets the outstanding request. A later request is a new one and can add time a second time. */
   discard: () => void;
+  /** Forgets the last answer, so a dialog opened again does not show one that an earlier opening drew. */
+  clearAnswer: () => void;
 }
 
 export function useExtendTimeLimit(
@@ -125,7 +127,9 @@ export function useExtendTimeLimit(
     setAnswer((current) => (current === null ? current : null));
   }, [ownerId, evalId]);
 
-  return { intent, busy, fresh, answer, start, retry, discard };
+  const clearAnswer = useCallback(() => setAnswer(null), []);
+
+  return { intent, busy, fresh, answer, start, retry, discard, clearAnswer };
 }
 
 // ── The dialog ───────────────────────────────────────────────────────────────
@@ -159,6 +163,25 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
     if (!busy) onClose();
   };
 
+  // The dialog has three views. Each is keyed below, so a switch mounts new elements: the discard
+  // view's "Discard the earlier request" and the picker's "Extend time limit" are both the last
+  // button of a footer, and React would otherwise reuse the one <button> for both, so a second
+  // activation of Discard would press Extend and send a request nobody chose.
+  const mode = intent && discarding ? "discard" : intent ? "intent" : "picker";
+  // A switch also removes the button that had focus, which leaves focus on <body>, outside the
+  // dialog's Tab trap. The control a view marks with takeFocus gets it, and that is never an Extend
+  // button. The view shown on open is skipped: Modal already focused the dialog.
+  const focusTarget = useRef<HTMLElement | null>(null);
+  const takeFocus = useCallback((el: HTMLElement | null) => {
+    focusTarget.current = el;
+  }, []);
+  const shownMode = useRef(mode);
+  useLayoutEffect(() => {
+    if (shownMode.current === mode) return;
+    shownMode.current = mode;
+    focusTarget.current?.focus();
+  }, [mode]);
+
   let body: ReactNode;
   let footer: ReactNode;
   if (intent && discarding) {
@@ -176,7 +199,7 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
     );
     footer = (
       <>
-        <Button variant="ghost" size="sm" onClick={() => setDiscarding(false)}>
+        <Button ref={takeFocus} variant="ghost" size="sm" onClick={() => setDiscarding(false)}>
           Keep the earlier request
         </Button>
         <Button
@@ -208,7 +231,12 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
     );
     footer = (
       <div className="flex w-full flex-col items-stretch gap-2">
-        <Button className="h-auto! min-h-9 whitespace-normal py-1.5 text-center" disabled={busy} onClick={extend.retry}>
+        <Button
+          ref={takeFocus}
+          className="h-auto! min-h-9 whitespace-normal py-1.5 text-center"
+          disabled={busy}
+          onClick={extend.retry}
+        >
           {busy ? "Retrying…" : "Retry (sends the same request; it will not extend twice)"}
         </Button>
         <Button variant="secondary" disabled={busy} onClick={() => setDiscarding(true)}>
@@ -239,6 +267,7 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
                 )}
               >
                 <input
+                  ref={choice === o.value ? takeFocus : undefined}
                   type="radio"
                   name="extend-duration"
                   value={o.value}
@@ -302,8 +331,12 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
         <div className="border-b border-edge px-5 py-4">
           <h2 className="text-base font-semibold">Extend the trial time limit</h2>
         </div>
-        <div className="space-y-4 px-5 py-5 text-sm text-muted">{body}</div>
-        <div className="inset-panel flex items-center justify-end gap-2 border-t border-edge bg-ink/40 px-5 py-3.5">{footer}</div>
+        <div key={`body-${mode}`} className="space-y-4 px-5 py-5 text-sm text-muted">
+          {body}
+        </div>
+        <div key={`footer-${mode}`} className="inset-panel flex items-center justify-end gap-2 border-t border-edge bg-ink/40 px-5 py-3.5">
+          {footer}
+        </div>
       </div>
     </Modal>
   );
@@ -394,7 +427,9 @@ export function TrialTimeLimitInfo({ limit }: { limit: EvalTrialTimeLimit }) {
 const EXTENSION_DELIVERY: Record<EvalExtensionDelivery, string> = {
   pending: "Waiting for the workers to confirm it.",
   applied: "Applied.",
-  failed: "Not applied by every worker.",
+  // The server marks an extension failed when a worker refused it and also when a delivery can no
+  // longer be acknowledged (the trial ended first), so all it knows is that it was not confirmed.
+  failed: "Not confirmed by every worker.",
 };
 
 /** The owner's extensions, oldest first, for the Limits and spend card. */
