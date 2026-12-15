@@ -109,8 +109,9 @@ export class PlanRevisionRecovery {
       this.source = { request: structuredClone(request), revision, report };
   }
 
-  /** A question answer must reach running before this revision's next ownership probe. The
-   * cross-check clarification settlement (`clarification_settled`) does not depend on this. */
+  /** Before the next ownership probe, a cross-check clarification answer settles back to
+   * awaiting approval and an ordinary answer returns to running. The worker exempts the
+   * owner revision from its local wall budget in either case. */
   get hasActiveRevision(): boolean {
     return this.active !== undefined;
   }
@@ -245,7 +246,7 @@ export class PlanRevisionRecovery {
     this.deps.steering.setGateRevision(a.source.revision);
     await this.deps.notice(
       `${a.cause instanceof TransientRecoveryError && a.cause.idleStallKind === "zero_evidence" ? a.cause.providerOrigin ? "silence after a provider-reported rate limit or transport retry. " : "No model output within the idle timeout. " : ""}Plan revision retry allowance exhausted (generation ${this.deps.generation}, source gate ${a.source.revision}, pending revision ${a.id}, ${this.limit} automatic re-drives in this flight). Feedback remains pending; no revised plan answering it has persisted. ` +
-      "Use an ordinary revise bound to this source gate for a new, normally charged revision, if the server's PLAN_MAX_REVISIONS permits. If that cap is exhausted, no further revise/retry is available on this run. " +
+      "Use an ordinary revise bound to this source gate for a new revision (owner revisions do not use the run's time budget), if the server's PLAN_MAX_REVISIONS permits. If that cap is exhausted, no further revise/retry is available on this run. " +
       "Cancel and source-bound reject remain available. Approval and follow-up cannot resume this wait. For further changes after the cap, cancel/reject and dispatch a new run. This live gate remains busy and can defer a worker image roll until it ends or existing drain/shutdown policy acts.",
     );
     for (;;) {

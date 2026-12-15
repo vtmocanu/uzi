@@ -60,6 +60,7 @@ import { leadRequestCaseAgents, makeClaim, nonexistentWorktreeFactory, nullLogge
 import { makeGitRepo, PR_SUMMARY_EXPECTED, PR_SUMMARY_INPUT } from "./pr-summary-fixture.js";
 import { REQUESTED_SOURCE_TABLE, NO_ROSTER_NOTE, caseLabel } from "./requested-agent-source-table.js";
 import { withAppliedSettings } from "./phase-settings-fake.js";
+import { overflowClock } from "./overflow-clock.js";
 import { CLAUDE_CANONICAL_MODELS } from "../src/claude-canonical-models.js";
 import { PhaseSwitchUnverifiedError } from "../src/phase-switch-unverified.js";
 
@@ -826,17 +827,36 @@ describe("SdkExecutor plan revision loop (PRD #41)", () => {
     assert.deepStrictEqual(kinds, ["plan_feedback", "plan_revising", "plan_feedback", "plan_revising"]);
   });
 
-  it("a revision turn is subject to the shared wall-clock budget (armWall/disarmWall run per turn)", async () => {
-    // The planning turn completes instantly (≈0ms debited); the revision turn then hangs.
-    // Because each turn — including the revision turn — arms the SAME wall pool, the
-    // budget trips DURING the revision turn rather than running it unbounded.
-    const { queryFn } = fakeTurns([
-      [submitPlan("# Plan v1"), resultSuccess()], // planning: instant
-      (signal) => hangUntilAbort(signal), // revision turn: hangs → wall trips
-    ]);
-    const probe = makeCtx({ config: { idle_timeout_seconds: 100, run_timeout_seconds: 0.03 } }, [revise("keep going"), approve]);
-    await assert.rejects(new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(probe.ctx), /wall-clock timeout/);
-  });
+  for (const automatic of [false, true]) {
+    it(`a ${automatic ? "checker" : "human"} revision ${automatic ? "trips" : "outlasts"} the local wall`, async t => {
+      const clock = overflowClock(t);
+      const { queryFn, turns } = fakeTurns([
+        [submitPlan("# Plan v1"), resultSuccess()],
+        signal => (async function* () {
+          clock.move(2_000);
+          clock.deliver(delay => delay === 1_000);
+          if (signal.aborted) return;
+          yield submitPlan("# Plan v2");
+          yield resultSuccess();
+        })(),
+        [signalDone(), resultSuccess()],
+      ]);
+      const probe = makeCtx({ config: { idle_timeout_seconds: 100, run_timeout_seconds: 1 } }, [
+        automatic ? { kind: "revise", feedback: "keep going", automatic: true, round: 1 } : revise("keep going"),
+        approve,
+      ]);
+      const run = new SdkExecutor(nullLogger(), homeDir, { queryFn, timeoutNow: clock.now }).run(probe.ctx);
+      if (automatic) {
+        await assert.rejects(run, /wall-clock timeout/);
+        assert.deepEqual(probe.gated, ["# Plan v1"]);
+        assert.equal(turns.length, 2);
+      } else {
+        await run;
+        assert.deepEqual(probe.gated, ["# Plan v1", "# Plan v2"]);
+        assert.equal(turns.length, 3);
+      }
+    });
+  }
 
   it("hits the worker-side revision cap: re-gates the current plan without another turn (fail-closed)", async () => {
     // Belt-and-suspenders (Decision 3c + Success Criterion 5): the SERVER caps revises,

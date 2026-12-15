@@ -950,6 +950,8 @@ interface RunDrive {
   currentAbort?: AbortController;
   currentChild: { pid?: number };
   wallRemainingMs: number;
+  /** Owner-requested planning revisions suspend the worker's wall clock across all their rounds. */
+  wallExempt: boolean;
   wallArmedAt?: number;
   wallTimer?: ReturnType<typeof chunkedTimeout>;
   /** issue #1888: the run selected at least one skill, so a skills plugin that reports load
@@ -2372,6 +2374,7 @@ export class SdkExecutor implements Executor {
       noteProviderEffort,
       currentChild: {},
       wallRemainingMs: initialWallMs,
+      wallExempt: false,
       ...(ctx.codeCrossCheckGate && ctx.codeCrossCheckRepairActive && ctx.codeCrossCheckRepair && ctx.reportCrossCheckDispositions && ctx.claimGeneration ? {
         refreshCodeCrossCheckTools: async () => {
           const row = await ctx.codeCrossCheckRepair!();
@@ -3184,8 +3187,17 @@ export class SdkExecutor implements Executor {
             if (!isCIFix && !isSelfImprove && announceDecisionsMemo(ctx)) decisionsMemoPlaced = true;
             return `${planPrompt}\n\n${advice}`;
           };
-          const runRevisionTurn = () =>
-            this.drivePlanningTurn(ctx, baseConfig, resumeId, revisePrompt, drive, idleMs, budget, !automatic, revisionSessionless);
+          const humanRevision = !automatic;
+          const runRevisionTurn = async () => {
+            state.wallExempt = humanRevision;
+            try {
+              return await this.drivePlanningTurn(
+                ctx, baseConfig, resumeId, revisePrompt, drive, idleMs, budget, humanRevision, revisionSessionless,
+              );
+            } finally {
+              state.wallExempt = false;
+            }
+          };
           // Issue #4806: a HUMAN revision keeps its defer window open from before the planning turn (including its
           // ask_user sub-park) until the revised gate is confirmed published and its revise settled, so no switch
           // trips between the turn and the revised gate. The runner closes it early through releaseSwitchDefer;
@@ -6158,7 +6170,7 @@ export class SdkExecutor implements Executor {
     // With no events seen, resumableSessionId() is the requested resume id.
     if (!sawTerminal && eventsSeen === 0) throw new EventFreeStreamError(resumableSessionId());
     if (sawTerminal && terminal?.outcome === "success" && processedEvents > 0 &&
-        !ctx.cancelRequested?.() && !ctx.terminalLifecycleSignal?.aborted && state.wallRemainingMs > 0) {
+        !ctx.cancelRequested?.() && !ctx.terminalLifecycleSignal?.aborted && (state.wallExempt || state.wallRemainingMs > 0)) {
       await ctx.onModelTurnSettled?.(processedEvents);
     }
     return result;
@@ -6322,7 +6334,7 @@ export class SdkExecutor implements Executor {
             const confirmed = pid !== undefined && (await this.reapDeadCliGroup(state, pid));
             // The wall is disarmed between turns, so a budget spent during the poll is noticed
             // here; it and any cancel/pause trip win over both branches.
-            if (!state.tripReason && state.wallRemainingMs <= 0) state.tripReason = REASON_WALL;
+            if (!state.tripReason && !state.wallExempt && state.wallRemainingMs <= 0) state.tripReason = REASON_WALL;
             if (state.tripReason) throw this.tripError(state);
             if (pid === undefined || !confirmed) {
               this.log.warn("agent CLI died from a foreign signal; its process group is not confirmed gone, not resuming", {
@@ -6432,11 +6444,11 @@ export class SdkExecutor implements Executor {
       // A real cancel/idle/wall trip WINS and keeps its existing outcome — throw it
       // FIRST, before any backoff or re-drive, so it is never reclassified as recovery.
       if (state.tripReason) throw this.tripError(state);
-      // Budget-accounted, cancel-safe backoff — SKIPPED when the wall is already spent
+      // Cancel-safe backoff — charged turns skip it when the wall is already spent
       // (let the next driveTurn's armWall trip REASON_WALL; budget exhaustion is NEVER
       // a recovery trigger). Increasing per attempt; small (seconds) — the long backoff
       // is the server-owned recovery_wait park.
-      if (state.wallRemainingMs > 0) {
+      if (state.wallExempt || state.wallRemainingMs > 0) {
         await this.emptyTurnBackoff(state, this.emptyTurnBackoffBaseMs * attempt);
       }
       // A truthful feed notice each attempt, right before the re-drive: provider-aware
@@ -6578,14 +6590,14 @@ export class SdkExecutor implements Executor {
    */
   private async reapDeadCliGroup(state: RunDrive, pgid: number): Promise<boolean> {
     // Started before the kill: the group kill is synchronous and, under the split, a spawnSync
-    // of setpriv, so its own time is charged to the wall too.
+    // of setpriv. Include it in the elapsed time for charged turns.
     const started = Date.now();
     try {
       this.killCliGroup(pgid);
       for (;;) {
         // A trip (cancel, pause) landing mid-poll, or the wall budget running out during it,
         // ends it; the caller throws the trip / wall outcome.
-        if (state.tripReason || state.wallRemainingMs - (Date.now() - started) <= 0) return false;
+        if (state.tripReason || (!state.wallExempt && state.wallRemainingMs - (Date.now() - started) <= 0)) return false;
         const present = this.cliGroupPresent(pgid);
         if (present === false) return true;
         if (present === undefined) return false;
@@ -6593,16 +6605,14 @@ export class SdkExecutor implements Executor {
         await sleep(CLI_GROUP_REAP_POLL_MS);
       }
     } finally {
-      state.wallRemainingMs -= Date.now() - started;
+      if (!state.wallExempt) state.wallRemainingMs -= Date.now() - started;
     }
   }
 
   /**
-   * issue #1197 (D-RC2b): the between-retry backoff — a cancel-safe, budget-accounted
-   * sleep. Sleeps in short slices so a cancel is observed (thrown) and the wall debited
-   * promptly rather than only at the end of a multi-second wait. Returns early the
-   * moment the wall is spent, so budget exhaustion falls through to the next turn's
-   * armWall (REASON_WALL) rather than continuing to wait.
+   * Issue #1197 (D-RC2b): sleep in short slices to observe cancellation promptly.
+   * For charged turns, debit each slice and stop waiting when the wall is spent so
+   * the next turn's armWall can trip REASON_WALL.
    */
   private async emptyTurnBackoff(state: RunDrive, totalMs: number): Promise<void> {
     let remaining = totalMs;
@@ -6613,7 +6623,7 @@ export class SdkExecutor implements Executor {
       if (state.tripReason) throw this.tripError(state);
       // Budget already exhausted → stop sleeping and let the NEXT driveTurn's armWall
       // trip REASON_WALL. Never convert budget exhaustion into recovery.
-      if (state.wallRemainingMs <= 0) return;
+      if (!state.wallExempt && state.wallRemainingMs <= 0) return;
       const slice = Math.min(EMPTY_TURN_BACKOFF_SLICE_MS, remaining);
       const before = Date.now();
       await this.emptyTurnSleep(slice);
@@ -6622,7 +6632,7 @@ export class SdkExecutor implements Executor {
       // Debit the ACTUAL elapsed time (mirrors disarmWall) so the subsequent turn's
       // armWall sees the true remaining budget; the wall is disarmed between turns, so
       // this backoff is the only place the between-turns wait is charged.
-      state.wallRemainingMs -= Date.now() - before;
+      if (!state.wallExempt) state.wallRemainingMs -= Date.now() - before;
       remaining -= slice;
     }
     if (state.tripReason) throw this.tripError(state);
@@ -6796,7 +6806,7 @@ export class SdkExecutor implements Executor {
 
   /** Arm the wall-clock budget for the active turn (paused across the gate). */
   private armWall(state: RunDrive): void {
-    if (state.wallTimer) return;
+    if (state.wallExempt || state.wallTimer) return;
     if (state.wallRemainingMs <= 0) {
       this.trip(state, REASON_WALL);
       return;
