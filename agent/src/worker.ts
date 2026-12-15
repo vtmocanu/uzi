@@ -1055,6 +1055,9 @@ export class Worker {
           "eval_trial_v1",
           // This image accepts an eval trial claim re-delivered at claim_generation 2 or higher.
           "eval_trial_reclaim_v1",
+          // Issue #5142: this image moves a running eval trial's wall to the deadline the API delivers
+          // (GET/POST /runs/{id}/eval-wall) and reports the exact deadline a wall stop used.
+          "eval_wall_extend_v1",
           ...(this.executeEvalGrade ? ["eval_grade_v1", EVAL_GRADE_PAIRWISE_CAPABILITY, EVAL_GRADE_PROVIDER_CAPABILITY] : []),
           // PRD #2149 M1: claims requiring a plan cross-check park at the human gate
           // until the checker arrives in M2. The server only offers them to workers

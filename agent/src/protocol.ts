@@ -1969,7 +1969,10 @@ export interface ClaimResponse extends ClaimMemoryState {
   job?: ClaimJob;
   /** Initial claim assertion for organization-funded Codex eval output screening. */
   organization_output_guard_required?: boolean;
-  eval_trial?: { base_sha: string; wall_deadline_at: string };
+  /** Issue #5142: `wall_deadline_at` is an RFC3339Nano UTC string the worker echoes back byte for byte
+   *  (never re-serialised from a Date). `wall_extendable: true` is the server's marker that this claim's wall
+   *  can be moved while the trial runs (`eval_wall_extend_v1`); an older API omits it. */
+  eval_trial?: { base_sha: string; wall_deadline_at: string; wall_extendable?: boolean };
   /** PRD #1908: the job's wall-clock budget in seconds; the job runner aborts and reports
    *  failed at this bound. Present only on a job claim. */
   budget_wall_seconds?: number;
@@ -3390,6 +3393,10 @@ export interface StateRequest {
   branch_moved?: boolean;
   /** failed carries a human-readable reason. */
   failure_reason?: string;
+  /** Issue #5142: on a `failed` eval-trial report with `failure_reason: "wall_exceeded"`, the exact
+   *  deadline string the wall stopped at (byte for byte as the API delivered it). Sent only to an API that
+   *  advertises `eval_wall_extend_v1`; the client strips it for an older one. */
+  eval_wall_stopped_at?: string;
   /** implement⇄review loop counter, reported on running reports (M4). The
    *  server persists it with GREATEST, so a resume never regresses it. */
   iteration_count?: number;

@@ -1,0 +1,309 @@
+// Issue #5142: the extendable wall of one eval trial flight, and the poller that moves it.
+//
+// The API delivers a later deadline for a running trial (the owner extended the trial's time limit); the worker arms
+// it and acknowledges it, or refuses it. Every deadline is kept as a (ms, text) pair: `ms` drives timers and
+// comparisons, `text` is the RFC3339Nano string exactly as the API sent it and is the ONLY thing ever echoed back
+// (an acknowledgement, a wall-stop report). Never rebuild the text from a Date: `Date.parse` drops sub-millisecond
+// digits, so a round-trip would name a different instant than the server's row.
+import { EvalTrialError } from "./eval-trial.js";
+import type { ExtendableDeadline } from "./git.js";
+
+/** The API feature (and worker protocol capability) of the extendable eval wall. */
+export const EVAL_WALL_EXTEND_FEATURE = "eval_wall_extend_v1";
+
+/** How often a running trial asks the API for a moved deadline. */
+export const EVAL_WALL_POLL_MS = 3_000;
+
+/** setTimeout's largest delay; a longer wait is armed in chunks. */
+const TIMER_MAX_MS = 2_147_483_647;
+/** A wall timer that wakes this much earlier than its deadline is a chunk boundary, not an expiry. */
+const CHUNK_SLACK_MS = 1_000;
+
+/** One armed deadline: `ms` for clocks, `text` verbatim from the API, `subMs` the nanoseconds below the millisecond. */
+export interface WallDeadline {
+  readonly ms: number;
+  readonly text: string;
+  readonly subMs: number;
+}
+
+/** The nanoseconds below the millisecond that `Date.parse` truncates, so two strings in one millisecond still order. */
+function subMillisecondNanos(text: string): number {
+  const fraction = /\.(\d+)/.exec(text)?.[1];
+  return fraction === undefined ? 0 : Number(fraction.padEnd(9, "0").slice(3, 9));
+}
+
+/** Parses a delivered deadline; undefined for anything that is not a parseable instant. The text is kept as is. */
+export function parseWallDeadline(text: string): WallDeadline | undefined {
+  const ms = Date.parse(text);
+  return Number.isFinite(ms) ? { ms, text, subMs: subMillisecondNanos(text) } : undefined;
+}
+
+function isLater(a: WallDeadline, b: WallDeadline): boolean {
+  return a.ms > b.ms || (a.ms === b.ms && a.subMs > b.subMs);
+}
+
+export type EvalWallExtendOutcome = "applied" | "refused";
+
+/** The wall's clock seam: tests drive it without real time. */
+export interface EvalWallTimers {
+  set(callback: () => void, ms: number): unknown;
+  clear(handle: unknown): void;
+}
+
+const realTimers: EvalWallTimers = {
+  set: (callback, ms) => {
+    const handle = setTimeout(callback, ms);
+    handle.unref();
+    return handle;
+  },
+  clear: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
+export interface EvalWallOptions {
+  /** True only for a claim the API marked `wall_extendable`; any other wall refuses every delivery. */
+  extendable: boolean;
+  timers?: EvalWallTimers;
+  now?: () => number;
+}
+
+/**
+ * The armed deadline of one eval trial flight: one timer, one expiry signal, one set of rules.
+ *
+ * Latching. `expired(now)` (true) and `fire()` fix `stopDeadlineString`: the exact deadline the trial stopped at.
+ * From then on `extend` refuses, so a deadline that arrives after the stop can never change which deadline a
+ * `wall_exceeded` report names. `latch()` fixes it without an expiry, for a report that is about to be sent.
+ */
+export class EvalWall implements ExtendableDeadline {
+  /** The one error every wall stop throws and aborts with. */
+  readonly error = new EvalTrialError("wall_exceeded");
+  readonly extendable: boolean;
+  private armed: WallDeadline;
+  private readonly armedHistory: WallDeadline[];
+  private syncedMs: number;
+  private holds = 0;
+  private stopText: string | undefined;
+  private stopSite: string | undefined;
+  private sealed = false;
+  private fired = false;
+  private handle: unknown;
+  private readonly expiry = new AbortController();
+  private readonly listeners = new Set<(deadline: WallDeadline) => void>();
+  private readonly timers: EvalWallTimers;
+  private readonly now: () => number;
+
+  constructor(initial: WallDeadline, options: EvalWallOptions) {
+    this.armed = initial;
+    this.armedHistory = [initial];
+    this.syncedMs = initial.ms;
+    this.extendable = options.extendable;
+    this.timers = options.timers ?? realTimers;
+    this.now = options.now ?? Date.now;
+    this.arm();
+  }
+
+  /** The armed deadline in epoch ms. */
+  get deadline(): number { return this.armed.ms; }
+
+  /** The armed deadline as a pair. */
+  get armedDeadline(): WallDeadline { return this.armed; }
+
+  /** The armed deadline's text, as the API delivered it. */
+  get deadlineString(): string { return this.armed.text; }
+
+  /** The newest armed deadline every consumer has confirmed it honours: what an acknowledgement may claim as armed. */
+  get ackable(): WallDeadline {
+    if (this.stopText !== undefined) return this.armed;
+    let found = this.armedHistory[0]!;
+    for (const entry of this.armedHistory) if (entry.ms <= this.syncedMs) found = entry;
+    return found;
+  }
+
+  /** The exact deadline text the trial stopped at; undefined until the wall is latched. */
+  get stopDeadlineString(): string | undefined { return this.stopText; }
+
+  /** Where the wall latched (diagnostic text). */
+  get latchSite(): string | undefined { return this.stopSite; }
+
+  /** Aborts, with the wall error, when the armed deadline passes. */
+  expirySignal(): AbortSignal { return this.expiry.signal; }
+
+  /** Calls `listener` with the new pair after each applied extension; returns the unsubscribe. */
+  subscribe(listener: (deadline: WallDeadline) => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  /**
+   * Arms a later deadline. Refused (nothing changes) when the claim is not extendable, the wall is latched or
+   * sealed, or the deadline is not strictly later than the armed one. Applying it re-arms the timer and tells the
+   * subscribers; the new pair becomes `ackable` at once unless a holder (see `hold`) is keeping it back.
+   */
+  extend(ms: number, text: string): EvalWallExtendOutcome {
+    const next: WallDeadline = { ms, text, subMs: subMillisecondNanos(text) };
+    if (!this.extendable || this.sealed || this.stopText !== undefined || this.fired ||
+        !Number.isFinite(ms) || !isLater(next, this.armed)) return "refused";
+    this.armed = next;
+    this.armedHistory.push(next);
+    if (this.holds === 0) this.syncedMs = ms;
+    this.arm();
+    for (const listener of this.listeners) {
+      // A listener only reacts to the move; it cannot veto it or break the other listeners.
+      try { listener(next); } catch { /* ignored on purpose */ }
+    }
+    return "applied";
+  }
+
+  /** Keeps newly armed deadlines from becoming `ackable` until `sync` says they are honoured. Returns the release. */
+  hold(): () => void {
+    this.holds++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.holds--;
+    };
+  }
+
+  /** A consumer honours every armed deadline up to `ms`: `ackable` advances to the newest such pair. */
+  sync(ms: number): void {
+    if (Number.isFinite(ms) && ms > this.syncedMs) this.syncedMs = Math.min(ms, this.armed.ms);
+  }
+
+  /** True once `now` has reached the armed deadline; the first true latches the wall at that deadline. */
+  expired(now: number): boolean {
+    if (now < this.armed.ms) return false;
+    this.latch("expired");
+    return true;
+  }
+
+  /** Fixes the stop deadline at the armed one (first call wins) and returns its text. */
+  latch(site: string): string {
+    if (this.stopText === undefined) {
+      this.stopText = this.armed.text;
+      this.stopSite = site;
+    }
+    return this.stopText;
+  }
+
+  /** Freezes the armed deadline for the rest of the flight without stopping it: later deliveries are refused. */
+  seal(): void { this.sealed = true; }
+
+  /** The deadline passed: latch, then abort the expiry signal once. */
+  fire(site: string): void {
+    this.latch(site);
+    if (this.fired) return;
+    this.fired = true;
+    this.disarm();
+    this.expiry.abort(this.error);
+  }
+
+  /** Stops the timer. The expiry signal and the latch are left as they are. */
+  dispose(): void { this.disarm(); }
+
+  private disarm(): void {
+    if (this.handle !== undefined) this.timers.clear(this.handle);
+    this.handle = undefined;
+  }
+
+  private arm(): void {
+    this.disarm();
+    if (this.fired) return;
+    const remaining = Math.max(0, this.armed.ms - this.now());
+    this.handle = this.timers.set(() => {
+      this.handle = undefined;
+      if (this.armed.ms - this.now() > CHUNK_SLACK_MS) this.arm();
+      else this.fire("timer");
+    }, Math.min(remaining, TIMER_MAX_MS));
+  }
+}
+
+/** What the poller needs from the API client; every call is one bounded request. */
+export interface EvalWallTransport {
+  /** Read on each tick and again by the client per request: without the feature nothing is polled or sent. */
+  supported(): boolean;
+  /** The API's current deadline for this trial; undefined when it has nothing to deliver (a stale claim, no support). */
+  poll(signal: AbortSignal): Promise<{ deadlineAt: string; ackRequested: boolean } | undefined>;
+  ack(request: { armedDeadlineAt: string; refusedDeadlineAt?: string }, signal: AbortSignal): Promise<"acked" | "stale">;
+}
+
+export interface EvalWallPollerOptions {
+  intervalMs?: number;
+  warn?: (message: string, fields: Record<string, unknown>) => void;
+}
+
+/**
+ * Polls the API for a moved deadline on an interval, arms it through the wall, and acknowledges it.
+ * One request is in flight at a time, the timer never keeps the process alive, and a failed request is retried by
+ * the next tick (the API keeps asking for an acknowledgement until it has one).
+ */
+export class EvalWallPoller {
+  private readonly intervalMs: number;
+  private interval: ReturnType<typeof setInterval> | undefined;
+  private inFlight: Promise<void> | undefined;
+  private stopped = false;
+  private readonly stopController = new AbortController();
+  private lastAck: string | undefined;
+  private lastFailure: string | undefined;
+
+  constructor(private readonly wall: EvalWall, private readonly transport: EvalWallTransport,
+    private readonly options: EvalWallPollerOptions = {}) {
+    this.intervalMs = options.intervalMs ?? EVAL_WALL_POLL_MS;
+  }
+
+  start(): void {
+    if (this.stopped || this.interval !== undefined) return;
+    this.interval = setInterval(() => { void this.tick(); }, this.intervalMs);
+    this.interval.unref();
+  }
+
+  /** Stops the interval and cancels a request in flight. Idempotent. */
+  stop(): void {
+    this.stopped = true;
+    if (this.interval !== undefined) clearInterval(this.interval);
+    this.interval = undefined;
+    this.stopController.abort();
+  }
+
+  /** One poll-and-acknowledge pass, or the pass already in flight. Never rejects. */
+  tick(): Promise<void> {
+    if (this.stopped) return Promise.resolve();
+    this.inFlight ??= this.pass().finally(() => { this.inFlight = undefined; });
+    return this.inFlight;
+  }
+
+  private async pass(): Promise<void> {
+    if (!this.transport.supported()) return;
+    try {
+      const delivery = await this.transport.poll(this.stopController.signal);
+      if (delivery === undefined || this.stopped) return;
+      await this.apply(delivery);
+      this.lastFailure = undefined;
+    } catch (error) {
+      if (this.stopped) return;
+      const message = error instanceof Error ? error.message : String(error);
+      // One line per distinct failure, not one per tick.
+      if (message !== this.lastFailure) this.options.warn?.("eval wall poll failed; retrying on the next tick", { error: message });
+      this.lastFailure = message;
+    }
+  }
+
+  private async apply(delivery: { deadlineAt: string; ackRequested: boolean }): Promise<void> {
+    const delivered = parseWallDeadline(delivery.deadlineAt);
+    if (delivered === undefined) {
+      this.options.warn?.("eval wall delivery carried an unparseable deadline; ignored", {});
+      return;
+    }
+    // A delivery that is not later than the armed deadline is nothing to arm or refuse (an acknowledgement retry).
+    let refused: string | undefined;
+    if (isLater(delivered, this.wall.armedDeadline) && this.wall.extend(delivered.ms, delivered.text) === "refused")
+      refused = delivered.text;
+    if (!delivery.ackRequested) return;
+    const armed = this.wall.ackable.text;
+    const key = `${armed}|${refused ?? ""}`;
+    // The same acknowledgement already recorded by the API changes nothing: do not repeat it every tick.
+    if (key === this.lastAck) return;
+    const outcome = await this.transport.ack(
+      { armedDeadlineAt: armed, ...(refused === undefined ? {} : { refusedDeadlineAt: refused }) }, this.stopController.signal);
+    if (outcome === "acked") this.lastAck = key;
+  }
+}

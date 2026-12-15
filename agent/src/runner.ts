@@ -1,5 +1,6 @@
 import { currentEvalOutputGuard, EvalOutputGuardError, validateEvalOutputGuard, withEvalOutputGuard } from "./eval-output-guard.js";
 import { EvalArtifactUploadUnknownError, EvalTrialError, evalPublicationScanProof, validateEvalClaim, type EvalArtifact, type EvalPublicationScanInputs } from "./eval-trial.js";
+import { EVAL_WALL_EXTEND_FEATURE, EVAL_WALL_POLL_MS, EvalWall, EvalWallPoller, parseWallDeadline } from "./eval-wall.js";
 import { evalBaseRefusalText, type EvalBaseAdmission } from "./eval-base-bounds.js";
 import { RUN_ENV_FORM_CHARS_MAX, RUN_ENV_FORMS_OVER_BUDGET, multiLineSecretVariables, runEnvClaimForms, type RunEnvClaimForms, type ScanNeedle } from "./run-env-forms.js";
 import { redactPorcelainLine, hitVariableNames, resolveScanNeedles, scanCoversCandidate, scanRunEnvRange, FORMS_OVER_BUDGET, patchScanVerdict, type NeedleResolution, type RunEnvScanVerdict } from "./run-env-scan.js";
@@ -3022,6 +3023,8 @@ type ClaimCheckpointEvidence = Readonly<{ tip?: string; attestedSource?: string;
 
 interface RunFlight {
   evalLeadConfig?: LeadConfigReporter;
+  /** Issue #5142: an eval trial flight's extendable wall (its deadline, its one timer and expiry signal). */
+  evalWall?: EvalWall;
   /** Issue #4158: whether the flight's first `running` report was APPLIED (the retained same-gate handoff is
    *  admitted only on an unapplied `claimed` answer). Recorded once, at the phaseClone report. */
   runningAckApplied?: boolean;
@@ -4034,6 +4037,8 @@ export interface RunnerOptions {
   /** Issue #1900 (test-only): overrides CODEX_FINALIZE_BOUNDARY_DEADLINE_MS, the finite deadline
    *  of the Codex finalize boundary. A 0/negative value falls back to the default. */
   codexFinalizeBoundaryDeadlineMs?: number;
+  /** TEST-ONLY (issue #5142): how often a running eval trial asks the api for a moved wall. Default EVAL_WALL_POLL_MS (3s). */
+  evalWallPollMs?: number;
   /** Injectable clock for tests; defaults to Date.now. */
   now?: () => number;
   /** TEST-ONLY (issue #4536): clock for every time read of the run's SteeringChannel (follow-up idle window, receipt deadlines); default Date.now. */
@@ -4272,6 +4277,8 @@ export class RunRunner {
   /** issue #3181: see RunnerOptions.retainedSwitchVerificationMs. */
   private readonly retainedSwitchVerificationMs: number;
   private readonly codexFinalizeBoundaryDeadlineMs: number;
+  /** Issue #5142: see RunnerOptions.evalWallPollMs. */
+  private readonly evalWallPollMs: number;
   /** PRD #267: injectable clock (defaults to Date.now), so the time-gate is testable.
    *  Also feeds the PRD #88 answer-deadline math (askUser), so that budget is testable
    *  on the same clock. */
@@ -4633,6 +4640,7 @@ export class RunRunner {
       opts.codexFinalizeBoundaryDeadlineMs && opts.codexFinalizeBoundaryDeadlineMs > 0
         ? opts.codexFinalizeBoundaryDeadlineMs
         : CODEX_FINALIZE_BOUNDARY_DEADLINE_MS;
+    this.evalWallPollMs = opts.evalWallPollMs && opts.evalWallPollMs > 0 ? opts.evalWallPollMs : EVAL_WALL_POLL_MS;
     this.now = opts.now ?? (() => Date.now());
     this.steeringNow = opts.steeringNow;
     const realTimer = (cb: () => void, ms: number): (() => void) => {
@@ -7045,26 +7053,43 @@ export class RunRunner {
       });
     }
     const executionRejection: ExecutionRejection = { rejected: false };
-    const evalDeadline = evalTrial ? Date.parse(evalTrial.wall_deadline_at) : undefined;
-    const evalWallError = new EvalTrialError("wall_exceeded");
-    const evalTimer = evalDeadline === undefined ? undefined :
-      setTimeout(() => cancel.abort(evalWallError), Math.max(0, evalDeadline - Date.now()));
-    evalTimer?.unref();
+    // Issue #5142: the trial's wall. validateEvalClaim proved the claim's deadline parses; its string is kept
+    // verbatim (the wall only ever echoes the API's own text). The wall owns the one timer: when it expires it aborts
+    // `cancel`, so every wall-bounded phase below stops through the same signal, and a later deadline the API
+    // delivers re-arms that one timer instead of racing a second one.
+    const evalWall = evalTrial
+      ? new EvalWall(parseWallDeadline(evalTrial.wall_deadline_at)!, { extendable: evalTrial.wall_extendable === true })
+      : undefined;
+    const evalWallError = evalWall?.error ?? new EvalTrialError("wall_exceeded");
+    flight.evalWall = evalWall;
+    evalWall?.expirySignal().addEventListener("abort", () => cancel.abort(evalWallError), { once: true });
+    // Polling starts here, ahead of the clone, the first `running` report and steering, so a deadline moved while
+    // the prologue is stuck is armed before the old one expires. Stopped in the finally below.
+    const evalWallPoller = evalWall ? new EvalWallPoller(evalWall, {
+      // Read on every tick: an api that stops advertising the feature is no longer polled.
+      supported: () => this.client.hasFeature(EVAL_WALL_EXTEND_FEATURE) && flight.registerNonce !== undefined,
+      poll: signal => this.client.getEvalWall(runId, { claimGeneration: flight.claimGeneration, registerNonce: flight.registerNonce! }, signal),
+      ack: (request, signal) => this.client.ackEvalWall(runId,
+        { claimGeneration: flight.claimGeneration, registerNonce: flight.registerNonce!, ...request }, signal),
+    }, { intervalMs: this.evalWallPollMs, warn: (message, fields) => runLog.warn(message, fields) }) : undefined;
+    evalWallPoller?.start();
     // An eval trial's wall-bounded Git work (the clone and the base preflight) runs through this one helper:
     // under the claim's wall deadline, the run's cancel signal and the worker's shutdown signal, with one
     // mapping of the operation's own deadline expiry to the eval wall.
     const evalWallOperation = async <T,>(action: () => Promise<T>): Promise<T> => {
-      if (Date.now() >= evalDeadline!) throw evalWallError;
+      if (evalWall!.expired(Date.now())) throw evalWallError;
       let scope: AbortSignal | undefined;
       try {
+        // An extendable wall is followed live by the scope; any other wall keeps today's plain timer at its deadline.
         return await this.git.withRecoveryOperation(AbortSignal.any([cancel.signal, this.shutdownSignal.signal]),
-          evalDeadline!, operationScope => { scope = operationScope; return action(); });
+          evalWall!.deadline, operationScope => { scope = operationScope; return action(); }, undefined,
+          evalWall!.extendable ? { extendableDeadline: evalWall! } : undefined);
       } catch (error) {
         // Typed report stops (a stale or terminal running ACK, other report-control outcomes) keep their
         // own handling, including dispatchFailure's no-report guard.
         if (isReportControlOutcome(error) || error instanceof RunningAckTerminalError) throw error;
-        // Issue #5059: this operation's own deadline is the eval wall, but its timer can fire before
-        // evalTimer aborts `cancel` (and before Date.now() reaches evalDeadline). Only the outer scope
+        // Issue #5059: this operation's own deadline is the eval wall, but a plain-timer scope's timer can fire before
+        // the wall aborts `cancel` (and before Date.now() reaches the wall's deadline). Only the outer scope
         // aborting with RecoveryDeadlineExhaustedError while cancel has not qualifies: a nested operation's
         // earlier deadline throws the same class without aborting this scope and is left as is.
         if (scope?.aborted === true && scope.reason instanceof RecoveryDeadlineExhaustedError &&
@@ -7097,6 +7122,10 @@ export class RunRunner {
       if (evalTrial) {
         const guard = currentEvalOutputGuard(runId);
         if (guard) flight.evalLeadConfig?.stop();
+        // Issue #5142: a wall stop fixes the deadline it names BEFORE the first await. The poller keeps running while
+        // the batcher drains, so a deadline delivered during that await must not move a stop already decided.
+        const isWallStop = (value: unknown): boolean => value instanceof EvalTrialError && value.message === evalWallError.message;
+        if (evalWall!.expired(Date.now()) || isWallStop(failure) || isWallStop(cancel.signal.reason)) evalWall!.latch("dispatch");
         await batcher.close().catch(() => undefined);
         if (failure instanceof EvalOutputGuardError || failure instanceof EvalArtifactUploadUnknownError) throw failure;
         guard?.check();
@@ -7104,10 +7133,15 @@ export class RunRunner {
             steering.claimFence() !== undefined) return;
         const reason = steering.isCancelled() ? "run cancelled"
           : flight.active?.shuttingDown ? "infra_failure: worker_lost"
-          : Date.now() >= evalDeadline! ? evalWallError.message
+          : evalWall!.expired(Date.now()) ? evalWallError.message
           : cancel.signal.reason instanceof EvalTrialError ? cancel.signal.reason.message
           : failure instanceof EvalTrialError ? failure.message : "eval_trial_failed";
-        await flight.reportState({ status: "failed", failure_reason: reason });
+        // The exact deadline text the trial stopped at, only for an api that advertises it (the client strips it
+        // for any other, and re-sends once without it if a rolled-back api refuses the field).
+        const stoppedAt = reason === evalWallError.message && this.client.hasFeature(EVAL_WALL_EXTEND_FEATURE)
+          ? evalWall!.latch("report") : undefined;
+        await flight.reportState({ status: "failed", failure_reason: reason,
+          ...(stoppedAt === undefined ? {} : { eval_wall_stopped_at: stoppedAt }) });
         return;
       }
       if (flight.iterationParkState !== "none") {
@@ -8160,7 +8194,7 @@ export class RunRunner {
       }
       if (evalTrial && claim.auto_approve !== true) throw new EvalTrialError("needs_human: approval_blocked");
       if (!evalTrial) this.bindWorkerMemory(claim, flight);
-      if (evalDeadline === undefined) await this.phaseClone(claim, flight);
+      if (evalWall === undefined) await this.phaseClone(claim, flight);
       else await evalWallOperation(() => this.phaseClone(claim, flight));
       executor = flight.executor;
       flight.cacheTarget?.refreshExecutor(executor);
@@ -8188,7 +8222,11 @@ export class RunRunner {
         }
         await this.phasePreflightHandoff(claim, flight, undefined, executionRejection);
         cancel.signal.throwIfAborted();
-        await this.finishEvalTrial(flight, evalTrial.base_sha, verdict.admission, evalDeadline!,
+        // Artifact capture bounds itself by one fixed deadline, so the wall is frozen here: a deadline the api delivers
+        // from now on is refused (acknowledged with `refused_deadline_at`) instead of acknowledged as honoured. The wall's
+        // timer and its stop deadline are untouched.
+        evalWall!.seal();
+        await this.finishEvalTrial(flight, evalTrial.base_sha, verdict.admission, evalWall!.deadline,
           [...fetchSecrets, ...runScopedSecrets, this.joinToken ?? ""]);
         return;
       }
@@ -8311,7 +8349,8 @@ export class RunRunner {
       });
       await dispatchFailure(err, true);
     } finally {
-      clearTimeout(evalTimer);
+      evalWallPoller?.stop();
+      evalWall?.dispose();
       const diagnostic = this.sourceEndDiagnosticState(flight);
       try {
       flight.prologueSwitchHold?.close({ service: false });
@@ -18642,29 +18681,41 @@ export class RunRunner {
       get signal(): AbortSignal { return cancel.signal; },
       terminalLifecycleSignal: steering.terminalLifecycleSignal(),
       waitForEvalLimit: claim.eval_trial ? async error => {
-        const deadline = Date.parse(claim.eval_trial!.wall_deadline_at);
+        // Issue #5142: the wall is read live (never snapshotted), so a deadline delivered during the wait is honoured.
+        const wall = flight.evalWall!;
         const signal = AbortSignal.any([cancel.signal, steering.lifecycleSignal(),
           steering.terminalLifecycleSignal(), this.shutdownSignal.signal]);
         signal.throwIfAborted();
         const now = Date.now();
-        if (now >= deadline) throw new EvalTrialError("wall_exceeded");
+        if (wall.expired(now)) throw new EvalTrialError("wall_exceeded");
         const reset = error.resetsAtMs;
         const hasReset = reset !== undefined && Number.isSafeInteger(reset) && reset > now;
         const retryDelay = Math.min(120_000, (hasReset ? 1000 : 15_000) * 2 ** Math.min(evalLimitWaits++, 7));
         const retryAt = Math.max(now + retryDelay, hasReset ? reset : now);
-        const wakeAt = Math.min(retryAt, deadline);
+        const wakeAt = Math.min(retryAt, wall.deadline);
         batcher.emit({
           kind: "limit_wait", agent: "worker",
           payload: { resets_at: new Date(wakeAt).toISOString(), ...(error.rateLimitType === undefined
             ? {} : { rate_limit_type: flight.redactText(error.rateLimitType) }) },
         });
-        if (!await batcher.flushOwnedMessages(AbortSignal.any([signal, AbortSignal.timeout(deadline - now)]))) {
+        if (!await batcher.flushOwnedMessages(AbortSignal.any([signal, wall.expirySignal()]))) {
           signal.throwIfAborted();
-          throw new EvalTrialError(Date.now() >= deadline ? "wall_exceeded" : "eval_usage_unacknowledged");
+          throw new EvalTrialError(wall.expired(Date.now()) ? "wall_exceeded" : "eval_usage_unacknowledged");
         }
-        await sleep(Math.max(0, wakeAt - Date.now()), signal);
-        signal.throwIfAborted();
-        if (retryAt >= deadline || Date.now() >= deadline) throw new EvalTrialError("wall_exceeded");
+        // Sleep to the retry or the wall, whichever is first, and look again whenever the wall moves: a deadline
+        // delivered while waiting can turn a stop at the old deadline into a retry.
+        for (;;) {
+          signal.throwIfAborted();
+          if (wall.expired(Date.now())) throw new EvalTrialError("wall_exceeded");
+          if (Date.now() >= retryAt) return;
+          const moved = new AbortController();
+          const unsubscribe = wall.subscribe(() => moved.abort());
+          try {
+            await sleep(Math.max(0, Math.min(retryAt, wall.deadline) - Date.now()), AbortSignal.any([signal, moved.signal]));
+          } finally {
+            unsubscribe();
+          }
+        }
       } : undefined,
       lifecycleSignal: () => steering.lifecycleSignal(),
       onModelTurnSettled: async (processedEvents) => {

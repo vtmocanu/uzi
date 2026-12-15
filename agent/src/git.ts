@@ -467,6 +467,24 @@ export type ScratchPublicationStep =
 /** Monotonic budget (ms past a wall-clock-honouring timer's original due time) within which it may re-arm. */
 const RECOVERY_TIMER_REARM_BUDGET_MS = 50;
 
+/** Issue #5142: a deadline an owner can move later while an operation runs (the eval trial wall). `deadline` is read
+ *  live (epoch ms); `expirySignal` aborts once, when the deadline has passed unextended. The scope owns no timer of its
+ *  own for it, so a scope and the clock that owns the deadline can never disagree about who expired first. */
+export interface ExtendableDeadline {
+  readonly deadline: number;
+  expirySignal(): AbortSignal;
+}
+
+/** The live part of an extendable recovery scope: `live()` is its current deadline; `cap` is the fixed, non-extendable
+ *  bound (a nested request, a metered budget) that still caps a child's native timeout. */
+interface RecoveryExtendable {
+  readonly live: () => number;
+  readonly cap: number;
+}
+
+/** execFile's timeout is an unsigned 32-bit integer of milliseconds. */
+const RECOVERY_NATIVE_TIMEOUT_MAX_MS = 2_147_483_647;
+
 /** An intrinsic recovery-operation deadline (the withRecoveryOperation clock or the per-process remaining budget).
  *  The message is load-bearing for existing text matchers; the type lets the retained loop classify without text. */
 export class RecoveryDeadlineExhaustedError extends Error {
@@ -5046,6 +5064,8 @@ export class GitCache {
     closureCache: { identities: Map<string, Map<string, ClosureObject>>; entries: number };
     /** The operation's deadline when its timer is wall-clock-honouring (see withRecoveryOperation). */
     wallClockDeadline?: number;
+    /** Issue #5142: set only on a scope whose deadline can move later while it runs; `deadline` is then a live getter. */
+    extendable?: RecoveryExtendable;
   }>();
 
   // Diagnostic-only work sink for the active public retained call (undefined when the caller passed none).
@@ -6547,7 +6567,12 @@ export class GitCache {
       /** Top-level operations only (ignored under a parent): a deadline timer that is due but fires before
        *  Date.now() reaches the deadline re-arms within RECOVERY_TIMER_REARM_BUDGET_MS of monotonic time; a far-early
        *  fire or an exhausted budget aborts at once. */
-      wallClockDeadline?: boolean }): Promise<T> {
+      wallClockDeadline?: boolean;
+      /** Issue #5142, top-level operations only (ignored under a parent): the scope's deadline is this live value, not
+       *  the `deadline` argument. The scope holds no timer; it aborts with RecoveryDeadlineExhaustedError when the
+       *  value's `expirySignal` aborts, so a later `deadline` keeps the scope, and its queued lock waits and children,
+       *  running. A child's native timeout carries no deadline term (see recoveryRemaining): the abort stops it. */
+      extendableDeadline?: ExtendableDeadline }): Promise<T> {
     // A caller-shared decoded-byte account is used by identity, but never above this cache's own ceiling.
     if (opts?.closureBudget) {
       // A NaN or negative limit is a refusal (0 admits nothing); anything else is capped at the ceiling.
@@ -6556,18 +6581,48 @@ export class GitCache {
     }
     const parent = this.recoveryOperations.getStore();
     budget = parent?.budget ?? MaintenanceBudget.current() ?? budget;
-    deadline = Math.min(deadline, parent?.deadline ?? Infinity);
+    // Issue #5142: the live scope this operation follows. A nested operation tighter than an extendable parent keeps
+    // today's plain timer at its own request and is not extendable. One at or beyond the parent's current deadline
+    // follows the parent live (the parent's abort reaches it through `combined`) and keeps its own request as a fixed cap.
+    const requestedDeadline = deadline;
+    let extendable: RecoveryExtendable | undefined;
+    let expiry: AbortSignal | undefined;
+    if (parent === undefined) {
+      const source = opts?.extendableDeadline;
+      if (source) {
+        expiry = source.expirySignal();
+        extendable = { live: () => source.deadline, cap: Infinity };
+      }
+    } else if (parent.extendable && requestedDeadline >= parent.deadline) {
+      const inherited = parent.extendable;
+      extendable = { live: () => Math.min(requestedDeadline, inherited.live()), cap: Math.min(requestedDeadline, inherited.cap) };
+    }
+    if (!extendable) deadline = Math.min(deadline, parent?.deadline ?? Infinity);
     const timeout = new AbortController();
     const pending = MaintenanceBudget.signal();
     const combined = AbortSignal.any([signal, timeout.signal, ...(parent ? [parent.signal] : []),
       ...(budget ? [budget.signal] : []), ...(pending ? [pending] : [])]);
     // Wall-clock honouring applies to a top-level opt-in, or a nested operation whose clamped deadline equals its
     // wall-clock-honouring parent's. Every other operation keeps the plain timer.
-    const wallClock = Number.isFinite(deadline) && (parent === undefined
+    const wallClock = !extendable && Number.isFinite(deadline) && (parent === undefined
       ? opts?.wallClockDeadline === true
       : parent.wallClockDeadline !== undefined && parent.wallClockDeadline === deadline);
     let timer: ReturnType<typeof setTimeout> | undefined;
-    if (!Number.isFinite(deadline)) timer = undefined;
+    let detachExpiry: (() => void) | undefined;
+    if (extendable) {
+      const expire = (): void => timeout.abort(new RecoveryDeadlineExhaustedError());
+      if (expiry) {
+        if (expiry.aborted) expire();
+        else {
+          const source = expiry;
+          source.addEventListener("abort", expire, { once: true });
+          detachExpiry = () => source.removeEventListener("abort", expire);
+        }
+      } else if (Number.isFinite(requestedDeadline) && requestedDeadline - Date.now() <= RECOVERY_NATIVE_TIMEOUT_MAX_MS)
+        timer = setTimeout(expire, Math.max(0, requestedDeadline - Date.now()));
+      if (Date.now() >= extendable.live()) expire();
+    }
+    else if (!Number.isFinite(deadline)) timer = undefined;
     else if (!wallClock) timer = setTimeout(() => timeout.abort(new RecoveryDeadlineExhaustedError()), Math.max(0, deadline - Date.now()));
     else {
       // The libuv timer runs on a monotonic ms clock and can fire while Date.now() still reads deadline-1.
@@ -6588,7 +6643,7 @@ export class GitCache {
       };
       timer = setTimeout(fire, delay);
     }
-    if (Date.now() >= deadline) timeout.abort(new RecoveryDeadlineExhaustedError());
+    if (!extendable && Date.now() >= deadline) timeout.abort(new RecoveryDeadlineExhaustedError());
     const run = async (): Promise<T> => {
       try {
         combined.throwIfAborted();
@@ -6598,13 +6653,17 @@ export class GitCache {
           opts.restrictionProgress.cause = "pre_read_unavailable";
         throw error;
       }
-      return this.recoveryOperations.run({ signal: combined, deadline, budget,
+      const common = { signal: combined, budget,
         // An explicit closureBudget is used by identity (never copied): the caller shares one mutable decoded-byte
         // account across several operations, independent of the ambient parent's.
         closureBudget: opts?.closureBudget ?? parent?.closureBudget ?? { delivered: 0, limit: this.recoveryDecodedLimitBytes },
         closureCache: parent?.closureCache ?? { identities: new Map(), entries: 0 },
         ...(wallClock ? { wallClockDeadline: deadline } : {}),
-      }, async () => {
+      };
+      const live = extendable;
+      return this.recoveryOperations.run(live
+        ? { ...common, extendable: live, get deadline(): number { return live.live(); } }
+        : { ...common, deadline }, async () => {
         const result = await action(combined);
         try { this.checkRecoveryInterruption(); }
         catch (error) {
@@ -6623,7 +6682,10 @@ export class GitCache {
         opts.restrictionProgress.cause = "pre_read_unavailable";
       throw error;
     }
-    finally { if (timer) clearTimeout(timer); }
+    finally {
+      if (timer) clearTimeout(timer);
+      detachExpiry?.();
+    }
   }
 
   /** Positive identity only: the error is a deadline expiry raised by one of these budgets (or the ambient one). */
@@ -6632,29 +6694,40 @@ export class GitCache {
   }
 
   /** Central helpers also honor a budget scoped before any explicit recovery wrapper. */
-  private recoveryOperation(): { signal: AbortSignal; deadline: number; budget?: MaintenanceBudget } | undefined {
+  private recoveryOperation(): { signal: AbortSignal; deadline: number; budget?: MaintenanceBudget; extendable?: RecoveryExtendable } | undefined {
     let operation = this.recoveryOperations.getStore();
     MaintenanceResources.checkIfActive();
     const meteredSignal = MaintenanceResources.signalIfActive();
-    if (meteredSignal) operation = { ...operation,
-      signal: AbortSignal.any([meteredSignal, ...(operation ? [operation.signal] : [])]),
-      deadline: Math.min(operation?.deadline ?? Infinity, Date.now() + MaintenanceResources.remainingMsIfActive()),
-      closureBudget: operation?.closureBudget ?? { delivered: 0, limit: this.recoveryDecodedLimitBytes },
-      closureCache: operation?.closureCache ?? { identities: new Map(), entries: 0 },
-    };
+    if (meteredSignal) {
+      const meteredAt = Date.now() + MaintenanceResources.remainingMsIfActive();
+      operation = { ...operation,
+        signal: AbortSignal.any([meteredSignal, ...(operation ? [operation.signal] : [])]),
+        deadline: Math.min(operation?.deadline ?? Infinity, meteredAt),
+        closureBudget: operation?.closureBudget ?? { delivered: 0, limit: this.recoveryDecodedLimitBytes },
+        closureCache: operation?.closureCache ?? { identities: new Map(), entries: 0 },
+        // The metered bound is fixed, so it joins the extendable scope's cap instead of being lost in a snapshot.
+        ...(operation?.extendable ? { extendable: { live: operation.extendable.live, cap: Math.min(operation.extendable.cap, meteredAt) } } : {}),
+      };
+    }
     const budget = operation?.budget ?? MaintenanceBudget.current();
     if (!budget) return operation;
     budget.check();
     return { signal: operation ? AbortSignal.any([operation.signal, budget.signal]) : budget.signal,
-      deadline: operation?.deadline ?? Infinity, budget };
+      deadline: operation?.deadline ?? Infinity, budget,
+      ...(operation?.extendable ? { extendable: operation.extendable } : {}) };
   }
 
-  private recoveryRemaining(operation: { signal: AbortSignal; deadline: number; budget?: MaintenanceBudget }): number {
+  private recoveryRemaining(operation: { signal: AbortSignal; deadline: number; budget?: MaintenanceBudget; extendable?: RecoveryExtendable }): number {
     operation.budget?.check();
     operation.signal.throwIfAborted();
+    // An extendable scope's deadline can move after a child starts, so its native timeout carries only the fixed cap
+    // and the budget: the scope's abort stops the child at the live deadline. A spawn after that deadline is refused here.
+    const extendable = operation.extendable;
+    if (extendable && Date.now() >= extendable.live()) throw new RecoveryDeadlineExhaustedError();
     // Native execFile requires an unsigned integer timeout. Rounding down also
     // keeps the per-operation cap within the absolute remaining budget.
-    const remaining = Math.floor(Math.min(operation.deadline - Date.now(), operation.budget?.remainingMs() ?? Infinity));
+    const remaining = Math.floor(Math.min((extendable ? extendable.cap : operation.deadline) - Date.now(),
+      operation.budget?.remainingMs() ?? Infinity, extendable ? RECOVERY_NATIVE_TIMEOUT_MAX_MS : Infinity));
     if (remaining <= 0) throw new RecoveryDeadlineExhaustedError();
     return remaining;
   }
