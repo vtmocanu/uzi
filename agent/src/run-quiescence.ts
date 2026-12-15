@@ -1575,7 +1575,10 @@ export async function reapProcesses(req: ScanRequest, deps: ReapDeps = {}): Prom
       // incomplete-table failures cannot be hidden by scanOnce's per-PID tryRead.
       const code = (error as NodeJS.ErrnoException).code ?? "";
       const perPidDenial = perPid === true && perPidAccessIsPerProcess && (code === "EACCES" || code === "EPERM");
-      if (!perPidDenial && !["ENOENT", "ESRCH"].includes(code)) tableFailure = error;
+      // Issue #5142: a read the gate deadline refuses never replaces a failure this scan already met (a per-PID access
+      // failure, say): the pass ended on that failure, and reading it as a deadline cut would discard it for a re-run.
+      if (!perPidDenial && !["ENOENT", "ESRCH"].includes(code) &&
+          !(error instanceof ProcessProofDeadlineError && tableFailure !== undefined)) tableFailure = error;
       throw error;
     }
   };

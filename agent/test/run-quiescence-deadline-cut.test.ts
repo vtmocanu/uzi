@@ -202,4 +202,36 @@ describe("quiesceRunAttempt: the process verdict the Docker deadline withdraws",
     assert.equal(r.process?.state, "unverified");
     assert.equal(r.process?.deadlineCut, undefined);
   });
+
+  // The capture's scan carries no deadline of its own (only an observe-only or helperDeadline scan does), so a per-PID
+  // EACCES is a table failure. A later read of the same scan that reaches the gate deadline must not take its place: the
+  // pass ended on the access failure, which a re-run as a wall cut would discard.
+  it("a per-PID access failure is kept when a later read of the same scan reaches the gate deadline: not a cut", async () => {
+    const deadlineAt = Date.now() + 60_000;
+    let clock = 0;
+    const table: ProcTable = {
+      ...fakeTable({ 2000: { uid: RUNNER, cwd: CLONE } }),
+      // The clock reaches the gate deadline as the read fails: the scan's next read is the one the deadline refuses.
+      readEnviron: () => { clock = deadlineAt; throw errno("EACCES"); },
+    };
+    const r = await quiesceRunAttempt(quiesceReq({ processes: true, deadlineAt }),
+      { reap: { table, selfPid: SELF, now: () => clock, sleep: async () => undefined, kill: () => undefined }, targetUid: RUNNER });
+    assert.equal(r.process?.state, "unverified");
+    assert.match(r.process?.detail ?? "", /EACCES/, "the access failure is the verdict's detail");
+    assert.equal(r.process?.deadlineCut, undefined, "a pass that ended on an access failure is final, not a deadline cut");
+  });
+
+  it("control: the same scan with no access failure, cut by the gate deadline alone, is still a cut", async () => {
+    const deadlineAt = Date.now() + 60_000;
+    let clock = 0;
+    const table: ProcTable = {
+      ...fakeTable({ 2000: { uid: RUNNER, cwd: CLONE } }),
+      readEnviron: () => { clock = deadlineAt; return ""; },
+    };
+    const r = await quiesceRunAttempt(quiesceReq({ processes: true, deadlineAt }),
+      { reap: { table, selfPid: SELF, now: () => clock, sleep: async () => undefined, kill: () => undefined }, targetUid: RUNNER });
+    assert.equal(r.process?.state, "unverified");
+    assert.equal(r.process?.detail, "process proof deadline");
+    assert.equal(r.process?.deadlineCut, true);
+  });
 });

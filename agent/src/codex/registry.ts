@@ -225,6 +225,16 @@ export interface QuiesceDeadlineRaise {
   remainingMs(): number;
 }
 
+/** Issue #5142: what {@link ExecutionRegistry.quiesceChildren} returns: a {@link ChildQuiescence} whose `incomplete` variant
+ *  may carry `deadlineExpired`. It is set only where the deadline ended the quiesce: accepted work was still unsettled when the
+ *  wait ran out on its own timer (the re-armed one after a raise included), or the wait was handed no time. A disposed
+ *  registry, an epoch poisoned before or during the wait and a re-quiesce of a closed registry end incomplete for their own
+ *  reasons and never carry it. A caller whose deadline can be raised cuts the quiesce on this marker alone, never on what its
+ *  clock reads once the result is back. */
+export type RegistryQuiescence =
+  | Exclude<ChildQuiescence, { kind: "incomplete" }>
+  | { kind: "incomplete"; errors: readonly HarnessError[]; deadlineExpired?: true };
+
 export class ExecutionRegistry {
   private readonly epochValue: LocalExecutionEpoch;
   private currentState: RegistryState = "open";
@@ -629,10 +639,10 @@ export class ExecutionRegistry {
    * ever in flight at a time and a single {@link quiesceWaiter} suffices.
    *
    * Any still-unsettled reservation at the deadline returns `{ kind: "incomplete",
-   * errors }` and POISONS the epoch. A clean pass returns `{ kind: "quiescent", epoch }`
-   * with the frozen epoch.
+   * errors, deadlineExpired: true }` and POISONS the epoch (see {@link RegistryQuiescence} for the marker). A clean pass
+   * returns `{ kind: "quiescent", epoch }` with the frozen epoch.
    */
-  async quiesceChildren(deadlineMs: number, raise?: QuiesceDeadlineRaise): Promise<ChildQuiescence> {
+  async quiesceChildren(deadlineMs: number, raise?: QuiesceDeadlineRaise): Promise<RegistryQuiescence> {
     if (this.currentState === "disposed") {
       return { kind: "incomplete", errors: [{ category: "protocol", message: "quiesceChildren: registry disposed" }] };
     }
@@ -668,8 +678,10 @@ export class ExecutionRegistry {
     // Close admission, then wait bounded for accepted work to settle.
     this.currentState = "closing";
     const settled = (): boolean => this.launches.size === 0 && this.inFlightCallbackCount() === 0;
-    if (!settled() && !this.poisoned && deadlineMs > 0) {
-      await this.waitForSettlement(deadlineMs, raise);
+    // Issue #5142: the deadline ended the wait when its own timer ran out, or when it was handed no time to wait in.
+    let deadlineExpired = false;
+    if (!settled() && !this.poisoned) {
+      deadlineExpired = deadlineMs > 0 ? await this.waitForSettlement(deadlineMs, raise) : true;
     }
     // The wait is over (settled, poisoned mid-wait, or the deadline elapsed): drop the
     // waiter so a late settle/poison signal after this point is a no-op.
@@ -696,7 +708,7 @@ export class ExecutionRegistry {
     }
     if (errors.length > 0) {
       this.poison(errors);
-      return { kind: "incomplete", errors };
+      return { kind: "incomplete", errors, ...(deadlineExpired ? { deadlineExpired: true as const } : {}) };
     }
     this.currentState = "closed";
     return { kind: "quiescent", epoch: this.epochValue };
@@ -716,23 +728,25 @@ export class ExecutionRegistry {
 
   /** Bounded wait resolved either by {@link maybeSignalQuiesce} (all accepted work
    *  settled, or the epoch poisoned) or by the `deadlineMs` timer. The timer is
-   *  `unref`'d so a pending quiesce never keeps the process alive. */
-  private waitForSettlement(deadlineMs: number, raise?: QuiesceDeadlineRaise): Promise<void> {
-    return new Promise<void>((resolve) => {
+   *  `unref`'d so a pending quiesce never keeps the process alive. Resolves true when
+   *  the timer ended the wait (the re-armed one after a raise included), false when
+   *  settlement or poison did. */
+  private waitForSettlement(deadlineMs: number, raise?: QuiesceDeadlineRaise): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
       let timer: ReturnType<typeof setTimeout> | undefined;
       let unsubscribe: (() => void) | undefined;
       const arm = (ms: number): void => {
         timer = setTimeout(() => {
           this.quiesceWaiter = undefined;
           unsubscribe?.();
-          resolve();
+          resolve(true);
         }, ms);
         timer.unref?.();
       };
       this.quiesceWaiter = () => {
         if (timer) clearTimeout(timer);
         unsubscribe?.();
-        resolve();
+        resolve(false);
       };
       if (deadlineMs > 0) arm(deadlineMs);
       // Issue #5142: a deadline raised while accepted work is still settling re-arms the wait, so that work may finish

@@ -458,6 +458,51 @@ describe("a Codex capture's credential scan child launched before a delivery end
   }
 });
 
+// The credential reconcile runs on the bound it was handed, and a raise during it does not lengthen it. A refresh that comes
+// back after that bound ended the step at it: the refusal names the reconcile's own deadline, so the trial is the wall's.
+describe("a Codex credential reconcile held across the old deadline ends on the bound it ran on", () => {
+  test("a refresh that returns after the old deadline while a later one is armed: wall_exceeded at the old deadline, the delivery refused, nothing uploaded", async () => {
+    const wallMs = Date.now() + 3500;
+    const original = stamp(wallMs);
+    const claim = trialClaim(original);
+    const delivered = stamp(wallMs + 60_000, "789");
+    const refreshing = latch();
+    const release = latch();
+    const rig = codexRig({
+      credentialClient: {
+        refreshCodex: async () => { refreshing.open(); await release.opened; return { access_token: "refresh-token", generation: 7, outcome: "advanced" }; },
+        releaseCodex: async () => ({ access_token: "release-token" }),
+      } as never,
+    });
+    hooks.stateGate = async body => { if (body.status === "failed") hooks.events.push("report failed"); };
+    const run = startRunner(codexExecutor(rig)).execute(claim);
+    try {
+      await Promise.race([refreshing.opened, run.then(() => { throw new Error("execute settled before the reconcile"); })]);
+      api.deliverEvalWall(claim.run_id, delivered);
+      await until(() => ackBodies(claim.run_id).length > 0, "the delivery to be armed and acknowledged as held");
+      assert.ok(Date.now() < wallMs, "the delivery arrived before the old deadline");
+      await until(() => Date.now() > wallMs + 150, "the old deadline to pass while the refresh is held");
+    } finally {
+      release.open();
+    }
+    await run;
+    const last = lastReport(claim.run_id);
+    assert.equal(last?.status, "failed");
+    assert.equal(last?.failure_reason, "wall_exceeded", "the refusal names the reconcile's own deadline");
+    assert.equal(last?.eval_wall_stopped_at, original, "that bound is the old deadline, by its own string");
+    const acks = ackBodies(claim.run_id);
+    assert.equal(acks.at(-1)?.armed_deadline_at, original, "armed: the cut's own deadline");
+    assert.equal(acks.at(-1)?.refused_deadline_at, delivered, "refused: the later deadline that was not honoured");
+    assert.ok(acks.every(body => body.armed_deadline_at !== delivered), `no acknowledgement claimed the later deadline as armed: ${JSON.stringify(acks)}`);
+    assert.deepEqual(api.evalWallRows(claim.run_id), [{ target: delivered, state: "failed" }]);
+    const ack = hooks.events.indexOf(`ack armed=${original} refused=${delivered}`);
+    const report = hooks.events.indexOf("report failed");
+    assert.ok(ack >= 0 && report > ack, `the refusal is acknowledged before the report; events: ${JSON.stringify(hooks.events)}`);
+    assert.equal(hooks.uploads.length, 0);
+    assert.equal(rig.boundaries.length, 1, "the second boundary never started");
+  });
+});
+
 describe("a Codex failure is the wall's only when it carries the cut, not when a cut was recorded first", () => {
   test("an unknown upload outcome inside a boundary whose own deadline fired keeps today's handling, with no stop deadline", async t => {
     const wallMs = Date.now() + 3500;

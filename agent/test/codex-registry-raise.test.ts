@@ -3,7 +3,9 @@
 // subscription lives exactly as long as the wait. Virtual time: setTimeout and Date are mocked, nothing sleeps.
 import assert from "node:assert/strict";
 import { describe, it, type TestContext } from "node:test";
-import { ExecutionRegistry, newLocalExecutionEpoch, type QuiesceDeadlineRaise } from "../src/codex/registry.js";
+import {
+  ExecutionRegistry, newLocalExecutionEpoch, type QuiesceDeadlineRaise, type RegistryQuiescence,
+} from "../src/codex/registry.js";
 
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
 
@@ -101,5 +103,94 @@ describe("ExecutionRegistry.quiesceChildren follows a raised deadline", () => {
     const raise = raiseView(Date.now, 60);
     assert.equal((await registry.quiesceChildren(60, raise.view)).kind, "quiescent");
     assert.equal(raise.listeners(), 0, "nothing was waiting, so nothing subscribed");
+  });
+});
+
+// A caller whose deadline can be raised cuts a quiesce only when the deadline is what ended it. An incomplete result says
+// so with `deadlineExpired`, set only where the wait ran out on its own timer (or was handed no time), never for a
+// disposed registry, a poisoned epoch, or a re-quiesce of a closed one.
+const expiredMarker = (result: RegistryQuiescence): true | undefined => {
+  assert.equal(result.kind, "incomplete");
+  return result.kind === "incomplete" ? result.deadlineExpired : undefined;
+};
+
+describe("ExecutionRegistry.quiesceChildren marks an incomplete result its deadline ended", () => {
+  it("work still unsettled when the wait's own timer fires carries the marker", async (t: TestContext) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const registry = new ExecutionRegistry(newLocalExecutionEpoch(56));
+    reserved(registry);
+    const waiting = registry.quiesceChildren(60);
+    await settle();
+    t.mock.timers.tick(60);
+    const result = await waiting;
+    assert.equal(result.kind, "incomplete");
+    assert.equal(expiredMarker(result), true);
+  });
+
+  it("the same holds after a raise re-armed the wait: the raised deadline's timer ends it with the marker", async (t: TestContext) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const registry = new ExecutionRegistry(newLocalExecutionEpoch(57));
+    reserved(registry);
+    const raise = raiseView(Date.now, 60);
+    const waiting = registry.quiesceChildren(60, raise.view);
+    await settle();
+    t.mock.timers.tick(30);
+    raise.raise(200);
+    t.mock.timers.tick(169);
+    await settle();
+    t.mock.timers.tick(1);
+    const result = await waiting;
+    assert.equal(result.kind, "incomplete");
+    assert.equal(expiredMarker(result), true);
+  });
+
+  it("a wait handed no time with work unsettled carries the marker: there was no budget to wait in", async () => {
+    const registry = new ExecutionRegistry(newLocalExecutionEpoch(58));
+    reserved(registry);
+    const result = await registry.quiesceChildren(0);
+    assert.equal(result.kind, "incomplete");
+    assert.equal(expiredMarker(result), true);
+  });
+
+  it("an epoch poisoned during the wait carries none, however close the deadline is", async (t: TestContext) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const registry = new ExecutionRegistry(newLocalExecutionEpoch(59));
+    reserved(registry);
+    const waiting = registry.quiesceChildren(60);
+    await settle();
+    t.mock.timers.tick(59);
+    registry.poison({ category: "protocol", message: "a fault during the wait" });
+    const result = await waiting;
+    assert.equal(result.kind, "incomplete");
+    assert.equal(expiredMarker(result), undefined);
+  });
+
+  it("an epoch poisoned before the wait began carries none", async () => {
+    const registry = new ExecutionRegistry(newLocalExecutionEpoch(60));
+    reserved(registry);
+    registry.poison({ category: "protocol", message: "a fault before the wait" });
+    const result = await registry.quiesceChildren(0);
+    assert.equal(result.kind, "incomplete");
+    assert.equal(expiredMarker(result), undefined);
+  });
+
+  it("a disposed registry carries none", async () => {
+    const registry = new ExecutionRegistry(newLocalExecutionEpoch(61));
+    assert.equal((await registry.quiesceChildren(10)).kind, "quiescent");
+    assert.equal((await registry.reapProcesses(10, registry.epoch())).kind, "observed_empty");
+    assert.equal((await registry.disposeTools(10)).kind, "disposed");
+    assert.equal(registry.state(), "disposed");
+    const result = await registry.quiesceChildren(0);
+    assert.equal(result.kind, "incomplete");
+    assert.equal(expiredMarker(result), undefined);
+  });
+
+  it("a re-quiesce of a closed registry whose boundary action never settled carries none", async () => {
+    const registry = new ExecutionRegistry(newLocalExecutionEpoch(62));
+    assert.equal((await registry.quiesceChildren(10)).kind, "quiescent");
+    assert.equal(registry.reserveLaunch("boundary_action").kind, "reserved");
+    const result = await registry.quiesceChildren(0);
+    assert.equal(result.kind, "incomplete");
+    assert.equal(expiredMarker(result), undefined);
   });
 });

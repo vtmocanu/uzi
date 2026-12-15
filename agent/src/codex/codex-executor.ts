@@ -1150,15 +1150,24 @@ export function buildRunLaneReconcile(
       try { checkCheckpointStop(request.checkpointStop); return false; }
       catch (error) { return !(error instanceof CheckpointSoftDeadlineError); }
     };
-    const expired = () => signal.aborted || checkpointAuthorityExpired() || now() >= deadlineAt ||
-      (cause ? (MaintenanceBudget.current()?.remainingMs() ?? Infinity) : Infinity) <= 0;
-    const blocked = (deferral?: "vault_locked" | "refresh_unknown" | "account_unavailable"): ReconcileOutcome => ({
+    const maintenanceLeft = () => cause ? (MaintenanceBudget.current()?.remainingMs() ?? Infinity) : Infinity;
+    const expired = () => signal.aborted || checkpointAuthorityExpired() || now() >= deadlineAt || maintenanceLeft() <= 0;
+    // Issue #5142: `expired()` with the clock at this reconcile's own deadline and nothing else having ended it: no signal
+    // (the boundary's, the lifecycle's or the shutdown's), no hard checkpoint authority loss and no spent maintenance budget.
+    // Only then did the deadline itself end the step; a refusal that merely finds the clock past it (a vault lock, an
+    // unavailable account, an HTTP refusal, a failure that is not ambiguous, an abort) is handled late, not caused by it.
+    const deadlineAlone = () => now() >= deadlineAt && !signal.aborted && !checkpointAuthorityExpired() && maintenanceLeft() > 0;
+    const blocked = (deferral?: "vault_locked" | "refresh_unknown" | "account_unavailable", deadlineExhausted = false): ReconcileOutcome => ({
       kind: "blocked",
       errors: [{ category: "authorization", message: deferral === "refresh_unknown"
         ? "codex subscription boundary reconcile deferred: refresh outcome unknown"
         : `codex ${binding.authMode} boundary reconcile failed` }],
       ...(deferral ? { deferral } : {}),
+      ...(deadlineExhausted ? { deadlineExhausted: true as const } : {}),
     });
+    // `blocked` for a refusal `expired()` decided: it names the deadline (see ReconcileOutcome.deadlineExhausted) only when
+    // the deadline alone did. The deferral is the caller's, as before.
+    const blockedExpired = (deferral?: "refresh_unknown"): ReconcileOutcome => blocked(deferral, deadlineAlone());
     // Provider keys are claim-delivered authority, independent of vendor vault/meter admission.
     // Each fresh boundary registers the same frozen key; no credential exchange or retry occurs.
     if (binding.authMode === "provider") {
@@ -1166,7 +1175,8 @@ export function buildRunLaneReconcile(
           cleanCheckpointAdmission(request.checkpointStop, lifecycleSignal)) {
         throw new CheckpointSoftDeadlineError();
       }
-      if (authoritySignal?.aborted || expired()) return blocked();
+      if (authoritySignal?.aborted) return blocked();
+      if (expired()) return blockedExpired();
       assertCurrent?.();
       registerToken(binding.providerBinding.credential);
       return { kind: "ready" };
@@ -1189,7 +1199,7 @@ export function buildRunLaneReconcile(
       ];
       return { kind: "blocked", errors, deferral: "vault_locked" };
     }
-    if (expired()) return blocked(operationUncertain ? "refresh_unknown" : undefined);
+    if (expired()) return blockedExpired(operationUncertain ? "refresh_unknown" : undefined);
     if (cleanStop()) throw new CheckpointSoftDeadlineError();
     try {
       if (binding.authMode === "subscription") {
@@ -1210,7 +1220,7 @@ export function buildRunLaneReconcile(
         for (let attempt = 0; attempt < 2; attempt++) {
           assertCurrent?.();
           if (authoritySignal?.aborted) return blocked();
-          if (expired()) return blocked(uncertain ? "refresh_unknown" : undefined);
+          if (expired()) return blockedExpired(uncertain ? "refresh_unknown" : undefined);
           try {
             const res = await client.refreshCodex(
               runId, { ...frozenOperation },
@@ -1223,7 +1233,7 @@ export function buildRunLaneReconcile(
             if (authoritySignal?.aborted) return blocked();
             if (expired()) {
               operationUncertain = true;
-              return blocked("refresh_unknown");
+              return blockedExpired("refresh_unknown");
             }
             // WorkerClient validates identity, shape and generation before returning a token.
             registerToken(res.access_token);
@@ -1270,7 +1280,7 @@ export function buildRunLaneReconcile(
       );
       assertCurrent?.();
       if (authoritySignal?.aborted) return blocked();
-      if (expired()) return blocked();
+      if (expired()) return blockedExpired();
       registerToken(res.access_token);
       return { kind: "ready" };
     } catch (err) {

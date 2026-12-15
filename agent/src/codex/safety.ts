@@ -31,14 +31,13 @@ import type {
   BoundaryRequest,
   BoundarySink,
   BoundaryStep,
-  ChildQuiescence,
   CodexExecutionSafety,
   HarnessError,
   ProcessReap,
   SafeBoundary,
   ToolDisposal,
 } from "../harness.js";
-import type { CaptureSettlement, ExecutionRegistry, ReapOutcome, RegisteredRoot } from "./registry.js";
+import type { CaptureSettlement, ExecutionRegistry, ReapOutcome, RegisteredRoot, RegistryQuiescence } from "./registry.js";
 import { safeErrorName } from "./registry.js";
 import { CodexLaunchError, SupervisedChildExitTimeoutError, classifyCodexLaunchFailure, watchStartupCleanup, type StartupCleanupAuthorization } from "./launcher.js";
 
@@ -73,7 +72,7 @@ export type SpawnBoundaryProcessSeam = (
  *  testable without a real registry or real processes; {@link createCodexExecutionSafety}
  *  wires them to a live {@link ExecutionRegistry}. */
 export interface BoundarySeams {
-  quiesce(request: BoundaryRequest): Promise<ChildQuiescence>;
+  quiesce(request: BoundaryRequest): Promise<RegistryQuiescence>;
   reap(request: BoundaryRequest, closedEpoch: number): Promise<ProcessReap>;
   dispose(request: BoundaryRequest): Promise<ToolDisposal>;
   spawnRoot: SpawnRootSeam;
@@ -120,8 +119,11 @@ export type ReconcileOutcome =
        *  reconcile. This field never grants authority: the boundary still poisons and throws,
        *  and the runner must prove credential-free capture before parking for recovery. */
       deferral?: "vault_locked" | "refresh_unknown" | "account_unavailable";
-      /** Issue #5142: the reconcile ended because its own deadline ran out (its remaining time was zero), as opposed to
-       *  any other refusal. The boundary reports it to a raisable deadline as the cut that ended the step. */
+      /** Issue #5142: the reconcile ended because its own deadline ran out, as opposed to any other refusal: the dependency
+       *  install wait had no time left, or the credential exchange's clock reached its deadline (before it began or while it
+       *  ran) with no signal, authority loss or spent maintenance budget having ended it. A refusal for any other reason,
+       *  however late it is handled, leaves it unset. The boundary reports it to a raisable deadline as the cut that ended
+       *  the step. */
       deadlineExhausted?: true;
     };
 
@@ -908,9 +910,10 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
           ? q.errors
           : [{ category: "protocol", message: `withBoundary: quiesce returned non-quiescent "${q.kind}"` }];
       this.registry.poison(errors);
-      // The quiesce wait follows the live deadline, so it ending incomplete at that deadline is the live bound's cut.
+      // The quiesce wait follows the live deadline, so it ending because that deadline ran out (the registry says so with
+      // `deadlineExpired`) is the live bound's cut. An incomplete result without it ended for its own reason, however late.
       throw tagged(new CodexBoundaryError("quiesce", errors, undefined, undefined, where),
-        q.kind === "incomplete" && this.remainingMs(deadlineAt) <= 0 ? noteCut(deadlineAt) : undefined);
+        q.kind === "incomplete" && q.deadlineExpired === true ? noteCut(deadlineAt) : undefined);
     }
     requireRemaining("quiesce");
     const epoch = q.epoch;

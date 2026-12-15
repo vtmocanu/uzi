@@ -304,6 +304,12 @@ export class EvalWall implements ExtendableDeadline {
    * The cut `value` carries, by identity only: a cut this wall recorded, an error `carry` marked, or the wall's own
    * expiry error once the wall fired. Looks through `cause`, `actionError` and `wallCut` (a boundary or quiescence
    * failure names the cut that ended its step there); never compares a message.
+   *
+   * A failure can name more than one cut: a boundary failure is tagged (`wallCut`) with the cut of the boundary's own timer,
+   * while a step's typed error inside it (in `actionError` or `cause`) can carry the cut of an earlier bound that stopped
+   * the step. A bound records a cut only for the step it failed, so the step ended at the earliest cut a failure carries:
+   * that one is returned, compared by the sub-millisecond aware order of the deadlines, and a tie goes to the first found
+   * (`wallCut`, then `actionError`, then `cause`).
    */
   cutOf(value: unknown, depth = 0): EvalWallCutError | undefined {
     if (typeof value !== "object" || value === null || depth > 4) return undefined;
@@ -312,7 +318,12 @@ export class EvalWall implements ExtendableDeadline {
     if (carried !== undefined) return carried;
     if (value === this.error) return this.expiryCut;
     const named = value as { wallCut?: unknown; actionError?: unknown; cause?: unknown };
-    return this.cutOf(named.wallCut, depth + 1) ?? this.cutOf(named.actionError, depth + 1) ?? this.cutOf(named.cause, depth + 1);
+    let earliest: EvalWallCutError | undefined;
+    for (const next of [named.wallCut, named.actionError, named.cause]) {
+      const found = this.cutOf(next, depth + 1);
+      if (found !== undefined && (earliest === undefined || isLater(earliest.deadline, found.deadline))) earliest = found;
+    }
+    return earliest;
   }
 
   /**

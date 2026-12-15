@@ -374,6 +374,99 @@ describe("a raise in each stage of the boundary", () => {
     await checked;
   });
 
+  // The quiesce stage cuts on what the quiesce reports (`deadlineExpired`), never on what its clock reads when it returns.
+  it("an incomplete quiesce that does not name the deadline carries no cut, though the clock already reads past the bound", async t => {
+    const gate = defer();
+    const { safety } = virtualSafety(t, 83, {
+      quiesce: async () => { await gate.promise; return { kind: "incomplete", errors: [{ category: "protocol", message: "the epoch was poisoned during the wait" }] }; },
+      // The boundary's own timer never fires, so nothing but the quiesce result could name the deadline.
+      armDeadline: () => () => undefined,
+    });
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "quiesce");
+      assert.equal(error.wallCut, undefined, "the clock reads past the bound, but the quiesce did not end on it");
+      assert.equal(live.cuts.length, 0, "no bound was recorded as failing a step");
+      return true;
+    });
+    await settle();
+    t.mock.timers.tick(150);
+    gate.resolve();
+    await checked;
+  });
+
+  it("an incomplete quiesce that names the deadline carries its cut, though the clock still reads one millisecond before the bound", async t => {
+    const gate = defer();
+    const { safety } = virtualSafety(t, 84, {
+      quiesce: async () => {
+        await gate.promise;
+        return { kind: "incomplete", errors: [{ category: "protocol", message: "a callback never settled" }], deadlineExpired: true };
+      },
+      armDeadline: () => () => undefined,
+    });
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "quiesce");
+      assert.deepEqual(live.cuts, [{ bound: 100 }], "the live bound the quiesce ran on");
+      assert.equal(error.wallCut, live.cuts[0]);
+      return true;
+    });
+    await settle();
+    t.mock.timers.tick(99);
+    gate.resolve();
+    await checked;
+  });
+
+  /** A real registry and safety whose boundary timer never fires and whose clock the test sets; the registry's own wait timer is virtual. */
+  function realQuiesce(t: TestContext, epoch: number) {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const registry = new ExecutionRegistry(newLocalExecutionEpoch(epoch));
+    assert.equal(registry.reserveLaunch("provider").kind, "reserved");
+    const clock = { now: 0 };
+    const safety = createCodexExecutionSafety(registry, async () => new FakeRoot("boundary_action"), undefined, undefined, undefined,
+      () => () => undefined, () => clock.now);
+    return { registry, safety, clock };
+  }
+
+  it("a real quiesce wait that ends on its own timer carries the cut even when the clock reads before the bound", async t => {
+    const { safety, clock } = realQuiesce(t, 85);
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "quiesce");
+      assert.deepEqual(live.cuts, [{ bound: 100 }]);
+      assert.equal(error.wallCut, live.cuts[0]);
+      return true;
+    });
+    await settle();
+    clock.now = 99;
+    t.mock.timers.tick(100);
+    await checked;
+  });
+
+  it("a real quiesce wait the epoch's poison ended carries no cut even when the clock reads past the bound", async t => {
+    const { registry, safety, clock } = realQuiesce(t, 86);
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "quiesce");
+      assert.equal(error.errors[0]?.message, "an unrelated fault during the wait");
+      assert.equal(error.wallCut, undefined);
+      assert.equal(live.cuts.length, 0);
+      return true;
+    });
+    await settle();
+    clock.now = 150;
+    registry.poison({ category: "protocol", message: "an unrelated fault during the wait" });
+    await checked;
+  });
+
   it("reap ending before the old deadline: the action then runs past it on the raised deadline", async t => {
     const gate = defer();
     const { safety } = virtualSafety(t, 74, {

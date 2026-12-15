@@ -88,6 +88,55 @@ describe("EvalWall cuts", () => {
     assert.equal(wall.cutOf(cycle), undefined);
   });
 
+  // A step ended at the bound that failed it; a failure that names several cuts (the boundary's own timer is at a later bound
+  // than the one that stopped the step) is that step's, so the earliest cut it carries is the one that ended it.
+  test("a failure naming several cuts returns the earliest, whichever field carries it", () => {
+    const { wall } = wallAt(D0);
+    wall.extend(D1, iso(D1, "456"));
+    wall.extend(D2, iso(D2));
+    const early = wall.recordCut("child", D0);
+    const middle = wall.recordCut("quiesce", D1);
+    const late = wall.recordCut("timer", D2);
+    class ChildTimeout extends Error {}
+    const child = new ChildTimeout("the child's wait ended at its own bound");
+    wall.carry(child, "child", D0);
+    const failure = (fields: object) => Object.assign(new Error("boundary"), fields);
+    assert.equal(wall.cutOf(failure({ wallCut: late, actionError: child })), wall.cutOf(child), "the boundary's later cut does not outrank the child's earlier one");
+    assert.equal(wall.cutOf(failure({ wallCut: late, actionError: child }))?.deadline.text, iso(D0, "123"));
+    assert.equal(wall.cutOf(failure({ wallCut: late, actionError: failure({ wallCut: early }) })), early);
+    assert.equal(wall.cutOf(failure({ wallCut: early, actionError: failure({ wallCut: late }) })), early, "nor does field order decide it");
+    assert.equal(wall.cutOf(failure({ wallCut: late, cause: failure({ actionError: middle }) })), middle, "a cause is looked at too");
+    assert.equal(wall.cutOf(failure({ wallCut: late, actionError: middle, cause: early })), early, "all three fields are compared");
+    assert.equal(wall.cutOf(failure({ wallCut: middle, actionError: late })), middle);
+  });
+
+  test("two cuts at one bound go to the first found, and cuts a sub-millisecond apart still order", () => {
+    const { wall } = wallAt(D0);
+    const first = wall.recordCut("a", D0);
+    wall.extend(D0, iso(D0, "456"));
+    const second = wall.recordCut("b", D0);
+    assert.equal(first.deadline.ms, second.deadline.ms, "one millisecond");
+    assert.notEqual(first.deadline.text, second.deadline.text);
+    const failure = (fields: object) => Object.assign(new Error("boundary"), fields);
+    assert.equal(wall.cutOf(failure({ wallCut: second, actionError: first })), first, "the earlier text of the same millisecond wins");
+    assert.equal(wall.cutOf(failure({ wallCut: first, actionError: second })), first);
+    const sameBound = wall.recordCut("c", D0);
+    assert.equal(sameBound.deadline.text, second.deadline.text);
+    assert.equal(wall.cutOf(failure({ wallCut: second, actionError: sameBound })), second, "a tie goes to the first found: wallCut, actionError, cause");
+    assert.equal(wall.cutOf(failure({ actionError: sameBound, cause: second })), sameBound);
+  });
+
+  test("an earlier cut beyond the depth limit is not looked for, so the nearer later cut stands", () => {
+    const { wall } = wallAt(D0);
+    wall.extend(D1, iso(D1, "456"));
+    const early = wall.recordCut("child", D0);
+    const late = wall.recordCut("timer", D1);
+    let deep: unknown = early;
+    for (let i = 0; i < 6; i++) deep = new Error("wrapper", { cause: deep });
+    assert.equal(wall.cutOf(Object.assign(new Error("boundary"), { wallCut: late, actionError: deep })), late,
+      "the earlier cut is beyond the depth limit, so only the later one is found");
+  });
+
   test("carry makes someone else's typed error carry a cut without changing the error", () => {
     const { wall } = wallAt(D0);
     class ScopeExpired extends Error { constructor() { super("recovery deadline exhausted"); this.name = "ScopeExpired"; } }
