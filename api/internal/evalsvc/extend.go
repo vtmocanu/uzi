@@ -327,7 +327,7 @@ func (s *Service) extendOnce(ctx context.Context, owner, id uuid.UUID, attempt i
 
 	// 9. The writes: the ledger row, the deadline move and its backstop, then one pending delivery per moved trial.
 	ext, err := q.CreateEvalWallExtension(ctx, store.CreateEvalWallExtensionParams{
-		EvalID: id, Seconds: seconds, WallSecondsAfter: int32(after), IdempotencyKey: key, CreatedBy: owner,
+		EvalID: id, Seconds: seconds, WallSecondsAfter: int32(after), IdempotencyKey: key, CreatedBy: owner, //nolint:gosec // G115: after <= workerTimerMaxWallSeconds (2,073,600), refused above.
 	})
 	if err != nil {
 		return err

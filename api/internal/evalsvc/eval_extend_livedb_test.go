@@ -763,7 +763,7 @@ func TestEvalExtendIdempotencyLiveDB(t *testing.T) {
 		}
 		f.configure(func(c *WallExtensionConfig) { c.Enabled = true })
 		_, err = f.extend(3600, "other")
-		wantRefusal(t, err, ReasonExtendCapDisabled)
+		_ = wantRefusal(t, err, ReasonExtendCapDisabled)
 		if got := len(f.ledger()); got != 1 {
 			t.Fatalf("ledger rows = %d, want the one accepted request", got)
 		}
@@ -1211,8 +1211,8 @@ func TestEvalExtendViewTakesNoSecondPoolConnectionLiveDB(t *testing.T) {
 	t.Run("Report", func(t *testing.T) {
 		setPct("70")
 		report, err := f.svc.Report(within(t), f.owner, f.evalID)
-		if err != nil || report.View.NearLimitPercent != 70 {
-			t.Fatalf("Report = near_limit_percent %d, %v; want 70", report.View.NearLimitPercent, err)
+		if err != nil || report.NearLimitPercent != 70 {
+			t.Fatalf("Report = near_limit_percent %d, %v; want 70", report.NearLimitPercent, err)
 		}
 	})
 	t.Run("Extend and the view it returns", func(t *testing.T) {
