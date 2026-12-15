@@ -2535,7 +2535,8 @@ export class FakeApi {
         const rowStatus = this.ownershipByRun.get(runId)?.status ?? this.rowStatusByRun.get(runId) ?? "claimed";
         if (rowStatus === "paused") return send(res, 200, { run: { id: runId, status: "paused" } });
         if (rowStatus !== "running") return send(res, 409, { run: { id: runId, status: rowStatus } });
-        this.setOwnershipStatus(runId, "paused", json.claim_generation as number, undefined, "budget_exhausted");
+        const generation = this.ownershipByRun.get(runId)?.generation ?? this.claimByRun.get(runId)?.claim_generation;
+        this.setOwnershipStatus(runId, "paused", generation, undefined, "budget_exhausted");
         // SetRunWallPark also settles the run's pending `wall` pause input (its consumed_wall CTE) and clears
         // pause_mode, so the next claim is neither handed the stale request nor seeded with it.
         this.settleWallInputs(runId);
@@ -2685,7 +2686,10 @@ export class FakeApi {
         return send(res, 409, { disposition: "stale_claim", run: { id: runId, status: owned.status } });
       if (owned.status === "paused" && this.holdReasonOf(runId) === "budget_exhausted" &&
           (body.status === "awaiting_approval" || body.status === "awaiting_input"))
-        return send(res, 409, { applied: false, run: { id: runId, status: owned.status } });
+        return send(res, 409, {
+          ...(body.require_running ? { applied: false } : {}),
+          run: { id: runId, status: owned.status, hold_reason: "budget_exhausted" },
+        });
       if (owned.status === "queued" && (body.status === "running" ||
           (wallGeneration === owned.generation && (body.status === "awaiting_approval" || body.status === "awaiting_input"))))
         return send(res, 409, { applied: false, run: { id: runId, status: owned.status } });

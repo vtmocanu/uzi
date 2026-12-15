@@ -857,6 +857,30 @@ describe("RunRunner — a wall trip during a planning turn (issue #5155)", () =>
     assert.equal(mrCalls.length, 0);
   });
 
+  it("the wall park model refuses delayed gate reports without changing the saved row", async () => {
+    const { claim } = await parkMidTurn(515546);
+    const runId = claim.run_id;
+    client.protocolFeatures = ["claim_generation_fence"];
+    const required = await client.reportState(runId, {
+      status: "awaiting_input", open_question_id: "stale-question", require_running: true,
+      claim_generation: 1, session_id: "stale-question-session",
+    });
+    assert.equal(required.status, "paused");
+    assert.equal(required.holdReason, "budget_exhausted");
+    assert.equal(required.applied, false);
+    const gate = await client.reportState(runId, {
+      status: "awaiting_approval", plan_md: "# Late plan",
+      claim_generation: 1, session_id: "stale-gate-session",
+    });
+    assert.equal(gate.status, "paused");
+    assert.equal(gate.holdReason, "budget_exhausted");
+    assert.equal(gate.applied, false);
+    assert.equal(api.sessionOf(runId), "session-1");
+    assert.equal(gates(runId).length, 0);
+    api.extendRun(runId);
+    assert.equal(api.claimFromState(claim).resume_phase, undefined);
+  });
+
   it("the wall reclaim model only delivers an explicitly proven newer session that still matches the row", async () => {
     const { claim } = await parkMidTurn(515545);
     const runId = claim.run_id;
