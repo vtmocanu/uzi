@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -141,7 +143,9 @@ func (s *Service) AckEvalWall(ctx context.Context, wkr store.Worker, runID uuid.
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := store.New(tx)
-	// Worker, then the eval's owner, eval, usage and run locks: the order every eval trial writer takes.
+	// Worker, then lockEvalTrial's owner, eval, usage, run and trial locks. The owner's extend writer takes only
+	// the eval row, then the run rows, then the trial rows: no worker, owner or usage lock. The order the two
+	// share is the eval row before any run row, which is what serializes this acknowledgement with an extend.
 	worker, err := q.GetWorkerForUpdate(ctx, wkr.ID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrStaleClaim
@@ -178,6 +182,111 @@ func (s *Service) AckEvalWall(ctx context.Context, wkr store.Worker, runID uuid.
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// evalWallExtensionUnapplied is the reason of an infra_failure trial that ran under a shorter wall than the
+// server's: an owner extension it never acknowledged (its delivery row is pending, or failed by a refused
+// acknowledgement) moved the deadline past the one the worker stopped at. Such a trial leaves the comparison
+// denominator like worker_lost does. A worker never sends it; the server writes it.
+const evalWallExtensionUnapplied = "wall_extension_unapplied"
+
+// validateEvalWallStoppedShape is the 400 for eval_wall_stopped_at on anything but a failed report whose reason is
+// wall_exceeded. The run-kind half (an eval trial only) is checked where the owned run is read.
+func validateEvalWallStoppedShape(req StateRequest) error {
+	if req.EvalWallStoppedAt == nil {
+		return nil
+	}
+	if req.State != "failed" || req.FailureReason == nil || *req.FailureReason != evalWallExceeded {
+		return fmt.Errorf("%w: eval_wall_stopped_at is valid only on a failed %s report", ErrInvalidState, evalWallExceeded)
+	}
+	return nil
+}
+
+// isEvalWallReport reports a worker's wall report: a failed report whose reason is wall_exceeded.
+func isEvalWallReport(req StateRequest) bool {
+	return req.State == "failed" && req.FailureReason != nil && *req.FailureReason == evalWallExceeded
+}
+
+// evalWallDelivery is one extension delivery row of a trial at its active claim generation (the fields are
+// exported only so pgx.RowToStructByPos scans them).
+type evalWallDelivery struct {
+	Target time.Time
+	State  string
+}
+
+// evalWallDeliveries reads the locked trial's delivery rows at the run's current claim generation, under the run
+// lock the caller holds. The extend (migration 00617 writer contract), the acknowledgement and the claim finish
+// each write these rows under that same run lock.
+func (l lockedEvalTrial) evalWallDeliveries(ctx context.Context, tx pgx.Tx) ([]evalWallDelivery, error) {
+	rows, err := tx.Query(ctx, `SELECT target_deadline_at, state FROM eval_wall_extension_deliveries
+		WHERE trial_id = $1 AND claim_generation = $2`, l.trial.ID, l.run.ClaimGeneration)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[evalWallDelivery])
+}
+
+// evalWallOutcome is the one classification of a wall that ended on the locked trial's active claim (issue
+// #5142). reported is a worker's wall report (failed, wall_exceeded), classified by the deadline the worker
+// stopped at and never by arrival time: stoppedAt is its eval_wall_stopped_at string when it sent one. A false
+// reported is a wall the server observed (register, sweep, a non-wall report on an expired trial), which only a
+// refused acknowledgement can turn into wall_extension_unapplied. The caller decides WHEN the wall applies
+// (expired, or a wall report); this decides what it is.
+//
+//   - a stopped deadline equal to the locked deadline is wall_exceeded; a later or unparsable one is the
+//     worker's own failure; an earlier one is the worker's failure when it acknowledged a later deadline (an
+//     applied row), wall_extension_unapplied when only an unacknowledged row (pending or failed) targets later,
+//     and the worker's failure when no row does;
+//   - a report without the field is wall_extension_unapplied when a row of this generation is pending or failed
+//     (the report cannot say which deadline it stopped at), wall_exceeded otherwise;
+//   - a wall the server observed is wall_extension_unapplied only for a failed row, wall_exceeded otherwise: a
+//     pending row (a lost ack, an undelivered extension) does not change it.
+func (l lockedEvalTrial) evalWallOutcome(ctx context.Context, tx pgx.Tx, reported bool, stoppedAt *string) (status, reason string, err error) {
+	rows, err := l.evalWallDeliveries(ctx, tx)
+	if err != nil {
+		return "", "", err
+	}
+	status, reason = classifyEvalWall(rows, l.trial.WallDeadlineAt.Time, reported, stoppedAt)
+	return status, reason, nil
+}
+
+func classifyEvalWall(rows []evalWallDelivery, current time.Time, reported bool, stoppedAt *string) (status, reason string) {
+	hasState := func(states ...string) bool {
+		return slices.ContainsFunc(rows, func(d evalWallDelivery) bool { return slices.Contains(states, d.State) })
+	}
+	switch {
+	case !reported:
+		if hasState("failed") {
+			return "infra_failure", evalWallExtensionUnapplied
+		}
+		return "failed", evalWallExceeded
+	case stoppedAt == nil:
+		if hasState("pending", "failed") {
+			return "infra_failure", evalWallExtensionUnapplied
+		}
+		return "failed", evalWallExceeded
+	}
+	stopped, err := parseEvalWallInstant(*stoppedAt)
+	current = current.UTC().Truncate(time.Microsecond)
+	switch {
+	case err != nil || stopped.After(current):
+		return "failed", evalTrialFailed
+	case stopped.Equal(current):
+		return "failed", evalWallExceeded
+	}
+	// The worker stopped before the locked deadline: judge it against the rows that targeted a later one.
+	targetsLater := func(applied bool) bool {
+		return slices.ContainsFunc(rows, func(d evalWallDelivery) bool {
+			return d.Target.After(stopped) && (d.State == "applied") == applied
+		})
+	}
+	switch {
+	case targetsLater(true):
+		return "failed", evalTrialFailed
+	case targetsLater(false):
+		return "infra_failure", evalWallExtensionUnapplied
+	}
+	return "failed", evalTrialFailed
 }
 
 // settleEvalWallDeliveriesAtClaim runs in the claim finish transaction of an eval trial, under the run and
