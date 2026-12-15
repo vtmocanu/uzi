@@ -840,6 +840,14 @@ export interface RunContext {
    */
   clearWallMode?(): void;
   /**
+   * Issue #5155: true when a held-state credential switch is pending for this claim (steering's
+   * pendingCredentialSwitchOp for the flight's own generation). The Claude planning turn reads it after a
+   * REFUSED wall park, before re-driving, so a switch that landed during the park round-trip is served
+   * first instead of re-driving a turn on the old credential. Absent on the stub/test executors => no
+   * pending switch is ever reported.
+   */
+  credentialSwitchPending?(): boolean;
+  /**
    * PRD #1190 rework (N2): register a RE-ARMABLE interrupt (steering.onPauseNow) the steering
    * channel invokes on EVERY `now` pause, so a second `now` after a declined park still drops the
    * in-flight turn — the shared abort controller only fires once. The executor passes a callback
@@ -1133,6 +1141,12 @@ export interface ExecutorResult {
    *  retires the clone while preserving the HOME. Absent on every normal completion and on a give-up
    *  (which CONTINUES the run). StubExecutor never sets it. */
   switchReleased?: boolean;
+  /** Issue #5155: set together with `walled` or `completionHeld` when the run-end join of the guarded
+   *  command lane failed after a PLANNING stop. The stop is kept (the result is returned instead of the
+   *  join failure being rethrown) and the runner then treats the lane's commands as unsettled: it records
+   *  the settlement receipt as failed and keeps the guarded inventory open, so the retained clone and
+   *  session are never declared quiescent on the strength of this flight. Claude only; Codex never sets it. */
+  laneUnsettled?: boolean;
 }
 
 /**

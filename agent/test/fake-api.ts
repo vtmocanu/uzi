@@ -466,6 +466,9 @@ export class FakeApi {
   private readonly iterationParkCommits = new Map<string, Record<string, unknown>>();
   private wallParkStatus = "paused";
   private wallParkHttpStatus = 200;
+  /** Issue #5155: opt in to the api's row rule for the wall-park endpoint (see the handler): an applied park
+   *  moves a `running` row to `paused` / `budget_exhausted`; any other row refuses and answers its own status. */
+  modelWallParkRow = false;
   private wallParkLoseFirstReply = false;
   private wallParkCommitted = false;
   readonly ownershipRequests: string[] = [];
@@ -2426,6 +2429,17 @@ export class FakeApi {
         return;
       }
       if (this.wallParkCommitted) return send(res, 200, { run: { id: runId, status: "paused" } });
+      // Issue #5155 (opt-in, modelWallParkRow): the api's SetRunWallPark applies only to a `running` row, so a
+      // run held at claimed, awaiting_approval or any other status refuses the park and answers the row's own
+      // status, while an applied park moves the row to `paused` with the budget_exhausted hold. An already
+      // paused row answers 200/paused (idempotent). Off by default: the scripted answers below stand.
+      if (this.modelWallParkRow) {
+        const rowStatus = this.ownershipByRun.get(runId)?.status ?? this.rowStatusByRun.get(runId) ?? "claimed";
+        if (rowStatus === "paused") return send(res, 200, { run: { id: runId, status: "paused" } });
+        if (rowStatus !== "running") return send(res, 409, { run: { id: runId, status: rowStatus } });
+        this.setOwnershipStatus(runId, "paused", json.claim_generation as number, undefined, "budget_exhausted");
+        return send(res, 200, { run: { id: runId, status: "paused" } });
+      }
       if (this.wallParkHttpStatus !== 200 && this.wallParkHttpStatus !== 409) {
         return send(res, this.wallParkHttpStatus, { error: "run not found for this worker" });
       }

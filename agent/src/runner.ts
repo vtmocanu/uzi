@@ -12001,6 +12001,7 @@ export class RunRunner {
       // the finally preserves HOME and clone. Every completionHeld result reaches here via
       // executeClaim's finalize-boundary bypass, including an ambiguous hold delivery.
       if (result.completionHeld) {
+        this.retainUnsettledPlanningLane(flight, executor, result, runLog);
         await executor.closeAndSettlePlanSummary?.();
         executor.killAgentTree?.();
         await closeBatcher().catch(() => undefined);
@@ -12039,6 +12040,7 @@ export class RunRunner {
       // an undeliverable park still arrives inside the boundary. Keyed on the executor's result so no
       // non-wall path can reach this branch.
       if (result.walled) {
+        this.retainUnsettledPlanningLane(flight, executor, result, runLog);
         await executor.closeAndSettlePlanSummary?.();
         executor.killAgentTree?.();
         await closeBatcher().catch(() => undefined);
@@ -20376,6 +20378,11 @@ export class RunRunner {
       // in the window, so the run continues) — else the next loop boundary would re-route to the
       // wall seam. Delegates to the steering channel; a no-op when no wall is pending.
       clearWallMode: () => steering.clearWallMode(),
+      // Issue #5155: a credential switch is pending on this claim (the steering channel latched it and has not
+      // settled it). The executor reads it after a REFUSED planning wall park, so a switch that landed during
+      // the park round-trip is handled before another provider turn. False inside a revision's defer window by
+      // design: steering holds the switch there and re-delivers it when the window closes.
+      credentialSwitchPending: () => steering.pendingCredentialSwitch() !== undefined,
       // PRD #1226 M3 (D1/D2): this run is INTERLOCKED when the claim's WORKER-ONLY
       // completion_contract_version is non-null. The executor then runs the structural completion
       // protocol on signal_done instead of finalizing directly. false/absent (legacy run, rollout
@@ -26490,6 +26497,28 @@ export class RunRunner {
     if (!receipt) return;
     receipt.confirmed = confirmed;
     receipt.failed ||= !confirmed;
+  }
+
+  /**
+   * Issue #5155: a planning-phase wall park or completion hold whose executor could not join its guarded
+   * command lane at run end (ExecutorResult.laneUnsettled). The stop itself stands (the park or hold sink
+   * already reported or retained it), but the earlier settle confirmation no longer holds: record the
+   * command settlement as failed, so the evidence receipt is not trusted, and keep the generation's guarded
+   * inventory open (flight-local, never persisted) so the flight's own guarded-inventory settle and the
+   * recovery-generation settle leave it for a later claim. A result without the flag changes nothing.
+   */
+  private retainUnsettledPlanningLane(
+    flight: RunFlight,
+    executor: Executor,
+    result: ExecutorResult,
+    runLog: Logger,
+  ): void {
+    if (!result.laneUnsettled) return;
+    this.observeCommandSettlement(executor, false);
+    flight.keepGuardedInventoryOpen = true;
+    runLog.warn("guarded command lane did not settle after a planning stop; keeping the guarded inventory open", {
+      run_id: flight.runId,
+    });
   }
 
   private archiveAccepted(flight: RunFlight, record: RecoveryRecord): void {

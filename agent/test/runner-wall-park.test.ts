@@ -5,18 +5,24 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
-import { type ExecutorResult, type RunContext, type WallParkOutcome } from "../src/executor.js";
+import { type Executor, type ExecutorResult, type RunContext, type WallParkOutcome } from "../src/executor.js";
+import type { ClaimResponse } from "../src/protocol.js";
 import { RunRunner, type ExecutorFactory } from "../src/runner.js";
 import { nullLogger } from "./helpers.js";
+import { mockCommittedTracking } from "./runner-tracking-fixture.js";
 import {
   api,
   client,
   fakeGitlab,
   git,
   gitlabClaim,
+  homeDir,
   installHarness,
+  runnerWith,
   worktreeDirFor,
 } from "./runner-harness.js";
+import { providerFixture } from "./plan-revision-provider-fixture.js";
+import { freshClaim, newApi, row, send } from "./gate-revision-harness.js";
 
 installHarness();
 
@@ -505,5 +511,215 @@ describe("3282 refused wall history delivery", () => {
       ...(Number.isSafeInteger(count) && count >= 0 ? { completionAttempts: count } : {}) });
     assert.equal(second!, undefined);
     assert.equal(api.wallParkRequests.length, 1);
+  });
+});
+
+// ── Issue #5155: a planning stop whose guarded command lane did not settle ───────────────────────────
+//
+// The Claude executor keeps a planning-phase `walled` / `completionHeld` result when its run-end lane join
+// fails and marks it `laneUnsettled`. The stop itself stands (the park or hold sink already reported or
+// retained it, so there is no terminal report and no finalization), but the earlier settle confirmation no
+// longer holds: the runner records the command settlement as failed and keeps the guarded inventory open.
+
+/** The flight fields these tests read. `RunFlight` is the runner's own type; only its observable state is read. */
+interface FlightProbe {
+  keepGuardedInventoryOpen: boolean;
+  evidenceCommands?: { confirmed: boolean; failed: boolean };
+  preserveRecoveryClone: boolean;
+  preserveSession: boolean;
+}
+
+/** Capture the RunFlight the runner passes to its own sink, with a Reflect wrapper that still calls the original
+ *  (the codex-executor.test.ts reportGenericFailure wrapper is the precedent). */
+function captureFlight(runner: RunRunner, method: "enterWallPark" | "enterCompletionHold"): { flight?: FlightProbe } {
+  const seen: { flight?: FlightProbe } = {};
+  const original = Reflect.get(runner, method).bind(runner) as (flight: FlightProbe, ...rest: unknown[]) => Promise<unknown>;
+  Reflect.set(runner, method, async (flight: FlightProbe, ...rest: unknown[]) => {
+    seen.flight = flight;
+    return original(flight, ...rest);
+  });
+  return seen;
+}
+
+describe("RunRunner — a planning stop whose guarded lane did not settle (issue #5155)", () => {
+  const WALL = "run exceeded its wall-clock timeout";
+  const HEAD = "cafef00dcafef00dcafef00dcafef00dcafef00d";
+
+  for (const stop of ["walled", "completionHeld"] as const) for (const unsettled of [true, false]) {
+    it(`${stop}${unsettled ? " + laneUnsettled keeps the guarded inventory open and fails the settlement receipt" : " (control) leaves both untouched"}`, async () => {
+      const { gitlab, calls: mrCalls } = fakeGitlab();
+      const homeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "uzi-5155-lane-"));
+      const { restore } = spyPublish();
+      const iid = 515500 + (stop === "walled" ? 0 : 10) + (unsettled ? 1 : 0);
+      const outcomes: unknown[] = [];
+      let settlements = 0;
+      // A guarded lane that settled when the sink asked, and only failed at the executor's own run-end join.
+      const executor: Executor = {
+        settleWorkerCommands: async () => { settlements++; return { confirmed: true }; },
+        run: async (ctx: RunContext): Promise<ExecutorResult> => {
+          fs.mkdirSync(path.join(homeRoot, ctx.runId), { recursive: true });
+          commitInTree(ctx.worktreePath, "WORK.txt", "planning work retained at the wall\n");
+          await ctx.checkpoint?.({ reap: false });
+          if (stop === "walled") {
+            outcomes.push(await ctx.parkForWall?.({ completedCount: 0 }));
+            return { branch: ctx.branch, walled: { reason: WALL }, ...(unsettled ? { laneUnsettled: true } : {}) };
+          }
+          git.worktreeStatus = (async () => []) as typeof git.worktreeStatus;
+          mockCommittedTracking(git, HEAD);
+          git.verifyRunnerTrackingCovers = (async () => true) as typeof git.verifyRunnerTrackingCovers;
+          git.trackingTip = (async () => HEAD) as typeof git.trackingTip;
+          git.checkpointPack = (async () => null) as typeof git.checkpointPack;
+          outcomes.push(await ctx.enterCompletionHold?.(WALL, { allowDegradedCapture: true }));
+          return { branch: ctx.branch, completionHeld: { reason: WALL }, ...(unsettled ? { laneUnsettled: true } : {}) };
+        },
+      };
+      // The wall park's reply is lost (a 404 reclaim answer): the outcome is undeliverable and nothing terminal is sent.
+      if (stop === "walled") api.setWallParkResponse("paused", 404);
+      else api.setCompletionHoldResponse("paused", 200);
+      const claim = gitlabClaim(iid);
+      const runner = runnerWithGit((runId) => ({ executor, homeDir: path.join(homeRoot, runId) }), gitlab);
+      const seen = captureFlight(runner, stop === "walled" ? "enterWallPark" : "enterCompletionHold");
+      try {
+        await runner.execute(claim);
+        assert.deepEqual(outcomes, [stop === "walled" ? "undeliverable" : true]);
+        const flight = seen.flight;
+        assert.ok(flight, "the sink saw the run's flight");
+        assert.equal(flight.keepGuardedInventoryOpen, unsettled, "the guarded inventory stays open exactly when the lane did not settle");
+        assert.equal(flight.evidenceCommands?.failed, unsettled, "the command-settlement receipt is failed exactly when the lane did not settle");
+        assert.ok(settlements > 0, "the sink settled the lane before the executor's result");
+        // The stop itself stands either way: no terminal report, no finalization, work kept.
+        const statuses = stateStatuses(claim.run_id);
+        assert.ok(!statuses.includes("failed") && !statuses.includes("completed"), JSON.stringify(statuses));
+        assert.equal(mrCalls.length, 0, "no merge request: finalization stayed skipped");
+        assert.equal(flight.preserveRecoveryClone, true);
+        assert.equal(flight.preserveSession, true);
+        assert.ok(fs.existsSync(path.join(homeRoot, claim.run_id)), "HOME retained");
+        assert.ok(fs.existsSync(worktreeDirFor(iid)), "clone retained");
+      } finally {
+        api.setWallParkResponse("paused", 200);
+        restore();
+        fs.rmSync(homeRoot, { recursive: true, force: true });
+      }
+    });
+  }
+});
+
+// ── Issue #5155: the planning phase takes the wall park through the real executor and runner ───────────
+//
+// The seeded wall is the durable half of the owner's request: a reclaim re-delivers `pause_pending` +
+// `pause_mode: "wall"`, and the plan gate holds the run at `awaiting_approval`, so the planning phase must
+// park before it asks the provider anything. The real SdkExecutor and RunRunner run against the fake api
+// with FakeApi.modelWallParkRow on (the api's SetRunWallPark applies only to a `running` row); only the
+// provider boundary is faked.
+
+describe("RunRunner — the executor's credential-switch probe (issue #5155)", () => {
+  // ctx.credentialSwitchPending is how a REFUSED planning wall park learns that a switch landed while the park
+  // was in flight: it reads the steering channel's latched switch, true from the trip until it settles.
+  it("credentialSwitchPending is true exactly while a switch is latched on the claim's steering channel", async () => {
+    const { gitlab } = fakeGitlab();
+    const claim = { ...gitlabClaim(515532), claim_generation: 3 };
+    const seen: Array<boolean | undefined> = [];
+    const runner = runnerWithGit(() => ({ executor: {
+      run: async (ctx: RunContext): Promise<ExecutorResult> => {
+        const channel = (runner as unknown as { activeRuns: Map<string, { steering: {
+          tripCredentialSwitch(generation: number, opId?: string): void;
+          settleCredentialSwitch(opId: string, outcome: "applied" | "gave_up" | "cleared"): void;
+        } }> }).activeRuns.get(ctx.runId)!.steering;
+        seen.push(ctx.credentialSwitchPending?.());
+        channel.tripCredentialSwitch(3, "op-5155");
+        seen.push(ctx.credentialSwitchPending?.());
+        channel.settleCredentialSwitch("op-5155", "gave_up");
+        seen.push(ctx.credentialSwitchPending?.());
+        return { branch: ctx.branch };
+      },
+    } }), gitlab);
+    await runner.execute(claim);
+    assert.deepEqual(seen, [false, true, false]);
+  });
+});
+
+/** Execute a claim whose flight must end on its own (at a park), failing fast and by name when it holds instead:
+ *  a planning phase that did not park would otherwise wait at the plan gate for the whole test timeout. */
+async function executeUntilItEnds(runner: RunRunner, claim: ClaimResponse, ms = 15_000): Promise<void> {
+  const ended = await Promise.race([
+    runner.execute(claim).then(() => "ended" as const),
+    new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), ms).unref()),
+  ]);
+  runner.shutdown();
+  assert.equal(ended, "ended", "the flight ended on its own at the park");
+}
+
+describe("RunRunner — a seeded wall parks the planning phase (issue #5155)", () => {
+  it("a reclaim with a pending wall parks before any provider turn: one wall_park, the row paused, nothing terminal", async () => {
+    api.modelWallParkRow = true;
+    const { gitlab, calls: mrCalls } = fakeGitlab();
+    const fixture = providerFixture("claude", () => ({ plan: "# never requested" }));
+    const claim = gitlabClaim(515530, { claim_generation: 1, pause_pending: true, pause_mode: "wall" });
+    await executeUntilItEnds(runnerWith(() => ({ executor: fixture.executor }), gitlab), claim);
+
+    assert.equal(fixture.starts.length, 0, "the provider was never asked");
+    assert.equal(api.wallParkRequests.length, 1, "exactly one wall_park report");
+    const statuses = stateStatuses(claim.run_id);
+    assert.ok(!statuses.includes("failed") && !statuses.includes("completed") && !statuses.includes("awaiting_approval"), JSON.stringify(statuses));
+    assert.equal((await client.getRunOwnership(claim.run_id)).status, "paused", "the api applied the park to the running row");
+    assert.equal(mrCalls.length, 0);
+    assert.ok(fs.existsSync(worktreeDirFor(515530)), "the clone is retained for the resume");
+    assert.ok(fs.existsSync(homeDir), "the run HOME is retained for the resume");
+  });
+
+  it("an undeliverable park report ends the planning flight nonterminal with clone and HOME retained", async () => {
+    api.setWallParkResponse("paused", 404);
+    const { gitlab, calls: mrCalls } = fakeGitlab();
+    const fixture = providerFixture("claude", () => ({ plan: "# never requested" }));
+    const claim = gitlabClaim(515531, { claim_generation: 1, pause_pending: true, pause_mode: "wall" });
+    await executeUntilItEnds(runnerWith(() => ({ executor: fixture.executor }), gitlab), claim);
+
+    assert.equal(fixture.starts.length, 0, "the provider was never asked");
+    assert.ok(api.wallParkRequests.length >= 1, "the park was attempted");
+    const statuses = stateStatuses(claim.run_id);
+    assert.ok(!statuses.includes("failed") && !statuses.includes("completed"), JSON.stringify(statuses));
+    assert.equal(mrCalls.length, 0);
+    assert.ok(fs.existsSync(worktreeDirFor(515531)), "the clone is retained");
+    assert.ok(fs.existsSync(homeDir), "the run HOME is retained");
+  });
+
+  // A reclaimed, cross-check-gated owner revision whose `running` report the api refuses keeps the row at
+  // `claimed` (then `awaiting_approval` once the retained gate is acknowledged). A stale wall request left
+  // pending across the presentation reaches the park before the revision turn, and the api refuses it for
+  // a row that is not `running`: the outcome is undeliverable, the flight ends nonterminal, and the owner's
+  // revision stays owed for a later reclaim. Nothing is failed and the provider is never asked.
+  it("a seeded wall on a reclaimed cross-check-gated owner revision is refused for the non-running row: nonterminal, zero provider turns", async () => {
+    const SOURCE = "# Source gate R";
+    const PRESENTATION = "00000000-0000-4000-8000-000000005155";
+    newApi();
+    api.planRevisionRetries = true;
+    client.protocolFeatures = [...client.protocolFeatures, "plan_revision_retry_v1"];
+    api.modelCrossCheckRunningRule = true;
+    api.modelWallParkRow = true;
+    const claim = freshClaim(2, {
+      auto_approve: false, plan_cross_check_gated: true, resume_phase: "awaiting_approval", plan_md: SOURCE,
+      plan_approved: false, resume_plan_at: new Date(Date.now() - 60_000).toISOString(),
+      resume_gate_revision: 2, resume_gate_presentation_id: PRESENTATION,
+      pause_pending: true, pause_mode: "wall",
+    });
+    const id = claim.run_id;
+    api.seedGate(id, { revision: 2, presentationId: PRESENTATION, payload: { plan_md: SOURCE } });
+    api.setOwnershipStatus(id, "claimed", 2);
+    const [owed] = send(id, row("revise_plan", "Please add a rollback section 5155", { gate_binding: "bound", gate_revision: 2 }));
+    const fixture = providerFixture("claude", () => ({ plan: "# revised" }));
+    const { gitlab, calls: mrCalls } = fakeGitlab();
+    const flight = runnerWith(() => ({ executor: fixture.executor }), gitlab, undefined, nullLogger(), {
+      planRevisionRetryPolicy: { random: () => 0, sleep: async () => {} },
+    });
+    await executeUntilItEnds(flight, claim);
+
+    assert.equal(fixture.starts.length, 0, "the provider was never asked");
+    assert.ok(api.wallParkRequests.length >= 1, "the park was attempted");
+    const statuses = stateStatuses(id);
+    assert.ok(!statuses.includes("failed") && !statuses.includes("completed"), JSON.stringify(statuses));
+    assert.equal(api.isApplied(id, owed!.id), false, "the owner's revision stays owed for the next reclaim");
+    assert.equal(mrCalls.length, 0);
+    assert.ok(fs.existsSync(worktreeDirFor(Number(claim.issue_iid))), "the clone is retained");
+    assert.ok(fs.existsSync(homeDir), "the run HOME is retained");
   });
 });
