@@ -889,3 +889,18 @@ silently. Decisions:
 - **Brief.** The single-grade brief, shared by Claude and Codex single-grade reviewers, now ends "Reply with the JSON object only, no prose and no code fence: …". It has the same byte length as before, so the API's grader prompt budget is unchanged, and the API's copy in `api/internal/evalgrade/contract.go` carries the same text. A pairwise comparison keeps its own brief.
 
 **Evidence.** The regression tests are in `agent/test/claude-cross-check-grade.test.ts` and `agent/test/eval-grade-tree.test.ts`. Hosted acceptance of a vendor grade through the carrier is pending and not verified here.
+
+## Amendment 2026-12-15 — #5160: placement severity in the plan checker brief
+
+**Context.** Plan checks spent revision rounds on error findings about harmless tool-file placement: the worker's own per-claim `GOTMPDIR` leaf (`agent/src/go-work.ts`) and npm debug logs left in npm's own location. The shared scratch placement fact states where run artifacts belong but gave the checker no severity for these cases.
+
+**Decision.** The plan checker brief (`crossCheckBrief`, both checker families) gains one paragraph directly after the scratch placement fact:
+
+- An explicit placement requirement from the issue, a PRD it links, or the run owner (verified through owner steering) takes precedence over both exceptions, including for the inherited `GOTMPDIR`.
+- When the worker sets `GOTMPDIR` (a Claude run's managed `.uzi-go-work/g<N>` leaf under the run HOME), leaving it in place is not a finding and the plan need not relocate it. A demonstrated effect of the plan's own use of it is still judged.
+- Incidental output a tool or a canonical `task` recipe writes to its own existing location (for example npm debug logs) is at most a warning and alone never justifies REVISE or BLOCK, when repository evidence establishes that it is tool-managed and that its location preserves validation, isolation, credentials and cleanup. Without that evidence the ordinary rule applies.
+- A placement that affects one of those four, a placement that breaks an explicit requirement, and the plan's own artifacts (redirected logs, exports, mutation copies) outside `.uzi/scratch/` stay errors.
+
+**Unchanged.** The scratch placement fact itself, the lead and subagent prompts, the code checker brief, the round cap, the human gate, verdict parsing and all server handling of severities. This is an instruction change only.
+
+**Evidence.** `agent/test/plan-cross-check-guidance.test.ts` pins every clause for both tool families and `fixtures/plan-cross-check/cases.json` carries the harmless and still-error cases. These tests check the instructions, not a model's verdicts; no convergence improvement is measured. Replaying the affected checked rounds against the released brief is pending owner acceptance.
