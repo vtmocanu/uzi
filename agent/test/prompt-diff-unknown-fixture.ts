@@ -40,14 +40,18 @@ export const issuesClaim = (overrides: Partial<ClaimResponse> = {}): ClaimRespon
 
 /** A StubExecutor (a real commit, so the branch fetches back) that also returns the summary and,
  *  optionally, the structured proposal. */
-export function summaryExecutor(withProposal: boolean, summary: string | undefined = SUMMARY): Executor {
+export function summaryExecutor(withProposal: boolean, summary: string | null = SUMMARY): Executor {
   const stub = new StubExecutor(nullLogger());
   return {
-    run: async (ctx) => ({
-      ...(await stub.run(ctx)),
-      ...(summary === undefined ? {} : { summary }),
-      ...(withProposal ? { proposal: PROPOSAL } : {}),
-    }),
+    run: async (ctx) => {
+      // The stub may carry its own summary; an absent one must be truly absent.
+      const { summary: _stubSummary, ...rest } = await stub.run(ctx);
+      return {
+        ...rest,
+        ...(summary === null ? {} : { summary }),
+        ...(withProposal ? { proposal: PROPOSAL } : {}),
+      };
+    },
   };
 }
 
@@ -112,6 +116,16 @@ export function assertNoSummaryInMessages(runId: string): void {
   for (const needle of [SUMMARY_MARKER, PROPOSAL.title, PROPOSAL.body, FORGE_PAT]) {
     assert.ok(!text.includes(needle), `no emitted message carries ${needle}`);
   }
+}
+
+/** The worker's own status line announcing the stop; emitted immediately before the terminal report. */
+export const STOP_STATUS_TEXT = "prompt run could not compute its diff";
+
+/** The seq the api stored for the stop status line (fails when it never arrived). */
+export function stopStatusSeq(runId: string): number {
+  const m = api.messages(runId).find((x) => JSON.stringify(x).includes(STOP_STATUS_TEXT));
+  assert.ok(m, "the stop status line reached the api");
+  return m.seq;
 }
 
 /** The highest message seq the api received for the run (0 when none). */

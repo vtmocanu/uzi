@@ -26,6 +26,7 @@ import {
   failedWires,
   issuesClaim,
   lastMessageSeq,
+  stopStatusSeq,
   summaryExecutor,
   unknownDiff,
 } from "./prompt-diff-unknown-fixture.js";
@@ -81,7 +82,13 @@ describe("issues-mode prompt run with an unknown diff: terminal delivery (#5157)
     const { outbox } = await mkOutbox();
     unknownDiff();
     const claim = issuesClaim({ claim_generation: GEN });
-    api.failStateWhen(claim.run_id, (b) => b.status === "failed", { httpStatus: 409, runStatus: "running" });
+    // The predicate runs when the first failed report ARRIVES: record what the api had stored by then.
+    let seqAtFirstFailed = -1;
+    api.failStateWhen(claim.run_id, (b) => {
+      if (b.status !== "failed") return false;
+      seqAtFirstFailed = lastMessageSeq(claim.run_id);
+      return true;
+    }, { httpStatus: 409, runStatus: "running" });
     await runner(summaryExecutor(true), forge.gitlab, undefined, runnerOpts(outbox)).execute(claim);
 
     assertNothingPublished(claim.run_id, pushes, forge);
@@ -96,6 +103,10 @@ describe("issues-mode prompt run with an unknown diff: terminal delivery (#5157)
     assert.equal(initial.length, 1, "one refused send so far");
     assertUnverifiedBody(initial[0]!, true);
     assert.equal(initial[0]!.messages_through_seq, fence, "the first send fences every emitted message");
+    // The server appends the summary at through+1: the stop status line must be the fence tail, and it
+    // must already be stored when the report arrives (the batcher is closed before the fence is read).
+    assert.equal(stopStatusSeq(claim.run_id), fence, "the stop status line is the last message and sits at the fence");
+    assert.equal(seqAtFirstFailed, fence, "every message through the fence was delivered before the failed report arrived");
 
     // The api now accepts: replay the journal through the shared resolve primitive.
     await resolvePendingTerminal(
@@ -184,28 +195,115 @@ describe("issues-mode prompt run with an unknown diff: terminal delivery (#5157)
     assert.equal(applied.length, 1);
     assertUnverifiedBody(applied[0]!.body, true);
     assertNoSummaryInMessages(claim.run_id);
+    // reportGenericFailure runs after the terminal send failed. The batcher was closed before the
+    // report, so its diagnostic is dropped: nothing may be stored above the stop status line.
+    assert.equal(lastMessageSeq(claim.run_id), stopStatusSeq(claim.run_id), "no message was stored after the terminal report");
   });
 
-  it("reserve exhausted with a pending message tail: the unjournaled send still carries origin and the fence", async () => {
+  it("no-outbox and no summary: the failed body carries no report_md", async () => {
+    client.protocolFeatures = ["terminal_fence"];
+    const forge = fakeGitlab();
+    const pushes = countPushes();
+    unknownDiff();
+    const claim = issuesClaim({ claim_generation: GEN });
+    await runner(summaryExecutor(true, null), forge.gitlab).execute(claim);
+
+    assertNothingPublished(claim.run_id, pushes, forge);
+    const applied = api.states.filter((s) => s.runId === claim.run_id && s.body.status === "failed");
+    assert.equal(applied.length, 1);
+    assertUnverifiedBody(applied[0]!.body, false);
+  });
+
+  it("journaled and no summary: the journal and the sends carry no report_md", async () => {
+    client.protocolFeatures = ["terminal_fence"];
+    const forge = fakeGitlab();
+    const pushes = countPushes();
+    const { outbox } = await mkOutbox();
+    unknownDiff();
+    const claim = issuesClaim({ claim_generation: GEN });
+    api.failStateWhen(claim.run_id, (b) => b.status === "failed", { httpStatus: 409, runStatus: "running" });
+    await runner(summaryExecutor(true, null), forge.gitlab, undefined, runnerOpts(outbox)).execute(claim);
+
+    assertNothingPublished(claim.run_id, pushes, forge);
+    const journal = await outbox.readTerminalJournal(claim.run_id, GEN);
+    assert.ok(journal);
+    assertUnverifiedBody(journal.body as never, false);
+    const wires = failedWires(claim.run_id);
+    assert.equal(wires.length, 1);
+    assertUnverifiedBody(wires[0]!, false);
+  });
+
+  it("a stale-claim ack on the failed report stops quietly: no generic resend, no publication", async () => {
+    client.protocolFeatures = ["terminal_fence"];
+    const forge = fakeGitlab();
+    const pushes = countPushes();
+    unknownDiff();
+    const claim = issuesClaim({ claim_generation: GEN });
+    // No outbox: the StaleClaimError thrown by the reportState choke point reaches the guard's catch
+    // unwrapped, and must be rethrown as lifecycle control rather than rewrapped as a TerminalReportError.
+    api.failStateWhen(claim.run_id, (b) => b.status === "failed", {
+      httpStatus: 409, runStatus: "running", disposition: "stale_claim",
+    });
+    await runner(summaryExecutor(true), forge.gitlab).execute(claim);
+
+    assertNothingPublished(claim.run_id, pushes, forge);
+    const wires = failedWires(claim.run_id);
+    assert.equal(wires.length, 1, "one refused failed report and no generic-failure resend");
+    assertUnverifiedBody(wires[0]!, true);
+    assert.equal(api.states.filter((s) => s.runId === claim.run_id && s.body.status === "failed").length, 0, "no failed report was applied");
+    assert.equal(api.states.filter((s) => s.runId === claim.run_id && s.body.status === "completed").length, 0);
+  });
+
+  it("reserve exhausted: the unjournaled send and its transport retry both carry origin, report_md and the fence", async () => {
     client.protocolFeatures = ["terminal_fence"];
     const forge = fakeGitlab();
     const pushes = countPushes();
     const { outbox } = await mkOutbox(enospcTerminalWrite);
-    unknownDiff();
+    // One transient 503 at the finalize decision: the client retries the same body once.
+    unknownDiff(() => api.failStateNext(1, 503));
     const claim = issuesClaim({ claim_generation: GEN });
-    api.answerStateOnce(claim.run_id, (b) => b.status === "failed", {
-      httpStatus: 409, runStatus: "running", gateRevision: 0, reason: "messages_pending",
-    });
     await runner(summaryExecutor(true), forge.gitlab, undefined, runnerOpts(outbox)).execute(claim);
 
     assertNothingPublished(claim.run_id, pushes, forge);
     assert.equal(outbox.hasPendingTerminal(claim.run_id, GEN), false, "nothing could be journaled");
     const fence = lastMessageSeq(claim.run_id);
     const wires = failedWires(claim.run_id);
-    assert.ok(wires.length >= 1);
+    assert.equal(wires.length, 2, "the 503, then exactly one retry");
     for (const w of wires) {
       assertUnverifiedBody(w, true);
       assert.equal(w.messages_through_seq, fence, "every unjournaled send is fenced at the emitted tail");
+    }
+    assert.equal(api.states.filter((s) => s.runId === claim.run_id && s.body.status === "failed").length, 1, "exactly one failed state was applied");
+    assert.equal(stopStatusSeq(claim.run_id), fence);
+    assertNoSummaryInMessages(claim.run_id);
+  });
+
+  it("reserve exhausted with a pending message tail: the refused send carries origin and the fence, and nothing is published", async () => {
+    // Accepted limit R1 (pre-existing for every terminal kind): an unapplied 409 on the
+    // unjournaled send is not retried. This pins only that nothing is pushed or opened and that
+    // the refused body still carries the type and the fence; that the api appends no summary on
+    // a messages_pending refusal is proven by the api LiveDB pending-tail test.
+    client.protocolFeatures = ["terminal_fence"];
+    const forge = fakeGitlab();
+    const pushes = countPushes();
+    const { outbox } = await mkOutbox(enospcTerminalWrite);
+    const claim = issuesClaim({ claim_generation: GEN });
+    unknownDiff(() =>
+      api.answerStateOnce(claim.run_id, (b) => b.status === "failed", {
+        httpStatus: 409,
+        runStatus: "running",
+        gateRevision: 0,
+        reason: "messages_pending",
+      }),
+    );
+    await runner(summaryExecutor(true), forge.gitlab, undefined, runnerOpts(outbox)).execute(claim);
+
+    assertNothingPublished(claim.run_id, pushes, forge);
+    const wires = failedWires(claim.run_id);
+    assert.ok(wires.length >= 1, "the failed report was sent");
+    for (const w of wires) {
+      assert.equal(w.fail_origin, PROMPT_PUBLICATION_UNVERIFIED);
+      assert.equal(typeof w.messages_through_seq, "number", "the unjournaled send carries the fence");
     }
     assertNoSummaryInMessages(claim.run_id);
   });
@@ -217,10 +315,10 @@ describe("issues-mode prompt run with an unknown diff: terminal delivery (#5157)
     const { outbox } = await mkOutbox();
     const { coord, root } = makeRecoveryCoordinator(new FakeRecoveryClient(), new FakeRecoveryGit());
     tmpRoots.push(root);
-    const captures: Array<{ attemptedHeadSha?: string; closureMint?: string }> = [];
+    const captures: Array<{ sourceSha?: string; finalizationPin?: boolean }> = [];
     const capture = coord.captureAndUpload.bind(coord);
     coord.captureAndUpload = async (input) => {
-      captures.push({ attemptedHeadSha: input.attemptedHeadSha, closureMint: input.closureMint });
+      captures.push({ sourceSha: input.record?.sourceSha, finalizationPin: input.record?.finalizationPin });
       return capture(input);
     };
     unknownDiff();
@@ -235,9 +333,10 @@ describe("issues-mode prompt run with an unknown diff: terminal delivery (#5157)
     const barePath = git.barePathFor(claim.repo.clone_url);
     const tip = await git.trackingTip(barePath, `uzi/prompt-${claim.run_id}`);
     assert.ok(tip, "the committed head is in the worker bare");
-    assert.ok(
-      captures.every((c) => c.attemptedHeadSha === undefined || c.attemptedHeadSha === tip),
-      "any head the capture names is the run's pinned head",
+    assert.deepEqual(
+      captures,
+      [{ sourceSha: tip, finalizationPin: true }],
+      "one capture, of the finalization pin at the committed head",
     );
   });
 });
