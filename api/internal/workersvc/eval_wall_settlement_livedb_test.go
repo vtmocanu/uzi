@@ -385,7 +385,7 @@ func TestEvalWallExpiryClassificationLiveDB(t *testing.T) {
 				t.Fatalf("fielded original applied=%t err=%v, want ErrMessagesPending", applied, err)
 			}
 			f.wantUnsettled(t)
-			// Its resend lost the field (residual 5): the report cannot say which deadline it stopped at.
+			// Its resend lost the field (ADR-4809 residual 3): the report cannot say which deadline it stopped at.
 			if _, applied, err := f.report(t, 1, wallReport(nil)); err != nil || !applied {
 				t.Fatalf("stripped resend applied=%t err=%v", applied, err)
 			}
