@@ -430,6 +430,32 @@ describe("EvalWallPoller after a capture cut", () => {
     }
   });
 
+  test("only the release of the last of nested holds moves the acknowledgement; an inner or repeated release sends nothing", async () => {
+    const { wall } = wallAt(D0);
+    const outer = wall.hold();
+    const inner = wall.hold();
+    wall.extend(D1, iso(D1));
+    wall.fire("timer");
+    const { state, transport } = transportFor({ deadlineAt: iso(D1), ackRequested: true });
+    const under = pollerFor(wall, transport);
+    under.start();
+    try {
+      await under.tick();
+      assert.deepEqual(state.acks, [{ armedDeadlineAt: iso(D0, "123") }]);
+      const before = { polls: state.polls, acks: state.acks.length };
+      inner();
+      inner();
+      await settle();
+      assert.deepEqual({ polls: state.polls, acks: state.acks.length }, before, "a holder is still keeping the stop back");
+      assert.equal(wall.ackable.text, iso(D0, "123"));
+      outer();
+      await settle();
+      assert.deepEqual(state.acks.at(-1), { armedDeadlineAt: iso(D1) }, "the last release acknowledges the deadline the stop fixed");
+    } finally {
+      under.stop();
+    }
+  });
+
   test("the end of a hold that moves nothing sends nothing: the wall is not stopped, or a cut already named the acknowledgement", async () => {
     const running = wallAt(D0).wall;
     const releaseRunning = running.hold();

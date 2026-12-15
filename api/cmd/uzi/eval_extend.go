@@ -118,13 +118,13 @@ func evalExtendKey(named bool, raw string) (string, error) {
 	return raw, nil
 }
 
-// postEvalExtend sends the extension and retries the SAME key while its outcome is unknown. Only two
-// outcomes are retried, each at most evalExtendRetries times with a bounded wait: a transport failure with
-// no server reason, and the server's eval_extend_contended refusal. Every other refusal is final, because
-// the server decided it.
+// postEvalExtend sends the extension and retries the SAME key while its outcome is unknown. Two kinds of
+// outcome are retried, each at most evalExtendRetries times with a bounded wait: an ExitUnreachable with no
+// server reason (a transport failure, or a 5xx or 429 that names none), and the server's
+// eval_extend_contended refusal. Every other refusal is final, because the server decided it.
 //
-// Four classes are ambiguous, meaning the extension may have been recorded: a transport failure and a 5xx
-// (both ExitUnreachable, with or without a server reason), the contended 409, and a 401 or 403 with no
+// Three kinds of outcome are ambiguous, meaning the extension may have been recorded: a transport failure,
+// a 5xx or a 429 (each an ExitUnreachable, with or without a server reason), the contended 409, and a 401 or 403 with no
 // server reason (ExitAuth with an empty Reason: a session, CSRF or read-only refusal). A 401 or 403 that
 // carries a reason is the server's own decision. After any ambiguous attempt, every final failure names the
 // key so the owner re-runs the same request instead of sending a new one. Ambiguous does not mean retried:

@@ -215,7 +215,8 @@ export class EvalWall implements ExtendableDeadline {
    * Keeps newly armed deadlines from becoming `ackable` until `sync` says they are honoured, and keeps a plain stop
    * from naming one (only a latched cut does, see `latchCut`). Holds nest: the release of the last one ends it. The
    * release of the last hold on a stopped wall that no cut named moves `ackable` to the armed deadline the stop fixed,
-   * and tells the `subscribeAckable` listeners: nothing else will, once the capture that held it has ended.
+   * and tells the `subscribeAckable` listeners, so the poller can acknowledge it at once rather than on its next regular
+   * pass, which a report of that stop could overtake.
    */
   hold(): () => void {
     this.holds++;
@@ -232,7 +233,8 @@ export class EvalWall implements ExtendableDeadline {
     };
   }
 
-  /** Calls `listener` when a release of the last hold moves `ackable` by itself (see `hold`); returns the unsubscribe. */
+  /** Calls `listener` when the release of the last hold on a stopped wall that no cut named lets `ackable` reach the
+   *  armed deadline the stop fixed (see `hold`); returns the unsubscribe. */
   subscribeAckable(listener: () => void): () => void {
     this.ackableListeners.add(listener);
     return () => { this.ackableListeners.delete(listener); };
