@@ -1,15 +1,20 @@
 package workersvc
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/vtmocanu/uzi/api/internal/forge"
+	"github.com/vtmocanu/uzi/api/internal/forge/forgetest"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -301,10 +306,40 @@ func TestPromptPublicationUnverifiedOwnerStoppedLiveDB(t *testing.T) {
 	}
 }
 
+// countingIssueForge counts forge issue creations; any call here means a proposal was filed.
+type countingIssueForge struct {
+	forgetest.BaseFake
+	creates int
+}
+
+func (f *countingIssueForge) CreateIssue(context.Context, int64, string, string, []string) (forge.Issue, error) {
+	f.creates++
+	return forge.Issue{IID: 1}, nil
+}
+
 // TestPromptPublicationUnverifiedIgnoresProposalLiveDB: a proposal riding on the failed report
-// is never read, filed or echoed.
+// is never read, filed or echoed. The run is a scheduled issues-mode prompt run with a forge
+// wired, so the only thing standing between the proposal and a forge issue is the failed
+// status: the schedule, kind and forge gates of maybeFileProposal all pass.
 func TestPromptPublicationUnverifiedIgnoresProposalLiveDB(t *testing.T) {
 	e := newPubUnverifiedEnv(t, "prompt", 2)
+	sched, err := e.q.CreateRunSchedule(e.ctx, store.CreateRunScheduleParams{
+		UserID: e.userID, RepoID: e.repoID, Target: "prompt", Prompt: pgtype.Text{String: "propose", Valid: true},
+		Timing: "recurring", CronExpr: pgtype.Text{String: "0 * * * *", Valid: true}, Timezone: "UTC",
+		NextFireAt: pgtype.Timestamptz{Time: time.Now().Add(time.Hour), Valid: true}, Enabled: true,
+		OutputMode: pgtype.Text{String: "issues", Valid: true},
+	})
+	if err != nil {
+		t.Fatalf("create schedule: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = e.pool.Exec(e.ctx, `DELETE FROM runs WHERE schedule_id = $1`, sched.ID)
+		_, _ = e.pool.Exec(e.ctx, `DELETE FROM run_schedules WHERE id = $1`, sched.ID)
+	})
+	e.exec(`UPDATE runs SET schedule_id = $2 WHERE id = $1`, e.runID, sched.ID)
+	ff := &countingIssueForge{}
+	e.svc.SetForges(m2Builder{ff})
+
 	req := e.report(throughPtr(2), strp("the summary"))
 	req.Proposal = &ProposalPayload{Title: "PROPOSAL-TITLE-MARKER", Body: "PROPOSAL-BODY-MARKER"}
 	if _, applied, err := e.svc.SetState(e.ctx, e.wkr, e.runID, req); err != nil || !applied {
@@ -312,9 +347,16 @@ func TestPromptPublicationUnverifiedIgnoresProposalLiveDB(t *testing.T) {
 	}
 	e.wantFailedWithOrigin(t)
 	e.wantOneSummary(t, 3, []string{"the summary"}, []string{"PROPOSAL-TITLE-MARKER", "PROPOSAL-BODY-MARKER"})
+	if ff.creates != 0 {
+		t.Fatalf("forge CreateIssue calls = %d, want 0", ff.creates)
+	}
 	var n int
 	if err := e.pool.QueryRow(e.ctx, `SELECT count(*) FROM issue_proposals WHERE run_id = $1`, e.runID).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("issue_proposals rows = %d, err %v; want 0", n, err)
+	}
+	run := mustRun(t, e.codexTestEnv, e.runID)
+	if strings.Contains(run.FailureReason.String, "PROPOSAL-") {
+		t.Fatalf("failure_reason carries proposal text: %q", run.FailureReason.String)
 	}
 	for _, m := range e.messages(t) {
 		if strings.Contains(string(m.Payload), "PROPOSAL-") {

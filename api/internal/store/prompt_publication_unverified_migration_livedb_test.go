@@ -93,9 +93,6 @@ func promptUnverifiedDownStatements(t *testing.T) []string {
 			out = append(out, s)
 		}
 	}
-	if len(out) != 5 {
-		t.Fatalf("00618 Down: want 5 statements, got %d", len(out))
-	}
 	return out
 }
 
@@ -146,25 +143,37 @@ func TestPromptPublicationUnverifiedDownWindowWriterLiveDB(t *testing.T) {
 	}
 
 	stmts := promptUnverifiedDownStatements(t)
+	updIdx, lockIdx := -1, -1
+	for i, s := range stmts {
+		switch {
+		case strings.HasPrefix(s, "UPDATE runs SET fail_origin"):
+			updIdx = i
+		case s == "LOCK TABLE runs IN ACCESS EXCLUSIVE MODE":
+			lockIdx = i
+		}
+	}
+	if updIdx < 0 || lockIdx < 0 || lockIdx > updIdx {
+		t.Fatalf("00618 Down: want LOCK TABLE runs IN ACCESS EXCLUSIVE MODE before the remap UPDATE, got lock=%d update=%d", lockIdx, updIdx)
+	}
 	tx, err := f.pool.Begin(f.ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
-	// SET LOCAL, LOCK, UPDATE.
-	for _, s := range stmts[:3] {
+	for _, s := range stmts[:updIdx+1] {
 		if _, err := tx.Exec(f.ctx, s); err != nil {
 			t.Fatalf("exec %q: %v", s, err)
 		}
 	}
-	// The window: remap done, constraint not yet swapped.
+	// The window: remap done, constraint not yet swapped. The writer's row was not touched
+	// by the remap, so only the table lock can refuse it.
 	_, err = wc.Exec(f.ctx, `UPDATE runs SET fail_origin=$2 WHERE id=$1`, writer, promptUnverifiedOrigin)
 	requirePgCode(t, err, "55P03")
 	q, a := f.insertSQL(uuid.New(), promptUnverifiedOrigin)
 	_, err = wc.Exec(f.ctx, q, a...)
 	requirePgCode(t, err, "55P03")
 
-	for _, s := range stmts[3:] {
+	for _, s := range stmts[updIdx+1:] {
 		if _, err := tx.Exec(f.ctx, s); err != nil {
 			t.Fatalf("exec %q: %v", s, err)
 		}
