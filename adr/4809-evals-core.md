@@ -302,3 +302,113 @@ silently change meaning), API stopped, then goose down through the paired mode
 migration (00616) and its concurrent index migration (00615) to the older
 release's head before starting the older binaries. The mode migration's Down
 refuses with a named message if the paired state is unsafe to roll back.
+
+## Addendum (issue #5142, 2026-12-15): the owner extends a running eval's trial time limit
+
+The owner of a running eval can add time to its trials' wall limit, and a near-limit
+warning shows how much of it each running trial has used. I2–I3 above are kept: the
+base limit is frozen at create, a trial's wall starts at its first claim and usage-limit
+waits count against it. Extensions are recorded on top of the base, and the resulting
+wall never exceeds `RUN_WALL_CEILING`. Landing verification and deployment activation
+are pending, and the flag ships off. See
+[Extending the time limit](../docs/evals.md#extending-the-time-limit) for the user
+contract.
+
+**D2: the deadline is a ledger fact.** Migration 00617 adds an append-only ledger of
+extensions, a per-trial counter and a delivery table, and replaces the deadline
+trigger. A deadline moves only forward, and only when a ledger row that the same
+transaction appended pays for exactly that move. The first stamp is anchored to claim
+time plus the base limit plus the recorded extensions, so a stamp from a replica that
+does not know the ledger raises `40001` and is retried instead of committing a short
+wall. The ledger refuses updates, and refuses deletes while its eval is unfinished or
+has a running trial. Both trigger functions pin `search_path`, because a temp table or
+a session `search_path` could otherwise shadow the ledger. The triggers guard
+application writes only: a superuser disabling triggers, `TRUNCATE` and a logical
+restore bypass them. Writers lock the eval row, then the run rows of its running
+trials, under `READ COMMITTED`, and append at most one ledger row per transaction.
+
+**Fairness refusal.** The owner extends the eval, never one trial. Every running trial
+moves by the same seconds and a later trial is stamped with base plus extensions, so
+the candidates keep one limit. Any trial already settled `wall_exceeded` refuses the
+extension, because the later trials would otherwise run under a limit that trial never
+had. A trial that stops at a superseded wall while an extension was not acknowledged is
+an infrastructure failure outside the comparison denominator, not a failure of its
+candidate.
+
+**Acknowledgement-only "applied".** A delivery row becomes `applied` only when the
+worker holding the claim acknowledges the deadline it armed. The extension, the claim
+finish and the view never apply one. At a reclaim, the claim finish re-keys a pending
+delivery to the new generation when the claimer advertises `eval_wall_extend_v1` and
+fails it in place when it does not.
+
+**D7: settlement precedence.** A wall report carries `eval_wall_stopped_at`, and the
+API classifies by that deadline, never by arrival time. Equal to the current deadline:
+`wall_exceeded`. Earlier, with a later delivery that is pending or failed:
+`wall_extension_unapplied`, an infrastructure failure. Earlier with an applied later
+delivery, later than the current deadline, or unparsable: `eval_trial_failed`. Without
+the field, a pending or failed delivery at the active generation gives
+`wall_extension_unapplied`, otherwise `wall_exceeded`. A wall the server observes expire
+gives `wall_extension_unapplied` only for a failed delivery at the active generation,
+otherwise `wall_exceeded`.
+
+**In-place capture raise.** Artifact capture follows an extension instead of sealing the
+wall. The Git, quiescence and Codex boundaries re-arm on a raise, a quiescence pass cut
+by the old deadline re-runs under the raised one, and acknowledgements wait for sync
+points so the server never sees a deadline a capture step had not honoured.
+
+**Cause-carried classification.** A capture failure is wall-induced only when it carries
+the cut that caused it, by identity, and never by the order of events. A recorded cut
+latches the stop at that cut's own deadline, which can be earlier than the current one.
+
+**The claim marker.** Every eval trial claim carries `wall_extendable`, and its
+`run_timeout_seconds` is raised to the largest eval limit (2,073,600 seconds), so the
+eval timer is the only wall. The worker refuses deliveries on a claim without the
+marker. Claims assembled before the rollout have none, so deliveries to them are
+refused and a stop at the original wall settles `wall_extension_unapplied`.
+
+**Residuals, recorded rather than closed.**
+
+- **Residual 1, an I3 gap.** Two capture steps record no cut: a Claude guarded-command
+  settle that misses its join and, under the uid split, a scoped-reaper scan in flight
+  at the old wall. A failure there keeps today's mapping, usually `artifact_capture`,
+  and is counted. I3's "wall expiry fails the trial" is not attributed to the wall in
+  those cases.
+- **Residual 2.** Run-level surfaces (the run page's deadline, run health, the board's
+  deadline and the health DM) keep the frozen run budget, because an extension moves
+  only the trial's eval deadline. The eval page is the deadline authority.
+- **Residual 5.** A report without the stopped-at field, with an unacknowledged
+  extension at the active generation, settles as infrastructure even if only the
+  acknowledgement was lost.
+- **Residual 9.** Database durability and failover rest on the operator's PostgreSQL
+  configuration.
+- **Residual 10.** A report delayed past a later deadline can lose to a `wall_exceeded`
+  sweep.
+- **Residual 11.** Claims assembled before the rollout carry no marker (above).
+
+**Rollout flag and mixed versions.** `UZI_EVAL_WALL_EXTEND_ENABLED` (default off) gates
+only new extensions, refused with 409 `eval_extend_disabled` after the idempotent
+replay check. Turn it on only once every API and maintenance process runs this release
+and trials claimed under the previous release have settled: an old replica accepts an
+early `wall_exceeded`, has no eval-wall routes, and its base-only stamp is refused and
+retried, stalling that owner's claims.
+
+**Rollback.** The order is: flag off on every replica; finish or cancel until no
+extension belongs to an unfinished eval (draft, running or grading) or to an eval with
+a running trial, where a stopped paired eval's running peer counts and a cancelled
+eval's needs operator repair; stop every API and maintenance process of this release,
+because boot reapplies 00617; goose down stepwise to the previous head (00616 at the
+time of this change), rediscovering the version each time, and if Down refuses, restart
+this release with the flag off and repeat; start the previous release only at that
+head. The previous release must never run on 00617: health reports Danger, `setup`
+refuses and its claims stall on `40001`. Down drops finished evals' extension history,
+so only a backup or point-in-time recovery restores it.
+
+**Recorded decisions this changes.** The human spec's "limit is frozen at create" now
+reads as the base staying frozen, with extensions recorded on top. Its reclaim rule
+delivers the organization key at most once under the trial's current wall deadline (the
+first-claim deadline plus recorded eval extensions) instead of the original one, and a
+reclaim never starts a new wall. The 60-second minimum per extension is a design choice
+that matches `uzi run extend`. Not contradicted: extending stays an explicit, audited
+owner action (the ledger row records who, when and how much), and run-level inputs to a
+trial stay refused with `eval_input_not_allowed`, so the trial time limit is extended
+through the eval, not the run.
