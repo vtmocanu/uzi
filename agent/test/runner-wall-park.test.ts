@@ -691,24 +691,25 @@ describe("RunRunner — a seeded wall on a reclaimed owner revision (issue #5155
   const SOURCE = "# Source gate R";
   const PRESENTATION = "00000000-0000-4000-8000-000000005155";
 
-  function scene(options: { row: "claimed" | "running"; binding: "bound" | "unbound"; recovery?: boolean }) {
+  function scene(options: { crossCheckGated: boolean; binding: "bound" | "unbound"; recovery?: boolean }) {
     newApi();
     if (options.recovery !== false) {
       api.planRevisionRetries = true;
       client.protocolFeatures = [...client.protocolFeatures, "plan_revision_retry_v1"];
     }
     // The cross-check running rule is what makes the api decline the reclaim's `running` report and keep the row `claimed`.
-    api.modelCrossCheckRunningRule = options.row === "claimed";
+    api.modelCrossCheckRunningRule = true;
+    api.modelOrdinaryRunningRule = true;
     api.modelWallParkRow = true;
     const claim = freshClaim(2, {
-      auto_approve: false, plan_cross_check_gated: true, resume_phase: "awaiting_approval", plan_md: SOURCE,
+      auto_approve: false, plan_cross_check_gated: options.crossCheckGated, resume_phase: "awaiting_approval", plan_md: SOURCE,
       plan_approved: false, resume_plan_at: new Date(Date.now() - 60_000).toISOString(),
       resume_gate_revision: 2, resume_gate_presentation_id: PRESENTATION,
       pause_pending: true, pause_mode: "wall",
     });
     const id = claim.run_id;
     api.seedGate(id, { revision: 2, presentationId: PRESENTATION, payload: { plan_md: SOURCE } });
-    api.setOwnershipStatus(id, options.row, 2);
+    api.setOwnershipStatus(id, "claimed", 2);
     const [owed] = send(id, row("revise_plan", "Please add a rollback section 5155",
       options.binding === "bound" ? { gate_binding: "bound", gate_revision: 2 } : { gate_binding: "unbound" }));
     const fixture = providerFixture("claude", () => ({ plan: "# revised" }));
@@ -736,19 +737,21 @@ describe("RunRunner — a seeded wall on a reclaimed owner revision (issue #5155
   }
 
   it("the api kept the row at `claimed` and refused the park: undeliverable, nonterminal, zero provider turns", async () => {
-    const s = scene({ row: "claimed", binding: "bound" });
+    const s = scene({ crossCheckGated: true, binding: "bound" });
     await executeUntilItEnds(s.runner, s.claim);
 
     assertStoppedBeforeTheProvider(s);
-    assert.notEqual((await client.getRunOwnership(s.id)).status, "paused", "the api did not park a row that is not running");
+    assert.ok(api.crossCheckRunningRefusals.some(({ runId, status }) => runId === s.id && status === "claimed"));
+    assert.equal((await client.getRunOwnership(s.id)).status, "claimed", "the refused running report kept the row claimed");
   });
 
-  it("a `running` row takes the park: one wall_park, the row paused, zero provider turns, the revision still owed", async () => {
-    const s = scene({ row: "running", binding: "bound" });
+  it("an ordinary claim reports running and takes the park with zero provider turns and the revision still owed", async () => {
+    const s = scene({ crossCheckGated: false, binding: "bound" });
     await executeUntilItEnds(s.runner, s.claim);
 
     assertStoppedBeforeTheProvider(s);
     assert.equal(api.wallParkRequests.length, 1, "exactly one wall_park report");
+    assert.ok(stateStatuses(s.id).includes("running"), "the runner advanced the claimed row before parking");
     assert.equal((await client.getRunOwnership(s.id)).status, "paused", "the api applied the park to the running row");
     assert.equal(api.holdReasonOf(s.id), "budget_exhausted");
   });
@@ -760,7 +763,7 @@ describe("RunRunner — a seeded wall on a reclaimed owner revision (issue #5155
     { name: "no revision recovery is negotiated (an older api): the hook is a no-op", recovery: false },
   ]) {
     it(`${variant.name}: the seeded wall parks before dispatch`, async () => {
-      const s = scene({ row: "running", binding: "unbound", recovery: variant.recovery });
+      const s = scene({ crossCheckGated: false, binding: "unbound", recovery: variant.recovery });
       await executeUntilItEnds(s.runner, s.claim);
 
       assertStoppedBeforeTheProvider(s);
