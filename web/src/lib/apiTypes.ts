@@ -8417,7 +8417,7 @@ export interface EvalTrial {
   time_limit?: EvalTrialTimeLimit;
 }
 
-/** Where an owner's extension stands: pending until the worker holding a running trial acknowledges it. */
+/** Where an owner's extension stands: pending until the worker of each live running trial (held, or queued for a reclaim) acknowledges it. */
 export type EvalExtensionDelivery = "pending" | "applied" | "failed";
 
 /** A running trial's time limit and how much of it is used (issue #5142). */
@@ -8430,7 +8430,7 @@ export interface EvalTrialTimeLimit {
   /** Whole percent of the limit used so far, 0 to 100. */
   used_percent: number;
   near_limit: boolean;
-  /** The newest extension at the claim a worker holds now; absent when none targets it. */
+  /** The newest extension at the trial's current claim; absent when the trial is not live or none targets that claim. */
   extension_delivery?: EvalExtensionDelivery;
 }
 

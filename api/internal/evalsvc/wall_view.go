@@ -27,9 +27,9 @@ type WallExtensionView struct {
 	Seconds          int32     `json:"seconds"`
 	CreatedAt        time.Time `json:"created_at"`
 	WallSecondsAfter int32     `json:"wall_seconds_after"`
-	// Delivery is pending while a worker that holds a running trial has not yet acknowledged the extension,
-	// failed when a worker refused it or no worker can any longer acknowledge it, and applied otherwise (an
-	// extension that moved no trial included).
+	// Delivery is pending while a live running trial (held by a worker, or waiting for a reclaim after an
+	// undelivered release) has not yet acknowledged the extension, failed when a worker refused it or no worker
+	// can any longer acknowledge it, and applied otherwise (an extension that moved no trial included).
 	Delivery string `json:"delivery"`
 }
 

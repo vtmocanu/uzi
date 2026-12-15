@@ -406,7 +406,7 @@ const TRIAL_DELIVERY: Record<EvalExtensionDelivery, { text: string; warn?: boole
   failed: { text: "The worker did not apply the extension. This trial may stop at its earlier limit.", warn: true },
 };
 
-/** A running trial's share of its time limit, and what became of the newest extension at its worker. */
+/** A running trial's share of its time limit, and what became of the newest extension at its current claim. */
 export function TrialTimeLimitInfo({ limit }: { limit: EvalTrialTimeLimit }) {
   const delivery = limit.extension_delivery ? TRIAL_DELIVERY[limit.extension_delivery] : undefined;
   return (

@@ -408,12 +408,14 @@ lacks it.
 extension belongs to an unfinished eval (draft, running or grading) or to an eval with
 a running trial, where a stopped paired eval's running peer counts and a cancelled
 eval's needs operator repair; complete the steps of any other same-release
-migration's rollback that need this release running (paired admission's steps 1 to
-3); stop every API and maintenance process of this release, because boot reapplies
-00617; goose down stepwise, starting with 00617, and stop at the previous release's
-head version (the highest migration that release ships),
-rediscovering the version each time, and if Down refuses, restart this release with the
-flag off and repeat; start the previous release only at that head. Any other migration
+migration's rollback that need this release running (for paired admission, steps 1
+to 3 of its rollback in the evals docs); stop every API and maintenance process of
+this release, because boot reapplies 00617; goose down stepwise, starting with 00617,
+and stop at the previous release's head version (the highest migration that release
+ships), rediscovering the version each time, and if Down refuses, restart this
+release with the flag off and repeat; start the previous release only at that head.
+A paired admission Down that refuses has its own restart, which reapplies 00617, so
+00617 is rolled back again first. Any other migration
 above that head, one that ships in this same release, is rolled back in turn as its own
 notes describe. The previous release must never run on 00617: health reports Danger,
 `setup` refuses and its first claim of a trial of an eval that has a recorded extension
