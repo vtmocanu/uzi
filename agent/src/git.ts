@@ -469,7 +469,10 @@ const RECOVERY_TIMER_REARM_BUDGET_MS = 50;
 
 /** Issue #5142: a deadline an owner can move later while an operation runs (the eval trial wall). `deadline` is read
  *  live (epoch ms); `expirySignal` aborts once, when the deadline has passed unextended. The scope owns no timer of its
- *  own for it, so a scope and the clock that owns the deadline can never disagree about who expired first. */
+ *  own for it: the owner's `expirySignal` aborts it, and it also refuses on its own (when it starts and before each
+ *  child spawns) once Date.now() has reached `deadline`, which can be before the owner's timer has run. An owner has to
+ *  refuse a later deadline once the same clock has reached the one it holds, or a scope could end at a deadline
+ *  the owner then moves past (EvalWall.extend reads the clock and refuses). */
 export interface ExtendableDeadline {
   readonly deadline: number;
   expirySignal(): AbortSignal;

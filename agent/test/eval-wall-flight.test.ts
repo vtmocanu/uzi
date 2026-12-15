@@ -25,10 +25,13 @@ let stateGate: ((body: { status?: string }) => Promise<void>) | undefined;
 let messagesGate: (() => Promise<void>) | undefined;
 let artifactGate: (() => Promise<void>) | undefined;
 let uploads = 0;
+/** When set, the api's heartbeat answers advertise these protocol features (a feature learned after the claim). */
+let heartbeatFeatures: string[] | undefined;
 
 installHarness({
   fetch: async (url, init) => {
     const target = new URL(String(url));
+    if (heartbeatFeatures && target.pathname.endsWith("/heartbeat")) return Response.json({ protocol_features: heartbeatFeatures });
     if (target.pathname.endsWith("/eval-artifact")) {
       uploads++;
       await artifactGate?.();
@@ -48,6 +51,7 @@ installHarness({
 beforeEach(async () => {
   features = [EVAL_WALL_EXTEND_FEATURE, "claim_generation_fence"];
   stateGate = messagesGate = artifactGate = undefined;
+  heartbeatFeatures = undefined;
   uploads = 0;
   await registerClient();
 });
@@ -110,6 +114,22 @@ function assertCompleted(runId: string): void {
 
 const writeWork = (ctx: RunContext) => fs.writeFileSync(path.join(ctx.worktreePath, "eval.txt"), "trial work\n");
 
+/**
+ * The api serves the claim's own deadline again (equal) and then one that already passed (earlier), each for at least
+ * two polls, and nothing is acknowledged. A worker that followed either would shorten the wall: the passed one would
+ * stop the trial on the spot. The phase tests call this while the trial is held, then deliver the real extension.
+ */
+async function serveNoOpDeadlines(runId: string, claimText: string): Promise<void> {
+  const polls = () => evalWallBodies(runId, "GET").length;
+  for (const [what, served] of [["equal", claimText], ["earlier", stamp(Date.now() - 10_000)]] as const) {
+    api.serveEvalWallDeadline(runId, served);
+    const seen = polls();
+    await until(() => polls() >= seen + 2, `the ${what} deadline to be polled`);
+  }
+  assert.deepEqual(evalWallBodies(runId, "POST"), [], "an equal or earlier deadline is nothing to acknowledge");
+  assert.deepEqual(api.evalWallRows(runId), [], "and opens no delivery");
+}
+
 describe("an extended eval wall keeps the trial alive across its original deadline", () => {
   test("prologue: the first running report is held across the old deadline", async () => {
     const wallMs = Date.now() + 3000;
@@ -127,6 +147,7 @@ describe("an extended eval wall keeps the trial alive across its original deadli
     const run = startRunner({ async run(ctx) { executed++; writeWork(ctx); return { branch: ctx.branch }; } }).execute(claim);
     try {
       await Promise.race([reached.opened, run.then(() => { throw new Error("execute settled before the running report"); })]);
+      await serveNoOpDeadlines(claim.run_id, claim.eval_trial!.wall_deadline_at);
       const extended = stamp(wallMs + 60_000, "789");
       api.deliverEvalWall(claim.run_id, extended);
       await until(rowsApplied(claim.run_id, 1), "the extension to be acknowledged");
@@ -161,6 +182,7 @@ describe("an extended eval wall keeps the trial alive across its original deadli
     const run = startRunner({ async run(ctx) { executed++; writeWork(ctx); return { branch: ctx.branch }; } }).execute(claim);
     try {
       await Promise.race([queued.opened, run.then(() => { throw new Error("execute settled before the lock waiter queued"); })]);
+      await serveNoOpDeadlines(claim.run_id, claim.eval_trial!.wall_deadline_at);
       api.deliverEvalWall(claim.run_id, stamp(wallMs + 60_000, "789"));
       await until(rowsApplied(claim.run_id, 1), "the extension to be acknowledged");
       await until(() => Date.now() > wallMs + 150, "the old deadline to pass");
@@ -212,6 +234,7 @@ describe("an extended eval wall keeps the trial alive across its original deadli
     try {
       await Promise.race([until(() => shim.pid() !== undefined, "the preflight listing to be held"),
         run.then(() => { throw new Error("execute settled before the preflight listing was held"); })]);
+      await serveNoOpDeadlines(claim.run_id, claim.eval_trial!.wall_deadline_at);
       api.deliverEvalWall(claim.run_id, stamp(wallMs + 60_000, "789"));
       await until(rowsApplied(claim.run_id, 1), "the extension to be acknowledged");
       await until(() => Date.now() > wallMs + 150, "the old deadline to pass");
@@ -242,6 +265,7 @@ describe("an extended eval wall keeps the trial alive across its original deadli
     }).execute(claim);
     try {
       await Promise.race([entered.opened, run.then(() => { throw new Error("execute settled before the executor turn"); })]);
+      await serveNoOpDeadlines(claim.run_id, claim.eval_trial!.wall_deadline_at);
       api.deliverEvalWall(claim.run_id, stamp(wallMs + 60_000, "789"));
       await until(rowsApplied(claim.run_id, 1), "the extension to be acknowledged");
       await until(() => Date.now() > wallMs + 150, "the old deadline to pass");
@@ -271,6 +295,7 @@ describe("an extended eval wall keeps the trial alive across its original deadli
     }).execute(claim);
     try {
       await Promise.race([entered.opened, run.then(() => { throw new Error("execute settled before the limit wait"); })]);
+      await serveNoOpDeadlines(claim.run_id, claim.eval_trial!.wall_deadline_at);
       api.deliverEvalWall(claim.run_id, stamp(wallMs + 60_000, "789"));
       await until(rowsApplied(claim.run_id, 1), "the extension to be acknowledged");
     } finally {
@@ -315,6 +340,41 @@ describe("a wall that is not extended, or cannot be", () => {
     assert.equal(uploads, 0);
   });
 
+  test("a claim without the marker, on a worker that learned the feature at a later heartbeat, refuses every delivery and never extends", async () => {
+    features = ["claim_generation_fence"];
+    await registerClient();
+    assert.equal(client.hasFeature(EVAL_WALL_EXTEND_FEATURE), false, "not learned at register");
+    const wallMs = Date.now() + 3200;
+    const claimText = stamp(wallMs);
+    const claim = trialClaim(claimText, false);
+    const entered = latch();
+    const run = startRunner(holdUntilStopped(entered)).execute(claim);
+    await Promise.race([entered.opened, run.then(() => { throw new Error("execute settled before the executor turn"); })]);
+    assert.deepEqual(evalWallBodies(claim.run_id, "GET"), [], "nothing is polled before the feature is known");
+    heartbeatFeatures = [EVAL_WALL_EXTEND_FEATURE, "claim_generation_fence"];
+    await client.heartbeat();
+    assert.equal(client.hasFeature(EVAL_WALL_EXTEND_FEATURE), true, "learned at the heartbeat, mid-run");
+    const first = stamp(wallMs + 60_000, "789");
+    const second = stamp(wallMs + 120_000, "321");
+    api.deliverEvalWall(claim.run_id, first);
+    await until(() => api.evalWallRows(claim.run_id).length === 1 && api.evalWallRows(claim.run_id).every(row => row.state === "failed"),
+      "the first delivery to be refused");
+    api.deliverEvalWall(claim.run_id, second);
+    await until(() => api.evalWallRows(claim.run_id).length === 2 && api.evalWallRows(claim.run_id).every(row => row.state === "failed"),
+      "the second delivery to be refused");
+    assert.ok(Date.now() < wallMs, "both deliveries were answered before the claim's own deadline");
+    await run;
+    assert.ok(Date.now() >= wallMs, "the trial ran to its original deadline");
+    assert.deepEqual(evalWallBodies(claim.run_id, "POST").map(request => request.body), [
+      { claim_generation: 1, register_nonce: NONCE, armed_deadline_at: claimText, refused_deadline_at: first },
+      { claim_generation: 1, register_nonce: NONCE, armed_deadline_at: claimText, refused_deadline_at: second },
+    ]);
+    const last = states(claim.run_id).at(-1);
+    assert.equal(last?.failure_reason, "wall_exceeded");
+    assert.equal(last?.eval_wall_stopped_at, claimText);
+    assert.equal(uploads, 0);
+  });
+
   test("an extendable trial that is never extended reports the exact deadline it stopped at", async () => {
     const wallMs = Date.now() + 1000;
     const claimText = stamp(wallMs);
@@ -325,6 +385,7 @@ describe("a wall that is not extended, or cannot be", () => {
     assert.equal(last?.failure_reason, "wall_exceeded");
     assert.equal(last?.eval_wall_stopped_at, claimText);
     assert.match(String(last?.eval_wall_stopped_at), /\.\d{3}456Z$/);
+    assert.ok(evalWallBodies(claim.run_id, "GET").length > 0, "the poller asked: a trial whose poller never started is not 'never extended'");
     assert.deepEqual(evalWallBodies(claim.run_id, "POST"), []);
   });
 
@@ -357,6 +418,80 @@ describe("a wall that is not extended, or cannot be", () => {
     const last = states(claim.run_id).at(-1);
     assert.equal(last?.failure_reason, "wall_exceeded");
     assert.equal(last?.eval_wall_stopped_at, claimText);
+  });
+
+  test("a delivery that arrives after the limit wait's own deadline check threw is refused: that check latches by itself", async t => {
+    // The wall's deadline is far away, so no wall timer runs and nothing else has expired it. The executor makes the
+    // limit wait's `expired()` check read a clock past the deadline (the wall itself keeps the `Date.now` it was built
+    // with, so its own clock still reads before it), then holds the failure until the api's delivery has been answered:
+    // neither the timer, nor dispatchFailure, nor the extension's own clock check can be what refuses it.
+    const realNow = Date.now.bind(Date);
+    let skewMs = 0;
+    const wallMs = realNow() + 8000;
+    const claimText = stamp(wallMs);
+    const claim = trialClaim(claimText, true);
+    const delivered = stamp(wallMs + 60_000, "789");
+    const run = startRunner({
+      async run(ctx) {
+        writeWork(ctx);
+        t.mock.method(Date, "now", () => realNow() + skewMs);
+        let stop: unknown;
+        skewMs = 10 * 60_000;
+        try {
+          await ctx.waitForEvalLimit!(new LimitReachedError({ resetsAtMs: wallMs + 600, rateLimitType: "five_hour" }));
+        } catch (error) {
+          stop = error;
+        } finally {
+          skewMs = 0;
+        }
+        assert.equal((stop as Error | undefined)?.message, "wall_exceeded", "the limit wait stopped at the wall");
+        assert.ok(realNow() < wallMs, "the deadline has not really passed");
+        api.deliverEvalWall(claim.run_id, delivered);
+        await until(() => api.evalWallRows(claim.run_id).every(row => row.state !== "pending"), "the delivery to be answered");
+        throw stop;
+      },
+    }).execute(claim);
+    await run;
+    assert.deepEqual(api.evalWallRows(claim.run_id), [{ target: delivered, state: "failed" }]);
+    assert.deepEqual(evalWallBodies(claim.run_id, "POST").map(request => request.body), [{
+      claim_generation: 1, register_nonce: NONCE, armed_deadline_at: claimText, refused_deadline_at: delivered,
+    }]);
+    const last = states(claim.run_id).at(-1);
+    assert.equal(last?.failure_reason, "wall_exceeded");
+    assert.equal(last?.eval_wall_stopped_at, claimText);
+    assert.equal(uploads, 0);
+  });
+
+  test("a delivery that arrives after the executor's park decision is refused, and the report names the deadline it was made at", async () => {
+    const wallMs = Date.now() + 8000;
+    const claimText = stamp(wallMs);
+    const claim = trialClaim(claimText, true);
+    const delivered = stamp(wallMs + 60_000, "789");
+    const run = startRunner({
+      async run(ctx) {
+        writeWork(ctx);
+        let decision: unknown;
+        try {
+          await ctx.parkForWall!({ completedCount: 0 });
+        } catch (error) {
+          decision = error;
+        }
+        assert.equal((decision as Error | undefined)?.message, "wall_exceeded", "the park decision is a wall stop");
+        // Only this executor sits between the decision and the dispatch: the api delivers inside that window.
+        assert.ok(Date.now() < wallMs, "the stop is not the timer's");
+        api.deliverEvalWall(claim.run_id, delivered);
+        await until(() => api.evalWallRows(claim.run_id).every(row => row.state !== "pending"), "the delivery to be answered");
+        throw decision;
+      },
+    }).execute(claim);
+    await run;
+    assert.deepEqual(api.evalWallRows(claim.run_id), [{ target: delivered, state: "failed" }]);
+    assert.deepEqual(evalWallBodies(claim.run_id, "POST").map(request => request.body), [{
+      claim_generation: 1, register_nonce: NONCE, armed_deadline_at: claimText, refused_deadline_at: delivered,
+    }]);
+    const last = states(claim.run_id).at(-1);
+    assert.equal(last?.failure_reason, "wall_exceeded");
+    assert.equal(last?.eval_wall_stopped_at, claimText, "the pre-park deadline, not the one delivered after the decision");
   });
 
   test("a delivery that arrives while the failed run drains its batcher is refused, and the stop keeps the old string", async () => {

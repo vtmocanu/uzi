@@ -1542,6 +1542,15 @@ export class FakeApi {
     wall.current = targetAt;
   }
 
+  /** Issue #5142: the api serves `deadlineAt` as the trial's current deadline WITHOUT opening a delivery (nothing is
+   *  pending, so no acknowledgement is requested). A real api only ever moves the deadline later; this is how a test
+   *  puts an equal or an earlier deadline on the wire to prove the worker does not follow it. */
+  serveEvalWallDeadline(runId: string, deadlineAt: string): void {
+    const wall = this.evalWalls.get(runId);
+    if (!wall) throw new Error(`no eval wall ledger for ${runId}`);
+    wall.current = deadlineAt;
+  }
+
   /** Issue #5142: the delivery states, oldest first, as the api's ledger holds them. */
   evalWallRows(runId: string): ReadonlyArray<{ target: string; state: "pending" | "applied" | "failed" }> {
     return (this.evalWalls.get(runId)?.rows ?? []).map(row => ({ ...row }));

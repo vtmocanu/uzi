@@ -7110,8 +7110,13 @@ export class RunRunner {
         // the wall aborts `cancel` (and before Date.now() reaches the wall's deadline). Only the outer scope
         // aborting with RecoveryDeadlineExhaustedError while cancel has not qualifies: a nested operation's
         // earlier deadline throws the same class without aborting this scope and is left as is.
+        // Issue #5142: this mapping is a wall decision, so it fires the wall (latching the deadline it names) before
+        // throwing: a deadline the api delivers while the failure is being reported is refused, not armed.
         if (scope?.aborted === true && scope.reason instanceof RecoveryDeadlineExhaustedError &&
-          !cancel.signal.aborted) throw evalWallError;
+          !cancel.signal.aborted) {
+          evalWall!.fire("git_scope");
+          throw evalWallError;
+        }
         throw error;
       }
     };
@@ -20514,7 +20519,12 @@ export class RunRunner {
         }
         : undefined,
       parkForWall: async () => {
-        if (claim.eval_trial) throw new EvalTrialError("wall_exceeded");
+        if (claim.eval_trial) {
+          // Issue #5142: the executor decided the trial is at its wall. Fire the wall before throwing, so the
+          // deadline this stop names is fixed now and not at dispatchFailure, after the awaits between the two.
+          flight.evalWall!.fire("park_for_wall");
+          throw new EvalTrialError("wall_exceeded");
+        }
         const episode = this.isCodexCapture(claim, flight) ? this.newCaptureEpisode(flight) : undefined;
         const outcome = await this.runGatedSink(flight, () => this.enterWallPark(flight, claim, runLog, { episode }));
         if (outcome === "refused" && !(flight.wallParkRefresh?.completionAttempts && flight.wallParkRefresh.completionAttempts > 0)) steering.rearmLifecycle();

@@ -171,14 +171,20 @@ export class EvalWall implements ExtendableDeadline {
 
   /**
    * Arms a later deadline. Refused (nothing changes) when the claim is not extendable, the wall is latched or
-   * sealed, or the deadline is not strictly later than the armed one. Applying it re-arms the timer and tells the
-   * subscribers; the new pair becomes `ackable` at once unless a holder (see `hold`) is keeping it back.
+   * sealed, the deadline is not finite or strictly later than the armed one, or it is more than setTimeout's largest
+   * delay (2,147,483,647 ms) ahead of now: an over-horizon extension is never armed in chunks. The wall's own clock
+   * is read here too: once it has reached the armed deadline the wall has expired whether or not its timer has run
+   * yet (event-loop lag), so the extension is refused and `expired` latches the stop at that deadline. Applying an
+   * extension re-arms the timer and tells the subscribers; the new pair becomes `ackable` at once unless a holder
+   * (see `hold`) is keeping it back.
    */
   extend(ms: number, text: string): EvalWallExtendOutcome {
     const next: WallDeadline = { ms, text, subMs: subMillisecondNanos(text) };
     if (Number.isFinite(ms) && isLater(next, this.armed)) this.touched = true;
     if (!this.extendable || this.sealed || this.stopText !== undefined || this.fired ||
         !Number.isFinite(ms) || !isLater(next, this.armed)) return "refused";
+    const now = this.now();
+    if (this.expired(now) || ms - now > TIMER_MAX_MS) return "refused";
     this.armed = next;
     this.armedHistory.push(next);
     if (this.holds === 0) this.syncedMs = ms;
@@ -312,9 +318,13 @@ export class EvalWall implements ExtendableDeadline {
     this.disarm();
     if (this.fired) return;
     const remaining = Math.max(0, this.armed.ms - this.now());
+    // Only a deadline beyond the first claim (an extension is never armed this far out) takes more than one timer. A
+    // timer that was cut to the horizon wakes at a chunk boundary however little is left, so the tail is armed again
+    // and fires at the deadline itself instead of up to CHUNK_SLACK_MS early.
+    const chunked = remaining > TIMER_MAX_MS;
     this.handle = this.timers.set(() => {
       this.handle = undefined;
-      if (this.armed.ms - this.now() > CHUNK_SLACK_MS) this.arm();
+      if (chunked || this.armed.ms - this.now() > CHUNK_SLACK_MS) this.arm();
       else this.fire("timer");
     }, Math.min(remaining, TIMER_MAX_MS));
   }
@@ -416,11 +426,13 @@ export class EvalWallPoller {
     }
     // A delivery that is not later than the armed deadline is nothing to arm or refuse (an acknowledgement retry).
     let refused: string | undefined;
-    if (isLater(delivered, this.wall.armedDeadline) && this.wall.extend(delivered.ms, delivered.text) === "refused")
+    const later = isLater(delivered, this.wall.armedDeadline);
+    if (later && this.wall.extend(delivered.ms, delivered.text) === "refused")
       refused = delivered.text;
     // A capture cut named an earlier deadline than the current one: the current one is refused, armed or not.
     else if (this.wall.cutLatched && isLater(delivered, this.wall.ackable)) refused = delivered.text;
-    if (!delivery.ackRequested) return;
+    // A later delivery, applied or refused, is answered whatever `ack_requested` says; any other one only when asked.
+    if (!delivery.ackRequested && !later && refused === undefined) return;
     const armed = this.wall.ackable.text;
     const key = `${armed}|${refused ?? ""}`;
     // The same acknowledgement already recorded by the API changes nothing: do not repeat it every tick.

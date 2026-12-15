@@ -55,6 +55,9 @@ function wallAt(ms: number, text: string, extendable: boolean, clock = fakeClock
 
 const iso = (ms: number) => new Date(ms).toISOString();
 
+/** setTimeout's largest delay: no wall is ever armed further out than this in one go. */
+const HORIZON = 2_147_483_647;
+
 describe("EvalWall", () => {
   test("keeps the claim's deadline string verbatim and fires at it, latching that exact string", () => {
     const { wall, clock } = wallAt(EXACT_MS, EXACT, true);
@@ -111,6 +114,48 @@ describe("EvalWall", () => {
     const fired = wallAt(EXACT_MS, EXACT, true);
     fired.clock.advanceTo(EXACT_MS);
     refused("fired", fired.wall, ...later(1000));
+  });
+
+  test("an extension is refused, and the stop latched, once the clock has reached the deadline even though no timer ran", () => {
+    // Event-loop lag: the deadline passed, the wall's timer callback has not been scheduled yet. Timers here never fire.
+    let nowMs = EXACT_MS - 1;
+    const never: EvalWallTimers = { set: () => 0, clear: () => {} };
+    const lagging = () => new EvalWall(parseWallDeadline(EXACT)!, { extendable: true, timers: never, now: () => nowMs });
+    const later = iso(EXACT_MS + 60_000);
+
+    assert.equal(lagging().extend(EXACT_MS + 60_000, later), "applied", "control: one millisecond before the deadline it is applied");
+
+    const wall = lagging();
+    nowMs = EXACT_MS;
+    assert.equal(wall.stopDeadlineString, undefined);
+    assert.equal(wall.extend(EXACT_MS + 60_000, later), "refused");
+    assert.equal(wall.deadlineString, EXACT, "the armed deadline did not move");
+    assert.equal(wall.stopDeadlineString, EXACT, "the refusal latched the stop at the deadline that passed");
+    assert.equal(wall.latchSite, "expired");
+    assert.equal(wall.expirySignal().aborted, false, "only the timer or fire() aborts; the clock decided");
+    assert.equal(wall.extensionSeen, true);
+    assert.equal(wall.ackable.text, EXACT);
+    nowMs = EXACT_MS - 1;
+    assert.equal(wall.extend(EXACT_MS + 120_000, iso(EXACT_MS + 120_000)), "refused", "latched for good");
+  });
+
+  test("an extension more than the timer horizon ahead is refused, at the horizon it is applied", () => {
+    const { wall, clock } = wallAt(T0 + 1000, iso(T0 + 1000), true);
+    const refusedAt = (ahead: number) => {
+      assert.equal(wall.extend(T0 + ahead, iso(T0 + ahead)), "refused", `${ahead} ms ahead`);
+      assert.equal(wall.deadline, T0 + 1000, "nothing changed");
+      assert.equal(clock.pending(), 1, "no second timer was armed");
+    };
+    // The tail below the 1 s chunk slack is where an over-horizon wall would fire early: 500 ms is inside it.
+    refusedAt(HORIZON + 500);
+    refusedAt(HORIZON + 1);
+    assert.equal(wall.stopDeadlineString, undefined, "a refused horizon is not a stop");
+    assert.equal(wall.extend(T0 + HORIZON, iso(T0 + HORIZON)), "applied", "exactly the horizon ahead is allowed");
+    clock.advanceTo(T0 + HORIZON - 1);
+    assert.equal(wall.expirySignal().aborted, false);
+    clock.advanceTo(T0 + HORIZON);
+    assert.equal(wall.expirySignal().aborted, true);
+    assert.equal(wall.stopDeadlineString, iso(T0 + HORIZON));
   });
 
   test("a synchronous expired() that returns true latches the stop string, and a later delivery is refused", () => {
@@ -188,15 +233,19 @@ describe("EvalWall", () => {
     assert.deepEqual(seen, [iso(EXACT_MS + 1000)]);
   });
 
-  test("a deadline beyond the 32-bit timer horizon is armed in chunks and fires only at the deadline", () => {
-    const horizon = 2_147_483_647;
-    const far = T0 + horizon + 5_000;
-    const { wall, clock } = wallAt(far, iso(far), true);
-    clock.advanceTo(T0 + horizon);
-    assert.equal(wall.expirySignal().aborted, false, "a chunk boundary is not an expiry");
-    assert.equal(clock.pending(), 1);
-    clock.advanceTo(far);
-    assert.equal(wall.expirySignal().aborted, true);
+  test("a claim deadline beyond the 32-bit timer horizon is armed in chunks and fires only at the deadline, tail included", () => {
+    for (const beyond of [5_000, 500, 1]) {
+      const far = T0 + HORIZON + beyond;
+      const { wall, clock } = wallAt(far, iso(far), true);
+      clock.advanceTo(T0 + HORIZON);
+      assert.equal(wall.expirySignal().aborted, false, `a chunk boundary is not an expiry (${beyond} ms beyond)`);
+      assert.equal(clock.pending(), 1);
+      clock.advanceTo(far - 1);
+      assert.equal(wall.expirySignal().aborted, false, `still armed one millisecond early (${beyond} ms beyond)`);
+      clock.advanceTo(far);
+      assert.equal(wall.expirySignal().aborted, true);
+      assert.equal(wall.stopDeadlineString, iso(far));
+    }
   });
 
   test("dispose() stops the timer without stopping the wall", () => {
@@ -344,6 +393,26 @@ describe("EvalWallPoller", () => {
     assert.deepEqual(state.acks, [], "an unparseable deadline is never acknowledged");
   });
 
+  test("a later delivery, applied or refused, is answered whether or not the api asked for an acknowledgement", async () => {
+    const own = iso(T0 + 1000);
+    const applied = wallAt(T0 + 1000, own, true).wall;
+    const appliedWire = scriptedTransport({ deadlineAt: EXACT, ackRequested: false });
+    await poller(applied, appliedWire.transport).tick();
+    assert.equal(applied.deadlineString, EXACT);
+    assert.deepEqual(appliedWire.state.acks, [{ armedDeadlineAt: EXACT }]);
+
+    const refused = wallAt(T0 + 1000, own, false).wall;
+    const refusedWire = scriptedTransport({ deadlineAt: EXACT, ackRequested: false });
+    await poller(refused, refusedWire.transport).tick();
+    assert.deepEqual(refusedWire.state.acks, [{ armedDeadlineAt: own, refusedDeadlineAt: EXACT }]);
+
+    // A delivery that is not later and was not asked about stays unanswered.
+    const equal = wallAt(T0 + 1000, own, true).wall;
+    const equalWire = scriptedTransport({ deadlineAt: own, ackRequested: false });
+    await poller(equal, equalWire.transport).tick();
+    assert.deepEqual(equalWire.state.acks, []);
+  });
+
   test("keeps one request in flight and reads the feature gate on every tick", async () => {
     const { wall } = wallAt(T0 + 1000, iso(T0 + 1000), true);
     const { state, transport } = scriptedTransport({ deadlineAt: iso(T0 + 1000), ackRequested: false });
@@ -433,12 +502,18 @@ describe("WorkerClient eval-wall routes", () => {
     assert.equal(featured.calls[0]?.url.search, `?claim_generation=3&register_nonce=${nonce}`);
   });
 
-  test("getEvalWall ignores a stale_claim 409, and throws on any other refusal without the nonce in the message", async () => {
+  test("getEvalWall ignores any 404 and any 409, and throws on every other refusal without the nonce in the message", async () => {
     let reply = Response.json({ error: "stale claim", reason: "stale_claim" }, { status: 409 });
     const { client, register } = clientWith(() => reply);
     await register();
     const claim = { claimGeneration: 3, registerNonce: nonce };
     assert.equal(await client.getEvalWall(runId, claim), undefined);
+    reply = Response.json({ error: "other conflict", reason: "something_else" }, { status: 409 });
+    assert.equal(await client.getEvalWall(runId, claim), undefined, "a 409 is ignored whatever its reason");
+    reply = Response.json({ error: "not found" }, { status: 404 });
+    assert.equal(await client.getEvalWall(runId, claim), undefined, "a 404 is ignored");
+    reply = new Response("gone", { status: 404 });
+    assert.equal(await client.getEvalWall(runId, claim), undefined, "a 404 without a JSON body too");
     reply = Response.json({ error: "claim_generation is required", reason: "claim_generation_required" }, { status: 400 });
     await assert.rejects(client.getEvalWall(runId, claim), (error: unknown) => {
       assert.ok(error instanceof RequestError);
@@ -446,7 +521,7 @@ describe("WorkerClient eval-wall routes", () => {
       assert.ok(!error.message.includes(nonce) && !error.path.includes(nonce), "the nonce stays out of the error");
       return true;
     });
-    reply = Response.json({ error: "other conflict", reason: "something_else" }, { status: 409 });
+    reply = Response.json({ error: "unavailable" }, { status: 503 });
     await assert.rejects(client.getEvalWall(runId, claim), RequestError);
     for (const malformed of [
       { deadline_at: "", claim_generation: 3, ack_requested: true },
@@ -457,6 +532,32 @@ describe("WorkerClient eval-wall routes", () => {
       reply = Response.json(malformed);
       await assert.rejects(client.getEvalWall(runId, claim), /invalid eval wall response/);
     }
+  });
+
+  test("the poller says nothing about a 404 or a 409, and still warns once about any other failed poll", async () => {
+    let reply = Response.json({ error: "not found" }, { status: 404 });
+    const { client, register } = clientWith(() => reply.clone());
+    await register();
+    const wire = { claimGeneration: 3, registerNonce: nonce };
+    const transport: EvalWallTransport = {
+      supported: () => client.hasFeature(EVAL_WALL_EXTEND_FEATURE),
+      poll: signal => client.getEvalWall(runId, wire, signal),
+      ack: (request, signal) => client.ackEvalWall(runId, { ...wire, ...request }, signal),
+    };
+    const { wall } = wallAt(T0 + 1000, iso(T0 + 1000), true);
+    const warnings: string[] = [];
+    const under = new EvalWallPoller(wall, transport, { intervalMs: 1_000_000, warn: (message, fields) => warnings.push(`${message} ${String(fields.error)}`) });
+    await under.tick();
+    reply = Response.json({ error: "other conflict", reason: "something_else" }, { status: 409 });
+    await under.tick();
+    reply = Response.json({ error: "stale claim", reason: "stale_claim" }, { status: 409 });
+    await under.tick();
+    assert.deepEqual(warnings, [], "nothing to deliver is not a failure");
+    assert.equal(wall.deadlineString, iso(T0 + 1000));
+    reply = Response.json({ error: "unavailable" }, { status: 503 });
+    await under.tick();
+    await under.tick();
+    assert.equal(warnings.length, 1, `any other failure is still reported, once: ${JSON.stringify(warnings)}`);
   });
 
   test("ackEvalWall posts exactly the contract's body and maps its answers", async () => {
@@ -483,13 +584,16 @@ describe("WorkerClient eval-wall routes", () => {
 
   test("a marked trial's eval-wall requests are plain JSON outside the output guard", async () => {
     const key = ["u0026eva", "l-fixtur", "e-suffix"].join("");
+    // The claim whose wall this is: an eval TRIAL (an eval grade has no extendable wall), marked for the output guard.
     const marked = {
-      kind: "eval_grade", run_id: runId, claim_generation: 3, organization_output_guard_required: true,
+      kind: "eval_trial", run_id: runId, claim_generation: 3, organization_output_guard_required: true,
       repo: { clone_url: "https://forge.invalid/repo" },
       secrets: { forge_pat: "", provider: { provider_id: "fixture-provider", revision: 1, engine: "codex", protocol: "openai_responses",
         base_url: "https://gateway.invalid", auth_style: "bearer", credential: key, model_map: { default: { model: "fixture-model" } } } },
-      eval_grade: { mode: "pairwise", harness: "codex", wall_deadline_at: iso(Date.now() + 10_000) },
+      eval_trial: { base_sha: "0".repeat(40), wall_deadline_at: iso(Date.now() + 10_000), wall_extendable: true },
     } as EvalGradeClaim;
+    assert.equal(marked.kind, "eval_trial");
+    assert.equal(marked.eval_grade, undefined);
     assert.ok(validateEvalOutputGuard(marked));
     const reply = (url: URL) => url.search !== ""
       ? Response.json({ deadline_at: EXACT, claim_generation: 3, ack_requested: true })
@@ -538,6 +642,20 @@ describe("WorkerClient eval_wall_stopped_at on a wall report", () => {
     assert.equal(rig.client.hasFeature(EVAL_WALL_EXTEND_FEATURE), false);
     assert.equal(await rig.client.getEvalWall(runId, { claimGeneration: 3, registerNonce: nonce }), undefined);
     assert.equal(rig.calls.length, 2, "the dropped feature is no longer polled");
+  });
+
+  test("the dropped feature is not sticky: the next heartbeat that advertises it brings it back", async () => {
+    const rig = clientWith(url => {
+      if (url.pathname.endsWith("/heartbeat")) return Response.json({ protocol_features: [EVAL_WALL_EXTEND_FEATURE, "claim_generation_fence"] });
+      return rig.calls.filter(call => call.url.pathname.endsWith("/state")).length === 1
+        ? Response.json({ error: "invalid request body" }, { status: 400 })
+        : new Response(null, { status: 204 });
+    });
+    await rig.register();
+    await rig.client.reportState(runId, { ...stopped });
+    assert.equal(rig.client.hasFeature(EVAL_WALL_EXTEND_FEATURE), false, "dropped by the refusal");
+    await rig.client.heartbeat();
+    assert.equal(rig.client.hasFeature(EVAL_WALL_EXTEND_FEATURE), true, "advertised again by the heartbeat");
   });
 
   test("a refusal of the resend propagates and the field is never sent again", async () => {

@@ -6,8 +6,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test, type TestContext } from "node:test";
-import { EvalWall, parseWallDeadline } from "../src/eval-wall.js";
+import { EvalWall, EvalWallPoller, parseWallDeadline } from "../src/eval-wall.js";
 import { GitCache, RecoveryDeadlineExhaustedError, gitEnv } from "../src/git.js";
+import { MaintenanceBudget } from "../src/maintenance-budget.js";
 import { nullLogger } from "./helpers.js";
 
 const linux = { skip: process.platform !== "linux" };
@@ -150,13 +151,136 @@ test("a nested operation that asks for no deadline of its own follows the parent
   gone(nestedPid!);
 });
 
-test("an extendable scope refuses to start a child once its live deadline has passed", linux, async t => {
+/** Past a wall's deadline while its own timer has not run: the owner's timer is gone, so only the scope's own clock can refuse. */
+const lagging = (wall: EvalWall, pastMs = 50) => { wall.dispose(); return wait(wall.deadline - Date.now() + pastMs); };
+
+test("an extendable scope refuses to start a child once its live deadline has passed, with no help from the owner's timer", linux, async t => {
   const dir = repository(t);
   const cache = new GitCache(dir, nullLogger());
   const wall = wallIn(150);
-  const error = await cache.withRecoveryOperation(new AbortController().signal, wall.deadline, async () => {
+  wall.dispose();
+  // Were the check missing, the child would start and block on stdin; the bound turns that into a different failure.
+  const error = await cache.withRecoveryOperation(AbortSignal.timeout(3_000), wall.deadline, async scope => {
+    await wait(wall.deadline - Date.now() + 50);
+    assert.equal(scope.aborted, false, "nothing aborted the scope: the spawn check is what is under test");
+    return holdGitChild(cache, dir);
+  }, undefined, { extendableDeadline: wall }).then(() => undefined, failure => failure as unknown);
+  assert.ok(error instanceof RecoveryDeadlineExhaustedError, `refused with ${String(error)}`);
+  assert.equal(wall.cutOf(error)?.site, "git_scope", "the refusal names the wall's cut");
+});
+
+test("an extendable scope started after its live deadline passed refuses at once and runs nothing", linux, async t => {
+  const dir = repository(t);
+  const cache = new GitCache(dir, nullLogger());
+  const wall = wallIn(100);
+  await lagging(wall);
+  let ran = false;
+  const error = await cache.withRecoveryOperation(new AbortController().signal, wall.deadline, async () => { ran = true; },
+    undefined, { extendableDeadline: wall }).then(() => undefined, failure => failure as unknown);
+  assert.ok(error instanceof RecoveryDeadlineExhaustedError, `refused with ${String(error)}`);
+  assert.equal(ran, false);
+  assert.equal(wall.cutOf(error)?.site, "git_scope");
+});
+
+test("a scope that refused at the old deadline cannot be followed by an applied extension, even if the owner's timer never ran", linux, async t => {
+  const dir = repository(t);
+  const cache = new GitCache(dir, nullLogger());
+  const wall = wallIn(150);
+  const oldText = wall.deadlineString;
+  wall.dispose();
+  const error = await cache.withRecoveryOperation(AbortSignal.timeout(3_000), wall.deadline, async () => {
     await wait(wall.deadline - Date.now() + 50);
     return holdGitChild(cache, dir);
   }, undefined, { extendableDeadline: wall }).then(() => undefined, failure => failure as unknown);
   assert.ok(error instanceof RecoveryDeadlineExhaustedError, `refused with ${String(error)}`);
+  // The poll that lands in that window: the api's later deadline, asking for an acknowledgement.
+  const delivered = iso(Date.now() + 60_000);
+  const acks: Array<{ armedDeadlineAt: string; refusedDeadlineAt?: string }> = [];
+  await new EvalWallPoller(wall, {
+    supported: () => true,
+    poll: async () => ({ deadlineAt: delivered, ackRequested: true }),
+    ack: async request => { acks.push({ ...request }); return "acked"; },
+  }, { intervalMs: 1_000_000 }).tick();
+  assert.equal(wall.deadlineString, oldText, "the old deadline was not moved past the scope that ended on it");
+  assert.equal(wall.stopDeadlineString, oldText);
+  assert.deepEqual(acks, [{ armedDeadlineAt: oldText, refusedDeadlineAt: delivered }]);
+});
+
+for (const [label, beyondMs] of [["at", 0], ["beyond", 700]] as const) {
+  test(`a nested finite request ${label} the extendable parent's deadline keeps its own bound when the parent is extended`, linux, async t => {
+    const outer = repository(t);
+    const inner = repository(t);
+    const cache = new GitCache(outer, nullLogger());
+    const wall = wallIn(1000);
+    t.after(() => wall.dispose());
+    const ownBound = wall.deadline + beyondMs;
+    const extended = Date.now() + 8_000;
+    let nestedPid: number | undefined;
+    let stoppedAt = 0;
+    let parentAborted: boolean | undefined;
+    const failure = await cache.withRecoveryOperation(new AbortController().signal, wall.deadline, async scope => {
+      const nested = cache.withRecoveryOperation(new AbortController().signal, ownBound, () => holdGitChild(cache, inner))
+        .then(() => undefined, error => error as unknown);
+      nestedPid = await childOf(inner);
+      assert.equal(wall.extend(extended, iso(extended)), "applied");
+      const outcome = await nested;
+      stoppedAt = Date.now();
+      parentAborted = scope.aborted;
+      wall.dispose();
+      return outcome;
+    }, undefined, { extendableDeadline: wall });
+    assert.ok(failure instanceof RecoveryDeadlineExhaustedError, `nested stopped with ${String(failure)}`);
+    assert.ok(stoppedAt >= ownBound - 20, `stopped ${ownBound - stoppedAt} ms before its own bound`);
+    assert.ok(stoppedAt < extended - 3_000, "stopped at its own bound, not at the parent's extended deadline");
+    assert.equal(parentAborted, false, "the parent kept running");
+    gone(nestedPid!);
+  });
+}
+
+for (const [label, ambient] of [["handed to the scope", false], ["ambient around the scope", true]] as const) {
+  test(`a MaintenanceBudget ${label} keeps its own bound under an extendable scope that was extended`, linux, async t => {
+    const dir = repository(t);
+    const cache = new GitCache(dir, nullLogger());
+    const wall = wallIn(1000);
+    t.after(() => wall.dispose());
+    const extended = Date.now() + 8_000;
+    assert.equal(wall.extend(extended, iso(extended)), "applied");
+    const budget = new MaintenanceBudget(500);
+    const startedAt = Date.now();
+    const operation = () => cache.withRecoveryOperation(new AbortController().signal, wall.deadline, () => holdGitChild(cache, dir),
+      ambient ? undefined : budget, { extendableDeadline: wall });
+    const outcome = (ambient ? MaintenanceBudget.run(budget, operation) : operation()).then(() => undefined, error => error as unknown);
+    const pid = await childOf(dir);
+    const error = await outcome;
+    const elapsed = Date.now() - startedAt;
+    assert.ok(budget.ownsExpiry(error), `stopped with ${String(error)}`);
+    assert.equal(wall.cutOf(error), undefined, "the budget's own bound is not the wall's cut");
+    assert.ok(elapsed >= 450 && elapsed < 4_000, `stopped after ${elapsed} ms: the budget's 500 ms, not the scope's extended 8 s`);
+    gone(pid);
+  });
+}
+
+test("recoveryRemaining is a finite native timeout under an extendable scope, never Infinity", linux, async t => {
+  const dir = repository(t);
+  const cache = new GitCache(dir, nullLogger());
+  const wall = wallIn(60_000);
+  t.after(() => wall.dispose());
+  const internals = cache as unknown as {
+    recoveryOperation(): Parameters<typeof remaining>[0];
+  };
+  const remaining = (operation: { signal: AbortSignal; deadline: number }): number =>
+    (cache as unknown as { recoveryRemaining(operation: unknown): number }).recoveryRemaining(operation);
+  const seen: Record<string, number> = {};
+  const signal = new AbortController().signal;
+  await cache.withRecoveryOperation(signal, wall.deadline, async () => {
+    seen.top = remaining(internals.recoveryOperation()!);
+    await cache.withRecoveryOperation(signal, Infinity, async () => { seen.nestedUnbounded = remaining(internals.recoveryOperation()!); });
+    await cache.withRecoveryOperation(signal, wall.deadline + 120_000, async () => { seen.nestedFinite = remaining(internals.recoveryOperation()!); });
+  }, undefined, { extendableDeadline: wall });
+  for (const [where, value] of Object.entries(seen)) {
+    assert.notEqual(value, Infinity, `${where}: an Infinity timeout is not a valid execFile timeout`);
+    assert.ok(Number.isInteger(value) && value > 0 && value <= 2_147_483_647, `${where}: ${value}`);
+  }
+  assert.equal(Object.keys(seen).length, 3);
+  assert.ok(seen.nestedFinite! <= 120_000 + 60_000, "a finite nested request still caps its child's native timeout");
 });

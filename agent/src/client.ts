@@ -3744,8 +3744,10 @@ export class WorkerClient {
         b.claim_generation,
       );
     // Issue #5142: eval_wall_stopped_at is the newest field of a wall-stop report, so on the exact strict-decode refusal
-    // (StateDecodeRefusalError) of an api that advertised the feature and cannot decode it, strip ONLY it, stop
-    // negotiating the feature for this registration and resend the same report once. A refusal of the resend propagates.
+    // (StateDecodeRefusalError) of an api that advertised the feature and cannot decode it, strip ONLY it, drop the
+    // feature from the negotiated set and resend the same report once. The drop is not sticky: the next heartbeat that
+    // advertises the feature restores it (replaceServerFeatures), and a worker restart registers afresh. A refusal of
+    // the resend propagates.
     const sendOne = async (original: PlanCrossCheckStateRequest, includeField: boolean): Promise<StateAck> => {
       // Once the feature is dropped no later variant of this report (the legacy generation fallback re-sends the
       // original body) carries the field again.
@@ -3756,7 +3758,7 @@ export class WorkerClient {
       } catch (err) {
         if (b.eval_wall_stopped_at === undefined || !isStrictDecodeError(err) || !(err instanceof StateDecodeRefusalError)) throw err;
         this.dropFeature(EVAL_WALL_EXTEND_FEATURE);
-        this.log.warn("eval wall stop deadline rejected by an api that cannot decode it; re-sent without it and stopped extending the wall for this registration", { run_id: runId });
+        this.log.warn("eval wall stop deadline rejected by an api that cannot decode it; re-sent without it and dropped the eval wall feature until the api advertises it again", { run_id: runId });
         return sendOneBody(without, includeField);
       }
     };
@@ -5241,8 +5243,9 @@ export class WorkerClient {
 
   /** Issue #5142: the deadline the API currently holds for this running eval trial (GET /worker/runs/{id}/eval-wall).
    *  `deadlineAt` is the API's string, to be echoed back byte for byte. Undefined, with no request, when the API does
-   *  not advertise `eval_wall_extend_v1`, and undefined for the typed 409 `stale_claim` (a later claim owns the trial).
-   *  Any other refusal, a transport failure or a malformed reply throws; the poller retries on its next tick. */
+   *  not advertise `eval_wall_extend_v1`, and undefined, silently, for any 404 and any 409 (the API answers 409
+   *  `stale_claim` for a claim that no longer owns a running, stamped trial): there is nothing to deliver. Any other
+   *  refusal, a transport failure or a malformed reply throws; the poller retries on its next tick. */
   async getEvalWall(runId: string, claim: { claimGeneration: number; registerNonce: string }, signal?: AbortSignal):
     Promise<{ deadlineAt: string; ackRequested: boolean } | undefined> {
     if (!this.hasFeature(EVAL_WALL_EXTEND_FEATURE)) return undefined;
@@ -5252,7 +5255,7 @@ export class WorkerClient {
     try {
       reply = await this.inputJSON("GET", path, undefined, signal, EVAL_WALL_RESPONSE_MAX_BYTES);
     } catch (error) {
-      if (isStaleEvalWallClaim(error)) return undefined;
+      if (error instanceof RequestError && (error.status === 404 || error.status === 409)) return undefined;
       // The registration nonce rides the query string; a refusal's message must not carry it into a log.
       if (error instanceof RequestError)
         throw new RequestError(error.method, bare, error.status, error.body, error.retryAfterHeaderMs, error.bodyEvidence);
