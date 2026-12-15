@@ -170,7 +170,9 @@ export function ExtendDialog({ view, extend, onClose }: { view: EvalView; extend
   const mode = intent && discarding ? "discard" : intent ? "intent" : "picker";
   // A switch also removes the button that had focus, which leaves focus on <body>, outside the
   // dialog's Tab trap. The control a view marks with takeFocus gets it, and that is never an Extend
-  // button. The view shown on open is skipped: Modal already focused the dialog.
+  // button. The view shown on open is skipped: Modal's own effect, which runs after this one, records
+  // what had focus as the element to return it to on close and then focuses the dialog, so focusing a
+  // control here first would make Modal return focus to that control, gone by then, not to the opener.
   const focusTarget = useRef<HTMLElement | null>(null);
   const takeFocus = useCallback((el: HTMLElement | null) => {
     focusTarget.current = el;

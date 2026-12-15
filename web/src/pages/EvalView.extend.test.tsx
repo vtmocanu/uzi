@@ -734,7 +734,18 @@ describe("a request that got no clear answer", () => {
     const chosen = within(dialog()).getByRole("radio", { name: "1 hour" });
     expect((chosen as HTMLInputElement).checked).toBe(true);
     expect(document.activeElement).toBe(chosen);
-    expect(dialog().contains(document.activeElement)).toBe(true);
+  });
+
+  it("gives focus back to the control that opened it when it closes", async () => {
+    renderAt();
+    await heading();
+    const opener = extendButtons()[0];
+    opener.focus();
+    fireEvent.click(opener);
+    expect(document.activeElement).toBe(dialog());
+    fireEvent.click(within(dialog()).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(opener);
   });
 
   it("opens again on the earlier request without the answer that was shown with it", async () => {
