@@ -281,6 +281,20 @@ behavior need inspectable evidence. Reject overrides that skip, select, narrow
 or otherwise weaken required validation, or violate an applicable explicit
 restriction.
 
+Plan checkers (not the lead, and not the code checker) also get a severity rule
+for placement (#5160). An explicit placement requirement from the issue, a PRD
+it links, or the run owner (verified through owner steering) always wins. When
+the worker sets `GOTMPDIR` for a Claude run, leaving that worker-managed leaf
+under the run HOME in place is not a finding: the worker cleans it up, and the
+plan need not move it. Incidental output that a tool or a canonical `task`
+recipe writes to its own existing location, such as npm debug logs, is at most
+a warning and alone never justifies REVISE or BLOCK, but only when repository
+evidence shows the output is tool-managed and its location preserves
+validation, isolation, credentials and cleanup; otherwise the ordinary rule
+applies. A placement that affects one of those four, a placement that breaks an
+explicit requirement, and the plan's own artifacts (logs it redirects, exports,
+mutation copies) outside `.uzi/scratch/` stay errors.
+
 This is a prompt contract: dispositions remain inside the exact candidate
 digest as untrusted plan content, not authorization. It adds no fields, parser,
 transport, history or authority. See [Code criteria guidance](#criteria-guidance)
