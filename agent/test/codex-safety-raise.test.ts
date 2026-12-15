@@ -5,10 +5,13 @@
 import assert from "node:assert/strict";
 import { describe, it, type TestContext } from "node:test";
 import { PassThrough } from "node:stream";
+import { CodexRequestFailure } from "../src/client.js";
+import { buildRunLaneReconcile, createRunLaneInstallerReconcile } from "../src/codex/codex-executor.js";
 import {
   CodexBoundaryError, CodexExecutionSafetyImpl, createCodexExecutionSafety,
-  type BoundarySeams, type ReconcileBeforeBoundary,
+  type ArmBoundaryDeadline, type BoundarySeams, type ReconcileBeforeBoundary, type ReconcileOutcome,
 } from "../src/codex/safety.js";
+import { selectCodexBinding } from "../src/codex/select.js";
 import { SupervisedChildExitTimeoutError } from "../src/codex/launcher.js";
 import { ExecutionRegistry, newLocalExecutionEpoch, type ReapOutcome, type RegisteredRoot, type RootKind } from "../src/codex/registry.js";
 import type { BoundaryPermit, BoundaryRequest, RaisableDeadline } from "../src/harness.js";
@@ -52,6 +55,12 @@ const quiescentSeams = (epoch: number, over: Partial<BoundarySeams> = {}): Bound
   spawnRoot: async () => { throw new Error("no root is spawned here"); },
   ...over,
 });
+
+/** A boundary timer the test fires by hand, so the clock reads whatever the test has ticked to when it does. */
+const handFiredTimer = () => {
+  const timer: { fire?: () => void } = {};
+  return { timer, armDeadline: ((_request, _ms, fire) => { timer.fire = fire; return () => { timer.fire = undefined; }; }) as ArmBoundaryDeadline };
+};
 
 const request = (live: RaisableDeadline | undefined, deadlineMs = 100): BoundaryRequest => ({
   boundary: "finalize", deadlineMs, ...(live ? { raisableDeadline: live } : {}),
@@ -348,6 +357,129 @@ describe("a raise in each stage of the boundary", () => {
     await settle();
     t.mock.timers.tick(100);
     gate.resolve();
+    await checked;
+  });
+
+  // The boundary's own timer aborts the signal the reconcile was handed with the cut it recorded as the reason. A reconcile
+  // that ended because of that abort says so by that reason, and the failure then carries the cut by identity, wherever the
+  // clock reads: the cut follows the abort, never the time.
+  const blockedByAbort = (signal: AbortSignal): ReconcileOutcome => ({
+    kind: "blocked", errors: [{ category: "authorization", message: "codex subscription boundary reconcile deferred: refresh outcome unknown" }],
+    deferral: "refresh_unknown", abortReason: signal.reason,
+  });
+  /** A reconcile that waits for its signal to abort, then refuses naming the abort's reason. */
+  const reconcileAbortedByBoundary: ReconcileBeforeBoundary = async (_request, signal) => {
+    await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+    return blockedByAbort(signal);
+  };
+  it("a reconcile the boundary's own timer ended carries that timer's cut by identity, though the clock reads one millisecond before the bound", async t => {
+    const { timer, armDeadline } = handFiredTimer();
+    const { safety } = virtualSafety(t, 87, { armDeadline }, reconcileAbortedByBoundary);
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "reconcile");
+      assert.equal(error.deferral, "refresh_unknown", "the refusal's own deferral is unchanged");
+      assert.deepEqual(live.cuts, [{ bound: 100 }], "one cut, the bound the timer was armed for");
+      assert.equal(error.wallCut, live.cuts[0], "the failure carries the timer's recorded cut itself");
+      return true;
+    });
+    await settle();
+    t.mock.timers.tick(99);
+    timer.fire!();
+    await checked;
+  });
+
+  it("a reconcile the boundary's own timer ended after a raise carries the cut of the raised bound the timer fired at", async t => {
+    const { safety } = virtualSafety(t, 88, {}, reconcileAbortedByBoundary);
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "reconcile");
+      assert.deepEqual(live.cuts, [{ bound: 500 }], "the reconcile was not shortened by the raise: the timer's bound ended it");
+      assert.equal(error.wallCut, live.cuts[0]);
+      return true;
+    });
+    await settle();
+    t.mock.timers.tick(40);
+    live.raise(500);
+    t.mock.timers.tick(460);
+    await checked;
+  });
+
+  it("a reconcile an abort of another reason ended, after the timer recorded a cut, carries no cut", async t => {
+    const { timer, armDeadline } = handFiredTimer();
+    const gate = defer();
+    const unrelated = new Error("an abort that is not the timer's");
+    const { safety } = virtualSafety(t, 89, { armDeadline }, async () => {
+      await gate.promise;
+      return { kind: "blocked", errors: [{ category: "authorization", message: "refused" }], abortReason: unrelated };
+    });
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "reconcile");
+      assert.equal(live.cuts.length, 1, "the timer did record a cut");
+      assert.equal(error.wallCut, undefined, "the abort that ended the reconcile is not the timer's");
+      return true;
+    });
+    await settle();
+    t.mock.timers.tick(100);
+    timer.fire!();
+    gate.resolve();
+    await checked;
+  });
+
+  it("a refusal that names no abort, handled after the timer fired with the clock one millisecond before the bound, carries no cut", async t => {
+    const { timer, armDeadline } = handFiredTimer();
+    const gate = defer();
+    const { safety } = virtualSafety(t, 90, { armDeadline }, async () => {
+      await gate.promise;
+      return { kind: "blocked", errors: [{ category: "authorization", message: "codex subscription boundary reconcile failed" }] };
+    });
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "reconcile");
+      assert.equal(live.cuts.length, 1, "the timer did record a cut");
+      assert.equal(error.wallCut, undefined, "the refusal did not name the abort, so it is not the timer's");
+      return true;
+    });
+    await settle();
+    t.mock.timers.tick(99);
+    timer.fire!();
+    gate.resolve();
+    await checked;
+  });
+
+  it("a refusal that names an abort reason, with no timer cut recorded, carries no cut", async t => {
+    const { safety } = virtualSafety(t, 91, {}, async () => ({
+      kind: "blocked", errors: [{ category: "authorization", message: "refused" }], abortReason: new Error("an abort"),
+    }));
+    const live = liveDeadline(100);
+    await assert.rejects(safety.withBoundary(request(live.view), async () => assert.fail("must not run")), (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.wallCut, undefined);
+      return true;
+    });
+    assert.equal(live.cuts.length, 0, "nothing was cut");
+  });
+
+  it("a boundary with no raisable deadline records and carries nothing for an abort of its own timer", async t => {
+    const { safety } = virtualSafety(t, 92, {}, reconcileAbortedByBoundary);
+    const done = safety.withBoundary(request(undefined), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "reconcile");
+      assert.equal(error.wallCut, undefined);
+      return true;
+    });
+    await settle();
+    t.mock.timers.tick(100);
     await checked;
   });
 
@@ -666,5 +798,114 @@ describe("a boundary child follows the raised deadline only when it was launched
     await done;
     assert.deepEqual(reapBudgets, [401], "99 ms in, the reap gets what is left of the raised deadline, not the 1 ms of the old one");
     assert.equal(live.cuts.length, 0);
+  });
+});
+
+// The real run-lane reconcile and dependency install wait under a raisable boundary: the boundary's own timer reaches them
+// only through the signal they are handed, and they answer by the reason of the abort that ended them.
+describe("the real credential reconcile and install wait report the boundary's own timer by the abort's reason", () => {
+  function codexBinding(mode: "subscription" | "api_key") {
+    const selection = selectCodexBinding({ codex: {
+      auth_mode: mode, access_token: "claim-tok", capability: "run-cap",
+      ...(mode === "subscription" ? { generation: 3, chatgpt_account_id: "account-1", chatgpt_plan_type: null } : {}),
+    } });
+    if (selection.kind !== "codex") throw new Error("expected a codex selection");
+    return selection.binding;
+  }
+  /** An exchange that waits for the signal it is handed, then rejects as the client does for a cancelled request. */
+  const cancelledBy = (signal?: AbortSignal) => new Promise<never>((_resolve, reject) => {
+    signal?.addEventListener("abort", () => reject(new CodexRequestFailure("parent_abort")), { once: true });
+  });
+  const noToken = () => assert.fail("a refused reconcile registers no token");
+  type Client = Parameters<typeof buildRunLaneReconcile>[1];
+
+  for (const mode of ["subscription", "api_key"] as const) {
+    it(`${mode}: an exchange the timer's abort cancelled carries the timer's cut, though the clock reads one millisecond before the bound`, async t => {
+      const { timer, armDeadline } = handFiredTimer();
+      const client = {
+        refreshCodex: async (_runId: string, _request: unknown, _expected: unknown, signal?: AbortSignal) => cancelledBy(signal),
+        releaseCodex: async (_runId: string, _request: unknown, _expected: unknown, signal?: AbortSignal) => cancelledBy(signal),
+      } as unknown as Client;
+      const { safety } = virtualSafety(t, 93, { armDeadline }, buildRunLaneReconcile("run-1", client, codexBinding(mode), noToken));
+      const live = liveDeadline(100);
+      const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+      const checked = assert.rejects(done, (error: unknown) => {
+        assert.ok(error instanceof CodexBoundaryError);
+        assert.equal(error.stage, "reconcile");
+        assert.deepEqual(live.cuts, [{ bound: 100 }]);
+        assert.equal(error.wallCut, live.cuts[0]);
+        return true;
+      });
+      await settle();
+      t.mock.timers.tick(99);
+      timer.fire!();
+      await checked;
+    });
+  }
+
+  it("an install wait the timer's abort ended carries the timer's cut, though the clock reads one millisecond before the bound", async t => {
+    const { timer, armDeadline } = handFiredTimer();
+    const installer = createRunLaneInstallerReconcile(new AbortController().signal, {
+      runId: "run-1", client: {} as Client, binding: codexBinding("api_key"), registerToken: noToken,
+    }, () => 0);
+    installer.promise = new Promise(() => undefined);
+    const { safety } = virtualSafety(t, 94, { armDeadline }, installer.reconcile);
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "reconcile");
+      assert.deepEqual(live.cuts, [{ bound: 100 }]);
+      assert.equal(error.wallCut, live.cuts[0]);
+      return true;
+    });
+    await settle();
+    t.mock.timers.tick(99);
+    timer.fire!();
+    await checked;
+  });
+
+  it("an install wait the lifecycle abort ended after the clock passed the deadline gives the wall no cut", async t => {
+    const { armDeadline } = handFiredTimer();
+    const lifecycle = new AbortController();
+    const installer = createRunLaneInstallerReconcile(lifecycle.signal, {
+      runId: "run-1", client: {} as Client, binding: codexBinding("api_key"), registerToken: noToken,
+    }, () => 0);
+    installer.promise = new Promise(() => undefined);
+    const { safety } = virtualSafety(t, 95, { armDeadline }, installer.reconcile);
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "reconcile");
+      assert.equal(error.wallCut, undefined, "an authority abort is not the wall's, whatever the clock reads");
+      assert.equal(live.cuts.length, 0, "no bound was recorded as failing the step");
+      return true;
+    });
+    await settle();
+    t.mock.timers.tick(150);
+    lifecycle.abort();
+    await checked;
+  });
+
+  it("an install wait that ran out of its own time carries the cut of the bound it ran on", async t => {
+    const { armDeadline } = handFiredTimer();
+    const installer = createRunLaneInstallerReconcile(new AbortController().signal, {
+      runId: "run-1", client: {} as Client, binding: codexBinding("api_key"), registerToken: noToken,
+    }, () => Date.now());
+    installer.promise = new Promise(() => undefined);
+    const { safety } = virtualSafety(t, 96, { armDeadline }, installer.reconcile);
+    const live = liveDeadline(100);
+    const done = safety.withBoundary(request(live.view), async () => assert.fail("must not run"));
+    const checked = assert.rejects(done, (error: unknown) => {
+      assert.ok(error instanceof CodexBoundaryError);
+      assert.equal(error.stage, "reconcile");
+      assert.deepEqual(live.cuts, [{ bound: 100 }]);
+      assert.equal(error.wallCut, live.cuts[0]);
+      return true;
+    });
+    await settle();
+    t.mock.timers.tick(100);
+    await checked;
   });
 });

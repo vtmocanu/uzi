@@ -120,11 +120,19 @@ export type ReconcileOutcome =
        *  and the runner must prove credential-free capture before parking for recovery. */
       deferral?: "vault_locked" | "refresh_unknown" | "account_unavailable";
       /** Issue #5142: the reconcile ended because its own deadline ran out, as opposed to any other refusal: the dependency
-       *  install wait had no time left, or the credential exchange's clock reached its deadline (before it began or while it
-       *  ran) with no signal, authority loss or spent maintenance budget having ended it. A refusal for any other reason,
-       *  however late it is handled, leaves it unset. The boundary reports it to a raisable deadline as the cut that ended
-       *  the step. */
+       *  install wait ended on its own deadline (its timer, or no time left when it began), or the credential exchange's clock
+       *  reached its deadline (before it began or while it ran), and in neither case did a signal, an authority loss or a spent
+       *  maintenance budget end it. A refusal for any other reason, however late it is handled (a failed install, an abort, an
+       *  HTTP refusal), leaves it unset. The boundary reports it to a raisable deadline as the cut that ended the step. */
       deadlineExhausted?: true;
+      /** Issue #5142: the reason of the abort of the signal the reconcile was handed, when that abort is what ended it: the
+       *  dependency install wait ended on the abort, or the credential exchange was refused because the signal was aborted (it
+       *  found it aborted, or the client rejected the exchange as cancelled by it). It is set only there. A refusal that merely
+       *  finds the signal aborted after it had already failed for its own reason (a vault lock, an unavailable account, an HTTP
+       *  refusal, a failure that is not a cancellation) leaves it unset, as does an ending by the deadline alone. The boundary
+       *  compares it by identity with the cut its own timer aborted with: only a match is reported to a raisable deadline as the
+       *  cut that ended the step, whatever any clock reads. */
+      abortReason?: unknown;
     };
 
 /** Issue #1766: the result of {@link CodexExecutionSafetyImpl.settleForCredentialFreeCapture}.
@@ -892,8 +900,13 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
       );
       if (reconciled.kind === "blocked") {
         this.registry.poison(reconciled.errors);
+        // The cut the failure carries: the reconcile's own deadline (the bound it ran on), or the cut of the boundary's own
+        // timer when the abort that ended the reconcile has that cut as its reason (identity). An abort of any other reason, or
+        // a refusal naming neither, is not the wall's, whatever the clock reads and whenever the timer fired. (While no timer
+        // cut is recorded, `timerCut` is undefined, as is an unset `abortReason`: nothing is tagged.)
         throw tagged(new CodexBoundaryError("reconcile", reconciled.errors, undefined, reconciled.deferral, where),
-          reconciled.deadlineExhausted === true ? noteCut(reconcileBound) : undefined);
+          reconciled.deadlineExhausted === true ? noteCut(reconcileBound)
+            : reconciled.abortReason === timerCut ? timerCut : undefined);
       }
       requireRemaining("reconcile");
       checkCheckpointStop(request.checkpointStop);

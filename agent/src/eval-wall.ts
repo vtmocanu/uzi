@@ -87,12 +87,13 @@ export interface EvalWallOptions {
  * `wall_exceeded` report names. `latch()` fixes it without an expiry, for a report that is about to be sent. The first
  * latch wins, except that a failure carrying a capture cut that is earlier than a plain stop replaces that stop (below).
  *
- * Capture cuts (D10.6). A bound that failed a capture step records the armed deadline that bounded it (`recordCut`,
- * `carry`, `raisable().cut`). A recorded cut changes nothing by itself: only a failure that CARRIES a cut, by
- * identity (`cutOf`), is wall-induced, and `latchCut` then fixes the stop deadline and the acknowledged armed
- * deadline at that cut's own string, which can be earlier than the current deadline. That holds even after a plain
- * stop already latched: a step that ended at its own earlier bound may be cleaned up past a later deadline whose
- * timer fires first, and the failure that arrives afterwards still proves where the step ended.
+ * Capture cuts (D10.6). A bound that ends a capture step records the armed deadline that bounded it (`recordCut`,
+ * `carry`, `raisable().cut`); a bound that fires with no step failing on it records one too. A recorded cut changes
+ * nothing by itself: only a failure that CARRIES a cut, by identity (`cutOf`), is wall-induced, and `latchCut` then
+ * fixes the stop deadline and the acknowledged armed deadline at that cut's own string, which can be earlier than the
+ * current deadline. That holds even after a plain stop already latched: a step that ended at its own earlier bound may
+ * be cleaned up past a later deadline whose timer fires first, and the failure that arrives afterwards still proves
+ * where the step ended.
  *
  * Acknowledgement. `ackable` is what an acknowledgement may claim as armed. While a holder keeps deadlines back (a
  * capture in progress), it advances only at `sync` points, a plain stop included: a stop says when the clock ran
@@ -309,9 +310,11 @@ export class EvalWall implements ExtendableDeadline {
    *
    * A failure can name more than one cut: a boundary failure is tagged (`wallCut`) with the cut of the boundary's own timer,
    * while a step's typed error inside it (in `actionError` or `cause`) can carry the cut of an earlier bound that stopped
-   * the step. A bound records a cut only for the step it failed, so the step ended at the earliest cut a failure carries:
-   * that one is returned, compared by the sub-millisecond aware order of the deadlines, and a tie goes to the first found
-   * (`wallCut`, then `actionError`, then `cause`).
+   * the step. A bound can also record a cut that no failure carries (the boundary's own timer, `fire()` and a child's own
+   * bound that the boundary absorbs as a soft timeout record theirs when they fire, whether or not a step failed on it);
+   * such a cut is attributed to no failure, only to one that carries it. So the step ended at the earliest cut a failure
+   * carries: that one is returned, compared by the sub-millisecond aware order of the deadlines, and a tie goes to the
+   * first found (`wallCut`, then `actionError`, then `cause`).
    */
   cutOf(value: unknown, depth = 0): EvalWallCutError | undefined {
     if (typeof value !== "object" || value === null || depth > 4) return undefined;

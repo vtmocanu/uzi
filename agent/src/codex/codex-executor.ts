@@ -1025,29 +1025,40 @@ export function createRunLaneInstallerReconcile(
     reported: boolean;
     noted: boolean;
   } = { abort, cancellation: lifecycleSignal, reported: false, noted: false };
-  const settle = async (deadlineAt?: number, signal?: AbortSignal, remaining?: () => number): Promise<boolean> => {
+  // How a bounded join ended (issue #5142): `aborted` is its abort listener or its entry `signal?.aborted` check, `deadline`
+  // is its own timer, its entry `left() <= 0` check or the install finishing after its time was spent, and `failed` is
+  // every other refusal (the install rejected, or its ownership proof did not verify). A caller that must know why a
+  // join refused reads this and never infers it from the clock or the signal afterwards.
+  type SettleEnd = "settled" | "aborted" | "deadline" | "failed";
+  const settleEnd = async (deadlineAt?: number, signal?: AbortSignal, remaining?: () => number): Promise<SettleEnd> => {
     state.abort.abort();
-    if (!state.promise) return verifyOwnedInstallerProof();
+    if (!state.promise) return verifyOwnedInstallerProof() ? "settled" : "failed";
     if (deadlineAt === undefined) {
       await state.promise;
-      return verifyOwnedInstallerProof();
+      return verifyOwnedInstallerProof() ? "settled" : "failed";
     }
     const left = remaining ?? (() => Math.max(0, deadlineAt - Date.now()));
-    if (signal?.aborted || left() <= 0) return false;
+    if (signal?.aborted) return "aborted";
+    if (left() <= 0) return "deadline";
     let timer: ReturnType<typeof chunkedTimeout> | undefined;
     let onAbort: (() => void) | undefined;
     try {
-      return await new Promise<boolean>((resolve) => {
-        onAbort = () => resolve(false);
+      return await new Promise<SettleEnd>((resolve) => {
+        onAbort = () => resolve("aborted");
         signal?.addEventListener("abort", onAbort, { once: true });
-        timer = chunkedTimeout(() => resolve(false), left(), { now: timeoutNow });
-        state.promise!.then(() => resolve(!signal?.aborted && left() > 0 && verifyOwnedInstallerProof()), () => resolve(false));
+        timer = chunkedTimeout(() => resolve("deadline"), left(), { now: timeoutNow });
+        state.promise!.then(
+          () => resolve(signal?.aborted ? "aborted" : left() <= 0 ? "deadline" : verifyOwnedInstallerProof() ? "settled" : "failed"),
+          () => resolve("failed"),
+        );
       });
     } finally {
       timer?.cancel();
       if (onAbort) signal?.removeEventListener("abort", onAbort);
     }
   };
+  const settle = async (deadlineAt?: number, signal?: AbortSignal, remaining?: () => number): Promise<boolean> =>
+    await settleEnd(deadlineAt, signal, remaining) === "settled";
   const forCredentials = (input: typeof credentials): ReconcileBeforeBoundary => {
     const captured = Object.freeze({ ...input });
     const capturedReconcile = buildRunLaneReconcile(
@@ -1068,26 +1079,36 @@ export function createRunLaneInstallerReconcile(
       const cancellation = AbortSignal.any([signal, authoritySignal,
         ...[request.checkpointStop?.signal].filter((s): s is AbortSignal => s !== undefined),
         ...[cause ? MaintenanceBudget.signal() : undefined].filter((s): s is AbortSignal => s !== undefined)]);
-      const remaining = () => Math.max(0, Math.min(deadlineAt - now(),
-        cause ? (MaintenanceBudget.current()?.remainingMs() ?? Infinity) : Infinity));
-      // Issue #5142: `deadlineExhausted` tells a raisable deadline this refusal is the reconcile's own deadline running out.
-      const refused = (): ReconcileOutcome => ({ kind: "blocked", errors: [{
+      const maintenanceLeft = () => cause ? (MaintenanceBudget.current()?.remainingMs() ?? Infinity) : Infinity;
+      const remaining = () => Math.max(0, Math.min(deadlineAt - now(), maintenanceLeft()));
+      // Issue #5142: what a raisable deadline is told about a refusal, from how the wait ended (see ReconcileOutcome). The
+      // deadline is named only when the wait's own deadline ended it (`deadline`) and neither a signal it was waiting on nor a
+      // spent maintenance budget did; the clock is not read, because the wait's timer can fire before `now()` reaches the
+      // deadline. An abort is reported by its reason only when it is the abort of the signal the boundary handed this
+      // reconcile that ended the wait (the wait's signal reports that signal's own reason, whichever source aborted first), so
+      // an authority, stop or maintenance abort that ended it first names no reason. A join that failed, or that ended any
+      // other way, names neither.
+      const refused = (ended: Exclude<SettleEnd, "settled">, waitSignal: AbortSignal): ReconcileOutcome => ({ kind: "blocked", errors: [{
         category: cause ? (authoritySignal.aborted ? "authorization" : "timeout") : "protocol",
         message: cause && authoritySignal.aborted ? "codex dependency install reconcile refused: lifecycle cancelled"
           : "codex dependency install did not settle before reconcile",
-      }], ...(remaining() === 0 ? { deadlineExhausted: true as const } : {}) });
-      if (cause && cancellation.aborted) return refused();
-      if (!await settle(deadlineAt, cancellation, remaining)) {
+      }],
+      ...(ended === "aborted" && waitSignal.reason === signal.reason ? { abortReason: signal.reason as unknown } : {}),
+      ...(ended === "deadline" && !waitSignal.aborted && maintenanceLeft() > 0 ? { deadlineExhausted: true as const } : {}) });
+      if (cause && cancellation.aborted) return refused("aborted", cancellation);
+      const joined = await settleEnd(deadlineAt, cancellation, remaining);
+      if (joined !== "settled") {
         if (request.checkpointStop?.signal.aborted && !signal.aborted && remaining() > 0) {
           // Cleanup ignores cooperative/lifecycle cancellation only; it grants no
           // credential authority. The original hard deadline still bounds the join.
           const cleanupSignal = AbortSignal.any([signal,
             ...[cause?.stopSignal, cause ? MaintenanceBudget.signal() : undefined]
               .filter((s): s is AbortSignal => s !== undefined)]);
-          if (!await settle(deadlineAt, cleanupSignal, remaining)) return refused();
+          const cleaned = await settleEnd(deadlineAt, cleanupSignal, remaining);
+          if (cleaned !== "settled") return refused(cleaned, cleanupSignal);
           return credentialReconcile({ ...request, deadlineMs: remaining() }, signal);
         }
-        return refused();
+        return refused(joined, cancellation);
       }
       return credentialReconcile({ ...request, deadlineMs: Math.max(0, deadlineAt - now()) }, signal);
     };
@@ -1152,22 +1173,29 @@ export function buildRunLaneReconcile(
     };
     const maintenanceLeft = () => cause ? (MaintenanceBudget.current()?.remainingMs() ?? Infinity) : Infinity;
     const expired = () => signal.aborted || checkpointAuthorityExpired() || now() >= deadlineAt || maintenanceLeft() <= 0;
-    // Issue #5142: `expired()` with the clock at this reconcile's own deadline and nothing else having ended it: no signal
-    // (the boundary's, the lifecycle's or the shutdown's), no hard checkpoint authority loss and no spent maintenance budget.
-    // Only then did the deadline itself end the step; a refusal that merely finds the clock past it (a vault lock, an
-    // unavailable account, an HTTP refusal, a failure that is not ambiguous, an abort) is handled late, not caused by it.
-    const deadlineAlone = () => now() >= deadlineAt && !signal.aborted && !checkpointAuthorityExpired() && maintenanceLeft() > 0;
-    const blocked = (deferral?: "vault_locked" | "refresh_unknown" | "account_unavailable", deadlineExhausted = false): ReconcileOutcome => ({
+    // Issue #5142: what a raisable boundary deadline is told about a refusal (see ReconcileOutcome). The reconcile names how
+    // it ended only at the points where that is what decided the refusal, never from the state it happens to find afterwards:
+    // - `abort`: the signal this reconcile was handed aborted and that is why it refused (`expired()` found `signal.aborted`, or
+    //   the client rejected the exchange as cancelled, which it does only for an aborted signal); the refusal carries that
+    //   abort's reason. A failure that is not a cancellation, however soon the signal aborts after it, is not reported as one.
+    // - `deadline`: `expired()` with the signal not aborted, the clock at this reconcile's own deadline and nothing else having
+    //   ended it (`deadlineAlone`: no hard checkpoint authority loss and no spent maintenance budget). A refusal that merely
+    //   finds the clock past the deadline (a vault lock, an unavailable account, an HTTP refusal, a failure that is not
+    //   ambiguous) is handled late, not caused by it.
+    const deadlineAlone = () => now() >= deadlineAt && !checkpointAuthorityExpired() && maintenanceLeft() > 0;
+    const blocked = (deferral?: "vault_locked" | "refresh_unknown" | "account_unavailable", ended?: "deadline" | "abort"): ReconcileOutcome => ({
       kind: "blocked",
       errors: [{ category: "authorization", message: deferral === "refresh_unknown"
         ? "codex subscription boundary reconcile deferred: refresh outcome unknown"
         : `codex ${binding.authMode} boundary reconcile failed` }],
       ...(deferral ? { deferral } : {}),
-      ...(deadlineExhausted ? { deadlineExhausted: true as const } : {}),
+      ...(ended === "deadline" ? { deadlineExhausted: true as const } : {}),
+      ...(ended === "abort" ? { abortReason: signal.reason as unknown } : {}),
     });
-    // `blocked` for a refusal `expired()` decided: it names the deadline (see ReconcileOutcome.deadlineExhausted) only when
-    // the deadline alone did. The deferral is the caller's, as before.
-    const blockedExpired = (deferral?: "refresh_unknown"): ReconcileOutcome => blocked(deferral, deadlineAlone());
+    // `blocked` for a refusal `expired()` decided: an aborted signal is what ended it when it is aborted, else the deadline
+    // when it alone did (`deadlineAlone` leaves the signal to this check). The deferral is the caller's, as before.
+    const blockedExpired = (deferral?: "refresh_unknown"): ReconcileOutcome =>
+      blocked(deferral, signal.aborted ? "abort" : deadlineAlone() ? "deadline" : undefined);
     // Provider keys are claim-delivered authority, independent of vendor vault/meter admission.
     // Each fresh boundary registers the same frozen key; no credential exchange or retry occurs.
     if (binding.authMode === "provider") {
@@ -1257,7 +1285,7 @@ export function buildRunLaneReconcile(
             // The boundary deadline after a send cannot prove whether the provider spent the token.
             if (failure === "cancelled") {
               operationUncertain = true;
-              return blocked("refresh_unknown");
+              return blocked("refresh_unknown", signal.aborted ? "abort" : undefined);
             }
             if (uncertain && (failure === "unavailable" || failure === "ambiguous" || failure === "contended")) {
               return blocked("refresh_unknown");
@@ -1297,10 +1325,9 @@ export function buildRunLaneReconcile(
         ];
         return { kind: "blocked", errors, deferral: "vault_locked" };
       }
-      const errors: readonly HarnessError[] = [
-        { category: "authorization", message: `codex ${binding.authMode} boundary reconcile failed` },
-      ];
-      return { kind: "blocked", errors };
+      // `releaseCodex` rejects as `cancelled` only when the signal it was handed was aborted (the client's parent_abort),
+      // so that rejection names the abort that ended the release; any other failure does not, whenever the signal aborts.
+      return blocked(undefined, codexRefreshFailure(err) === "cancelled" && signal.aborted ? "abort" : undefined);
     }
   };
 }

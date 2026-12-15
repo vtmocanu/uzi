@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { PassThrough } from "node:stream";
+import { CodexRequestFailure } from "../src/client.js";
 import { SupervisedChildExitTimeoutError } from "../src/codex/launcher.js";
 import { EvalArtifactUploadUnknownError } from "../src/eval-trial.js";
 import type { RunContext } from "../src/executor.js";
@@ -596,6 +597,52 @@ describe("a Codex failure is the wall's only when it carries the cut, not when a
     assert.equal(hooks.uploads.length, 0);
     assert.equal(rig.boundaries.length, 1, "the second boundary never started");
   });
+
+  // The counterpart of the reconcile refusal above: the same hand-fired timer, but what ends the reconcile is that timer's own
+  // abort (the exchange is rejected as cancelled by the signal it was handed), so the refusal names the abort's reason, and that
+  // reason is the cut the timer recorded. Nothing here reads the clock: the wall's clock has reached neither deadline.
+  for (const authMode of ["subscription", "api_key"] as const) {
+    test(`${authMode}: a credential exchange the boundary's own deadline cancelled is the wall's, though the clock has not reached the deadline`, async () => {
+      const wallMs = Date.now() + 3500;
+      const claim = trialClaim(stamp(wallMs));
+      const delivered = stamp(wallMs + 60_000, "789");
+      const deadline = manualDeadline("finalize");
+      const exchanging = latch();
+      // As the client rejects an exchange whose signal aborted.
+      const cancelledBy = (signal?: AbortSignal) => new Promise<never>((_resolve, reject) => {
+        exchanging.open();
+        signal?.addEventListener("abort", () => reject(new CodexRequestFailure("parent_abort")), { once: true });
+      });
+      const rig = codexRig({
+        authMode,
+        armDeadline: deadline.armDeadline,
+        credentialClient: {
+          refreshCodex: async (_runId: string, _request: unknown, _expected: unknown, signal?: AbortSignal) => cancelledBy(signal),
+          releaseCodex: async (_runId: string, _request: unknown, _expected: unknown, signal?: AbortSignal) => cancelledBy(signal),
+        } as never,
+      });
+      hooks.stateGate = async body => { if (body.status === "failed") hooks.events.push("report failed"); };
+      const run = startRunner(codexExecutor(rig)).execute(claim);
+      await Promise.race([exchanging.opened, run.then(() => { throw new Error("execute settled before the reconcile"); })]);
+      api.deliverEvalWall(claim.run_id, delivered);
+      await until(() => deadline.armed() >= 2, "the boundary to re-arm for the raised deadline");
+      deadline.fire();
+      await run;
+      assert.ok(Date.now() < wallMs, "the wall's clock had not reached even the old deadline");
+      const last = lastReport(claim.run_id);
+      assert.equal(last?.status, "failed");
+      assert.equal(last?.failure_reason, "wall_exceeded", "the refusal carries the cut of the timer that cancelled it");
+      assert.equal(last?.eval_wall_stopped_at, delivered, "the cut is the raised deadline the timer was armed for");
+      const acks = ackBodies(claim.run_id);
+      assert.equal(acks.at(-1)?.armed_deadline_at, delivered, "armed: the cut's own deadline");
+      assert.ok(acks.every(body => !("refused_deadline_at" in body)), `nothing was refused: ${JSON.stringify(acks)}`);
+      const ack = hooks.events.findIndex(event => event.startsWith("ack armed=" + delivered));
+      const report = hooks.events.indexOf("report failed");
+      assert.ok(ack >= 0 && report > ack, `the delivery is acknowledged before the report; events: ${JSON.stringify(hooks.events)}`);
+      assert.equal(hooks.uploads.length, 0);
+      assert.equal(rig.boundaries.length, 1, "the second boundary never started");
+    });
+  }
 
   test("an unrelated quiescence failure after the boundary's own deadline fired keeps its reason, with no stop deadline", async () => {
     const wallMs = Date.now() + 3500;

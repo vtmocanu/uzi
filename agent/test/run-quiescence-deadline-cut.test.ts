@@ -60,6 +60,20 @@ describe("reapProcesses (in-process): the gate-deadline verdict", () => {
     assert.equal(r.deadlineCut, undefined);
   });
 
+  // Only a read the gate deadline refuses is kept from replacing a failure the scan already met; of two ordinary failures the
+  // later one is still the verdict's detail, as it was before a gate deadline could refuse a read.
+  it("of two ordinary failures one scan meets, the later one is the verdict's detail, and neither is a deadline cut", async () => {
+    const table: ProcTable = {
+      ...fakeTable({ 2000: { uid: RUNNER, cwd: CLONE } }),
+      readEnviron: () => { throw errno("EACCES"); },
+      readCwd: () => { throw errno("EIO"); },
+    };
+    const r = await reapProcesses(fakeReq(), { table, selfPid: SELF, now: () => 0, sleep: async () => undefined, kill: () => undefined, deadlineAt: 1_000_000 });
+    assert.equal(r.state, "unverified");
+    assert.match(r.detail ?? "", /EIO/, "the later failure replaces the earlier one");
+    assert.equal(r.deadlineCut, undefined);
+  });
+
   it("a complete scan that listed an unreadable, unattributed process keeps it when the deadline ends the reap, and is no cut", async () => {
     let t = 0;
     const killed: number[] = [];
