@@ -2,6 +2,7 @@ import http from "node:http";
 import { createHash, randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { decodeCrossCheckClaim } from "../src/code-cross-check-contract.js";
+import { selectCodexExecutionAuthority } from "../src/codex/select.js";
 import type { FakePrDescApi, PrDescOp } from "./fake-pr-desc-api.js";
 import type {
   ClaimResponse,
@@ -469,11 +470,10 @@ export class FakeApi {
   /** Issue #5155: opt in to the api's row rule for the wall-park endpoint (see the handler): an applied park
    *  moves a `running` row to `paused` / `budget_exhausted`; any other row refuses and answers its own status. */
   modelWallParkRow = false;
-  /** Issue #5155: the session id the run row stores. An accepted `running` or `awaiting_approval` report that carries
-   *  one stores it (SetRunRunning and SetRunAwaitingApproval in api/internal/store/queries/runtime.sql). A wall park
-   *  reports none and leaves it as it was (SetRunWallPark keeps session_id with COALESCE), so a reclaim after a
-   *  park resumes the last session an earlier report stored. Read through {@link sessionOf} and {@link claimFromState}. */
+  /** SetRunWallPark preserves the session stored by a state report. Claims may withhold it. */
   private readonly sessionByRun = new Map<string, string>();
+  private readonly planningWallGeneration = new Map<string, number>();
+  private readonly planningWallSessionProof = new Map<string, { generation: number; session: string }>();
   private wallParkLoseFirstReply = false;
   private wallParkCommitted = false;
   readonly ownershipRequests: string[] = [];
@@ -1493,36 +1493,66 @@ export class FakeApi {
     const owned = this.ownershipByRun.get(runId);
     if (owned?.httpStatus !== 200 || owned.status !== "paused" || owned.holdReason !== "budget_exhausted")
       throw new Error(`extendRun: run ${runId} is not a budget_exhausted wall park (status ${owned?.status}, hold ${owned?.holdReason})`);
-    this.setOwnershipStatus(runId, "queued", owned.generation);
+    const claim = this.claimByRun.get(runId);
+    const generation = owned.generation ?? claim?.claim_generation;
+    // ExtendAndResumeWallPark stamps the old generation for unfinished Claude planning.
+    // The row keeps its session and any proof from earlier reports.
+    if (claim && generation !== undefined && claim.kind !== "cross_check" &&
+        selectCodexExecutionAuthority(claim.secrets).kind !== "codex" &&
+        !(this.storedPlanByRun.get(runId)?.trim() && this.wallPlanApproved(claim))) {
+      this.planningWallGeneration.set(runId, generation);
+    }
+    this.setOwnershipStatus(runId, "queued", generation);
     this.settleWallInputs(runId);
   }
 
-  /** Issue #5155: the claim the server assembles when it offers a run for the next time after a PLANNING-phase wall
-   *  park and an Extend (see extendRun). It carries the next claim generation and the session the row stores, with
-   *  resume_phase "" (resumePhaseFor in api/internal/workersvc/claim_assembly.go answers "" for a run holding no plan)
-   *  last_seq at the run's recorded message high-water mark (the worker continues numbering there; a restarted count would
-   *  be taken for duplicates), and pause_pending/pause_mode only while an unapplied `pause` input remains. Everything else is `base`'s. Only that
-   *  planning-phase case is modelled, so a run holding a stored plan throws; the fake does not model the server's
-   *  fresh-restart rule, so the saved session is always offered. The row is re-offered as `claimed`. */
+  private wallPlanApproved(claim: ClaimResponse): boolean {
+    const runId = claim.run_id;
+    if (this.autoApproveByRun.get(runId) || claim.plan_source === "seeded") return true;
+    const gate = this.gateByRun.get(runId);
+    const seed = this.presentedSeedByRun.get(runId);
+    const revision = gate?.revision ?? seed?.revision;
+    const presented = gate?.snapshot.plan_md ?? seed?.plan;
+    const bound = claim.plan_cross_check_required || claim.plan_cross_check_gated;
+    return this.crossCheckApprovals(runId).some((approval) => approval.applied && !approval.superseded &&
+      (!bound || (revision !== undefined && approval.bound && approval.gateRevision === revision &&
+        presented === this.storedPlanByRun.get(runId))));
+  }
+
+  /** Issue #5155: re-offer a queued wall resume at the next claim generation, including message
+   *  and pause-input state. The fresh flag is derived at claim time, as in assembleClaim and
+   *  planningWallNeedsFreshSession in workersvc. */
   claimFromState(base: ClaimResponse, overrides: Partial<ClaimResponse> = {}): ClaimResponse {
     const runId = base.run_id;
     const owned = this.ownershipByRun.get(runId);
     if (owned?.httpStatus !== 200 || owned.status !== "queued")
       throw new Error(`claimFromState: run ${runId} is not queued (status ${owned?.status})`);
-    if (this.storedPlanByRun.has(runId)) throw new Error(`claimFromState: run ${runId} holds a plan; only the planning-phase reclaim is modelled`);
-    const { pause_pending: _pending, pause_mode: _mode, session_id: _session, ...rest } = base;
+    const { pause_pending: _pending, pause_mode: _mode, session_id: _session, planning_wall_fresh: _fresh, resume_phase: _phase, ...rest } = base;
     const applied = this.appliedByRun.get(runId) ?? new Set<number>();
     const pause = (this.inputsByRun.get(runId) ?? []).filter((row) => row.kind === "pause" && !applied.has(row.id)).at(-1);
     const session = this.sessionByRun.get(runId);
+    const wall = this.planningWallGeneration.get(runId);
+    const proof = this.planningWallSessionProof.get(runId);
+    const fresh = wall !== undefined && (proof === undefined || proof.generation <= wall || proof.session !== session);
+    const plan = this.storedPlanByRun.get(runId) ?? null;
+    const approved = this.wallPlanApproved(base);
+    // resumePhaseFor reads the stored session before assembleClaim suppresses delivery.
+    const phase = base.open_question_id?.trim() ? "awaiting_input"
+      : plan?.trim() && approved ? "implementing"
+      : plan?.trim() && session?.trim() ? "awaiting_approval" : undefined;
     const generation = (owned.generation ?? base.claim_generation ?? 0) + 1;
     this.receiptGeneration.set(runId, generation);
     this.setOwnershipStatus(runId, "claimed", generation);
     return {
       ...rest,
       claim_generation: generation,
-      resume_phase: "",
+      plan_md: plan,
+      plan_source: base.plan_source ?? "agent",
+      plan_approved: approved,
+      auto_approve: this.autoApproveByRun.get(runId) ?? false,
+      ...(phase === undefined ? {} : { resume_phase: phase }),
       last_seq: Math.max(0, ...this.messages(runId).map((m) => m.seq)),
-      ...(session !== undefined ? { session_id: session } : {}),
+      ...(fresh ? { session_id: null, planning_wall_fresh: true } : { session_id: session ?? null }),
       ...(pause !== undefined ? { pause_pending: true, pause_mode: pause.body ?? "milestone" } : {}),
       ...overrides,
     };
@@ -2646,6 +2676,17 @@ export class FakeApi {
     // Mirror worker state decoding: PostgreSQL plans persist without NUL bytes.
     // worker_messages_poison_livedb_test.go exercises this server contract.
     if (body.plan_md !== undefined) body.plan_md = body.plan_md.replaceAll("\u0000", "");
+    const wallGeneration = this.planningWallGeneration.get(runId);
+    const owned = this.ownershipByRun.get(runId);
+    if (this.modelWallParkRow && owned?.generation !== undefined) {
+      // SetStateReport's claim-generation fence and ownerHoldRefusesReport's queued
+      // planning-wall fence run before the gate can classify a late presentation.
+      if (body.claim_generation !== undefined && body.claim_generation !== owned.generation)
+        return send(res, 409, { disposition: "stale_claim", run: { id: runId, status: owned.status } });
+      if (owned.status === "queued" && (body.status === "running" ||
+          (wallGeneration === owned.generation && (body.status === "awaiting_approval" || body.status === "awaiting_input"))))
+        return send(res, 409, { applied: false, run: { id: runId, status: owned.status } });
+    }
     if ((body.status as string) === "credential_switch_uncertain")
       return this.credentialSwitchUncertainState(runId, body, res);
     if (body.status === "plan_approval_expired") return this.planApprovalExpiredState(runId, body, res);
@@ -2803,6 +2844,7 @@ export class FakeApi {
     // anything is recorded: a refusal publishes nothing.
     let gateRevision: number | undefined;
     let acceptedGate: FakeGate | undefined;
+    let echoesGate = false;
     if (this.gateRevisions && body.status === "awaiting_approval") {
       if ((body.presentation_id !== undefined || body.adopt_gate_revision !== undefined) && body.claim_generation === undefined)
         return send(res, 400, { error: "presentation_id and adopt_gate_revision require claim_generation", reason: "claim_generation_required" });
@@ -2826,6 +2868,7 @@ export class FakeApi {
       }
       gateRevision = verdict.revision;
       acceptedGate = verdict.gate;
+      echoesGate = gateRevision === this.gateByRun.get(runId)?.revision;
     }
     // The api's SetRunState (workersvc/service.go): an expected_gate_revision on a run whose stop_kind is not 'cancelled'
     // is not applied on a non-admissible status (gateReportAdmissible), and a failed report carrying it is not applied
@@ -2873,9 +2916,18 @@ export class FakeApi {
     this.lastRecordedStatus.set(runId, body.status);
     // Issue #4939: a give-up report clears the stamp and leaves the row in the status it held (the api's SetRunCredentialSwitchFailed).
     if (body.status !== "credential_switch_failed") this.rowStatusByRun.set(runId, body.status);
-    // Issue #5155: an accepted running or awaiting_approval report stores the session it carries (see sessionByRun).
-    if ((body.status === "running" || body.status === "awaiting_approval") && typeof body.session_id === "string" && body.session_id !== "")
-      this.sessionByRun.set(runId, body.session_id);
+    const session = typeof body.session_id === "string" ? body.session_id.replaceAll("\u0000", "") : undefined;
+    if ((body.status === "running" || body.status === "awaiting_approval" || body.status === "awaiting_input") && session) {
+      this.sessionByRun.set(runId, session);
+      // SetRunRunning, SetRunAwaitingApproval and SetRunAwaitingInput prove only the
+      // explicit session in the exact current generation, strictly after the marker.
+      // SetStateReport excludes retained/adopted gate presentations from that proof.
+      const generation = body.claim_generation;
+      if (!echoesGate && wallGeneration !== undefined && generation !== undefined &&
+          generation === owned?.generation && generation > wallGeneration) {
+        this.planningWallSessionProof.set(runId, { generation, session });
+      }
+    }
     if (handoffFlag !== undefined) {
       this.handoffRequests.push({ runId, flag: handoffFlag, body: structuredClone(body), outcome: "applied" });
       // The api's flip: an applied S3 moves the ownership row to awaiting_approval at its generation.

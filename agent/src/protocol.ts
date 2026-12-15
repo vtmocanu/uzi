@@ -1974,8 +1974,10 @@ export interface ClaimResponse extends ClaimMemoryState {
   secrets: ClaimSecrets;
   /** Existing branch on resume/attach; usually `agent/issue-{iid}`. */
   branch?: string | null;
-  /** SDK session to resume (M3); null/absent for a fresh run. */
+  /** SDK session to resume; null/absent when no session is delivered. */
   session_id?: string | null;
+  /** Claude wall resume without a proven replacement session (issue #5155). */
+  planning_wall_fresh?: boolean;
   /** Resume: the tip THIS run last published to its checkpoint ref (owner-anchor).
    *  Adoption of refs/uzi-checkpoints/<checkpoint-key> requires the remote tip to equal this. */
   checkpoint_tip?: string | null;

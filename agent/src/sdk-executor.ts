@@ -2963,7 +2963,8 @@ export class SdkExecutor implements Executor {
         } else if (resumeAtGate) {
           // Issue #4158: a retained same-gate handoff already re-presented this gate and took its approve, so no
           // "re-presenting" status is emitted: nothing is re-presented here.
-          if (ctx.resumedGateVerdict === undefined) ctx.emit({
+          // After a planning wall park the runner already explained the fresh gate re-presentation.
+          if (ctx.resumedGateVerdict === undefined && !ctx.planningWallFresh) ctx.emit({
             kind: "status",
             agent: "worker",
             payload: {

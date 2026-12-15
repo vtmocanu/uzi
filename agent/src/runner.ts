@@ -3756,6 +3756,11 @@ function isCodexBoundClaim(claim: ClaimResponse): boolean {
   return codexBound;
 }
 
+/** Prior execution evidence from the raw claim, independent of transcript survival. */
+function claimExecutedBefore(claim: ClaimResponse): boolean {
+  return claim.session_id != null || claim.planning_wall_fresh === true;
+}
+
 /** Issue #3252: the owner-facing status line of a phase-switch hold. Runtime-reported ids are
  *  stripped of control and non-ASCII characters first (so a character inserted inside a key cannot hide
  *  it from the exact-match redactor and then be removed, rebuilding the key), then redacted (every
@@ -16785,6 +16790,7 @@ export class RunRunner {
     flight: RunFlight,
   ): Promise<string | undefined> {
     const { runLog, reportState, batcher, runHome } = flight;
+    const executedBefore = claimExecutedBefore(claim);
     const runId = claim.run_id;
     const runnerClone = flight.runnerClone!;
     // Preserve-only admission runs first: right after the clone result is known and before any lineage
@@ -16804,7 +16810,7 @@ export class RunRunner {
     //     the marker's parent), so it NEVER counts the marker — a pure WIP recovery has
     //     priorCommits === 0. This is a PARTIAL, unreviewed snapshot, NOT a committed
     //     milestone, so its wording says to verify it against the plan.
-    //   - NOTHING recovered on a RESUME (session id present, seededFrom "default", no WIP):
+    //   - NOTHING recovered on a RESUME (executedBefore, seededFrom "default", no WIP):
     //     no origin branch, no tracking ref THIS run owns, no recoverable WIP — a
     //     cross-worker resume (R1) or a diverged checkpoint that could not be applied. The
     //     tree is lost for this run; admit it (the #218 M3 loss notice, unchanged wording).
@@ -16888,7 +16894,7 @@ export class RunRunner {
             "a partial snapshot, so verify it against the plan before continuing",
         },
       });
-    } else if (claim.session_id != null && runnerClone.seededFrom === "default") {
+    } else if (executedBefore && runnerClone.seededFrom === "default") {
       batcher.emit({
         kind: "status",
         agent: "worker",
@@ -16922,14 +16928,11 @@ export class RunRunner {
     // reportIteration heartbeat (the server clears on it, so emitting it per-heartbeat would
     // wipe live progress every iteration). AWAITED because correctness depends on delivery
     // (reportState has bounded retries) — but best-effort in spirit: it must not fail the run,
-    // so a failed report is logged and swallowed. Keyed on the TREE signal, NOT the session
-    // signal (RESUME_LINEAGE_BREAK_EVENT) — the two diverge once M2 lands, and a re-claim that
-    // recovers the tree via checkpoint (seededFrom "checkpoint") legitimately keeps its
-    // milestones. Gated on claim.session_id != null (a RESUME), mirroring the tree-loss
-    // feed message at ~:603: a brand-new first attempt has no prior milestones to clear,
-    // so it must NOT emit a spurious extra run-start report (that perturbs the status-report
-    // sequence other runner tests assert, e.g. runner-push-mr).
-    if (claim.session_id != null && runnerClone.seededFrom === "default") {
+    // so a failed report is logged and swallowed. As with the tree-loss notice in
+    // phaseResume, the reset requires prior execution and a default reseed. A re-claim
+    // that recovers its tree via checkpoint keeps its milestones even if its session
+    // was dropped. A first attempt has no prior milestones to clear.
+    if (executedBefore && runnerClone.seededFrom === "default") {
       try {
         await reportState({ status: "running", seeded_from_default: true });
       } catch (e) {
@@ -16992,6 +16995,24 @@ export class RunRunner {
           reason: "cwd_changed_attempt_path",
         },
       });
+    } else if (claim.planning_wall_fresh === true && !isCodexBoundClaim(claim)) {
+      sessionId = undefined;
+      let text: string;
+      switch (claim.resume_phase) {
+        case undefined:
+        case "":
+          text = "this run's planning stopped at its time limit; planning restarts from the issue without its earlier planning conversation, which was dropped";
+          break;
+        case "awaiting_approval":
+          text = "this run's earlier planning conversation was dropped; its submitted plan will be re-presented or revised in a new session";
+          break;
+        default:
+          text = "this run's earlier session was dropped; the run continues in a new session";
+      }
+      const event = RESUME_LINEAGE_BREAK_EVENT;
+      const reason = "planning_wall_park";
+      runLog.info(text, { event, reason });
+      batcher.emit({ kind: "status", agent: "worker", payload: { text, event, reason } });
     } else if (!sessionId && isCodexBoundClaim(claim) && flight.retainedEpisode) {
       // Retained work proves a predecessor existed, but its conversation id was
       // never reported. Do not imply that the recovered work carries its context.
@@ -17079,6 +17100,7 @@ export class RunRunner {
     executionRejection: ExecutionRejection,
   ): Promise<ExecutorResult> {
     const { runLog, reportState, batcher, steering, cancel, executor } = flight;
+    const executedBefore = claimExecutedBefore(claim);
     const runId = claim.run_id;
     const runnerClone = flight.runnerClone!;
     const barePath = flight.barePath;
@@ -18523,21 +18545,17 @@ export class RunRunner {
       // PRD #1064 M1 (Decision 2): the claim's FROZEN milestone list supplies resumed
       // implementation prompts and the transition-frame title fallback.
       frozenMilestones: claim.milestones,
-      // Preflighted above: the claim's id, or undefined when its transcript is not
-      // on this worker (issue #105).
+      // Preflighted above. An absent session means the claim withheld the id or
+      // the worker could not resume it.
       sessionId,
       priorWork,
       interruptedSnapshot: recoveredSnapshot,
       getInterruptedCalls,
-      // issue #222: this run executed before (it reported a session), so this claim's
-      // reseed rebuilt the tree (wiped it, or in attempt-path mode seeded a fresh attempt
-      // path), so whatever an earlier attempt left uncaptured is not in it. Read the RAW
-      // claim.session_id, not the `sessionId` var cleared above on a dropped transcript —
-      // a dropped-session resume still had its tree destroyed. Same discriminator the
-      // reseed feed-status uses (this.emit "starting from the default branch" above).
-      resumed: claim.session_id != null,
+      // issue #222: a resumed claim rebuilds the tree from durable work. The raw
+      // claim records prior execution even when the transcript was dropped.
+      resumed: executedBefore,
       dockerScratchResume: this.dockerHost !== undefined &&
-        (claim.session_id != null || (claim.claim_generation ?? 0) > 1),
+        (executedBefore || (claim.claim_generation ?? 0) > 1),
       // PRD #35 Decision 6b + PRD #209 D4. The RUNNER is the only layer that knows
       // all the facts, which is why it resolves them here rather than the executor
       // reading the claim: the server said the plan is approved, and EITHER a session
@@ -19246,6 +19264,7 @@ export class RunRunner {
         return outcome;
       },
       resumePhase: claim.resume_phase,
+      planningWallFresh: claim.planning_wall_fresh === true,
       // Persist the SDK session id the moment the executor learns it, so a
       // re-queued run can resume it. Best-effort.
       onSessionId: (sessionId) => {
@@ -35324,16 +35343,13 @@ export class RunRunner {
     // inherit a dead run's orphan ref. A requeue/resume keeps the same run_id, so a run
     // resuming its OWN parked work matches; every other run does not.
     const runId = claim.run_id;
-    // PRD #1030 M3: a SEPARATE, additional signal (not the runId ownership anchor) — a
-    // RESUME is `claim.session_id != null` (a run that executed before, re-claimed after a
-    // rate-limit park), distinct from a fresh first attempt or a seeded run (session_id
-    // null). Threaded into the clone path to relax ONLY the cross-worker checkpoint
-    // ancestry test on an unpushed branch (see runnerCloneForBranch): when `main` advanced
-    // during the park, a valid mirrored checkpoint diverges from the moved default and the
-    // strict-descendant test would discard the committed milestones and cold-start.
+    // PRD #1030 M3: prior execution relaxes the cross-worker checkpoint ancestry test
+    // on an unpushed branch (see runnerCloneForBranch). If `main` advanced during the
+    // park, the strict-descendant test would discard a valid mirrored checkpoint.
     // A reconciled lead starts a fresh transcript while retaining its approved
     // checkpoint lineage. GitCache still requires the exact checkpoint tip.
-    const resume = claim.session_id != null || (claim.resume_phase === "implementing" &&
+    const executedBefore = claimExecutedBefore(claim);
+    const resume = executedBefore || (claim.resume_phase === "implementing" &&
       claim.plan_approved === true && !!claim.plan_md?.trim() && frozenEvidence.tip != null);
     // issue #1042 M4: the OWNER ANCHOR for the cross-worker checkpoint adopt guard — the tip
     // THIS run last published to its own refs/uzi-checkpoints/<checkpoint-key> ref, persisted

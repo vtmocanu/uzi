@@ -449,9 +449,9 @@ export interface RunContext {
   /** issue #222: this run was picked up again (a resume), so the runner clone was rebuilt
    *  on this claim (wiped and re-seeded; on a Docker-wired worker, issue #1783 M2, seeded at a
    *  fresh attempt path with the predecessor retained out of reach), so any uncaptured
-   *  local-only work an earlier attempt left in its tree is not here. Set by the RUNNER from the raw `claim.session_id` (a run that executed before
-   *  reported one) — the same discriminator the reseed feed-status uses, read raw so a
-   *  dropped-transcript resume still counts. Forwarded to the FIRST implement prompt so the
+   *  local-only work an earlier attempt left in its tree is not here. The runner uses
+   *  the same prior-execution evidence as the reseed notice: the raw claim's session
+   *  id or its planning-wall restart flag. Forwarded to the FIRST implement prompt so the
    *  lead is warned before a queued follow-up written against the destroyed tree arrives.
    *  Optional; absent ⇒ false (the stub executor and older callers ignore it). */
   resumed?: boolean;
@@ -484,6 +484,8 @@ export interface RunContext {
    *  by the existing open_question_id re-park, and "awaiting_followup" collapses to "implementing"
    *  server-side. Absent/other ⇒ today's behaviour. */
   resumePhase?: string;
+  /** The claim dropped the planning conversation and the runner reported why. */
+  planningWallFresh?: boolean;
   /** PRD #209 (D4 row 2): this run's plan was supplied EXTERNALLY by the user at create
    *  time (claim plan_source='seeded'), not produced by a Phase-1 planning turn. Set by
    *  the runner. Two effects: it relaxes the pre-approved skip so it fires with NO SDK

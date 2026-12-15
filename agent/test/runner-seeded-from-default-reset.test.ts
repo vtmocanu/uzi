@@ -131,6 +131,19 @@ describe("RunRunner — seeded_from_default milestone-reset signal (PRD #628 M4)
     );
   });
 
+  it("reports tree loss and resets milestones on a planning-wall resume seeded from default", async () => {
+    const factory: ExecutorFactory = () => ({
+      executor: { async run(ctx) { return { branch: ctx.branch }; } },
+    });
+    const claim = gitlabClaim(632, { session_id: null, planning_wall_fresh: true });
+    await runnerWithForcedSeed("default", factory).execute(claim);
+    assert.deepEqual(seededReports(claim.run_id).map(({ body }) => body.status), ["running"]);
+    assert.ok(api.messages(claim.run_id).some((m) =>
+      m.kind === "status" && typeof m.payload.text === "string" &&
+      m.payload.text.startsWith("no earlier work could be recovered for this run on this worker"),
+    ), "the worker announces the default reseed");
+  });
+
   it("does NOT emit seeded_from_default when the reseed recovered a checkpoint (cross-worker tree recovery)", async () => {
     const factory: ExecutorFactory = () => ({
       executor: {
@@ -164,7 +177,7 @@ describe("RunRunner — seeded_from_default milestone-reset signal (PRD #628 M4)
   it("does NOT emit seeded_from_default on a brand-new first attempt (no prior session)", async () => {
     // A fresh first attempt reseeds from default too, but has no prior milestones to clear;
     // firing here would add a spurious extra run-start report (it regressed runner-push-mr's
-    // status-sequence assertions). Gated on claim.session_id != null, so it stays silent.
+    // status-sequence assertions). A fresh claim has no prior-execution evidence.
     const factory: ExecutorFactory = () => ({
       executor: {
         run: async (ctx: RunContext): Promise<ExecutorResult> => ({ branch: ctx.branch }),

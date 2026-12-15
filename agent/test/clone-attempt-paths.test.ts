@@ -19,7 +19,7 @@ import { execFileSync } from "node:child_process";
 import type { ExecutorResult, RunContext } from "../src/executor.js";
 import { CapturePathMismatchError, GitCache, type AttemptSeedOptions, type RecoveryJournalEntry } from "../src/git.js";
 import { LimitReachedError } from "../src/limit.js";
-import { RunRunner, StaleClaimError, failOriginForReason, type ExecutorFactory } from "../src/runner.js";
+import { RESUME_LINEAGE_BREAK_EVENT, RunRunner, StaleClaimError, failOriginForReason, type ExecutorFactory } from "../src/runner.js";
 import { ActiveRunRegistry } from "../src/active-run-registry.js";
 import { RUN_REGISTRATION_EVIDENCE_FEATURE } from "../src/protocol.js";
 import { CodexSessionStore } from "../src/codex/session-state.js";
@@ -788,13 +788,11 @@ describe("issue #1783 M2 P-resume-after-park / P-late-create", { skip: !HAS_PROC
 
 // ─── issue #5155: a planning-phase wall park, the owner's Extend, and the reclaim ─────────────
 //
-// A run the wall dropped mid planning turn parks (capture-first) instead of failing. After the owner's Extend its reclaim
-// holds no plan, so it enters planning (resume_phase ""): in attempt-path mode that is a fresh `<key>.attempt-<id>` clone, so the
-// session the parked turn reported cannot resolve from there. It is dropped and SAID so (cwd_changed_attempt_path), the lead
-// re-plans from a fresh session, and the plan reaches its human gate: nothing is failed and nothing is parked a second time.
+// A planning wall reclaim has no delivered session. The wall reason applies even when the
+// worker also seeds a fresh attempt path.
 
 describe("issue #5155 planning-phase wall park, reclaimed in attempt-path mode", { skip: !HAS_PROCFS }, () => {
-  it("the reclaim after an Extend drops the session with cwd_changed_attempt_path and re-plans to the gate", async () => {
+  it("the reclaim after Extend emits planning_wall_park and re-plans to the gate", async () => {
     const iid = 515550;
     api.modelWallParkRow = true;
     const claim = gitlabClaim(iid, { claim_generation: 1, auto_approve: false });
@@ -811,19 +809,34 @@ describe("issue #5155 planning-phase wall park, reclaimed in attempt-path mode",
 
     api.extendRun(runId);
     const reclaim = api.claimFromState(claim);
-    assert.equal(reclaim.resume_phase, "");
-    assert.equal(reclaim.session_id, "session-1");
+    assert.equal(reclaim.resume_phase, undefined);
+    assert.equal(reclaim.session_id, null);
+    assert.equal(reclaim.planning_wall_fresh, true);
     const second = providerFixture("claude", () => ({ plan: "# Plan after the extension" }));
     const gate = await executeToGate(wired(() => ({ executor: second.executor, homeDir })), reclaim);
 
     assert.equal(second.starts.length, 1, "one provider turn re-planned");
-    assert.equal(second.starts[0]!.resume, undefined, "the earlier session is not resumed: the attempt path changed the cwd");
-    const reasons = api.messages(runId).map((m) => (m.payload as { reason?: string }).reason).filter(Boolean);
-    assert.ok(reasons.includes("cwd_changed_attempt_path"), `the feed says why: ${JSON.stringify(reasons)}`);
+    assert.equal(second.starts[0]?.resume, undefined);
+    const reasons = api.messages(runId).filter((m) => m.payload.event === RESUME_LINEAGE_BREAK_EVENT).map((m) => m.payload.reason);
+    assert.deepEqual(reasons, ["planning_wall_park"]);
     assert.equal(gate.plan_md, "# Plan after the extension", "the re-plan reached the human gate");
     assert.equal(api.wallParkRequests.length, 1, "the reclaim did not park again");
     assert.ok(!api.states.some((s) => s.runId === runId && (s.body.status === "failed" || s.body.status === "completed")), "still nothing terminal");
   });
+
+  for (const session of ["older-api-session", null]) {
+    it(`an older API claim with ${session === null ? "no session" : "a session"} keeps the attempt-path lineage behavior`, async () => {
+      const claim = gitlabClaim(515551, { claim_generation: 2, session_id: session });
+      let seen: RunContext | undefined;
+      const { factory } = transientFactory((ctx) => { seen = ctx; });
+      await wired(factory).execute(claim);
+      assert.ok(seen, "the attempt reached the executor");
+      assert.equal(seen.sessionId, undefined);
+      assert.ok(parseAttemptPath(seen.worktreePath, path.join(fx.dataDir, "runner")));
+      const reasons = api.messages(claim.run_id).filter((m) => m.payload.event === RESUME_LINEAGE_BREAK_EVENT).map((m) => m.payload.reason);
+      assert.deepEqual(reasons, session === null ? [] : ["cwd_changed_attempt_path"]);
+    });
+  }
 });
 
 // ─── P-resume-unverified ───────────────────────────────────────────────────────────────────
@@ -1598,6 +1611,36 @@ describe("issue #1783 M2 review: checkpoint adoption on a wired resume that seed
     const tip = run([...IDENT, "commit-tree", tree, "-p", "main", "-m", "M1"]);
     run(["update-ref", `refs/uzi-checkpoints/agent/issue-${iid}`, tip]);
     return tip;
+  }
+
+  for (const fresh of [true, false]) {
+    it(`a session-less cross-worker claim ${fresh ? "keeps its checkpoint after main advances" : "keeps the default without a wall restart"}`, async () => {
+      const iid = 2113;
+      const branch = `agent/issue-${iid}`;
+      const tip = publishOriginCheckpoint(iid);
+      const originGit = (...args: string[]) => execFileSync("git", ["-C", fx.originPath, ...args], { env: GIT_ENV, encoding: "utf8", stdio: "pipe" }).trim();
+      const mainBefore = originGit("rev-parse", "main");
+      const mainAfter = originGit(...IDENT, "commit-tree", originGit("rev-parse", "main^{tree}"), "-p", mainBefore, "-m", "advance main");
+      originGit("update-ref", "refs/heads/main", mainAfter, mainBefore);
+      assert.equal(originGit("merge-base", tip, mainAfter), mainBefore);
+      assert.equal(originGit("for-each-ref", "--format=%(refname)", `refs/heads/${branch}`), "", "the run branch was never pushed");
+      assert.equal(fs.existsSync(bare()), false, "this worker has no predecessor cache");
+
+      let seen: { head: string; m1: boolean } | undefined;
+      const { factory } = transientFactory((ctx) => {
+        seen = {
+          head: execFileSync("git", ["-C", ctx.worktreePath, "rev-parse", "HEAD"], { env: GIT_ENV, encoding: "utf8" }).trim(),
+          m1: fs.existsSync(path.join(ctx.worktreePath, "M1.txt")),
+        };
+      });
+      const claim = gitlabClaim(iid, {
+        claim_generation: 2, session_id: null, resume_phase: "", checkpoint_tip: tip,
+        ...(fresh ? { planning_wall_fresh: true } : {}),
+      });
+      await wired(factory).execute(claim);
+      assert.deepEqual(seen, fresh ? { head: tip, m1: true } : { head: mainAfter, m1: false });
+      assert.equal(api.states.some((s) => s.runId === claim.run_id && s.body.seeded_from_default), false);
+    });
   }
 
   for (const own of [true, false]) {
