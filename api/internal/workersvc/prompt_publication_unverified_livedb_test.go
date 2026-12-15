@@ -88,7 +88,7 @@ func (e pubUnverifiedEnv) wantUnchanged(t *testing.T, stored int) {
 	if run.Status != "running" || run.FailOrigin.Valid || run.FailureReason.Valid {
 		t.Fatalf("run = status %q origin %+v reason %+v, want untouched running", run.Status, run.FailOrigin, run.FailureReason)
 	}
-	if got := len(e.messages(t)); got != stored || run.LastSeq != int32(stored) {
+	if got := len(e.messages(t)); got != stored || int(run.LastSeq) != stored {
 		t.Fatalf("messages=%d last_seq=%d, want %d and %d", got, run.LastSeq, stored, stored)
 	}
 }
