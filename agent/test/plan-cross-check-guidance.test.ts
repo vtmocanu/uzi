@@ -49,7 +49,7 @@ const rules = {
   supportedDeclines: /(?:supported|evidence.backed|evidenced)[\s\S]{0,100}declin[\s\S]{0,120}(?:accept|valid)|declin[\s\S]{0,140}(?:supported|evidence.backed|inspectable evidence)[\s\S]{0,140}(?:accept|valid)|accept[\s\S]{0,100}(?:supported|evidence.backed|evidenced)[\s\S]{0,100}declin/i,
   placementPrecedence: /explicit placement requirement from issue_title, issue_body[\s\S]{0,160}takes precedence over both exceptions below, including for the inherited `GOTMPDIR`/,
   gotmpdirNotFinding: /inherited leaf is worker-managed and the worker cleans it up: leaving it in place is not a finding, and the plan need not relocate it/,
-  toolOutputWarning: /Incidental output that a tool or a canonical `task` recipe writes[\s\S]{0,120}at most a warning and alone never justifies REVISE or BLOCK[\s\S]{0,260}without that evidence the ordinary placement rule applies/,
+  toolOutputWarning: /Incidental output that a tool or a canonical `task` recipe writes[\s\S]{0,120}at most a warning and alone never justifies REVISE or BLOCK[\s\S]{0,120}preserves validation, isolation, credentials and cleanup; without that evidence the ordinary placement rule applies/,
   placementErrors: /These stay error: any placement that affects validation, isolation, credentials or cleanup, any placement that breaks an explicit placement requirement, and the plan's own artifacts[\s\S]{0,80}outside `\.uzi\/scratch\/`/,
 } satisfies Record<string, RegExp>;
 
@@ -143,9 +143,9 @@ const placementClauses = [
   ["tool_output_warning_only", "is at most a warning and alone never justifies REVISE or BLOCK"],
   ["tool_output_repository_evidence", "when repository evidence establishes that the output is tool-managed"],
   ["tool_output_validation", "its location preserves validation,"],
-  ["tool_output_isolation", "validation, isolation,"],
-  ["tool_output_credentials", "isolation, credentials and cleanup;"],
-  ["tool_output_cleanup", "credentials and cleanup; without"],
+  ["tool_output_isolation", "preserves validation, isolation,"],
+  ["tool_output_credentials", "preserves validation, isolation, credentials and"],
+  ["tool_output_cleanup", "preserves validation, isolation, credentials and cleanup;"],
   ["tool_output_ordinary_fallback", "without that evidence the ordinary placement rule applies."],
   ["error_affects_four", "These stay error: any placement that affects validation, isolation, credentials or cleanup"],
   ["error_breaks_explicit", "any placement that breaks an explicit placement requirement"],
