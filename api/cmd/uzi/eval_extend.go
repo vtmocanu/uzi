@@ -9,11 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 
+	"github.com/vtmocanu/uzi/api/internal/shellquote"
 	"github.com/vtmocanu/uzi/api/internal/uzicli"
 )
 
@@ -163,22 +163,9 @@ func evalExtendFailure(err error, unknown bool, key string) error {
 	return &uzicli.ExitError{Code: ee.Code, Err: fmt.Errorf("%s (%v)", hint, ee.Err), RetryAfter: ee.RetryAfter, Reason: ee.Reason}
 }
 
-// evalExtendKeyArg quotes a key for a shell when it holds anything but plain word characters, so the
-// command the failure suggests can be pasted as it is.
+// evalExtendKeyArg quotes a key for a shell with the repo's one quoting rule (shellquote.Quote), so the
+// command the failure suggests can be pasted as it is. A hand-rolled set would miss a case: a word starting
+// with '=' is a command path to zsh, and a re-run with a different key would extend a second time.
 func evalExtendKeyArg(key string) string {
-	for _, r := range key {
-		if !evalExtendPlainRune(r) {
-			return "'" + strings.ReplaceAll(key, "'", `'\''`) + "'"
-		}
-	}
-	return key
-}
-
-// evalExtendPlainRune reports a rune a shell passes through an argument unchanged.
-func evalExtendPlainRune(r rune) bool {
-	switch {
-	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		return true
-	}
-	return strings.ContainsRune("-_.:@/+=,%", r)
+	return shellquote.Quote(key)
 }

@@ -397,6 +397,28 @@ func TestEvalExtendKeepsTheCallersKeyOnRetryAndQuotesItInTheHint(t *testing.T) {
 	}
 }
 
+// A key starting with '=' is a command path to zsh when pasted bare, so a re-run would send a different key
+// and extend a second time: the hint must quote it.
+func TestEvalExtendQuotesAnEqualsLeadingKeyInTheHint(t *testing.T) {
+	stubEvalExtendSleep(t)
+	server := &evalExtendServer{}
+	code, _, stderr := runEvalTest(t, func(w http.ResponseWriter, r *http.Request) {
+		server.record(t, r)
+		dropEvalConnection(t, w)
+	}, false, "extend", evalTestID, "--by", "1h", "--idempotency-key", "=ls")
+	if code != uzicli.ExitUnreachable {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	for _, key := range server.keys() {
+		if key != "=ls" {
+			t.Errorf("a retry sent key %q", key)
+		}
+	}
+	if want := "re-run with --idempotency-key '=ls'"; !strings.Contains(stderr, want) {
+		t.Errorf("stderr lacks the shell-quoted key %q: %q", want, stderr)
+	}
+}
+
 func TestEvalExtendDoesNotRetryADecidedRefusal(t *testing.T) {
 	// Every one of these is the server's own answer. A retry cannot change it, so there is exactly one
 	// request, no wait, and no claim that the extension may have been recorded.
