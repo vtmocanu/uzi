@@ -29,7 +29,39 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 ## [Unreleased]
 
-## [0.87.0] - 2026-11-05
+## [0.87.1] - 2026-12-15
+
+### Added
+
+- **An eval can opt in to running its A and B trials together ([#5136](https://github.com/vtmocanu/uzi/pull/5136), [#5144](https://github.com/vtmocanu/uzi/pull/5144)).**
+  Create it with `uzi eval create --paired`, `"paired": true` or the web checkbox **Run A and B together**; each round's trials are admitted together once the previous round's runs have settled, and worker capacity decides when each starts, so a paired eval can hold two run slots and two checkouts at once. The mode is frozen at create and off by default, and an administrator enables it with `UZI_EVAL_PAIRED_ADMISSION_ENABLED` only after every API and maintenance process runs this release (migration 00616 waits up to 5 seconds for each eval table lock; if it cannot get them the API exits at boot, which the Helm chart and the packaged compose stack restart automatically and the root development stack needs `docker compose up -d api` to retry); rolling back follows the ordered steps in `docs/evals.md`.
+
+- **The Evals sidebar item shows how many of your evals are in progress ([#5139](https://github.com/vtmocanu/uzi/pull/5139), [#5145](https://github.com/vtmocanu/uzi/pull/5145)).**
+  The **Evals** item under Work shows an "N in progress" badge for your running and grading evals (drafts and finished evals are not counted), hidden at 0 and refreshed on each in-app navigation; the sidebar's refresh of the new `GET /api/me/evals/in-progress-count` read is sent as a passive request, so it does not extend your session, and the badge keeps its last count if a refresh fails and clears on sign-out or a user switch.
+
+- **A custom-provider model can pin a reasoning effort level or turn effort off ([#5115](https://github.com/vtmocanu/uzi/pull/5115), [#5143](https://github.com/vtmocanu/uzi/pull/5143)).**
+  Each model-map entry takes an optional effort (low, medium, high, xhigh, max or off) from the Settings and admin provider forms or `uzi provider create|edit --model-effort alias=LEVEL|off`; off sends no effort for that model whatever was requested, a level replaces only uzi's built-in default and every explicit choice still wins, and off is refused for Codex gateway model names that match a built-in Codex model; a Claude off model sends no effort parameter or beta header, a Codex one sends no reasoning effort but may still send a reasoning object with a summary, every change is announced in the run messages and effort view, and Provider Test reports the entry's level or model_effort_off; work bound to such a revision runs only on workers advertising provider_model_effort_v1, so a pinned ephemeral job image without it fails the job with no_job_capable_worker. Upgrade note: enable per-model effort (save an effort on a provider) only after every API replica is upgraded, and before rolling an image back drain runs bound to effort-bearing revisions, because an older version ignores the key and an off model would get effort again.
+
+- **An eval can set its own trial time limit at create ([#5140](https://github.com/vtmocanu/uzi/pull/5140), [#5148](https://github.com/vtmocanu/uzi/pull/5148)).**
+  Pass `uzi eval create --trial-wall 5h`, `"trial_wall_seconds"` in the API or the web field **Trial time limit (minutes)**; an explicit limit runs from 30 minutes to the lower of `RUN_TIMEOUT` and 24 days, the default stays 2 hours when omitted, and a longer limit lets a stalled trial spend longer before it stops. The limit is frozen at create, a same-key replay returns the original limit, and an older API rejects the field as unknown; see `docs/evals.md`.
+
+### Changed
+
+- **Routine dependency updates ([#5154](https://github.com/vtmocanu/uzi/pull/5154)).**
+  Dependency manifest and image bumps that carry no entry of their own.
+
+- **The Slack plan-gate card says how many rounds ran when plan cross-check revisions are exhausted ([#5146](https://github.com/vtmocanu/uzi/pull/5146), [#5149](https://github.com/vtmocanu/uzi/pull/5149)).**
+  When the latest check is a current REVISE result, the card reads "checker still requests changes after N rounds" with the final check's error, warning and info finding counts instead of only "revisions exhausted", so an overnight park is recognisable; finding text still stays out of Slack.
+
+### Fixed
+
+- **Claude cross-checks, single-mode Claude eval grades and isolated Claude lanes start again on the pinned Claude SDK 0.3.337 ([#5159](https://github.com/vtmocanu/uzi/pull/5159)).**
+  Its bundled CLI 2.1.337 loads a new builtin plugin, `cc-plugin-verbs`, by default. The isolated startup check admits only the plugins a lane expects (none for checks, grades and research; only the approved product-skills plugin for a job carrying skills), so the unexpected builtin made it refuse those sessions at init. The worker now disables that builtin for isolated sessions, alongside the builtins it already disabled; ordinary lead and chat sessions are unchanged. Real-CLI startup was re-verified for the cross-check and grade variants.
+
+- **Vendor Claude eval grades use structured output ([#5137](https://github.com/vtmocanu/uzi/pull/5137), [#5141](https://github.com/vtmocanu/uzi/pull/5141)).**
+  A vendor Claude reviewer's grade now comes from the SDK's structured output, so a valid grade is no longer recorded `unknown` (`malformed_result`) because of surrounding prose or a code fence, and single-grade reviewers on both harnesses are told to reply with the JSON object only; a reviewer on a model provider still reads its plain reply text.
+
+## [0.87.0] - 2026-12-13
 
 ### Fixed
 
@@ -7878,7 +7910,8 @@ Re-ships the PRD #87 browser prebake + `web-ux` builtin (v0.11.0, rolled back to
 
 - Worker-side redaction now covers the `agent` and `kind` message fields, not just the payload and `agent_instance`/`agent_label`, closing a gap where a secret placed in either field reached the API, the WebSocket frame, the browser, and `uzi run logs` unscrubbed (PRD #108).
 
-[Unreleased]: https://github.com/vtmocanu/uzi/compare/v0.87.0...HEAD
+[Unreleased]: https://github.com/vtmocanu/uzi/compare/v0.87.1...HEAD
+[0.87.1]: https://github.com/vtmocanu/uzi/compare/v0.87.0...v0.87.1
 [0.87.0]: https://github.com/vtmocanu/uzi/compare/v0.86.1...v0.87.0
 [0.86.1]: https://github.com/vtmocanu/uzi/compare/v0.86.0...v0.86.1
 [0.86.0]: https://github.com/vtmocanu/uzi/compare/v0.85.2...v0.86.0

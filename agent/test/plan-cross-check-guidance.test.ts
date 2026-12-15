@@ -47,6 +47,10 @@ const rules = {
   addressed: /addressed[\s\S]{0,100}where[\s\S]{0,80}how/i,
   heading: /(?:exact|literal)[\s\S]{0,100}(?:heading|section)[\s\S]{0,120}Cross-check dispositions|(?:heading|section)[\s\S]{0,120}(?:exact|literal)[\s\S]{0,100}Cross-check dispositions/i,
   supportedDeclines: /(?:supported|evidence.backed|evidenced)[\s\S]{0,100}declin[\s\S]{0,120}(?:accept|valid)|declin[\s\S]{0,140}(?:supported|evidence.backed|inspectable evidence)[\s\S]{0,140}(?:accept|valid)|accept[\s\S]{0,100}(?:supported|evidence.backed|evidenced)[\s\S]{0,100}declin/i,
+  placementPrecedence: /explicit placement requirement from issue_title, issue_body[\s\S]{0,160}takes precedence over both exceptions below, including for the inherited `GOTMPDIR`/,
+  gotmpdirNotFinding: /inherited leaf is worker-managed and the worker cleans it up: leaving it in place is not a finding, and the plan need not relocate it/,
+  toolOutputWarning: /Incidental output that a tool or a canonical `task` recipe writes[\s\S]{0,120}at most a warning and alone never justifies REVISE or BLOCK[\s\S]{0,120}preserves validation, isolation, credentials and cleanup; without that evidence the ordinary placement rule applies/,
+  placementErrors: /These stay error: any placement that affects validation, isolation, credentials or cleanup, any placement that breaks an explicit placement requirement, and the plan's own artifacts[\s\S]{0,80}outside `\.uzi\/scratch\/`/,
 } satisfies Record<string, RegExp>;
 
 function trusted(text: string): string {
@@ -66,6 +70,9 @@ test("guidance fixture loader has the exact nonempty case set", () => {
     "four-criteria-three-covered", "regression-cannot-fail", "unreadable-linked-sources",
     "missing-coverage-disposition", "declined-coverage", "partial-requirement", "live-only",
     "omitted-issue-safety", "defects-fill-cap", "no-defect-is-not-covered",
+    "inherited-gotmpdir-left-in-place", "npm-debug-logs-tool-managed",
+    "coverage-out-explicit-scratch-requirement", "gotmpdir-explicit-relocation-requirement",
+    "tool-output-without-evidence", "plan-log-outside-scratch", "relocation-changes-config-or-narrows-tests",
   ].sort());
   for (const c of fixtures) {
     assert.ok(c.plan.trim() && c.expected.trim() && c.rules.length);
@@ -73,16 +80,23 @@ test("guidance fixture loader has the exact nonempty case set", () => {
   }
 });
 
-for (const c of fixtures) test(`plan checker instructions decide ${c.name}: ${c.expected}`, () => {
+for (const c of fixtures) {
   // The lead receives prior findings; the checker receives only candidate-contained dispositions.
+  // Each checker family is its own case, so a missing rule is reported for both families.
   const checkerRules = c.rules.map(name => name === "latestItems" ? "suppliedDispositions" as const : name);
-  for (const tools of ["Read and Search", "Read, Grep and Glob"]) requireRules(crossCheckBrief(tools), checkerRules);
+  for (const tools of ["Read and Search", "Read, Grep and Glob"]) {
+    test(`plan checker instructions decide ${c.name} (${tools}): ${c.expected}`, () => {
+      requireRules(crossCheckBrief(tools), checkerRules);
+    });
+  }
+  test(`plan revision instructions carry ${c.name}: ${c.expected}`, () => {
   const revision = buildAutomaticRevisionPrompt("plan", { summary: c.expected, items: [
     { file: "plan.md", severity: "warning", summary: c.name, rationale: "inspect the cited script" },
   ] }, c.plan);
   requireRules(revision, c.rules.filter(name => revisionRules.includes(name)));
   assert.match(trusted(revision), /Cross-check dispositions/);
-});
+  });
+}
 
 // Checker-facing property clauses mirror TestLeadPlanCrashClaimGuidance; the final
 // cases pin the checker's defect-versus-coverage handling. Each clause and tool
@@ -119,6 +133,59 @@ for (const tools of ["Read and Search", "Read, Grep and Glob"]) {
     });
   }
 }
+
+// Issue #5160: placement severity. Each clause is its own case, matched only inside the
+// region between the scratch placement fact and the environment-override guidance, so a
+// phrase that also appears elsewhere in the brief cannot satisfy it.
+const placementClauses = [
+  ["precedence_sources", "an explicit placement requirement from issue_title, issue_body, a PRD linked by the issue, or the run owner (verified through owner_steering as described below) takes precedence over both exceptions below"],
+  ["precedence_includes_gotmpdir", "including for the inherited `GOTMPDIR`."],
+  ["gotmpdir_scope", "When the worker sets `GOTMPDIR` (a Claude run's managed `.uzi-go-work/g<N>` leaf under the run HOME)"],
+  ["gotmpdir_worker_managed", "that inherited leaf is worker-managed"],
+  ["gotmpdir_worker_cleans", "the worker cleans it up"],
+  ["gotmpdir_not_finding", "leaving it in place is not a finding"],
+  ["gotmpdir_need_not_relocate", "the plan need not relocate it"],
+  ["gotmpdir_demonstrated_effect", "a demonstrated effect of the plan's own use of it, or an explicit placement requirement, is still judged by the rules here."],
+  ["tool_output_scope", "Incidental output that a tool or a canonical `task` recipe writes to its own existing location, for example npm debug logs"],
+  ["tool_output_warning_only", "is at most a warning and alone never justifies REVISE or BLOCK"],
+  ["tool_output_repository_evidence", "when repository evidence establishes that the output is tool-managed"],
+  ["tool_output_validation", "its location preserves validation,"],
+  ["tool_output_isolation", "preserves validation, isolation,"],
+  ["tool_output_credentials", "preserves validation, isolation, credentials and"],
+  ["tool_output_cleanup", "preserves validation, isolation, credentials and cleanup;"],
+  ["tool_output_ordinary_fallback", "without that evidence the ordinary placement rule applies."],
+  ["error_affects_four", "These stay error: any placement that affects validation, isolation, credentials or cleanup"],
+  ["error_breaks_explicit", "any placement that breaks an explicit placement requirement"],
+  ["error_own_artifacts", "the plan's own artifacts (logs it redirects, exports, mutation copies) outside `.uzi/scratch/`."],
+] as const;
+function placementRegion(tools: string): string {
+  const brief = trusted(crossCheckBrief(tools));
+  const start = brief.indexOf(SCRATCH_PLACEMENT_FACT);
+  assert.ok(start >= 0, "scratch placement fact missing");
+  const from = start + SCRATCH_PLACEMENT_FACT.length;
+  const end = brief.indexOf("Evaluate environment overrides by their actual effects", from);
+  assert.ok(end >= from, "environment-override guidance missing or out of order");
+  return brief.slice(from, end);
+}
+for (const tools of ["Read and Search", "Read, Grep and Glob"]) {
+  for (const [name, phrase] of placementClauses) {
+    test(`plan checker placement severity ${tools}: ${name}`, () => {
+      assert.ok(placementRegion(tools).includes(phrase), `trusted placement instruction missing: ${phrase}`);
+    });
+  }
+  test(`plan checker placement severity ${tools}: paragraph directly follows the scratch fact`, () => {
+    const region = placementRegion(tools);
+    assert.ok(region.startsWith("\nPlacement severity: "), "placement paragraph is not the next line after the scratch fact");
+    assert.equal(region.trim().split("\n").length, 1, "placement paragraph is one line");
+  });
+}
+test("code checker brief carries none of the plan placement-severity guidance", () => {
+  for (const tools of ["Read and Search", "Read, Grep and Glob"]) {
+    const code = codeCrossCheckBrief(tools);
+    assert.ok(!code.includes("Placement severity:"));
+    for (const [, phrase] of placementClauses) assert.ok(!code.includes(phrase), `code brief gained: ${phrase}`);
+  }
+});
 
 const revisionRules: (keyof typeof rules)[] = [
   "effects", "rejectBypass", "scratch", "goChildren", "reliedEffects", "noNameProof", "sensitiveEffects",
