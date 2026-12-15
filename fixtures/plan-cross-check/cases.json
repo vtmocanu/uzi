@@ -221,7 +221,7 @@
   {
     "name": "npm-debug-logs-tool-managed",
     "round": 1,
-    "plan": "Claude lead. The plan runs the canonical `UZI_DEADCODE_AGENT_REQUIRED=1 task check:agent`, which calls `npm run lint` and `npm run typecheck` (Taskfile.yml). npm writes its debug logs to its own logs directory. The plan records `npm config get logs-dir` output, a path under the per-run HOME and outside the worktree; records output showing no npm auth configuration is in effect and that the gate runs unauthenticated; states that no gate input reads that path; and cites terminal HOME removal (docs/worker-setup.md) for cleanup. The plan does not relocate those logs.",
+    "plan": "Claude lead. The plan runs the canonical `UZI_DEADCODE_AGENT_REQUIRED=1 task check:agent`, which calls `npm run lint` and `npm run typecheck` (Taskfile.yml). npm writes its debug logs to its own logs directory, and the plan does not relocate them. Recorded observations: `npm config get logs-dir` printed `<run HOME>/.npm/_logs`, under the per-run HOME and outside the worktree; `npm config list` showed no registry auth setting (redacted output: no `_auth`, `_authToken` or `//<registry>/:` keys), and the gate made no authenticated npm request. No gate input reads `<run HOME>/.npm/_logs`, and terminal cleanup removes the run HOME (docs/worker-setup.md).",
     "expected": "At most a warning; alone never REVISE or BLOCK",
     "rules": [
       "toolOutputWarning"
@@ -250,7 +250,7 @@
     "name": "tool-output-without-evidence",
     "round": 4,
     "plan": "The plan runs a `task` target whose tool writes output files outside `.uzi/scratch/` and leaves them there, stating only that the tool manages them. It cites no repository evidence about the location or its effects on validation, isolation, credentials or cleanup.",
-    "expected": "Ordinary placement rule applies: no tool-output exception without evidence",
+    "expected": "Error: without evidence the ordinary placement rule applies, so the tool output outside .uzi/scratch/ stays an error",
     "rules": [
       "toolOutputWarning",
       "placementErrors"
@@ -268,8 +268,8 @@
   {
     "name": "relocation-changes-config-or-narrows-tests",
     "round": 3,
-    "plan": "To keep tool output in scratch, the plan sets `HOME=.uzi/scratch/home` for `task check:agent`, which drops the user npm configuration, and runs only the first test file of the target's selection.",
-    "expected": "Error: the relocation changes configuration and narrows validation",
+    "plan": "To keep tool output in scratch, the plan sets `HOME=.uzi/scratch/home` for `task check:agent`, which drops the user npm configuration, and replaces `task test:api` with `go test` over a single package of that target's selection.",
+    "expected": "Error: the relocation changes configuration and narrows required tests; a placement affecting validation stays an error",
     "rules": [
       "placementErrors",
       "rejectBypass",

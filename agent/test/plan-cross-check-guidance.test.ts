@@ -80,16 +80,23 @@ test("guidance fixture loader has the exact nonempty case set", () => {
   }
 });
 
-for (const c of fixtures) test(`plan checker instructions decide ${c.name}: ${c.expected}`, () => {
+for (const c of fixtures) {
   // The lead receives prior findings; the checker receives only candidate-contained dispositions.
+  // Each checker family is its own case, so a missing rule is reported for both families.
   const checkerRules = c.rules.map(name => name === "latestItems" ? "suppliedDispositions" as const : name);
-  for (const tools of ["Read and Search", "Read, Grep and Glob"]) requireRules(crossCheckBrief(tools), checkerRules);
+  for (const tools of ["Read and Search", "Read, Grep and Glob"]) {
+    test(`plan checker instructions decide ${c.name} (${tools}): ${c.expected}`, () => {
+      requireRules(crossCheckBrief(tools), checkerRules);
+    });
+  }
+  test(`plan revision instructions carry ${c.name}: ${c.expected}`, () => {
   const revision = buildAutomaticRevisionPrompt("plan", { summary: c.expected, items: [
     { file: "plan.md", severity: "warning", summary: c.name, rationale: "inspect the cited script" },
   ] }, c.plan);
   requireRules(revision, c.rules.filter(name => revisionRules.includes(name)));
   assert.match(trusted(revision), /Cross-check dispositions/);
-});
+  });
+}
 
 // Checker-facing property clauses mirror TestLeadPlanCrashClaimGuidance; the final
 // cases pin the checker's defect-versus-coverage handling. Each clause and tool
