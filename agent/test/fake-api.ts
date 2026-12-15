@@ -2683,6 +2683,9 @@ export class FakeApi {
       // planning-wall fence run before the gate can classify a late presentation.
       if (body.claim_generation !== undefined && body.claim_generation !== owned.generation)
         return send(res, 409, { disposition: "stale_claim", run: { id: runId, status: owned.status } });
+      if (owned.status === "paused" && this.holdReasonOf(runId) === "budget_exhausted" &&
+          (body.status === "awaiting_approval" || body.status === "awaiting_input"))
+        return send(res, 409, { applied: false, run: { id: runId, status: owned.status } });
       if (owned.status === "queued" && (body.status === "running" ||
           (wallGeneration === owned.generation && (body.status === "awaiting_approval" || body.status === "awaiting_input"))))
         return send(res, 409, { applied: false, run: { id: runId, status: owned.status } });

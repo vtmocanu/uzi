@@ -3,6 +3,7 @@ package workersvc
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -142,10 +143,11 @@ func (f *gateFix) obApprove(t *testing.T, id uuid.UUID, gen, rev int64) {
 // obRoundSeconds rounds a duration to whole seconds, half away from zero, the way the
 // ::int cast of the credited interval does.
 func obRoundSeconds(d time.Duration) int32 {
-	if d < 0 {
-		return -int32((-d + time.Second/2) / time.Second)
+	seconds := d.Round(time.Second) / time.Second
+	if seconds < math.MinInt32 || seconds > math.MaxInt32 {
+		panic("banking test interval exceeds PostgreSQL integer range")
 	}
-	return int32((d + time.Second/2) / time.Second)
+	return int32(seconds)
 }
 
 // obCredit is the credit a status-writing statement owes when it reads oldStatus and its own now()
@@ -360,12 +362,12 @@ func (f *gateFix) obAssertDeadline(t *testing.T, id uuid.UUID, gen int64, m *obM
 	if paused != m.paused {
 		t.Fatalf("budget_paused_seconds = %d, want B_0 + every credit = %d", paused, m.paused)
 	}
-	wallSeconds := int32(f.svc.p.RunTimeout / time.Second)
+	wallDuration := f.svc.p.RunTimeout.Truncate(time.Second)
 	if wall != nil {
-		wallSeconds = *wall
+		wallDuration = time.Duration(*wall) * time.Second
 	}
 	deadline := func(paused int32) time.Time {
-		return started.Add(time.Duration(wallSeconds+paused) * time.Second)
+		return started.Add(wallDuration + time.Duration(paused)*time.Second)
 	}
 	banked := deadline(m.paused)
 	unbanked := deadline(m.paused - (m.banked - finalCredit))
