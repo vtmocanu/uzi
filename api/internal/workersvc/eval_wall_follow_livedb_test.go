@@ -37,6 +37,14 @@ func claimExtended(t *testing.T, f *wallFix) time.Time {
 	return extendedDeadline(t, f.extend(t, wallExtendSeconds, "ext-1"), f.d0)
 }
 
+// ageHeartbeat leaves the fixture worker's last heartbeat a day old, far outside the sweep's wallStale window: a
+// worker that stopped beating after its claim. Call it before a sweep starts, because sweepEvalTrial locks the
+// worker row (GetWorkerForUpdate) ahead of the eval lock it may then wait on.
+func ageHeartbeat(t *testing.T, f *wallFix) {
+	t.Helper()
+	f.env.exec(`UPDATE workers SET last_heartbeat_at = clock_timestamp() - interval '1 day' WHERE id = $1`, f.workerID)
+}
+
 func TestEvalWallExtendedDeadlineFollowedLiveDB(t *testing.T) {
 	old := finishRunClaimRetryDelay
 	finishRunClaimRetryDelay = time.Millisecond
@@ -114,6 +122,28 @@ func TestEvalWallExtendedDeadlineFollowedLiveDB(t *testing.T) {
 		f.wantSettled(t, "failed", evalWallExceeded)
 	})
 
+	// The stale-heartbeat twin of the case above: the extended wall keeps the trial from the wall, but a worker that
+	// stopped beating is still lost. The selection holds it on the heartbeat alone (D1 is ahead) and the sweep
+	// between D0 and D1 settles worker_lost, never wall_exceeded.
+	t.Run("sweep of an active claim with a stale heartbeat", func(t *testing.T) {
+		f := admitWallFix(t, wallShortSeconds)
+		t.Parallel()
+		d1 := claimExtended(t, f)
+		ageHeartbeat(t, f)
+		candidate := evalSweepCandidate{runID: f.runID(), workerID: f.workerID}
+		waitUntil(t, f.env, f.d0)
+		inWindow(t, f.env, "sweep between D0 and D1", f.d0, d1, func() {
+			candidates, err := f.svc.evalSweepCandidates(f.env.ctx, wallStale)
+			if err != nil || !slices.Contains(candidates, candidate) {
+				t.Fatalf("selection between D0 and D1 holds the stale trial = %t (%v), want it", slices.Contains(candidates, candidate), err)
+			}
+			if run, applied := f.sweep(t); !applied || run.Status != "failed" {
+				t.Fatalf("sweep between D0 and D1 = %s applied=%t, want a settled run", run.Status, applied)
+			}
+		})
+		f.wantSettled(t, "infra_failure", evalWorkerLost)
+	})
+
 	// The selection read the first stamp (the extend had not committed), the sweep then waited behind the extend's
 	// eval lock, and the extend committed after D0 had passed: the locked re-read must see D1.
 	t.Run("sweep locked recheck", func(t *testing.T) {
@@ -168,6 +198,59 @@ func TestEvalWallExtendedDeadlineFollowedLiveDB(t *testing.T) {
 			t.Fatalf("sweep after D1 = %s applied=%t, want a settled run", run.Status, applied)
 		}
 		f.wantSettled(t, "failed", evalWallExceeded)
+	})
+
+	// The same held extend with a worker that stopped beating: the sweep waits behind the extend's eval lock, and
+	// the locked re-read sees D1, so it settles worker_lost (not wall_exceeded, which the stale D0 would read).
+	// The heartbeat is aged before the void check, so that check is the last step ahead of the extend.
+	t.Run("sweep locked recheck with a stale heartbeat", func(t *testing.T) {
+		f := admitWallFix(t, wallShortSeconds)
+		t.Parallel()
+		f.claim(t)
+		d1 := f.d0.Add(wallExtendSeconds * time.Second)
+		ageHeartbeat(t, f)
+		if before := dbClock(t, f.env); !before.Before(f.d0) {
+			t.Fatalf("the extend would begin at %v, past D0 %v: the case is void", before, f.d0)
+		}
+		x := beginEvalWallExtend(t, f.env, f.trial.EvalID, f.userID, wallExtendSeconds, "ext-held")
+		if len(x.Moved) != 1 {
+			t.Errorf("held extend moved %+v, want the one trial", x.Moved)
+		}
+		waitUntil(t, f.env, f.d0)
+		candidate := evalSweepCandidate{runID: f.runID(), workerID: f.workerID}
+		candidates, err := f.svc.evalSweepCandidates(f.env.ctx, wallStale)
+		if err != nil || !slices.Contains(candidates, candidate) {
+			t.Fatalf("selection past D0 with the extend uncommitted holds the trial = %t (%v), want it", slices.Contains(candidates, candidate), err)
+		}
+		type outcome struct {
+			applied bool
+			err     error
+		}
+		done := make(chan outcome, 1)
+		go func() {
+			_, applied, err := f.svc.sweepEvalTrial(f.env.ctx, candidate, wallStale)
+			done <- outcome{applied, err}
+		}()
+		select {
+		case got := <-done:
+			t.Fatalf("sweep returned %+v while the extend still held the eval lock", got)
+		case <-time.After(300 * time.Millisecond):
+		}
+		inWindow(t, f.env, "sweep after the held extend committed", f.d0, d1, func() {
+			x.commit()
+			select {
+			case got := <-done:
+				if got.err != nil || !got.applied {
+					t.Fatalf("sweep after the extend committed applied=%t err=%v, want the stale worker settled", got.applied, got.err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("sweep did not complete after the extend committed")
+			}
+		})
+		f.wantSettled(t, "infra_failure", evalWorkerLost)
+		if got := evalTrialDeadline(t, f.env, f.runID()); !got.Equal(d1) {
+			t.Fatalf("deadline = %v, want the extended %v", got, d1)
+		}
 	})
 
 	t.Run("worker wall report stopped at D0", func(t *testing.T) {
