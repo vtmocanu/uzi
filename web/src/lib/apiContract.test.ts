@@ -3473,9 +3473,21 @@ describe("eval contract (PRD #4814)", () => {
       [
         "holdout", "model_verdict", "joined_verdict", "disagree", "id", "candidate", "ordinal", "run_id", "status",
         "failure_reason", "queue_ms", "active_ms", "elapsed_ms", "limit_wait_count", "cost_status", "cost_usd",
-        "patch_size",
+        "patch_size", "time_limit",
       ].sort(),
     );
+    // Issue #5142: a running trial's time limit, and the owner's extension ledger beside the frozen limit.
+    expect(Object.keys(evalViewFull.trials[0].time_limit).sort()).toEqual(
+      ["started_at", "deadline_at", "wall_seconds", "used_percent", "near_limit", "extension_delivery"].sort(),
+    );
+    expect(Object.keys(evalViewFull.wall_extensions[0]).sort()).toEqual(
+      ["id", "seconds", "created_at", "wall_seconds_after", "delivery"].sort(),
+    );
+    // None of the three is omitempty: a Go-zero view still carries them, with a null ledger where a served view has [].
+    for (const field of ["wall_extensions", "effective_trial_wall_seconds", "near_limit_percent"]) {
+      expect(evalViewZero).toHaveProperty(field);
+    }
+    expect(evalViewZero.wall_extensions).toBeNull();
     // The expected checks of a disclosure ride expected_check_pairs, not expected_checks.
     expect(evalViewFull.admission_summary.publication.expected_check_pairs).toEqual([{ app_id: 1, name: "x" }]);
     expect(evalViewFull.admission_summary.publication).not.toHaveProperty("expected_checks");

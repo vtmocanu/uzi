@@ -23,6 +23,7 @@ import type {
   EvalTrial,
   EvalView as EvalViewData,
 } from "../lib/apiTypes";
+import { formatDuration } from "../lib/evalDuration";
 import { evalReasonText } from "../lib/evalReasons";
 import { maskRepoPath } from "../lib/demoMask";
 import { useDemoMode } from "../lib/demoMode";
@@ -32,6 +33,7 @@ import {
   CandidateMark,
   EvalStatusBadge,
   Facts,
+  formatWall,
   humanReason,
   isEvalSettled,
   Mono,
@@ -41,7 +43,15 @@ import {
   useRepoLabels,
 } from "./evals/evalParts";
 import { DraftBanner, DraftReview } from "./evals/DraftReview";
-import { formatTrialWall } from "./evals/createForm";
+import {
+  effectiveWallSeconds,
+  ExtensionList,
+  ExtendDialog,
+  NearLimitNotice,
+  PendingExtendNotice,
+  TrialTimeLimitInfo,
+  useExtendTimeLimit,
+} from "./evals/ExtendTimeLimit";
 import { useEvalSnapshot } from "./evals/useEvalSnapshot";
 import { CandidateEvidence, ReportEvidence, TrialReportCells, reportIsSettled } from "./evals/EvalReportEvidence";
 
@@ -55,7 +65,7 @@ const TERMINAL = new Set(["completed", "cancelled", "failed"]);
 export function EvalView() {
   const { id = "" } = useParams();
   const ownerID = useOptionalAuth()?.user?.id;
-  return <EvalViewPage key={`${ownerID ?? ""}:${id}`} id={id} />;
+  return <EvalViewPage key={`${ownerID ?? ""}:${id}`} id={id} ownerId={ownerID ?? ""} />;
 }
 
 type Notice = { tone: "success" | "info" | "danger"; text: string };
@@ -82,7 +92,7 @@ function deleteRefusalLine(err: unknown): string {
   return stateRefusalLine(err);
 }
 
-function EvalViewPage({ id }: { id: string }) {
+function EvalViewPage({ id, ownerId }: { id: string; ownerId: string }) {
   const navigate = useNavigate();
   const location = useLocation();
   const repoLabel = useRepoLabels();
@@ -113,6 +123,34 @@ function EvalViewPage({ id }: { id: string }) {
   const [confirm, setConfirm] = useState<"cancel" | "delete" | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
+  const [extendOpen, setExtendOpen] = useState(false);
+  // Issue #5142. The extend response applies at once (the next poll would show it five seconds
+  // later); a request with no clear answer stays remembered under this owner and eval.
+  const extend = useExtendTimeLimit(id, ownerId, {
+    onExtended: (next, seconds) => {
+      // Polling can hand off while the request is outstanding, as it can for Cancel.
+      if (reportPhaseRef.current) reportSnap.refresh();
+      else snap.applyView(next);
+      setNotice({
+        tone: "success",
+        text: `Time limit extended by ${formatDuration(seconds)}. Trials now run up to ${formatWall(effectiveWallSeconds(next))}.`,
+      });
+      setExtendOpen(false);
+    },
+    onEvalMoved: (text) => {
+      // Not running any more (or not there): show what the server says, then its current state.
+      setNotice({ tone: "danger", text: text.nextStep ? `${text.message} ${text.nextStep}` : `${text.message} Its current status is shown below.` });
+      setExtendOpen(false);
+      refresh();
+    },
+  });
+  // Only a running eval has a trial to extend, so a request still remembered once it is not running
+  // asks about nothing.
+  const currentStatus = (reportSnap.view ?? snap.view)?.status;
+  const discardExtend = extend.discard;
+  useEffect(() => {
+    if (currentStatus !== undefined && currentStatus !== "running") discardExtend();
+  }, [currentStatus, discardExtend]);
   // Each new notice takes focus: the button that opened the dialog may be gone (a cancelled eval
   // offers no Cancel), and focus must not fall to <body>.
   const noticeRef = useRef<HTMLDivElement>(null);
@@ -195,6 +233,11 @@ function EvalViewPage({ id }: { id: string }) {
 
   const canCancel = CANCELLABLE.has(view.status);
   const canDelete = DELETABLE.has(view.status);
+  const canExtend = view.status === "running";
+  const openExtend = () => {
+    setNotice(null);
+    setExtendOpen(true);
+  };
 
   return (
     <div className="space-y-6">
@@ -216,10 +259,15 @@ function EvalViewPage({ id }: { id: string }) {
           </div>
         }
         actions={
-          (reportPhase || canCancel || canDelete) && (
+          (reportPhase || canCancel || canDelete || canExtend) && (
             <>
               {reportPhase && (
                 <Button variant="secondary" onClick={refresh}>Refresh report</Button>
+              )}
+              {canExtend && (
+                <Button variant="secondary" onClick={openExtend}>
+                  Extend time limit…
+                </Button>
               )}
               {canCancel && (
                 <Button variant="secondary" onClick={() => { setNotice(null); setConfirm("cancel"); }}>
@@ -247,6 +295,9 @@ function EvalViewPage({ id }: { id: string }) {
 
       {view.status === "draft" && <DraftBanner revision={view.revision} />}
 
+      <NearLimitNotice view={view} onExtend={openExtend} />
+      {canExtend && extend.intent && !extendOpen && <PendingExtendNotice intent={extend.intent} onReview={openExtend} />}
+
       <FrozenIdentity view={view} repo={repo} />
       <Candidates candidates={summary.candidates ?? (summary.candidate ? [summary.candidate] : [])} counts={report?.candidate_counts} />
       {reportPhase && !report && !reportSnap.reconnecting && <p role="status" className="text-sm text-muted">Loading report…</p>}
@@ -254,7 +305,7 @@ function EvalViewPage({ id }: { id: string }) {
       {report && <ReportEvidence report={report} refresh={reportSnap.refresh} />}
 
       <div className="grid gap-4 lg:grid-cols-2">
-        <LimitsAndSpend summary={summary} />
+        <LimitsAndSpend view={view} />
         <Reviewers summary={summary} />
         {summary.publication && <Publication disclosure={summary.publication} draft={view.status === "draft"} />}
       </div>
@@ -273,6 +324,8 @@ function EvalViewPage({ id }: { id: string }) {
           }}
         />
       )}
+
+      {extendOpen && <ExtendDialog view={view} extend={extend} onClose={() => setExtendOpen(false)} />}
 
       {confirm === "cancel" && (
         <ConfirmDialog
@@ -477,6 +530,7 @@ function Trials({ trials, settled, report }: { trials: EvalTrial[]; settled: boo
                     </th>
                     <td className="px-4 py-3">
                       <TrialStatusBadge status={t.status} reason={t.failure_reason} />
+                      {t.time_limit && <TrialTimeLimitInfo limit={t.time_limit} />}
                     </td>
                     <td className="px-4 py-3 text-muted">{t.failure_reason ? humanReason(t.failure_reason) : ""}</td>
                     <td className="px-4 py-3">
@@ -504,12 +558,6 @@ function Trials({ trials, settled, report }: { trials: EvalTrial[]; settled: boo
   );
 }
 
-// Exact, like the draft review's confirm line: a CLI or API limit such as 7199 s must not round.
-function formatWall(seconds: number): string {
-  if (!Number.isSafeInteger(seconds) || seconds <= 0) return "Not set";
-  return formatTrialWall(seconds);
-}
-
 const usd = (amount: number) =>
   amount.toLocaleString(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -530,7 +578,9 @@ function More({ summary, children }: { summary: string; children: ReactNode }) {
   );
 }
 
-function LimitsAndSpend({ summary }: { summary: EvalAdmissionSummary }) {
+function LimitsAndSpend({ view }: { view: EvalViewData }) {
+  const summary = view.admission_summary;
+  const extensions = view.wall_extensions ?? [];
   return (
     <Card>
       <section aria-labelledby="limits-heading" className="space-y-4">
@@ -540,6 +590,13 @@ function LimitsAndSpend({ summary }: { summary: EvalAdmissionSummary }) {
             ["Admission", summary.paired ? "Paired: each round's A and B trials together" : "Sequential: one trial at a time"],
             ["Max trials", String(summary.max_trials)],
             ["Trial wall time", formatWall(summary.trial_wall_seconds)],
+            // The frozen limit above is the base; the ledger below is what the owner added since.
+            ...(extensions.length > 0
+              ? ([
+                  ["Current trial wall time", formatWall(effectiveWallSeconds(view))],
+                  ["Extensions", <ExtensionList key="extensions" extensions={extensions} />],
+                ] as [string, ReactNode][])
+              : []),
             ["Estimated spend", spendText(summary.estimated_spend_usd)],
             ...(summary.spend_threshold_usd !== undefined
               ? ([["Spend threshold", usd(summary.spend_threshold_usd)]] as [string, ReactNode][])

@@ -6,6 +6,7 @@ import { api } from "../../lib/api";
 import type { EvalStatus, EvalTrial, EvalView } from "../../lib/apiTypes";
 import { maskRepoPath } from "../../lib/demoMask";
 import { useDemoMode } from "../../lib/demoMode";
+import { formatDuration } from "../../lib/evalDuration";
 import { Badge, cx, type BadgeTone } from "../../components/ui";
 
 const EVAL_STATUS: Record<EvalStatus, { label: string; tone: BadgeTone; live?: boolean }> = {
@@ -62,6 +63,12 @@ export function humanReason(code: string): string {
 /** The frozen view needs no more polling once the eval is terminal, or a draft nobody confirmed. */
 export function isEvalSettled(view: EvalView): boolean {
   return view.status !== "running" && view.status !== "grading";
+}
+
+/** A trial wall limit, exact like the draft review's confirm line: a CLI or API limit such as 7199 s must not round. */
+export function formatWall(seconds: number): string {
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) return "Not set";
+  return formatDuration(seconds);
 }
 
 /** "A1": the candidate's letter and the trial's ordinal. */

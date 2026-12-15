@@ -5,6 +5,7 @@
 // reason" table in docs/evals.md.
 
 import { ApiError } from "./apiError";
+import { formatDuration } from "./evalDuration";
 
 export interface EvalReasonText {
   /** What happened, in a sentence a person can read without the reason code. */
@@ -136,17 +137,78 @@ for (const reason of [
   BY_REASON[reason] = MANIFEST_INVALID;
 }
 
+// The refusals of POST /api/evals/{id}/extend (issue #5142). A refusal that names a limit also carries
+// limit_seconds and room_seconds (never below 0), which these sentences use when the server sent them.
+interface Limits {
+  limit?: number;
+  room?: number;
+}
+
+const roomLine = (room: number | undefined, none: string): string =>
+  room === undefined ? "" : room > 0 ? `At most ${formatDuration(room)} more fits.` : none;
+
+const EXTEND_BY_REASON: Record<string, (limits: Limits) => Entry> = {
+  eval_extend_disabled: () => ({
+    message: "Extending a trial's time limit is turned off on this instance.",
+    nextStep: "Ask an administrator to turn it on, or let the trials finish within their current limit.",
+  }),
+  eval_extend_contended: () => ({
+    message: "The eval is busy, so the server could not tell whether this request was recorded.",
+    nextStep: "Retry sends the same request, so it will not extend twice.",
+  }),
+  eval_extend_wall_exceeded: () => ({
+    message: "A trial already failed at its time limit, so the limit can no longer be extended.",
+    nextStep: "Let the eval finish or cancel it. A new eval can start with a longer trial time limit.",
+  }),
+  eval_extend_deadline_passed: () => ({
+    message: "A running trial is already past its time limit, so the limit can no longer be extended.",
+    nextStep: "The trial stops on its own. A new eval can start with a longer trial time limit.",
+  }),
+  eval_extend_worker_unsupported: () => ({
+    message: "A worker running a trial cannot extend its time limit.",
+    nextStep: "Wait for the trial to finish on a worker that can, or cancel the eval.",
+  }),
+  eval_extend_cap_disabled: () => ({
+    message: "Extending a trial's time limit is turned off: one extension may add no time.",
+    nextStep: "Ask an administrator to raise the extension limit above zero.",
+  }),
+  eval_extend_over_cap: ({ limit }) => ({
+    message:
+      limit === undefined
+        ? "That is more time than one extension may add."
+        : `That is more than one extension may add, ${formatDuration(limit)}.`,
+    nextStep: limit === undefined ? "Choose a shorter duration." : `Choose ${formatDuration(limit)} or less.`,
+  }),
+  eval_extend_over_ceiling: ({ limit, room }) => ({
+    message:
+      limit === undefined
+        ? "That would take the time limit over the instance's maximum."
+        : `That would take the time limit over the instance's maximum of ${formatDuration(limit)}.`,
+    nextStep: roomLine(room, "The limit is already at the maximum.") || "Choose a shorter duration.",
+  }),
+  eval_extend_over_timer_limit: ({ limit, room }) => ({
+    message:
+      limit === undefined
+        ? "That would take the time limit over the longest a worker can time."
+        : `That would take the time limit over the longest a worker can time, ${formatDuration(limit)}.`,
+    nextStep: roomLine(room, "The limit is already as long as a worker can time.") || "Choose a shorter duration.",
+  }),
+};
+
 const GENERIC: EvalReasonText = {
   message: "The request could not be completed.",
   nextStep: "Try again. If it keeps failing, reload the page.",
 };
 
-function payloadOf(err: unknown): { error?: string; reason?: string } {
+function payloadOf(err: unknown): { error?: string; reason?: string; limit?: number; room?: number } {
   if (!(err instanceof ApiError) || typeof err.body !== "object" || err.body === null) return {};
-  const body = err.body as { error?: unknown; reason?: unknown };
+  const body = err.body as { error?: unknown; reason?: unknown; limit_seconds?: unknown; room_seconds?: unknown };
+  const seconds = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) && v >= 0 ? v : undefined);
   return {
     error: typeof body.error === "string" && body.error !== "" ? body.error : undefined,
     reason: typeof body.reason === "string" && body.reason !== "" ? body.reason : undefined,
+    limit: seconds(body.limit_seconds),
+    room: seconds(body.room_seconds),
   };
 }
 
@@ -156,7 +218,7 @@ function payloadOf(err: unknown): { error?: string; reason?: string } {
  * message. It never reads the HTTP status.
  */
 export function evalReasonText(err: unknown): EvalReasonText {
-  const { error, reason } = payloadOf(err);
+  const { error, reason, limit, room } = payloadOf(err);
   if (reason === "invalid_eval_request") {
     // The server's detail follows the code ("invalid_eval_request: owner already has two non-terminal evals").
     const detail = error?.replace(/^invalid_eval_request:?\s*/, "").trim();
@@ -174,8 +236,49 @@ export function evalReasonText(err: unknown): EvalReasonText {
     };
   }
   // An own-key lookup: a reason named "constructor" or "__proto__" must not hit the prototype.
+  if (reason && Object.prototype.hasOwnProperty.call(EXTEND_BY_REASON, reason)) {
+    return { ...EXTEND_BY_REASON[reason]({ limit, room }), reason };
+  }
   const entry = reason && Object.prototype.hasOwnProperty.call(BY_REASON, reason) ? BY_REASON[reason] : undefined;
   if (entry) return { ...entry, reason };
   if (error) return { message: error, ...(reason ? { reason } : {}) };
   return { ...GENERIC, ...(reason ? { reason } : {}) };
+}
+
+/**
+ * The same as evalReasonText for a refused extend, where two reasons mean something the shared table's
+ * draft wording does not: a reused idempotency key (the request was already sent with another duration)
+ * and a state conflict (the eval is no longer running).
+ */
+export function extendRefusalText(err: unknown): EvalReasonText {
+  const text = evalReasonText(err);
+  if (text.reason === "eval_idempotency_conflict") {
+    return {
+      message: "That request was already used for a different duration.",
+      nextStep: "Choose a duration and start a new extend.",
+      reason: text.reason,
+    };
+  }
+  if (text.reason === "eval_state_conflict") {
+    return { message: "The eval is no longer running, so its trials cannot be extended.", reason: text.reason };
+  }
+  return text;
+}
+
+/**
+ * What a failure that is NOT a definite answer says (a lost connection, a timeout, a 5xx, a busy eval, a
+ * sign-out, a refused write). Each one leaves open whether the extension was recorded, so each ends
+ * with the retry that cannot extend twice.
+ */
+export function extendUnclearText(err: unknown): EvalReasonText {
+  const retry = "Retry sends the same request, so it will not extend twice.";
+  if (!(err instanceof ApiError)) {
+    return { message: "The request did not get an answer.", nextStep: `Check your connection. ${retry}` };
+  }
+  const { reason } = payloadOf(err);
+  if (reason === "eval_extend_contended") return { ...EXTEND_BY_REASON.eval_extend_contended({}), reason };
+  if (err.status === 401) return { message: "Your session ended before the request got an answer.", nextStep: `Sign in again. ${retry}` };
+  if (err.status === 403) return { message: "The server did not accept the request.", nextStep: `Reload the page. ${retry}` };
+  if (err.status >= 500) return { message: "The server hit an error before it answered.", nextStep: retry };
+  return { message: "The server did not give a clear answer.", nextStep: retry };
 }

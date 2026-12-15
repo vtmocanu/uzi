@@ -112,18 +112,8 @@ function parseTrialWallMinutes(raw: string): number | null {
   return n >= MIN_TRIAL_WALL_MINUTES && Number.isSafeInteger(n * 60) ? n : null;
 }
 
-/**
- * A trial time limit in seconds as exact hours, minutes and seconds ("1 hour 30 minutes"), with
- * zero parts omitted and no rounding.
- */
-export function formatTrialWall(totalSeconds: number): string {
-  const h = Math.floor(totalSeconds / 3600);
-  const m = Math.floor((totalSeconds % 3600) / 60);
-  const s = totalSeconds % 60;
-  const part = (n: number, unit: string) => (n === 0 ? [] : [`${n} ${unit}${n === 1 ? "" : "s"}`]);
-  const parts = [...part(h, "hour"), ...part(m, "minute"), ...part(s, "second")];
-  return parts.length > 0 ? parts.join(" ") : "0 seconds";
-}
+/** A trial time limit in seconds as exact hours, minutes and seconds ("1 hour 30 minutes"). */
+export { formatDuration as formatTrialWall } from "../../lib/evalDuration";
 
 export function validateForm(form: CreateForm): FieldErrors {
   const errors: FieldErrors = {};
