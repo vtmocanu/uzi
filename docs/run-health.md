@@ -237,12 +237,15 @@ interactive run, so none is shown or printed afterwards.
 
 ## Running out of time
 
-A run that reaches its wall-clock deadline parks in the non-terminal
-`paused` status with `hold_reason: budget_exhausted`. The park has no expiry.
+Before its first completion attempt, a run that reaches its wall-clock deadline
+parks in the non-terminal `paused` status with `hold_reason: budget_exhausted`.
+The park is always enabled and has no expiry.
 **Extend** it with `uzi run extend <run-id> --by 2h` to add time and queue it,
 or **Resume** if it already has time left. **Stop** finalizes completed
 milestones into a merge request on eligible milestone issue runs. **Cancel**
-ends the run. See [Pausing and resuming a run](run-pause.md).
+ends the run. After an earlier completion attempt, a live interlocked
+run can enter `completion_blocked` at the deadline. Use a completion decision
+to continue or stop from that hold. See [Completion holds](run-completion-hold.md).
 
 ### Claude planning at the time limit
 
@@ -278,9 +281,10 @@ revision can also enter `running`. The server wall runs in that state. An
 exit to a completion or unsettled credential-switch hold can leave the
 preceding wait uncredited. If the answer's state report is lost, the row
 can stay at the question and a later
-presentation can credit the extra time in your favor. The displayed time
-used can drop when a revised plan is shown because the server has just
-credited the preceding gate interval. Each crediting write rounds its
+presentation can credit the extra time in your favor. Displayed time used
+includes the open gate interval until the next banking write, so it can
+drop when a revised plan is shown. The server deadline is suspended
+while the run waits at the gate or at a clarification. Each crediting write rounds its
 interval to whole seconds. A pending wall request carried across a gate
 can still stop the flight with recovery retained.
 
