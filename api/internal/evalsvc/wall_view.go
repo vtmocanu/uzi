@@ -180,8 +180,9 @@ func (s *Service) SetWallExtension(cfg WallExtensionConfig) {
 // is a live setting: every view reads the rows again, so an admin's change applies without a restart. The view
 // reads the rows on its own transaction, never through a pooled settings cache: the cache reloads on the pool at
 // expiry, which waits for a second connection while the view holds one (#1626). A percentage of 0 or less turns
-// the warning off. The resolver's error is ignored, as the run-health reader does: a resolver that cannot read
-// the settings returns its compiled-in default with the error.
+// the warning off. A failed read of the rows fails the view (attachWallView returns it). The resolver itself
+// reads no settings: its error is ignored and the percentage it returns with one is used, so a nil settings
+// cache (its one error) gives 0, the warning off.
 func (s *Service) SetNearLimitPercent(resolve func([]store.AppSetting) (int, error)) {
 	s.nearLimitPercent = resolve
 }
