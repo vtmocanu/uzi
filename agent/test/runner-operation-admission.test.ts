@@ -612,6 +612,71 @@ for (const control of ["cancel", "fence", "shutdown", "replace", "reject", "bare
   });
 }
 
+it("M4 a live terminal reason wins over an id-less revision admission timeout", async t => {
+  enable();
+  const clock = new AdmissionClock();
+  const deadline = new AbortController();
+  const timeout = new OwnerRevisionAdmissionTimeout();
+  const terminal = new Error("fixture terminal lifecycle ended");
+  const fixture = providerFixture("codex", () => ({ plan: "# retained source" }), false, { subscription: true });
+  const claim = freshClaim(7, { secrets: { forge_pat: "fixture-forge-pat", codex: fixture.credential } });
+  const requests: CodexOperationRequest[] = [];
+  let releaseSleep: (() => void) | undefined;
+  let caught: unknown;
+  t.mock.method(client, "checkCodexOperationAdmission", async (_id: string, request: CodexOperationRequest) => {
+    requests.push(request);
+    return requests.length === 1
+      ? { decision: "admit", operation_id: request.operation_id, claim_generation: request.claim_generation }
+      : { decision: "wait", ...request, class: "overload",
+        episode_id: "00000000-0000-4000-8000-000000000092",
+        server_now: new Date(0).toISOString(), eligible_at: new Date(1000).toISOString() };
+  });
+  const original = fixture.executor.run.bind(fixture.executor);
+  t.mock.method(fixture.executor, "run", async (ctx: RunContext) => {
+    ctx.gatePlan = async () => ({ kind: "revise", feedback: "legacy feedback" });
+    const prepare = ctx.prepareCodexRootDispatch!;
+    let preparations = 0;
+    ctx.prepareCodexRootDispatch = async (signal, check, kind) => {
+      if (++preparations !== 2) return prepare(signal, check, kind);
+      try {
+        return await prepare(AbortSignal.any([signal, deadline.signal]), () => {}, kind);
+      } catch (error) {
+        caught = error;
+        throw error;
+      }
+    };
+    return original(ctx);
+  });
+  const r = runner(fixture.executor, fakeGitlab().gitlab, undefined, {
+    codexOperationWaitPolicy: { now: () => clock.now, sleep: async (_ms, signal) => {
+      await new Promise<void>(resolve => { releaseSleep = resolve; });
+      signal.throwIfAborted();
+    } },
+  });
+  const done = r.execute(claim);
+  try {
+    assert.ok(await until(() => !!releaseSleep), "legacy revision reached the admission cooldown");
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1]!.source, undefined);
+    deadline.abort(timeout);
+    const steering = r["activeRuns"].get(claim.run_id)!.steering;
+    steering.abortLifecycle(terminal);
+    assert.equal(steering.terminalLifecycleSignal().reason, terminal);
+    assert.equal(steering.isCancelled(), false);
+    assert.equal(steering.claimFence(), undefined);
+    clock.advance(1000);
+    releaseSleep!();
+    await done;
+    assert.equal(caught, terminal);
+    assert.equal(fixture.starts.length, 1);
+  } finally {
+    deadline.abort(timeout);
+    releaseSleep?.();
+    r.shutdown();
+    await done;
+  }
+});
+
 // Retained reviewer/tester/auditor repros: invalidate both sides of the awaited proof.
 for (const boundary of ["source proof", "final guard"] as const)
   for (const change of ["rollback", "re-registration"] as const)

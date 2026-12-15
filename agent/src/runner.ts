@@ -18379,6 +18379,7 @@ export class RunRunner {
             // A source check may already have consumed the verdict before the wait expired.
             if (error instanceof PlanRejectedError || error instanceof PlanRevisionReplacedError ||
                 (error instanceof PlanRevisionRecoveryStoppedError && !(error instanceof OwnerRevisionAdmissionTimeout))) throw error;
+            steering.terminalLifecycleSignal().throwIfAborted();
             revisionRecovery?.assertDispatchSource(source, kind === "root");
           } else {
             check();

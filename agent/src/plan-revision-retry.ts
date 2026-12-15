@@ -290,7 +290,7 @@ export class PlanRevisionRecovery {
       // A spent wall can unwind the source probe. Keep a taken replacement so an
       // extension resumes its proof, without taking feedback twice or losing it.
       a.replacement = verdict;
-      await this.confirmSource(a, false, remainingWallMs);
+      await this.confirmSource(a, false, remainingWallMs, false, false, undefined, "takenReplacement");
       this.predecessors.push(a.id);
       this.accept(verdict);
       delete a.replacement;
@@ -515,7 +515,7 @@ export class PlanRevisionRecovery {
    * acknowledgment's own probes ask for it; every other caller still stops at `claimed`.
    */
   private async confirmSource(a: Active, replay = false, remainingWallMs?: () => number, dispatchProof = false,
-    admitClaimed = false, budget?: ProofBudget): Promise<RunOwnershipResponse> {
+    admitClaimed = false, budget?: ProofBudget, proof: "ordinary" | "takenReplacement" = "ordinary"): Promise<RunOwnershipResponse> {
     const admitted = admitClaimed ? CLAIMED_SOURCE_STATUSES : SOURCE_STATUSES;
     for (;;) {
       this.control(a, dispatchProof);
@@ -535,9 +535,12 @@ export class PlanRevisionRecovery {
         throw new PlanRevisionRecoveryStoppedError("plan revision recovery stopped at " + owned.status, owned.status);
       if (positive(owned.gate_revision) && owned.gate_revision !== a.source.revision && !replay)
         throw new PlanRevisionRecoveryStoppedError("plan revision source gate changed", owned.status);
-      this.requireRemainingWall(remainingWallMs);
-      if (positive(owned.claim_generation) && positive(owned.gate_revision) &&
-          owned.claim_released === false && admitted.includes(owned.status)) return owned;
+      const proven = positive(owned.claim_generation) && positive(owned.gate_revision) &&
+        owned.claim_released === false && admitted.includes(owned.status);
+      // A replacement already taken from the owner gets its own meter once proven.
+      // An inconclusive reply still uses the predecessor's remaining proof budget.
+      if (proof !== "takenReplacement" || !proven) this.requireRemainingWall(remainingWallMs);
+      if (proven) return owned;
       await this.waitForProof(remainingWallMs, dispatchProof, budget); // uncertainty grants neither a provider start nor a write
     }
   }
