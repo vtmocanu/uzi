@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"slices"
 	"testing"
 	"time"
 
@@ -661,6 +662,352 @@ func (f *gateFix) planningWallDirectReadopt(t *testing.T, run store.Run, frozen,
 	if err := tx.Commit(f.ctx); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestPlanningWallServerParkLiveDB(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		unanswered bool
+		wantPhase  string
+	}{
+		{name: "stale_worker"},
+		{name: "unanswered_request", unanswered: true, wantPhase: "awaiting_approval"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newGateFix(t, 3)
+			caps := []string{capability.InputReceiptsV1, capability.GateRevisionV1, capability.WallParkV1}
+			worker, oldNonce, err := f.svc.Register(f.ctx, f.wkr, "", "", nil, []string{capability.Docker}, caps, nil)
+			if err != nil || oldNonce == "" {
+				t.Fatalf("register old worker: nonce set=%t err=%v", oldNonce != "", err)
+			}
+			f.wkr = worker
+			id := f.newRun("issue")
+			gen := int64(1)
+			if tc.unanswered {
+				f.mustPublish(id, gateReq(i64(gen), uid()), 1)
+				f.requeuePlanningWall(t, id)
+				gen = f.claimPlanningWall(t, id, gen+1).ClaimGeneration
+			}
+			f.obReport(t, id, StateRequest{State: "running", ClaimGeneration: i64(gen)})
+			f.exec(`UPDATE runs SET started_at = now() - interval '2 hours', budget_wall_seconds = 60 WHERE id = $1`, id)
+
+			now := time.Now().UTC()
+			cutoff := pgconv.Time(now.Add(-45 * time.Second))
+			if tc.unanswered {
+				f.liveWorker()
+				requests, err := f.q.RequestWallParks(f.ctx, store.RequestWallParksParams{
+					Now: pgconv.Time(now), GlobalTimeoutSeconds: 7200, WorkerStaleCutoff: cutoff,
+				})
+				if err != nil || !slices.ContainsFunc(requests, func(r store.RequestWallParksRow) bool { return r.ID == id }) {
+					t.Fatalf("RequestWallParks: target %s missing from %v, err=%v", id, requests, err)
+				}
+				// The grace check uses database time. Age the unanswered request in place.
+				f.exec(`UPDATE runs SET pause_requested_at = now() - interval '20 minutes' WHERE id = $1`, id)
+			} else {
+				f.exec(`UPDATE workers SET last_heartbeat_at = now() - interval '1 hour' WHERE id = $1`, worker.ID)
+			}
+			parked, err := f.q.ParkRunsAtWall(f.ctx, store.ParkRunsAtWallParams{
+				Now: pgconv.Time(now), GlobalTimeoutSeconds: 7200, WorkerStaleCutoff: cutoff, GraceSeconds: 600,
+			})
+			if err != nil || !slices.ContainsFunc(parked, func(r store.ParkRunsAtWallRow) bool { return r.ID == id }) {
+				t.Fatalf("ParkRunsAtWall: target %s missing from %v, err=%v", id, parked, err)
+			}
+			before := f.planningWallRow(t, id)
+			if before.Status != "paused" || before.HoldReason.String != "budget_exhausted" ||
+				!before.ClaimReleasedAt.Valid || before.ClaimGeneration != gen ||
+				before.WorkerID != pgconv.UUID(worker.ID) || before.ReleasedWorkerID != before.WorkerID ||
+				before.ReleasedWorkerNonce != pgconv.TextOrNull(oldNonce) ||
+				before.SessionID != pgconv.TextOrNull("sess-gate1795") {
+				t.Fatalf("server wall park: status=%q reason=%v gen=%d released=%v worker=%v released_pair=(%v,%v) session=%v",
+					before.Status, before.HoldReason, before.ClaimGeneration, before.ClaimReleasedAt, before.WorkerID,
+					before.ReleasedWorkerID, before.ReleasedWorkerNonce, before.SessionID)
+			}
+			reports := []StateRequest{
+				{State: "awaiting_input", ClaimGeneration: i64(gen), OpenQuestionID: ptr("late-question"), SessionID: ptr("late-input-session")},
+				gateReq(i64(gen), uid()),
+			}
+			checkReports := func(row store.Run, wantErr error) {
+				t.Helper()
+				for _, req := range reports {
+					_, applied, rev, err := f.svc.SetStateReport(f.ctx, worker, id, req)
+					if applied || rev != 0 || !errors.Is(err, wantErr) {
+						t.Errorf("%s %s report: applied=%t revision=%d err=%v, want refusal with %v",
+							row.Status, req.State, applied, rev, err, wantErr)
+					}
+					f.requirePlanningWallRowUnchanged(t, row)
+				}
+			}
+			checkReports(before, ErrStaleClaim)
+
+			f.extendPlanningWall(t, before)
+			queued := f.planningWallRow(t, id)
+			if queued.Status != "queued" || queued.WorkerID.Valid || queued.HoldReason.Valid || queued.ClaimGeneration != gen ||
+				queued.ReleasedWorkerID != before.ReleasedWorkerID || queued.ReleasedWorkerNonce != before.ReleasedWorkerNonce ||
+				queued.SessionID != before.SessionID || !queued.PlanningWallGeneration.Valid || queued.PlanningWallGeneration.Int64 != gen {
+				t.Fatalf("server wall resume: status=%q worker=%v reason=%v gen=%d marker=%v released_pair=(%v,%v) session=%v",
+					queued.Status, queued.WorkerID, queued.HoldReason, queued.ClaimGeneration, queued.PlanningWallGeneration,
+					queued.ReleasedWorkerID, queued.ReleasedWorkerNonce, queued.SessionID)
+			}
+			checkReports(queued, ErrRunNotOwned)
+
+			worker, newNonce, err := f.svc.Register(f.ctx, worker, "", "", nil, []string{capability.Docker}, caps, nil)
+			if err != nil || newNonce == "" || newNonce == oldNonce {
+				t.Fatalf("re-register worker: nonce set=%t rotated=%t err=%v", newNonce != "", newNonce != oldNonce, err)
+			}
+			f.wkr = worker
+			claim := f.claimPlanningWall(t, id, gen+1)
+			requirePlanningWallOffer(t, "server wall resume on a new registration", claim, "", true)
+			if claim.ResumePhase != tc.wantPhase || claim.PlanApproved {
+				t.Fatalf("server wall resume: phase=%q approved=%t, want %q and false", claim.ResumePhase, claim.PlanApproved, tc.wantPhase)
+			}
+			claimed := f.planningWallRow(t, id)
+			if claimed.WorkerID != pgconv.UUID(worker.ID) || claimed.ClaimReleasedAt.Valid ||
+				claimed.ReleasedWorkerID.Valid || claimed.ReleasedWorkerNonce.Valid {
+				t.Fatalf("new registration's claim: worker=%v released=%v released_pair=(%v,%v)",
+					claimed.WorkerID, claimed.ClaimReleasedAt, claimed.ReleasedWorkerID, claimed.ReleasedWorkerNonce)
+			}
+		})
+	}
+}
+
+var planningWallResumePaths = []struct {
+	name string
+	run  func(*gateFix, *testing.T, store.Run)
+}{
+	{name: "extend", run: (*gateFix).extendPlanningWall},
+	{name: "bare_resume", run: (*gateFix).resumePlanningWall},
+}
+
+func TestPlanningWallApprovalPredicateLiveDB(t *testing.T) {
+	for _, resume := range planningWallResumePaths {
+		t.Run(resume.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name         string
+				auto         bool
+				plan         string
+				source       string
+				humanBound   bool
+				changedPlan  bool
+				wantMarker   bool
+				wantApproved bool
+				wantPhase    string
+			}{
+				{name: "auto_approve_without_plan", auto: true, wantMarker: true, wantApproved: true},
+				{name: "auto_approved_plan", auto: true, plan: gatePlanA, wantApproved: true, wantPhase: "implementing"},
+				{name: "auto_approved_bom_is_nonblank", auto: true, plan: "\uFEFF", wantApproved: true, wantPhase: "implementing"},
+				{name: "auto_approved_nel_is_blank", auto: true, plan: "\u0085", wantMarker: true, wantApproved: true},
+				{name: "seeded_plan", plan: gatePlanA, source: "seeded", wantApproved: true, wantPhase: "implementing"},
+				{name: "human_bound_cross_check_approval", plan: gatePlanA, humanBound: true, wantApproved: true, wantPhase: "implementing"},
+				{name: "cross_check_approval_of_different_plan", plan: gatePlanA, humanBound: true, changedPlan: true, wantMarker: true, wantPhase: "awaiting_approval"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					f := newGateFix(t, 3)
+					f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1, capability.WallParkV1, capability.CrossCheckV1, capability.CrossCheckGatedV1)
+					f.liveWorker()
+					id := f.newRun("issue")
+					req := StateRequest{State: "running", ClaimGeneration: i64(1)}
+					switch {
+					case tc.humanBound:
+						f.exec(`UPDATE runs SET plan_cross_check_gated = true WHERE id = $1`, id)
+						f.mustPublish(id, gateReq(i64(1), uid()), 1)
+						f.obApprove(t, id, 1, 1)
+						f.assertVerdicts(t, id, "approve_plan=bound(1)")
+					case tc.source == "seeded":
+						f.exec(`UPDATE runs SET plan_source = 'seeded', plan_md = $2 WHERE id = $1`, id, tc.plan)
+					case tc.plan == "\u0085":
+						// A current running report rejects an all-blank plan. Seed a legacy
+						// persisted value so both resume statements must classify the rune.
+						f.exec(`UPDATE runs SET auto_approve = true, plan_md = $2 WHERE id = $1`, id, tc.plan)
+					case tc.auto:
+						f.exec(`UPDATE runs SET auto_approve = true WHERE id = $1`, id)
+						if tc.plan != "" {
+							req.PlanMd = ptr(tc.plan)
+						}
+					}
+					running := f.obReport(t, id, req)
+					if running.PlanMd.Valid != (tc.plan != "") || running.PlanMd.String != tc.plan || running.AutoApprove != tc.auto {
+						t.Fatalf("plan premise: plan=%q (present=%t) auto_approve=%t, want plan=%q auto_approve=%t",
+							running.PlanMd.String, running.PlanMd.Valid, running.AutoApprove, tc.plan, tc.auto)
+					}
+					rc, err := f.q.GetRunClaimContext(f.ctx, id)
+					if err != nil || rc.HumanPlanApproved != tc.humanBound {
+						t.Fatalf("claim context: applied human approval=%t err=%v, want %t", rc.HumanPlanApproved, err, tc.humanBound)
+					}
+					parked := f.planningWallPark(t, running)
+					if tc.changedPlan {
+						// Model an old writer changing plan_md after the bound approval.
+						// Both resume statements must reject the surviving approval of Plan A.
+						f.exec(`UPDATE runs SET plan_md = '# Different plan' WHERE id = $1`, id)
+						rc, err := f.q.GetRunClaimContext(f.ctx, id)
+						if err != nil || rc.HumanPlanApproved {
+							t.Fatalf("changed plan: applied human approval=%t err=%v, want false", rc.HumanPlanApproved, err)
+						}
+					}
+					resume.run(f, t, parked)
+					session, marker := "sess-gate1795", int64(0)
+					if tc.wantMarker {
+						session, marker = "", running.ClaimGeneration
+					}
+					f.requirePlanningWallFenceRow(t, f.planningWallRow(t, id), "queued", 1, marker)
+					claim := f.claimPlanningWall(t, id, 2)
+					requirePlanningWallOffer(t, tc.name, claim, session, tc.wantMarker)
+					if claim.PlanApproved != tc.wantApproved || claim.ResumePhase != tc.wantPhase {
+						t.Fatalf("claim: plan_approved=%t resume_phase=%q, want %t and %q",
+							claim.PlanApproved, claim.ResumePhase, tc.wantApproved, tc.wantPhase)
+					}
+				})
+			}
+		})
+	}
+}
+
+func (f *gateFix) resumePlanningWall(t *testing.T, run store.Run) {
+	t.Helper()
+	// planningWallPark advances the report clock without spending real DB budget.
+	if _, err := f.q.ResumePausedRun(f.ctx, store.ResumePausedRunParams{
+		ID: run.ID, UserID: f.userID, GlobalTimeoutSeconds: 7200,
+	}); err != nil {
+		t.Fatalf("ResumePausedRun: %v", err)
+	}
+}
+
+func TestPlanningWallSubmittedPlanRePresentLiveDB(t *testing.T) {
+	for _, resume := range planningWallResumePaths {
+		t.Run(resume.name, func(t *testing.T) {
+			f := newGateFix(t, 3)
+			f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1, capability.RetainedGateHandoffV1)
+			f.liveWorker()
+			id := f.newRun("issue")
+			req := gateReq(i64(1), uid())
+			f.mustPublish(id, req, 1)
+			f.requeuePlanningWall(t, id)
+			prior := f.claimPlanningWall(t, id, 2)
+			running := f.obReport(t, id, StateRequest{State: "running", ClaimGeneration: &prior.ClaimGeneration})
+			resume.run(f, t, f.planningWallPark(t, running))
+
+			claim := f.claimPlanningWall(t, id, 3)
+			requirePlanningWallOffer(t, "unapproved submitted plan", claim, "", true)
+			if claim.PlanApproved || claim.ResumePhase != "awaiting_approval" || claim.PlanMd == nil || *claim.PlanMd != gatePlanA ||
+				claim.ResumeGateRevision != 1 || claim.ResumeGatePresentationID == nil || *claim.ResumeGatePresentationID != *req.PresentationID ||
+				claim.ResumeGateRetainable {
+				t.Fatalf("submitted gate: approved=%t phase=%q plan_matches=%t revision=%d presentation=%v retainable=%t",
+					claim.PlanApproved, claim.ResumePhase, claim.PlanMd != nil && *claim.PlanMd == gatePlanA,
+					claim.ResumeGateRevision, claim.ResumeGatePresentationID, claim.ResumeGateRetainable)
+			}
+
+			req.ClaimGeneration = &claim.ClaimGeneration
+			req.SessionID = claim.SessionID
+			f.mustPublish(id, req, 1)
+			row := f.planningWallRow(t, id)
+			if row.Status != "awaiting_approval" || row.GateRevision != 1 ||
+				row.GatePresentationID != pgconv.UUID(*req.PresentationID) || row.SessionID != pgconv.TextOrNull("sess-gate1795") {
+				t.Fatalf("re-presented gate: status=%q revision=%d presentation=%v session=%v",
+					row.Status, row.GateRevision, row.GatePresentationID, row.SessionID)
+			}
+			requireNoPlanningWallSessionProof(t, row)
+		})
+	}
+}
+
+func TestPlanningWallCodexKeepsSessionLiveDB(t *testing.T) {
+	for _, resume := range planningWallResumePaths {
+		t.Run(resume.name, func(t *testing.T) {
+			f := newGateFix(t, 3)
+			f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1, capability.WallParkV1, capability.CodexHarnessV1)
+			f.liveWorker()
+			id := f.newRun("issue")
+			env := codexTestEnv{ctx: f.ctx, q: f.q, box: f.svc.box, exec: f.exec}
+			key := env.seedStaticAPIKey(t, f.userID, "planning-wall-codex", codexToken("fixture-key"))
+			if err := f.svc.FreezeCodexBinding(f.ctx, f.userID, id, key, codexAuthModeAPIKey); err != nil {
+				t.Fatalf("freeze Codex binding: %v", err)
+			}
+			const session = "codex-planning-wall-session"
+			running := f.obReport(t, id, StateRequest{State: "running", SessionID: ptr(session), ClaimGeneration: i64(1)})
+			resume.run(f, t, f.planningWallPark(t, running))
+			row := f.planningWallRow(t, id)
+			if row.Harness != "codex" || row.Status != "queued" || row.PlanningWallGeneration.Valid {
+				t.Fatalf("Codex resume: harness=%q status=%q planning marker=%v, want queued Codex without a marker",
+					row.Harness, row.Status, row.PlanningWallGeneration)
+			}
+			claim := f.claimPlanningWall(t, id, 2)
+			requirePlanningWallOffer(t, "Codex planning resume", claim, session, false)
+			if claim.Secrets.Codex == nil || claim.PlanApproved || claim.ResumePhase != "" {
+				t.Fatalf("Codex planning resume: codex_binding=%t plan_approved=%t resume_phase=%q",
+					claim.Secrets.Codex != nil, claim.PlanApproved, claim.ResumePhase)
+			}
+		})
+	}
+}
+
+func TestPlanningWallOwnerPauseKeepsSessionLiveDB(t *testing.T) {
+	f := newGateFix(t, 3)
+	f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1, capability.ParkRunV1)
+	f.liveWorker()
+	id := f.newRun("issue")
+	f.obReport(t, id, StateRequest{State: "running", ClaimGeneration: i64(1)})
+	if _, err := f.svc.SubmitInput(f.ctx, f.userID, id, "pause", "now", nil); err != nil {
+		t.Fatalf("owner pause request: %v", err)
+	}
+	const session = "owner-pause-session"
+	parked := f.obReport(t, id, StateRequest{State: "paused", SessionID: ptr(session), ClaimGeneration: i64(1)})
+	if parked.Status != "paused" || parked.HoldReason.Valid || parked.PauseMode.Valid {
+		t.Fatalf("owner pause: status=%q reason=%v pause_mode=%v", parked.Status, parked.HoldReason, parked.PauseMode)
+	}
+	f.resumePlanningWall(t, parked)
+	f.requirePlanningWallFenceRow(t, f.planningWallRow(t, id), "queued", 1, 0)
+	claim := f.claimPlanningWall(t, id, 2)
+	requirePlanningWallOffer(t, "owner pause resume", claim, session, false)
+	if claim.ResumePhase != "" || claim.PlanApproved {
+		t.Fatalf("owner pause resume: phase=%q plan_approved=%t", claim.ResumePhase, claim.PlanApproved)
+	}
+}
+
+func TestPlanningWallLimitWaitKeepsSessionLiveDB(t *testing.T) {
+	f := newGateFix(t, 3)
+	f.svc.p.RunLimitMaxWaits = 3
+	f.svc.p.RunLimitMaxPark = 24 * time.Hour
+	f.liveWorker()
+	id := f.newRun("issue")
+	f.exec(`UPDATE runs SET wait_on_limit = true WHERE id = $1`, id)
+	f.obReport(t, id, StateRequest{State: "running", ClaimGeneration: i64(1)})
+	const session = "limit-wait-session"
+	parked := f.obReport(t, id, StateRequest{
+		State: "limit_wait", SessionID: ptr(session), ClaimGeneration: i64(1),
+		RateLimitType: ptr("five_hour"), LimitResetsAt: i64(time.Now().Add(time.Minute).UnixMilli()),
+	})
+	if parked.Status != "limit_wait" || !parked.RetryNotBefore.Valid {
+		t.Fatalf("usage-limit park: status=%q retry_not_before=%v", parked.Status, parked.RetryNotBefore)
+	}
+	// The production promotion query takes its deadline comparison clock as a parameter.
+	rows, err := f.q.PromoteLimitWaitRuns(f.ctx, pgconv.Time(parked.RetryNotBefore.Time.Add(time.Second)))
+	if err != nil || !slices.ContainsFunc(rows, func(r store.PromoteLimitWaitRunsRow) bool { return r.ID == id }) {
+		t.Fatalf("PromoteLimitWaitRuns: target %s missing from %v, err=%v", id, rows, err)
+	}
+	f.requirePlanningWallFenceRow(t, f.planningWallRow(t, id), "queued", 1, 0)
+	requirePlanningWallOffer(t, "usage-limit resume", f.claimPlanningWall(t, id, 2), session, false)
+}
+
+func TestPlanningWallMemoryParkKeepsSessionLiveDB(t *testing.T) {
+	f := newParkFixture(t)
+	f.reserve(t, f.b)
+	const session = "memory-park-session"
+	held, applied, err := f.s.SetState(f.e.ctx, f.w, f.b.RunID, StateRequest{
+		State: "recovery_wait", RecoveryCause: ptr(recoveryCauseWorkerMemoryPressure), SessionID: ptr(session),
+		ClaimGeneration: &f.b.ClaimGeneration, RegisterNonce: f.b.RegisterNonce, MemoryEpisode: &f.b.MemoryEpisode,
+	})
+	if err != nil || !applied || held.Status != "recovery_wait" || held.SessionID != pgconv.TextOrNull(session) {
+		t.Fatalf("memory park: applied=%t status=%q session=%v err=%v", applied, held.Status, held.SessionID, err)
+	}
+	f.mustSettle(t, f.receipt(t, nil, f.b.InterventionID))
+	f.mustResume(t)
+	if row := f.run(t); row.Status != "queued" || row.PlanningWallGeneration.Valid {
+		t.Fatalf("memory resume: status=%q planning marker=%v, want queued without a marker", row.Status, row.PlanningWallGeneration)
+	}
+	claim := f.claim(t, f.w.ID)
+	if claim == nil || claim.RunID != f.b.RunID.String() || claim.ClaimGeneration != f.b.ClaimGeneration+1 || claim.MemoryParkReference == nil {
+		t.Fatalf("expected a fresh claim with a memory park reference for run %s, delivered=%t", f.b.RunID, claim != nil)
+	}
+	requirePlanningWallOffer(t, "settled memory resume", claim, session, false)
 }
 
 func TestPlanningWallApprovedImplementationLiveDB(t *testing.T) {
