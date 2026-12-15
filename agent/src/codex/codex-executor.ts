@@ -6211,9 +6211,9 @@ export class CodexExecutor implements Executor {
       // This keeps the worker read-only on the final 0710/2750 provider tree and keeps the
       // command identity out of the dedicated session-reader path. The staging tree is gone before
       // the harness can send initialize or any model-bearing request.
-      const proveProviderLaunch = async (): Promise<void> => {
+      const checkProviderPreparation = async (proveSource: boolean): Promise<void> => {
         try {
-          await this.epochSourceAdmission?.(true);
+          if (proveSource) await this.epochSourceAdmission?.(true);
           this.assertCaptureAdmission(revision);
           this.epochAdmission?.();
         } catch (error) {
@@ -6228,7 +6228,7 @@ export class CodexExecutor implements Executor {
           // their established control-flow timing and session-operation evidence stay
           // independent of the production launcher staging protocol.
           await this.sessionStore.adopt(storeDir, codexHome).catch(() => undefined);
-          await proveProviderLaunch();
+          await checkProviderPreparation(true);
           return providerLaunchRoot(spec, binding.authMode);
         }
         const sessionSeedHome = `${ownedDataRoot}.session-seed`;
@@ -6253,7 +6253,7 @@ export class CodexExecutor implements Executor {
           { destination: "runner-seed" },
         ).catch(() => undefined);
         try {
-          await proveProviderLaunch();
+          await checkProviderPreparation(true);
           return await providerLaunchRoot(
             { ...spec, ...(adopted !== undefined && adopted.files > 0 ? { seedSession: true } : {}) },
             binding.authMode,
@@ -6283,8 +6283,7 @@ export class CodexExecutor implements Executor {
             spec = { ...spec, providerBinding: binding.providerBinding, model: slot,
               ...(this.opts.codexExtraCa ? { codexExtraCa: this.opts.codexExtraCa } : {}) };
           }
-          this.assertCaptureAdmission(revision);
-          this.epochAdmission?.();
+          await checkProviderPreparation(false);
           const root = this.trackProviderRoot(await providerLaunchSeam(spec));
           launched = true;
           return root;

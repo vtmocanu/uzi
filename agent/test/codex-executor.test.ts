@@ -22166,6 +22166,41 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
     } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
   });
 
+  it("M4 recovery expiry before staging leaves provider launch cleanup provable", async t => {
+    const rig = silentRevisionRig();
+    const reporter = new LeadConfigReporter({
+      client: { async recordLeadConfig() { return { kind: "ok" }; } },
+      runId: "run-1", claimGeneration: 1, active: true, logger: noopLog,
+    });
+    let expired = false;
+    const enter = reporter.enterPhase.bind(reporter);
+    reporter.enterPhase = (...args) => {
+      if (rig.epochs[0]!.disposed() && !expired) {
+        expired = true;
+        t.mock.timers.tick(revisionRecoveryMs);
+      }
+      return enter(...args);
+    };
+    const ctx = revisionContext({
+      leadConfig: reporter,
+      codexRootAdmissionActive: () => true,
+      retryPlanRevisionTurn: async () => {},
+      parkForWall: async () => assert.fail("recovery expiry reached the wall park"),
+    });
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const executor = makeExecutor(rig, bindingOf(SUBSCRIPTION));
+    const running = executor.run(ctx);
+    void running.catch(() => undefined);
+    try {
+      await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
+      await tick(); t.mock.timers.tick(100);
+      await assert.rejects(running, PlanRevisionRecoveryStoppedError);
+      assert.equal(expired, true);
+      assert.equal(rig.providerLaunches(), 1);
+      assert.equal((await executor.sealLifetime({})).kind, "sealed");
+    } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
+  });
+
   for (const control of ["vault", "cancel", "fence"] as const)
     it(`M4 a release refused at recovery expiry preserves ${control}`, async t => {
       const rig = silentRevisionRig();
