@@ -186,13 +186,14 @@ func TestPreStartInfraFailOriginsExact(t *testing.T) {
 // gate_presentation_refused (PRD #1795 M1, the plan-gate refusal cap), data_volume_full (PRD
 // #1809 M5, historical disk cap failures), worker_residue_blocked (issue #1783, the
 // worker could not prove the run's execution stopped or clear its clone-path residue) and
-// skills_plugin_load_failed (issue #1888, the run's selected-skills plugin failed to load). An
+// skills_plugin_load_failed (issue #1888, the run's selected-skills plugin failed to load) and
+// prompt_publication_unverified (#5157, an issues-mode prompt run whose diff could not be computed). An
 // accidental add (a genuinely judgeable origin slipping into the regardless-of-iteration skip)
 // or drop (any falling out, re-exposing SC3) reddens here.
 func TestNeverJudgeFailOriginsExact(t *testing.T) {
 	assertFailOriginSetExact(t, "neverJudgeFailOrigins", neverJudgeFailOrigins,
 		"forge_unreachable", "task_undispatched", "gate_presentation_refused", "data_volume_full",
-		"worker_residue_blocked", "skills_plugin_load_failed", "base_diverged")
+		"worker_residue_blocked", "skills_plugin_load_failed", "base_diverged", "prompt_publication_unverified")
 }
 
 // TestEnvPublishFailOriginsExact pins envPublishFailOrigins (issue #1418) to its EXACT membership:

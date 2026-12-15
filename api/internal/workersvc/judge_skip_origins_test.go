@@ -14,7 +14,7 @@ func TestJudgeSkipFailOrigins(t *testing.T) {
 
 	wantAlways := []string{
 		"base_diverged", "data_volume_full", "finalize_base_align_conflict", "forge_unreachable",
-		"gate_presentation_refused", "push_secret_blocked", "skills_plugin_load_failed",
+		"gate_presentation_refused", "prompt_publication_unverified", "push_secret_blocked", "skills_plugin_load_failed",
 		"task_undispatched", "worker_residue_blocked", "workflow_scope_missing",
 	}
 	wantPrestart := []string{"credential_unavailable", "guardrail_blocked", "provisioning_failed"}

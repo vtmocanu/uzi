@@ -20792,6 +20792,32 @@ func (q *Queries) NextPlanCrossCheckMessageSeq(ctx context.Context, arg NextPlan
 	return next_seq, err
 }
 
+const nextRunMessageSeqForGeneration = `-- name: NextRunMessageSeqForGeneration :one
+SELECT (GREATEST(r.last_seq::bigint,
+                 COALESCE((SELECT max(m.seq) FROM run_messages m WHERE m.run_id = r.id), 0)::bigint,
+                 $1::bigint) + 1)::bigint AS next_seq
+FROM runs r WHERE r.id = $2 AND r.claim_generation = $3
+  AND r.claim_released_at IS NULL
+`
+
+type NextRunMessageSeqForGenerationParams struct {
+	Through         int64     `json:"through"`
+	RunID           uuid.UUID `json:"run_id"`
+	ClaimGeneration int64     `json:"claim_generation"`
+}
+
+// The next free message seq for a run at an exact live claim generation (#5157): above the
+// high-water mark, the highest stored seq AND the caller's through seq (the worker's closed
+// frontier). Like NextPlanCrossCheckMessageSeq but WITHOUT the status gate: the failed arm of
+// SetState calls it in the same transaction that has already moved the run to failed. A fenced
+// claim (generation mismatch or released claim) returns no row.
+func (q *Queries) NextRunMessageSeqForGeneration(ctx context.Context, arg NextRunMessageSeqForGenerationParams) (int64, error) {
+	row := q.db.QueryRow(ctx, nextRunMessageSeqForGeneration, arg.Through, arg.RunID, arg.ClaimGeneration)
+	var next_seq int64
+	err := row.Scan(&next_seq)
+	return next_seq, err
+}
+
 const oldestUndispatchedTaskRun = `-- name: OldestUndispatchedTaskRun :one
 SELECT min(created_at)::timestamptz AS oldest_created_at
 FROM runs
