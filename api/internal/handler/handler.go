@@ -787,7 +787,7 @@ func New(pool *pgxpool.Pool, q *store.Queries, cfg config.Config, box *secretbox
 		if set != nil {
 			// A nil cache must not become a non-nil interface holding a nil pointer: an unwired cache reads as a cap of 0.
 			wallExtension.Settings = set
-			hd.evalSvc.SetNearLimitPercent(set.HealthNearTimeoutPct)
+			hd.evalSvc.SetNearLimitPercent(set.HealthNearTimeoutPctFromRows)
 		}
 		hd.evalSvc.SetWallExtension(wallExtension)
 		wsvc.SetEvalTrialSettler(hd.evalSvc.SettleWorkerTrial)

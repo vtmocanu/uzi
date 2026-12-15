@@ -176,19 +176,21 @@ func (s *Service) SetWallExtension(cfg WallExtensionConfig) {
 	s.wallExtension = cfg
 }
 
-// SetNearLimitPercent injects the near-limit warning threshold as a provider, because it is a live setting:
-// every view reads it again, so an admin's change applies without a restart. A percentage of 0 or less turns
-// the warning off. The provider's error is ignored, as the run-health reader does: an accessor that cannot
-// read the settings returns its compiled-in default with the error.
-func (s *Service) SetNearLimitPercent(provider func(context.Context) (int, error)) {
-	s.nearLimitPercent = provider
+// SetNearLimitPercent injects the near-limit warning threshold as a resolver over the settings rows, because it
+// is a live setting: every view reads the rows again, so an admin's change applies without a restart. The view
+// reads the rows on its own transaction, never through a pooled settings cache: the cache reloads on the pool at
+// expiry, which waits for a second connection while the view holds one (#1626). A percentage of 0 or less turns
+// the warning off. The resolver's error is ignored, as the run-health reader does: a resolver that cannot read
+// the settings returns its compiled-in default with the error.
+func (s *Service) SetNearLimitPercent(resolve func([]store.AppSetting) (int, error)) {
+	s.nearLimitPercent = resolve
 }
 
-func (s *Service) nearLimit(ctx context.Context) int {
+func (s *Service) nearLimit(rows []store.AppSetting) int {
 	if s.nearLimitPercent == nil {
 		return 0
 	}
-	pct, _ := s.nearLimitPercent(ctx)
+	pct, _ := s.nearLimitPercent(rows)
 	return min(max(pct, 0), 100)
 }
 
@@ -229,7 +231,14 @@ func (s *Service) attachWallView(ctx context.Context, db store.DBTX, row store.E
 		})
 	}
 	view.EffectiveTrialWallSeconds = int64(row.TrialWallSeconds) + total
-	pct := s.nearLimit(ctx)
+	// The percentage comes from this snapshot's own settings rows, on the view's querier.
+	var settingRows []store.AppSetting
+	if s.nearLimitPercent != nil {
+		if settingRows, err = q.ListAppSettings(ctx); err != nil {
+			return err
+		}
+	}
+	pct := s.nearLimit(settingRows)
 	view.NearLimitPercent = pct
 
 	var now time.Time

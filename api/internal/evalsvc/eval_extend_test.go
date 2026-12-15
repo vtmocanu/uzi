@@ -12,6 +12,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
 // Issue #5142: the pure halves of the owner's extend and of the time-limit warning. No database: request
@@ -119,16 +121,16 @@ func TestLimitRefusalRoomNeverNegative(t *testing.T) {
 }
 
 func TestNearLimitClampsTheProvider(t *testing.T) {
-	provider := func(pct int, err error) func(context.Context) (int, error) {
-		return func(context.Context) (int, error) { return pct, err }
+	provider := func(pct int, err error) func([]store.AppSetting) (int, error) {
+		return func([]store.AppSetting) (int, error) { return pct, err }
 	}
 	svc := New(nil, nil, nil)
-	if got := svc.nearLimit(t.Context()); got != 0 {
+	if got := svc.nearLimit(nil); got != 0 {
 		t.Fatalf("no provider = %d, want 0 (the warning is off)", got)
 	}
 	for _, tc := range []struct {
 		name string
-		fn   func(context.Context) (int, error)
+		fn   func([]store.AppSetting) (int, error)
 		want int
 	}{
 		{"the default", provider(85, nil), 85},
@@ -139,11 +141,19 @@ func TestNearLimitClampsTheProvider(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			svc.SetNearLimitPercent(tc.fn)
-			if got := svc.nearLimit(t.Context()); got != tc.want {
+			if got := svc.nearLimit(nil); got != tc.want {
 				t.Fatalf("nearLimit = %d, want %d", got, tc.want)
 			}
 		})
 	}
+	t.Run("the provider is given the rows the view read", func(t *testing.T) {
+		rows := []store.AppSetting{{Key: "k", Value: "v"}}
+		var got []store.AppSetting
+		svc.SetNearLimitPercent(func(r []store.AppSetting) (int, error) { got = r; return 70, nil })
+		if pct := svc.nearLimit(rows); pct != 70 || len(got) != 1 || got[0] != rows[0] {
+			t.Fatalf("nearLimit = %d with rows %+v, want 70 with the rows it was given", pct, got)
+		}
+	})
 }
 
 func runningWall(deadline time.Time, extension int32) trialWallState {

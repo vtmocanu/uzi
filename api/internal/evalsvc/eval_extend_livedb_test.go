@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/vtmocanu/uzi/api/internal/capability"
+	"github.com/vtmocanu/uzi/api/internal/settings"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -33,11 +34,12 @@ func (c capSettings) RunExtensionCapSecondsFromRows([]store.AppSetting) (int, er
 }
 
 // extendOpts shapes an eval: paired runs the two candidates' trials of one ordinal together, rounds is the trials
-// per candidate and base is evals.trial_wall_seconds.
+// per candidate, base is evals.trial_wall_seconds and maxConns bounds the pool (0 keeps the default).
 type extendOpts struct {
-	paired bool
-	rounds int32
-	base   int32
+	paired   bool
+	rounds   int32
+	base     int32
+	maxConns int32
 }
 
 type extendFixture struct {
@@ -68,7 +70,7 @@ func newExtendFixture(t *testing.T, opts extendOpts) *extendFixture {
 	if err := store.Migrate(ctx, dsn); err != nil {
 		t.Fatal(err)
 	}
-	pool, err := store.OpenPool(ctx, dsn)
+	pool, err := store.OpenPool(ctx, dsn, store.WithMaxConns(opts.maxConns))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +127,7 @@ func newExtendFixture(t *testing.T, opts extendOpts) *extendFixture {
 	f.cfg = WallExtensionConfig{Enabled: true, WallCeiling: 72 * time.Hour, Settings: capSettings(57600)}
 	f.svc = New(pool, nil, nil)
 	f.svc.SetWallExtension(f.cfg)
-	f.svc.SetNearLimitPercent(func(context.Context) (int, error) { return 85, nil })
+	f.svc.SetNearLimitPercent(func([]store.AppSetting) (int, error) { return 85, nil })
 	return f
 }
 
@@ -766,6 +768,46 @@ func TestEvalExtendIdempotencyLiveDB(t *testing.T) {
 			t.Fatalf("ledger rows = %d, want the one accepted request", got)
 		}
 	})
+	// Plan D5 step 4: the locked replay wins over every refusal below it, the eval's state and the trials' states
+	// included. A client retrying an accepted key after a lost response must get the view whatever became of the eval.
+	t.Run("a replay wins once the eval left running, a new key does not", func(t *testing.T) {
+		f := armed(t)
+		first := f.mustExtend(3600, "key")
+		f.exec(`UPDATE evals SET status='grading' WHERE id=$1`, f.evalID)
+		after := f.state()
+		replay, err := f.extend(3600, "key")
+		if err != nil || replay.Status != "grading" || len(replay.WallExtensions) != 1 || replay.WallExtensions[0].ID != first.WallExtensions[0].ID {
+			t.Fatalf("replay on a grading eval = status %q, %+v, %v, want the first request's view", replay.Status, replay.WallExtensions, err)
+		}
+		if _, err := f.extend(3660, "key"); !errors.Is(err, ErrIdempotencyConflict) {
+			t.Fatalf("a different amount on a grading eval: %v, want ErrIdempotencyConflict", err)
+		}
+		if _, err := f.extend(3600, "other"); !errors.Is(err, ErrStateConflict) {
+			t.Fatalf("a new key on a grading eval: %v, want ErrStateConflict", err)
+		}
+		if got := f.state(); got != after {
+			t.Fatalf("a replay or a refusal wrote:\n got %s\nwant %s", got, after)
+		}
+	})
+	t.Run("a replay wins once a running trial is past its limit, a new key does not", func(t *testing.T) {
+		f := newExtendFixture(t, extendOpts{rounds: 2})
+		worker := f.worker(extendCapable)
+		f.claim(0, worker, 60)
+		first := f.mustExtend(3600, "key")
+		f.settle(f.trials[0], "completed", "")
+		// The second trial is stamped with the extension and claimed so long ago that its limit has passed.
+		f.claim(1, worker, f.base+3600+10)
+		after := f.state()
+		replay, err := f.extend(3600, "key")
+		if err != nil || len(replay.WallExtensions) != 1 || replay.WallExtensions[0].ID != first.WallExtensions[0].ID {
+			t.Fatalf("replay past a trial's limit = %+v, %v, want the first request's view", replay.WallExtensions, err)
+		}
+		_, err = f.extend(3600, "other")
+		wantLimit(t, wantRefusal(t, err, ReasonExtendDeadlinePassed), int64(f.base)+3600, 0)
+		if got := f.state(); got != after {
+			t.Fatalf("a replay or a refusal wrote:\n got %s\nwant %s", got, after)
+		}
+	})
 	t.Run("a failure before the commit persists nothing", func(t *testing.T) {
 		f := armed(t)
 		before := f.state()
@@ -1099,16 +1141,16 @@ func TestEvalExtendTimeLimitWarningLiveDB(t *testing.T) {
 		t.Fatalf("near_limit_percent = %d, want 85", view.NearLimitPercent)
 	}
 
-	f.svc.SetNearLimitPercent(func(context.Context) (int, error) { return 0, nil })
+	f.svc.SetNearLimitPercent(func([]store.AppSetting) (int, error) { return 0, nil })
 	view = f.get()
 	if _, b = limits(t, view); b.NearLimit || b.UsedPercent != 93 || view.NearLimitPercent != 0 {
 		t.Fatalf("with the warning off: trial %+v near_limit_percent %d, want used 93 and not near", b, view.NearLimitPercent)
 	}
-	f.svc.SetNearLimitPercent(func(context.Context) (int, error) { return 97, nil })
+	f.svc.SetNearLimitPercent(func([]store.AppSetting) (int, error) { return 97, nil })
 	if _, b = limits(t, f.get()); b.NearLimit {
 		t.Fatalf("93%% used at a threshold of 97 is near: %+v", b)
 	}
-	f.svc.SetNearLimitPercent(func(context.Context) (int, error) { return 85, nil })
+	f.svc.SetNearLimitPercent(func([]store.AppSetting) (int, error) { return 85, nil })
 
 	// An extension widens the limit the used percentage is measured against.
 	view = f.mustExtend(3600, "more")
@@ -1116,4 +1158,68 @@ func TestEvalExtendTimeLimitWarningLiveDB(t *testing.T) {
 	if a.UsedPercent != 33 || b.UsedPercent != 62 || a.NearLimit || b.NearLimit || b.WallSeconds != int64(f.base)+3600 {
 		t.Fatalf("after the extension: %+v and %+v, want used 33 and 62, neither near", a, b)
 	}
+}
+
+// The eval view reads the near-limit percentage from its own transaction's settings rows. A view already holds a
+// pooled connection, and the settings cache reloads on the pool at expiry, so a view that went through the cache
+// would wait for a second connection while holding the first: with every connection held that way the whole pool
+// stalls (#1626). A pool of one connection and a cache with nothing loaded make that wait certain, so each read
+// below returns the view inside its deadline only if it takes no second connection.
+func TestEvalExtendViewTakesNoSecondPoolConnectionLiveDB(t *testing.T) {
+	f := newExtendFixture(t, extendOpts{maxConns: 1})
+	f.claim(0, f.worker(extendCapable), 60)
+	// The production wiring (handler.New): the settings cache over the pool, its resolver over rows. A zero TTL
+	// leaves the cache with nothing fresh, so any cached read has to reload.
+	cache := settings.New(store.New(f.pool), 0)
+	f.svc.SetNearLimitPercent(cache.HealthNearTimeoutPctFromRows)
+
+	var prior pgtype.Text
+	if err := f.pool.QueryRow(t.Context(), `SELECT value FROM app_settings WHERE key=$1`, settings.KeyHealthNearTimeoutPct).Scan(&prior); err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx := context.Background()
+		if prior.Valid {
+			_, _ = f.pool.Exec(ctx, `UPDATE app_settings SET value=$2 WHERE key=$1`, settings.KeyHealthNearTimeoutPct, prior.String)
+			return
+		}
+		_, _ = f.pool.Exec(ctx, `DELETE FROM app_settings WHERE key=$1`, settings.KeyHealthNearTimeoutPct)
+	})
+	setPct := func(pct string) {
+		f.exec(`INSERT INTO app_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+			settings.KeyHealthNearTimeoutPct, pct)
+	}
+	within := func(t *testing.T) context.Context {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		t.Cleanup(cancel)
+		return ctx
+	}
+
+	t.Run("Get", func(t *testing.T) {
+		for _, tc := range []struct {
+			stored string
+			want   int
+		}{{"70", 70}, {"0", 0}, {"90", 90}} {
+			setPct(tc.stored)
+			view, err := f.svc.Get(within(t), f.owner, f.evalID)
+			if err != nil || view.NearLimitPercent != tc.want {
+				t.Fatalf("Get with %q stored = near_limit_percent %d, %v; want %d (the live setting, read on the view's own connection)", tc.stored, view.NearLimitPercent, err, tc.want)
+			}
+		}
+	})
+	t.Run("Report", func(t *testing.T) {
+		setPct("70")
+		report, err := f.svc.Report(within(t), f.owner, f.evalID)
+		if err != nil || report.View.NearLimitPercent != 70 {
+			t.Fatalf("Report = near_limit_percent %d, %v; want 70", report.View.NearLimitPercent, err)
+		}
+	})
+	t.Run("Extend and the view it returns", func(t *testing.T) {
+		setPct("70")
+		view, err := f.svc.Extend(within(t), f.owner, f.evalID, ExtendRequest{Seconds: 3600, IdempotencyKey: "pool"})
+		if err != nil || view.NearLimitPercent != 70 || len(view.WallExtensions) != 1 {
+			t.Fatalf("Extend = near_limit_percent %d, %d extensions, %v; want 70 and one", view.NearLimitPercent, len(view.WallExtensions), err)
+		}
+	})
 }

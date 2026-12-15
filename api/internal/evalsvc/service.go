@@ -86,8 +86,9 @@ type Service struct {
 	trialWallMaxSeconds int64
 	// wallExtension configures the owner's extend of a running eval's trial wall (SetWallExtension).
 	wallExtension WallExtensionConfig
-	// nearLimitPercent reads the live near-limit warning percentage (SetNearLimitPercent). Nil means off.
-	nearLimitPercent func(context.Context) (int, error)
+	// nearLimitPercent resolves the live near-limit warning percentage from the view's settings rows
+	// (SetNearLimitPercent). Nil means off.
+	nearLimitPercent func([]store.AppSetting) (int, error)
 
 	maintenance         maintenanceState
 	cleanupVerification sync.Mutex
