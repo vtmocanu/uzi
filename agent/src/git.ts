@@ -486,7 +486,8 @@ export interface ExtendableDeadline {
 interface RecoveryExtendable {
   readonly live: () => number;
   readonly cap: number;
-  /** See {@link ExtendableDeadline.noteExpiry}; kept by nested operations that follow the same live deadline. */
+  /** See {@link ExtendableDeadline.noteExpiry}; kept by nested operations that follow the same live deadline, which note it
+   *  only when that deadline, not their own tighter request, is the one they ended on. */
   readonly note?: (error: Error, site: string, deadline: number) => void;
 }
 
@@ -6604,8 +6605,13 @@ export class GitCache {
       }
     } else if (parent.extendable && requestedDeadline >= parent.deadline) {
       const inherited = parent.extendable;
+      // The cut is noted only when the parent's live deadline is what binds. A request tighter than the live deadline ends on
+      // its own bound, which an extension never moves, so what it ends is no cut of the wall.
+      const bindingNote = inherited.note;
       extendable = { live: () => Math.min(requestedDeadline, inherited.live()), cap: Math.min(requestedDeadline, inherited.cap),
-        ...(inherited.note ? { note: inherited.note } : {}) };
+        ...(bindingNote ? { note: (error: Error, site: string, at: number) => {
+          if (at >= inherited.live()) bindingNote(error, site, at);
+        } } : {}) };
     }
     if (!extendable) deadline = Math.min(deadline, parent?.deadline ?? Infinity);
     const timeout = new AbortController();
@@ -31459,6 +31465,10 @@ try {
     // an expected non-zero status (e.g. `config --unset-all` exit 5 = key absent) from a
     // real failure — the same `.code` idiom `tryGit` reads off the raw execFile error.
     const failure = new Error(`git ${args.join(" ")} failed: ${gitErrorMessage(err)}`);
+    // Issue #5142: a child that a wall-bound Codex boundary stopped at its own deadline carries that bound's cut; the
+    // wrapper keeps it, so the eval capture's classification still sees which bound ended the Git step.
+    const wallCut = (err as { wallCut?: unknown } | null | undefined)?.wallCut;
+    if (wallCut !== undefined) Object.defineProperty(failure, "wallCut", { value: wallCut, configurable: true });
     if (isBoundOverflow(err) && !hasChildStderr(err)) BOUND_OVERFLOW_ERRORS.add(failure);
     const code = (err as { code?: unknown }).code;
     if (typeof code === "number") (failure as { code?: number }).code = code;

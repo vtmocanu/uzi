@@ -237,6 +237,65 @@ for (const [label, beyondMs] of [["at", 0], ["beyond", 700]] as const) {
   });
 }
 
+/** A nested finite request under an extendable parent: runs it holding one git child, and returns how it ended. */
+async function nestedOutcome(t: TestContext, wall: EvalWall, ownBound: number, whileHeld: (nestedPid: number) => void = () => undefined) {
+  const outer = repository(t);
+  const inner = repository(t);
+  const cache = new GitCache(outer, nullLogger());
+  t.after(() => wall.dispose());
+  let failure: unknown;
+  let nestedPid: number | undefined;
+  await cache.withRecoveryOperation(new AbortController().signal, wall.deadline, async () => {
+    const nested = cache.withRecoveryOperation(new AbortController().signal, ownBound, () => holdGitChild(cache, inner))
+      .then(() => undefined, error => error as unknown);
+    nestedPid = await childOf(inner);
+    whileHeld(nestedPid);
+    failure = await nested;
+    wall.dispose();
+  }, undefined, { extendableDeadline: wall }).catch(() => undefined);
+  return { failure, pid: nestedPid! };
+}
+
+for (const [label, beyondMs] of [["at", 0], ["beyond", 300]] as const) {
+  test(`a nested finite request ${label} the parent's deadline that ends on its own bound after the extension is no cut of the wall`, linux, async t => {
+    const wall = wallIn(500);
+    const extended = Date.now() + 8_000;
+    const { failure, pid } = await nestedOutcome(t, wall, wall.deadline + beyondMs, () => {
+      assert.equal(wall.extend(extended, iso(extended)), "applied");
+    });
+    assert.ok(failure instanceof RecoveryDeadlineExhaustedError, `nested stopped with ${String(failure)}`);
+    assert.equal(wall.cutOf(failure), undefined, "its own bound is not the wall's, whatever pair the old deadline belongs to");
+    assert.equal(wall.firstRecordedCut, undefined, "nothing was recorded as a cut of the wall");
+    gone(pid);
+  });
+}
+
+for (const [label, beyondMs] of [["at", 0], ["beyond", 60_000]] as const) {
+  test(`control: a nested finite request ${label} the parent's deadline, with no extension, ends on the wall's own deadline: its cut`, linux, async t => {
+    const wall = wallIn(400);
+    const { failure, pid } = await nestedOutcome(t, wall, wall.deadline + beyondMs);
+    assert.ok(failure instanceof RecoveryDeadlineExhaustedError, `nested stopped with ${String(failure)}`);
+    const cut = wall.cutOf(failure);
+    assert.equal(cut?.site, "git_scope");
+    assert.equal(cut?.deadline.text, wall.deadlineString);
+    gone(pid);
+  });
+}
+
+test("control: a nested request beyond the extended deadline ends on that deadline, and the cut names the extended pair", linux, async t => {
+  const wall = wallIn(400);
+  const extended = Date.now() + 900;
+  const { failure, pid } = await nestedOutcome(t, wall, wall.deadline + 60_000, () => {
+    assert.equal(wall.extend(extended, iso(extended)), "applied");
+  });
+  assert.ok(failure instanceof RecoveryDeadlineExhaustedError, `nested stopped with ${String(failure)}`);
+  assert.ok(Date.now() >= extended - 20, "stopped at the extended deadline, not the old one");
+  const cut = wall.cutOf(failure);
+  assert.equal(cut?.site, "git_scope");
+  assert.equal(cut?.deadline.text, iso(extended));
+  gone(pid);
+});
+
 for (const [label, ambient] of [["handed to the scope", false], ["ambient around the scope", true]] as const) {
   test(`a MaintenanceBudget ${label} keeps its own bound under an extendable scope that was extended`, linux, async t => {
     const dir = repository(t);

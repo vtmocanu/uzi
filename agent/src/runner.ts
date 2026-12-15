@@ -11681,16 +11681,17 @@ export class RunRunner {
         flight.runLog.warn("eval artifact acknowledged before finalization cleanup failed");
         return;
       }
-      if (guard && isCodexBoundaryError(error)) {
-        const { actionError } = error as { actionError?: unknown };
-        if (actionError instanceof EvalArtifactUploadUnknownError || actionError instanceof EvalOutputGuardError) {
-          throw actionError;
-        }
-      }
+      // Today's pass-throughs come before any cut is read: an unknown upload outcome or an output-guard refusal that a
+      // boundary wraps as its action error keeps its handling (rethrown under a guard, an artifact_capture failure without
+      // one) even when the boundary's own timer fired and tagged that boundary error with a cut.
+      const boundaryActionError = isCodexBoundaryError(error) ? (error as { actionError?: unknown }).actionError : undefined;
+      const wrappedPassThrough = boundaryActionError instanceof EvalArtifactUploadUnknownError ||
+        boundaryActionError instanceof EvalOutputGuardError;
+      if (guard && wrappedPassThrough) throw boundaryActionError;
       if (error instanceof EvalOutputGuardError || error instanceof EvalArtifactUploadUnknownError) throw error;
       // A later deadline was delivered and this failure carries the cut a bound of this capture ended on: the trial stops at
       // that cut's own deadline, and the delivery (armed or not) is acknowledged or refused against it before the report.
-      const cut = wall.extensionSeen ? wall.cutOf(error) : undefined;
+      const cut = wall.extensionSeen && !wrappedPassThrough ? wall.cutOf(error) : undefined;
       if (cut !== undefined) {
         wall.latchCut(cut);
         await poller?.syncNow();
@@ -21235,7 +21236,7 @@ export class RunRunner {
       stop?: CheckpointStop;
       /** Issue #5142: the live deadline of an eval trial's wall. Each pass runs under the deadline `current()` returned when it
        *  started; a pass that ends only because that deadline passed (and listed no process) runs again once the deadline has
-       *  moved later, and one that does not names the cut it ended on. Absent = `deadlineAt` is fixed, unchanged behaviour. */
+       *  moved to one still ahead, and one that does not names the cut it ended on. Absent = `deadlineAt` is fixed, unchanged behaviour. */
       liveDeadline?: RaisableDeadline },
   ): Promise<{ outcome: QuiesceRunOutcome; blocked: boolean; wallCut?: unknown }> {
     // issue #3644 plan 3.4 (a): until the restore's seed returns, P's processes, clone and HOME belong to the other incarnation.
@@ -21292,7 +21293,7 @@ export class RunRunner {
       const cutDisposition = (o: QuiesceRunOutcome): "rerun" | { wallCut?: unknown } => {
         const p = o.process;
         if (live === undefined || p?.state !== "unverified" || p.deadlineCut !== true || p.processes.length > 0) return {};
-        if (live.current() > d!) return "rerun";
+        if (live.current() > d! && Date.now() < live.current()) return "rerun";
         return { wallCut: live.cut(d!) };
       };
       const deadlineBlocked = (reap?: RunProcessReap | { failure: string }): { outcome: QuiesceRunOutcome; blocked: boolean; wallCut?: unknown } | undefined => {

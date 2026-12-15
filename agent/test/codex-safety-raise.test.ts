@@ -412,15 +412,21 @@ describe("a raise in each stage of the boundary", () => {
 describe("a boundary child follows the raised deadline only when it was launched after the raise", () => {
   const childRequest = { argv: ["/usr/bin/git", "status"], cwd: "/tmp", env: {}, identity: "worker_pat" as const };
 
-  /** A real registry and safety whose child waits for its own deadline argument, in virtual time. */
+  /** A real registry and safety whose child waits for its own deadline argument, in virtual time. The child's root reaps
+   *  clean only on a positive budget, like a real reap that is handed none, and records each budget it was given. */
   function withChild(t: TestContext, epoch: number) {
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
     const registry = new ExecutionRegistry(newLocalExecutionEpoch(epoch));
     const budgets: number[] = [];
+    const reapBudgets: number[] = [];
     const release = defer();
+    const strictRoot = () => new FakeRoot("boundary_action", async deadlineMs => {
+      reapBudgets.push(deadlineMs);
+      return deadlineMs > 0 ? { ok: true } : { ok: false, error: { category: "timeout", message: "reap was given no budget" } };
+    });
     const safety = createCodexExecutionSafety(registry, async () => new FakeRoot("boundary_action"), undefined, undefined,
       async (_request, deadlineMs) => ({
-        root: new FakeRoot("boundary_action"),
+        root: strictRoot(),
         stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
         waitChild: async deadline => {
           budgets.push(deadlineMs);
@@ -430,7 +436,7 @@ describe("a boundary child follows the raised deadline only when it was launched
           ]);
         },
       }));
-    return { registry, safety, budgets, release };
+    return { registry, safety, budgets, reapBudgets, release };
   }
 
   it("a child launched after the raise gets the raised budget and runs to completion past the old deadline", async t => {
@@ -454,7 +460,7 @@ describe("a boundary child follows the raised deadline only when it was launched
   });
 
   it("a child launched before the raise keeps its bound, and its failure there carries that bound's cut", async t => {
-    const { safety } = withChild(t, 78);
+    const { safety, reapBudgets } = withChild(t, 78);
     const live = liveDeadline(100);
     const launched = defer();
     let failure: unknown;
@@ -470,6 +476,27 @@ describe("a boundary child follows the raised deadline only when it was launched
     t.mock.timers.tick(100);
     await checked;
     assert.deepEqual(live.cuts, [{ bound: 100 }], "the child's own bound, the one it was launched with");
+    assert.match((failure as Error).message, /child wait timed out/, "the child's own failure, not a cleanup failure that replaced it");
     assert.equal(cutOf(failure), live.cuts[0], "the child's failure carries the cut by identity");
+    assert.deepEqual(reapBudgets, [400], "the child's reap ran on the raised deadline, not on the spent one");
+  });
+
+  it("a child launched before the raise that exits after the old deadline is reaped on the raised one", async t => {
+    const { safety, reapBudgets, release } = withChild(t, 79);
+    const live = liveDeadline(100);
+    const launched = defer();
+    const done = safety.withBoundary(request(live.view), async permit => {
+      const child = await safety.spawnBoundaryProcess(permit, { ...childRequest });
+      launched.resolve();
+      await child.completed;
+    });
+    await launched.promise;
+    live.raise(500);
+    await settle();
+    t.mock.timers.tick(99);
+    release.resolve();
+    await done;
+    assert.deepEqual(reapBudgets, [401], "99 ms in, the reap gets what is left of the raised deadline, not the 1 ms of the old one");
+    assert.equal(live.cuts.length, 0);
   });
 });

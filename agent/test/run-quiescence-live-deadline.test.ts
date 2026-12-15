@@ -204,6 +204,23 @@ describe("the attributed reap held across the old deadline", () => {
     });
   }
 
+  it("a cut whose raised deadline has already passed is final, not run again: it names the bound it ended on", async () => {
+    const d = Date.now() + 40;
+    const live = liveDeadline(d);
+    const t = rig({ reap: async () => {
+      await sleep(Math.max(0, d - Date.now()) + 5);
+      // Later than `d`, yet behind the clock: no deadline is left for a second pass to run under.
+      live.raise(d + 1);
+      return { killed: [], left: [], complete: false };
+    } });
+    const out = await t.quiesceRun({ deadlineAt: d, liveDeadline: live.view });
+    assert.equal(t.reaps.length, 1, "not run again under a deadline that is already past");
+    assert.equal(t.impl.length, 0);
+    assert.equal(out.blocked, true);
+    assert.deepEqual(live.cuts, [{ bound: d }], "one cut, at the bound the pass ended on");
+    assert.equal(out.wallCut, live.cuts[0]);
+  });
+
   it("a reap that is cut with no raise names the deadline it ended on, once", async () => {
     const d = Date.now() + 40;
     const live = liveDeadline(d);

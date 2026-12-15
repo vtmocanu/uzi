@@ -8,6 +8,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, test } from "node:test";
+import { PassThrough } from "node:stream";
+import { EvalArtifactUploadUnknownError } from "../src/eval-trial.js";
 import type { RunContext } from "../src/executor.js";
 import { LeadConfigReporter } from "../src/lead-config-report.js";
 import { codexRig, FakeCodexExecutor, manualDeadline, type CodexRig } from "./runner-codex-sinks-fixture.js";
@@ -236,7 +238,105 @@ describe("a Codex capture follows an extended wall through the second boundary",
   });
 });
 
+describe("a Codex capture child launched before a delivery ends on the bound it was launched with", () => {
+  test("stopped at the old deadline after a later one was armed: wall_exceeded at the old deadline, the delivery refused, acknowledged before the report", async () => {
+    const wallMs = Date.now() + 3500;
+    const original = stamp(wallMs);
+    const claim = trialClaim(original);
+    const delivered = stamp(wallMs + 60_000, "789");
+    const launched = latch();
+    const reapBudgets: number[] = [];
+    let held = false;
+    const rig = codexRig({
+      // The first Git child of the capture hangs until the supervisor stops it at the deadline it was launched with.
+      boundaryProcess: () => {
+        if (held) return undefined;
+        held = true;
+        launched.open();
+        const stdout = new PassThrough();
+        const stderr = new PassThrough();
+        return {
+          // Its root reaps clean only on a positive budget, as a real reap handed none does not.
+          root: {
+            kind: "boundary_action",
+            reap: async budgetMs => {
+              reapBudgets.push(budgetMs);
+              return budgetMs > 0 ? { ok: true } : { ok: false, error: { category: "timeout", message: "reap was given no budget" } };
+            },
+            dispose: async () => undefined,
+          },
+          stdin: new PassThrough(), stdout, stderr,
+          waitChild: deadlineMs => new Promise((_resolve, reject) => {
+            setTimeout(() => {
+              // The stopped child's pipes close with it.
+              stdout.end();
+              stderr.end();
+              reject(new Error("the held child was stopped at its deadline"));
+            }, deadlineMs);
+          }),
+        };
+      },
+    });
+    hooks.stateGate = async body => { if (body.status === "failed") hooks.events.push("report failed"); };
+    const run = startRunner(codexExecutor(rig)).execute(claim);
+    await Promise.race([launched.opened, run.then(() => { throw new Error("execute settled before a capture child launched"); })]);
+    api.deliverEvalWall(claim.run_id, delivered);
+    await until(() => ackBodies(claim.run_id).length > 0, "the delivery to be armed and acknowledged as held");
+    assert.ok(Date.now() < wallMs, "the delivery arrived before the child's bound");
+    await run;
+    assert.ok(held, "a capture child was launched");
+    const last = lastReport(claim.run_id);
+    assert.equal(last?.status, "failed");
+    assert.equal(last?.failure_reason, "wall_exceeded", "the child's failure carries the cut of the bound that stopped it");
+    assert.equal(last?.eval_wall_stopped_at, original, "that bound is the old deadline, by its own string, not the armed one");
+    const lastAck = ackBodies(claim.run_id).at(-1);
+    assert.equal(lastAck?.armed_deadline_at, original, "armed: the cut's own deadline");
+    assert.equal(lastAck?.refused_deadline_at, delivered, "refused: the later deadline that was not honoured");
+    assert.deepEqual(api.evalWallRows(claim.run_id), [{ target: delivered, state: "failed" }]);
+    const ack = hooks.events.indexOf(`ack armed=${original} refused=${delivered}`);
+    const report = hooks.events.indexOf("report failed");
+    assert.ok(ack >= 0 && report > ack, `the refusal is acknowledged before the report; events: ${JSON.stringify(hooks.events)}`);
+    assert.equal(hooks.uploads.length, 0);
+    assert.equal(reapBudgets.length, 1);
+    assert.ok(reapBudgets[0]! > 30_000, `the child was reaped on the raised deadline's budget, not on the spent one (${reapBudgets[0]} ms)`);
+  });
+});
+
 describe("a Codex failure is the wall's only when it carries the cut, not when a cut was recorded first", () => {
+  test("an unknown upload outcome inside a boundary whose own deadline fired keeps today's handling, with no stop deadline", async t => {
+    const wallMs = Date.now() + 3500;
+    const claim = trialClaim(stamp(wallMs));
+    const delivered = stamp(wallMs + 60_000, "789");
+    const deadline = manualDeadline("finalize");
+    const rig = codexRig({ armDeadline: deadline.armDeadline });
+    const entered = latch();
+    const release = latch();
+    let permitSignal: AbortSignal | undefined;
+    const original = rig.safety.withBoundary.bind(rig.safety);
+    t.mock.method(rig.safety, "withBoundary", (request: Parameters<typeof original>[0], action: Parameters<typeof original>[1]) =>
+      original(request, async permit => { permitSignal ??= permit.signal; return action(permit); }));
+    // The action fails with the unknown upload outcome, and names the boundary's own timer cut as its cause: the boundary
+    // error that wraps it is tagged with that cut.
+    holdCapture(t, entered, release.opened, () => {
+      throw Object.assign(new EvalArtifactUploadUnknownError(), { cause: permitSignal!.reason as unknown });
+    });
+    const run = startRunner(codexExecutor(rig)).execute(claim);
+    try {
+      await Promise.race([entered.opened, run.then(() => { throw new Error("execute settled before the capture"); })]);
+      api.deliverEvalWall(claim.run_id, delivered);
+      await until(() => deadline.armed() >= 2, "the boundary to re-arm for the raised deadline");
+      deadline.fire();
+    } finally {
+      release.open();
+    }
+    await run;
+    const last = lastReport(claim.run_id);
+    assert.equal(last?.status, "failed");
+    assert.equal(last?.failure_reason, "artifact_capture", "the same outcome as before the wall could be extended");
+    assert.ok(!("eval_wall_stopped_at" in last!));
+    assert.equal(hooks.uploads.length, 0);
+  });
+
   test("an unrelated failure of the action after the boundary's own deadline fired keeps its reason, with no stop deadline", async t => {
     const wallMs = Date.now() + 3500;
     const claim = trialClaim(stamp(wallMs));
