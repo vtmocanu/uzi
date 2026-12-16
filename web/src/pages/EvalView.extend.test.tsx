@@ -516,6 +516,9 @@ describe("a request that got no clear answer", () => {
     expect(JSON.parse(stored() ?? "null")).toEqual({ key, seconds: 3600 });
     expect(await ledger()).toHaveLength(1);
     expect(within(dialog()).getByText(/did not get a clear answer/).textContent).toContain("1 hour");
+    // While the eval runs, the paragraph that explains Retry once it has stopped is not rendered, so Retry
+    // describes itself with nothing: an aria-describedby here would name an element that does not exist.
+    expect(within(dialog()).getByRole("button", { name: RETRY }).getAttribute("aria-describedby")).toBeNull();
 
     fireEvent.click(within(dialog()).getByRole("button", { name: RETRY }));
     await waitFor(() =>
