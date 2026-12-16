@@ -352,6 +352,9 @@ func TestEvalExtendGivesUpAfterTwoRetriesAndNamesTheKey(t *testing.T) {
 		{"a gateway fails without a reason", func(_ *testing.T, w http.ResponseWriter) {
 			writeEvalRefusal(w, http.StatusBadGateway, `upstream down`)
 		}, uzicli.ExitUnreachable},
+		{"the server sheds load without a reason", func(_ *testing.T, w http.ResponseWriter) {
+			writeEvalRefusal(w, http.StatusTooManyRequests, `slow down`)
+		}, uzicli.ExitUnreachable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			waits := stubEvalExtendSleep(t)
