@@ -461,8 +461,9 @@ describe("a Codex capture's credential scan child launched before a delivery end
 
 // The credential reconcile checks the bound it was handed before and after an exchange, and a raise during it does not
 // lengthen that bound. A refresh that comes back after it ended the step at it: the refusal names the reconcile's own
-// deadline, so the trial is the wall's. (An exchange still in flight is ended only by the boundary's signal, which follows a
-// raise: see the exchange the boundary's own deadline cancelled, further down.)
+// deadline, so the trial is the wall's. (An exchange still in flight is not bounded by it: it ends when its signal aborts
+// (the boundary's, which follows a raise, or the lifecycle's) or at the client's HTTP timeout; only the boundary timer's
+// abort names a cut: see the exchange the boundary's own deadline cancelled, further down.)
 describe("a Codex credential reconcile held across the old deadline ends on the bound it ran on", () => {
   test("a refresh that returns after the old deadline while a later one is armed: wall_exceeded at the old deadline, the delivery refused, nothing uploaded", async () => {
     const wallMs = Date.now() + 3500;

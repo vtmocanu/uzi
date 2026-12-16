@@ -1028,9 +1028,10 @@ export function createRunLaneInstallerReconcile(
   // How a bounded join ended (issue #5142): `aborted` is its abort listener or its entry `signal?.aborted` check, `deadline`
   // is its own timer, its entry `left() <= 0` check or the install finishing after its time was spent, and `failed` is
   // every other refusal (the install rejected, or its ownership proof did not verify). A caller that must know why a
-  // join refused reads this, and does not re-read the wall clock or the signal to decide how the join ended. The one read it
-  // may add is a veto: `reconcile` below withholds the `deadline` name when the wait's signal has aborted or the maintenance
-  // budget is spent, because then the wait's own deadline did not alone end it.
+  // join refused reads this, and does not re-read the wall clock or the signal to decide how the join ended. `reconcile`
+  // below only narrows what it reports: it withholds the `deadline` name when an abort is standing when the refusal is built
+  // or the maintenance budget is spent (an abort or a spent budget is never the wall's), and it names an abort only when the
+  // wait signal's reason is the handed signal's.
   type SettleEnd = "settled" | "aborted" | "deadline" | "failed";
   const settleEnd = async (deadlineAt?: number, signal?: AbortSignal, remaining?: () => number): Promise<SettleEnd> => {
     state.abort.abort();
