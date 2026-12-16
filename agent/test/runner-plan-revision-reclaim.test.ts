@@ -33,7 +33,7 @@ function barrier() {
 for (const harness of ["claude", "codex"] as const) {
   for (const stage of ["expired", "J queued", "J publication uncommitted", "J committed before ACK"] as const) {
     it(harness === "codex" && stage === "expired"
-      ? "reclaim codex: expired pending revise replays the persisted plan once and is not reapplied"
+      ? "reclaim codex: expired pending revise replays the persisted plan once at zero wall and is not reapplied"
       : `reclaim ${harness}: loss at ${stage}`, async t => {
       newApi();
       api.planRevisionRetries = true;
@@ -48,6 +48,7 @@ for (const harness of ["claude", "codex"] as const) {
       const nextRevision = barrier();
       const nextRevisionBlocked = barrier();
       const appliedReceipt = barrier();
+      const revisedPlanMayPublish = barrier();
       let releaseApplied = () => {};
       let restore = () => {};
       const oldFlight = runner(old.executor, fakeGitlab().gitlab, undefined, {
@@ -108,7 +109,21 @@ for (const harness of ["claude", "codex"] as const) {
         restore();
 
         const persisted = committed ? REVISED : SOURCE;
-        const successor = providerFixture(harness, () => harness === "claude" ? { failure: true } : { plan: CODEX_SUCCESSOR });
+        const zeroWallReclaim = harness === "codex" && stage === "expired";
+        const firstSuccessorState = api.states.length;
+        let ranBeforeRevision = false;
+        const successor = providerFixture(harness, attempt => {
+          if (zeroWallReclaim && attempt === 1) {
+            ranBeforeRevision = api.states.slice(firstSuccessorState).some(state => state.runId === id &&
+              state.body.status === "running" && state.body.claim_generation === 2);
+            return { ask: true };
+          }
+          if (zeroWallReclaim && attempt === 2) return { failure: true };
+          return harness === "claude" ? { failure: true } : {
+            plan: CODEX_SUCCESSOR,
+            ...(zeroWallReclaim ? { waitFor: revisedPlanMayPublish.promise } : {}),
+          };
+        }, false, zeroWallReclaim ? { deps: { wallMs: 0, transientBackoffBaseMs: 0 } } : {});
         if (harness === "claude" && !committed) {
           const run = successor.executor.run.bind(successor.executor);
           t.mock.method(successor.executor, "run", (ctx: RunContext) => run({
@@ -125,7 +140,14 @@ for (const harness of ["claude", "codex"] as const) {
           }));
         }
         api.setInputClaimGeneration(id, 2);
-        api.setOwnershipStatus(id, "awaiting_approval", 2);
+        if (zeroWallReclaim) {
+          api.modelCrossCheckRunningRule = true;
+          api.modelOrdinaryRunningRule = true;
+          api.onState(id, body => {
+            if (body.status === "awaiting_input" && body.claim_generation === 2) api.setOwnershipStatus(id, "awaiting_input", 2);
+          });
+        }
+        api.setOwnershipStatus(id, zeroWallReclaim ? "claimed" : "awaiting_approval", 2);
         const resumed: ClaimResponse = { ...claim, claim_generation: 2,
           last_seq: Math.max(0, ...api.messages(id).map(m => m.seq)),
           resume_phase: "awaiting_approval", plan_md: persisted, plan_source: "agent", plan_approved: false,
@@ -135,9 +157,8 @@ for (const harness of ["claude", "codex"] as const) {
         const receiptStart = api.inputReceiptCalls.length;
         const waits: number[] = [];
         if (harness === "codex" && stage === "expired") {
-          // Publishing the gate and applying its input are separate requests. Force the
-          // gate to be observable first, and observe the receipt's own acknowledgement.
-          releaseApplied = api.holdNextInputReceipt("applied");
+          // Publishing the gate and applying its input are separate requests. Observe
+          // the revision receipt's own acknowledgement, apart from the answer's receipt.
           const apply = client.applyInputs.bind(client);
           t.mock.method(client, "applyInputs", async (...args: Parameters<typeof apply>) => {
             const receipt = await apply(...args);
@@ -154,6 +175,19 @@ for (const harness of ["claude", "codex"] as const) {
           } },
         });
         nextDone = nextFlight.execute(resumed);
+        if (zeroWallReclaim) {
+          const findQuestion = () => api.states.slice(firstSuccessorState).find(state => state.runId === id && state.body.status === "awaiting_input");
+          assert.ok(await until(() => findQuestion() !== undefined), "the reclaimed revision asked for clarification at zero wall");
+          const questionId = findQuestion()?.body.open_question_id;
+          assert.ok(questionId);
+          assert.equal(successor.starts.length, 1);
+          assert.equal(api.wallParkRequests.length, 0);
+          const [answer] = send(id, row("answer", JSON.stringify({ question_id: questionId, answers: ["use the staging database"] })));
+          assert.ok(await until(() => api.isApplied(id, answer!.id)), "the answer applied before the revision receipt is held");
+          assert.equal(api.isApplied(id, i!.id), false);
+          releaseApplied = api.holdNextInputReceipt("applied");
+          revisedPlanMayPublish.release();
+        }
         if (harness === "claude" && !committed) {
           assert.ok(await until(() => successor.starts.length === 8), "new claim gets a fresh three-redrive allowance");
           assert.ok(await until(() => feed(id).some(t => t.includes("generation 2,") && t.includes("retry allowance exhausted"))));
@@ -168,16 +202,21 @@ for (const harness of ["claude", "codex"] as const) {
           assert.equal(api.gateOf(id).revision, source.revision, "replay stays on source R");
           assert.ok(gates(id).slice(before).every(g => g.claim_generation === 2 && g.expected_gate_revision === source.revision));
         } else {
-          assert.ok(await until(() => gates(id).length > before), "successor presents a gate");
+          assert.ok(await until(() => gates(id).length > before),
+            `successor presents a gate (starts=${successor.starts.length}, states=${statuses(id).join(",")})`);
           const publication = gates(id).at(-1)!;
           assert.equal(publication.claim_generation, 2);
           assert.equal(publication.plan_md, harness === "codex" ? CODEX_SUCCESSOR : REVISED);
           assert.equal(publication.revision_input_id, undefined);
           assert.equal(publication.superseded_revision_input_ids, undefined, "no reconstructed predecessors");
           if (harness === "codex") {
-            assert.equal(successor.starts.length, 1);
-            assert.equal(successor.starts[0]!.threadId, "th-revision", "turn/start uses the provider thread identity");
+            assert.equal(successor.starts.length, zeroWallReclaim ? 3 : 1);
+            assert.ok(successor.starts.every(start => start.threadId === "th-revision"), "turn/start uses the provider thread identity");
             if (stage === "expired") {
+              assert.ok(ranBeforeRevision, "the reclaimed revision reported running before provider dispatch");
+              assert.equal(api.wallParkRequests.length, 0, "the reclaimed owner revision runs at zero local wall");
+              assert.match(successor.starts[1]!.prompt, /use the staging database/);
+              assert.equal(successor.starts[2]!.prompt, successor.starts[1]!.prompt, "the transient retry keeps the answered prompt");
               const prompt = successor.starts[0]!.prompt;
               assert.ok(prompt.includes(SOURCE), "the revision uses the persisted source plan");
               assert.equal(prompt.split("old I").length - 1, 1, "pending feedback is replayed exactly once");
@@ -212,6 +251,8 @@ for (const harness of ["claude", "codex"] as const) {
           nextFlight.shutdown();
           await nextDone;
           const third = providerFixture("codex", () => ({ plan: "# Third claim" }));
+          api.modelCrossCheckRunningRule = false;
+          api.modelOrdinaryRunningRule = false;
           api.setInputClaimGeneration(id, 3);
           api.setOwnershipStatus(id, "awaiting_approval", 3);
           const beforeThird = gates(id).length;
@@ -233,6 +274,7 @@ for (const harness of ["claude", "codex"] as const) {
         nextRevision.release();
         await nextDone;
       } finally {
+        revisedPlanMayPublish.release();
         releaseApplied();
         hold.release();
         oldFlight.shutdown();

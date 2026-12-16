@@ -21879,7 +21879,18 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
       }),
       resumedEpochResponder(thread, "m4-implement", () => {}),
     ]);
-    rig.deps = { ...rig.deps, wallMs, idleMs: 2000, timeoutNow: () => Date.now() };
+    const idleMs = 2000;
+    const persistMs = 100;
+    rig.deps = { ...rig.deps, wallMs, idleMs, timeoutNow: () => Date.now() };
+    const persist = rig.deps.sessionStore!.persist;
+    t.mock.method(rig.deps.sessionStore!, "persist", async (...args: Parameters<typeof persist>) => {
+      // The silent turn has already unwound when beforeReapingSink persists its session.
+      if (rig.sessionOps.persist === 0) {
+        await tick();
+        t.mock.timers.tick(persistMs);
+      }
+      return persist(...args);
+    });
     let parks = 0, retries = 0, presented = false;
     const abort = new AbortController();
     const ctx = revisionContext({
@@ -21895,6 +21906,7 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
       },
       retryPlanRevisionTurn: async (cause, _observe, remainingRecoveryMs) => {
         assert.ok(cause instanceof TransientRecoveryError && cause.idleStallKind === "zero_evidence");
+        assert.equal(Date.now(), idleMs + persistMs, "session persistence advanced the clock before recovery");
         assert.equal(remainingRecoveryMs?.(), revisionRecoveryMs);
         retries++;
         t.mock.timers.tick(2500);
@@ -21908,9 +21920,10 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
     try {
       await until(() => rig.epochs[0]!.transport.turnStartCount === 1);
       await tick();
-      t.mock.timers.tick(2000);
+      t.mock.timers.tick(idleMs);
       if (wallMs > 0) {
-        await until(() => rig.epochs[2]!.transport.turnStartCount === 1);
+        await until(() => rig.epochs[2]!.transport.turnStartCount === 1 || parks > 0);
+        assert.equal(parks, 0, "implementation starts with wall budget after revision recovery");
         t.mock.timers.tick(wallMs - 1);
         await tick();
         assert.equal(parks, 0, "implementation still has its last millisecond after recovery");
@@ -23347,6 +23360,29 @@ describe("CodexExecutor: transient provider retry (issue #2099)", () => {
       const wall = { remainingMs: budget! };
       await executor.transientBackoff(makeCtx().ctx, { pending: false }, wall, wait!);
       assert.equal(wall.remainingMs, left, "finish only after the requested wait or remaining wall is spent");
+    }
+  });
+
+  for (const wallMs of [0, 1000]) it(`M4 exempt transient backoff waits on both attempts and preserves ${wallMs}ms of wall`, async (t) => {
+    const executor = makeExecutor(makeRig(), bindingOf(SUBSCRIPTION)) as unknown as {
+      transientBackoff(ctx: RunContext, pause: { pending: boolean }, wall: { exempt: boolean; remainingMs: number }, totalMs: number): Promise<void>;
+    };
+    const wall = { exempt: true, remainingMs: wallMs };
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const baseMs = 100;
+    for (const attempt of [1, 2]) {
+      const backoffMs = baseMs * attempt;
+      let finished = false;
+      const backoff = executor.transientBackoff(makeCtx().ctx, { pending: false }, wall, backoffMs)
+        .then(() => { finished = true; });
+      t.mock.timers.tick(backoffMs - 1);
+      await tick();
+      assert.equal(finished, false, "an exempt retry still waits until the end of its backoff");
+      t.mock.timers.tick(1);
+      await tick();
+      assert.equal(finished, true, "an exempt retry wakes after its full backoff");
+      await backoff;
+      assert.equal(wall.remainingMs, wallMs, "exempt backoff leaves the run wall intact");
     }
   });
 
