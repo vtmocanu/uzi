@@ -22179,6 +22179,42 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
     } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
   });
 
+  it("M4 an owner rejection queued as the recovery limit expires before provider launch wins", async t => {
+    const rig = silentRevisionRig();
+    const rejection = new PlanRejectedError("stop this revision", 2);
+    const adopt = rig.deps.sessionStore!.adopt;
+    let rejected = false, stopNotices = 0;
+    rig.deps = { ...rig.deps, sessionStore: { ...rig.deps.sessionStore!, adopt: async (...args) => {
+      const result = await adopt(...args);
+      if (rig.epochs[0]!.disposed() > 0) {
+        rejected = true;
+        // Shorter than the turn's own idle limit, so only the recovery allowance expires here.
+        t.mock.timers.tick(50);
+      }
+      return result;
+    } } };
+    const ctx = revisionContext({
+      codexRootAdmissionActive: () => true,
+      emit: message => { if (String(message.payload.text).includes("its work is kept")) stopNotices++; },
+      beforePlanRevisionTurn: async () => { if (rejected) throw rejection; },
+      retryPlanRevisionTurn: async () => { t.mock.timers.tick(revisionRecoveryMs - 50); },
+      parkForWall: async () => assert.fail("an owner rejection reached the wall park"),
+    });
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const executor = makeExecutor(rig, bindingOf(SUBSCRIPTION));
+    const running = executor.run(ctx);
+    void running.catch(() => undefined);
+    try {
+      await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
+      await tick(); t.mock.timers.tick(100);
+      await assert.rejects(running, { name: rejection.name, message: rejection.message });
+      assert.equal(rejected, true);
+      assert.equal(stopNotices, 0);
+      assert.equal(rig.providerLaunches(), 1);
+      assert.equal((await executor.sealLifetime({})).kind, "sealed", "no provider launch was attempted");
+    } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
+  });
+
   it("M4 invokes the provider launcher without yielding after its final capture check", async t => {
     const rig = silentRevisionRig();
     const adopt = rig.deps.sessionStore!.adopt;
@@ -22335,7 +22371,7 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
   for (const failure of ["predecessor", "half-built", "half-built at recovery expiry"] as const)
     it(`3466 unverified ${failure} cleanup is terminal and evicts released credentials`, async t => {
       const rig = silentRevisionRig();
-      let retries = 0, wires = 0;
+      let retries = 0, wires = 0, stopNotices = 0;
       const diagnostics = recordingLog();
       if (failure === "predecessor") rig.epochs[0]!.root.dispose = async () => { throw new Error("disposal unverified"); };
       else {
@@ -22357,7 +22393,10 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
           },
         };
       }
-      const ctx = revisionContext({ retryPlanRevisionTurn: async () => { retries++; } });
+      const ctx = revisionContext({
+        emit: message => { if (String(message.payload.text).includes("its work is kept")) stopNotices++; },
+        retryPlanRevisionTurn: async () => { retries++; },
+      });
       t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
       const running = makeExecutor(rig, bindingOf(SUBSCRIPTION), diagnostics.log).run(ctx);
       void running.catch(() => undefined);
@@ -22370,6 +22409,7 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
           return true;
         });
         assert.equal(retries, failure === "predecessor" ? 0 : 1);
+        assert.equal(stopNotices, 0, "unproven cleanup never claims the work was kept");
         assert.equal(rig.client.releaseCalls.length, failure === "predecessor" ? 1 : 2);
         assert.equal(rig.providerLaunches(), 1);
         assert.ok(diagnostics.added.includes(FRESH_TOKEN));

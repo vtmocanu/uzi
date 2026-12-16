@@ -1172,6 +1172,24 @@ describe("a planning stop at the wall survives a failed run-end lane join (#5155
     assert.equal(result.laneUnsettled, true);
   });
 
+  it("(c) a refused park does not re-drive a lane whose turn-end join failed", async (t) => {
+    const wall = wallPause();
+    let parks = 0;
+    const { queryFn, seen } = fakeTurns([
+      (signal, options) => { breakLaneJoin(t); return (wall.turn as Exclude<Script, SDKMessage[]>)(signal, options); },
+      [submitPlan("plan"), resultSuccess()],
+    ]);
+    await assert.rejects(
+      new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(makeCtx({
+        ...wall.ctx, capturedMemory: fakeCapture().capture,
+        parkForWall: async () => { parks++; return "refused"; },
+      })),
+      (err: unknown) => err instanceof GuardedCommandUnconfirmedError,
+    );
+    assert.equal(parks, 1);
+    assert.equal(seen.length, 1, "no provider turn on a lane that refuses every command");
+  });
+
   it("control: an implement-loop walled result still fails the run with the join failure", async (t) => {
     const wall = wallPause();
     const { queryFn } = fakeTurns([[submitPlan("plan"), resultSuccess()], wall.turn]);

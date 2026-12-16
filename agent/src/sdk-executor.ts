@@ -5617,7 +5617,8 @@ export class SdkExecutor implements Executor {
    *  - a refusal that proves earlier completion attempts under the interlock: {@link PlanningWallStop}
    *    carrying `completionHeld`, or `walled` when the sink refused the hold (no re-drive either way);
    *  - a `disk` stop, a pending `now` pause (PauseNowSignal) or a pending credential switch
-   *    (CredentialSwitchSignal): the newer control wins and is raised for its own handling.
+   *    (CredentialSwitchSignal): the newer control wins and is raised for its own handling;
+   *  - a guarded command lane that did not settle: its failure, since no later turn could run a command.
    *
    * No pre-park completion check: the server refuses a wall park once completion attempts exist.
    */
@@ -5658,6 +5659,9 @@ export class SdkExecutor implements Executor {
     // pending by design (steering holds it) and is re-delivered when the window closes.
     if (ctx.pauseModeRequested?.() === "now") throw new PauseNowSignal();
     if (ctx.credentialSwitchPending?.()) throw new CredentialSwitchSignal();
+    // A `wall` pause keeps its first-wins trip over a failed lane join, so clearTrip above does not raise it.
+    // The lane refuses every command from here on: stop instead of asking the provider again.
+    if (state.laneSettlementFailure) throw state.laneSettlementFailure;
     return "redrive";
   }
 

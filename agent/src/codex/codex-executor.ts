@@ -4218,9 +4218,9 @@ export class CodexExecutor implements Executor {
       wall.checkRevisionRecovery = () => {
         if (remainingSilentWall() > 0) return;
         if (!silentRecoveryStop) {
-          const text = "plan revision recovery reached its time limit; this attempt stopped and its work is kept";
-          silentRecoveryStop = new PlanRevisionRecoveryStoppedError(text);
-          ctx.emit({ kind: "status", agent: "worker", payload: { text } });
+          // Announced only where the stop leaves the revision: cleanup may still prove unverified.
+          silentRecoveryStop = new PlanRevisionRecoveryStoppedError(
+            "plan revision recovery reached its time limit; this attempt stopped and its work is kept");
         }
         throw silentRecoveryStop;
       };
@@ -4260,7 +4260,8 @@ export class CodexExecutor implements Executor {
       };
       this.epochSourceAdmission = async (forProviderLaunch = false) => {
         if (!silentRevision) return;
-        if (silentRevision.charging) this.epochAdmission?.();
+        // Controls only: the hook must see an owner verdict queued as the allowance ran out.
+        if (silentRevision.charging) this.epochAdmission?.(false);
         const outcome = await ctx.beforePlanRevisionTurn?.(
           silentRevision.charging ? observeOwnerWait : undefined,
           silentRevision.charging ? remainingSilentWall : undefined);
@@ -4913,6 +4914,9 @@ export class CodexExecutor implements Executor {
                 ? `${this.planPrompt(ctx, environmentFacts)}\n\nSubmitted plan:\n${planMd}\n\n${buildRevisePlanPrompt(feedback)}`
                 : buildRevisePlanPrompt(feedback)), !automatic);
           } catch (error) {
+            const stop: unknown = silentRecoveryStop;
+            if (error instanceof PlanRevisionRecoveryStoppedError && error === stop)
+              ctx.emit({ kind: "status", agent: "worker", payload: { text: error.message } });
             if (!(error instanceof PlanRevisionReplacedError)) throw error;
             verdict = error.verdict;
             serverAcceptedReplacement = verdict.automatic !== true;
@@ -6259,7 +6263,7 @@ export class CodexExecutor implements Executor {
       const proveProviderSource = async (): Promise<void> => {
         try { await this.epochSourceAdmission?.(true); }
         catch (error) {
-          if (error instanceof PlanRevisionRecoveryStoppedError) throw new ProviderLaunchPrevented(error);
+          if (error instanceof PlanRevisionRecoveryStoppedError || error instanceof PlanRejectedError) throw new ProviderLaunchPrevented(error);
           throw error;
         }
       };
