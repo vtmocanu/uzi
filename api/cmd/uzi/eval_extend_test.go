@@ -664,6 +664,8 @@ func TestEvalStatusErrorCarriesTheServersReason(t *testing.T) {
 		{"reason equal to the error", 409, `{"error":"eval_state_conflict","reason":"eval_state_conflict"}`, uzicli.ExitConflict, "eval_state_conflict", "eval HTTP 409: eval_state_conflict"},
 		{"no reason", 409, `{"error":"state changed"}`, uzicli.ExitConflict, "", "eval HTTP 409: state changed"},
 		{"not JSON", 502, `<html>`, uzicli.ExitUnreachable, "", "eval HTTP 502: Bad Gateway"},
+		// A 429 with no reason is unreachable, like a 5xx, so `uzi eval extend` retries it (eval_extend.go postEvalExtend).
+		{"rate limited, no reason", 429, `{"error":"slow down"}`, uzicli.ExitUnreachable, "", "eval HTTP 429: slow down"},
 		{"no body", 404, ``, uzicli.ExitNotFound, "", "eval HTTP 404: Not Found"},
 		{"limit and room", 409, `{"error":"over","reason":"eval_extend_over_ceiling","limit_seconds":18000,"room_seconds":3600}`, uzicli.ExitConflict, "eval_extend_over_ceiling", "eval HTTP 409: over (eval_extend_over_ceiling) [limit 5h0m0s, room left 1h0m0s]"},
 		{"limit only", 409, `{"error":"over","reason":"eval_extend_cap_disabled","limit_seconds":0}`, uzicli.ExitConflict, "eval_extend_cap_disabled", "eval HTTP 409: over (eval_extend_cap_disabled) [limit 0s]"},

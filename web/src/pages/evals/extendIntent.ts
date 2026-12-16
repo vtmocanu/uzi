@@ -10,7 +10,8 @@
 //    failure handler closes its confirmation whatever went wrong; an extend that may have been
 //    recorded must not, because forgetting it makes the next click a second, different request.
 //  - Everything else is unclear and keeps {key, seconds}: a network error, a timeout, a 5xx,
-//    eval_extend_contended (the one ambiguous 409), a 401, a CSRF or read-only 403.
+//    eval_extend_contended (the one ambiguous 409), a 401, a CSRF or read-only 403, a 429, and any
+//    other 4xx whose reason this page does not know.
 //  - The request is stored in sessionStorage under uzi.evalExtendPending.<userId>.<evalId>, so a
 //    reload or a reopened dialog still offers the same retry. When storage rejects the write it is
 //    held in memory instead (the ForgeTokenBanner pattern), which survives the page remounting but
