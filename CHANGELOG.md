@@ -53,6 +53,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **The Slack plan-gate card says how many rounds ran when plan cross-check revisions are exhausted ([#5146](https://github.com/vtmocanu/uzi/pull/5146), [#5149](https://github.com/vtmocanu/uzi/pull/5149)).**
   When the latest check is a current REVISE result, the card reads "checker still requests changes after N rounds" with the final check's error, warning and info finding counts instead of only "revisions exhausted", so an overnight park is recognisable; finding text still stays out of Slack.
 
+- **Plan checkers grade harmless tool-file placement as no finding or at most a warning ([#5160](https://github.com/vtmocanu/uzi/pull/5160), [#5161](https://github.com/vtmocanu/uzi/pull/5161)).**
+  Plan checkers treat a Claude run's inherited worker-managed `GOTMPDIR` left in place as no finding (unless the plan's own use of it has a demonstrated effect), and evidenced tool-managed output such as npm debug logs as at most a warning; explicit placement requirements, placements that affect validation, isolation, credentials or cleanup, and the plan's own artifacts outside `.uzi/scratch/` stay errors.
+
 ### Fixed
 
 - **Claude cross-checks, single-mode Claude eval grades and isolated Claude lanes start again on the pinned Claude SDK 0.3.337 ([#5159](https://github.com/vtmocanu/uzi/pull/5159)).**
