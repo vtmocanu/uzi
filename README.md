@@ -1,4 +1,4 @@
-<p align="center"><b>An AI dark factory: issues in, reviewed pull requests out.</b></p>
+<p align="center"><b>An AI <del>dark</del> software factory: issues in, reviewed pull requests out.</b></p>
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
@@ -22,7 +22,7 @@ You point it at a forge (GitLab, GitHub, or Forgejo), label an issue `uzi`, and 
 
 Not a *fully* dark factory, and on purpose: those two decisions stay human, and (unless you opt into autopilot) nothing is written until you sign off on the plan. The lights are off for the work, not for the call to ship.
 
-**Read the story:** [uzi: an AI dark factory](https://hai.wxs.ro/ai-stuff/uzi-dark-factory/), the long-form write-up on my blog: where it came from, a tour of the floor, and both install paths.
+**Read the story:** [uzi: an AI software factory](https://hai.wxs.ro/ai-stuff/uzi-dark-factory/), the long-form write-up on my blog: where it came from, a tour of the floor, and both install paths.
 
 **Join the community:** [uzi on Slack](https://join.slack.com/t/uzi-dark-factory/shared_invite/zt-4eppr0sf5-LTvGru83gPhpVGwFgllt8w) for questions, feedback, and discussion.
 
