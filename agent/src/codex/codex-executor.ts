@@ -1029,9 +1029,10 @@ export function createRunLaneInstallerReconcile(
   // is its own timer, its entry `left() <= 0` check or the install finishing after its time was spent, and `failed` is
   // every other refusal (the install rejected, or its ownership proof did not verify). A caller that must know why a
   // join refused reads this, and does not re-read the wall clock or the signal to decide how the join ended. `reconcile`
-  // below only narrows what it reports: it withholds the `deadline` name when an abort is standing when the refusal is built
-  // or the maintenance budget is spent (an abort or a spent budget is never the wall's), and it names an abort only when the
-  // wait signal's reason is the handed signal's.
+  // below only narrows what it reports: it withholds the `deadline` name when the wait's own signal has aborted by the time
+  // the refusal is built or the maintenance budget is spent (it does not claim the deadline for a wait something else may
+  // also have ended), and it names an abort only when the wait signal's reason is the handed signal's (the boundary counts
+  // that abort as the wall's only when its reason is the boundary timer's own cut).
   type SettleEnd = "settled" | "aborted" | "deadline" | "failed";
   const settleEnd = async (deadlineAt?: number, signal?: AbortSignal, remaining?: () => number): Promise<SettleEnd> => {
     state.abort.abort();

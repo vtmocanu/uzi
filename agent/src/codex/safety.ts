@@ -901,7 +901,8 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
       // dependency install wait runs its timer on that bound, and the credential reconcile checks it before and after an
       // exchange (a refusal there names this bound). An exchange already in flight is not bounded by it: it ends when the
       // signal it was handed aborts (`boundarySignal`, which follows a raise, or the run's lifecycle or shutdown authority)
-      // or at the client's fixed Codex HTTP timeout. Only this boundary's timer abort names a cut: the bound it fired at.
+      // or at the client's fixed Codex HTTP timeout. Of these aborts, only this boundary's timer names a cut: the bound it
+      // fired at.
       const reconcileBound = deadlineAt;
       const reconciled = await this.reconcileBeforeBoundary(
         { ...request, deadlineMs: this.remainingMs(deadlineAt) },

@@ -462,8 +462,8 @@ describe("a Codex capture's credential scan child launched before a delivery end
 // The credential reconcile checks the bound it was handed before and after an exchange, and a raise during it does not
 // lengthen that bound. A refresh that comes back after it ended the step at it: the refusal names the reconcile's own
 // deadline, so the trial is the wall's. (An exchange still in flight is not bounded by it: it ends when its signal aborts
-// (the boundary's, which follows a raise, or the lifecycle's) or at the client's HTTP timeout; only the boundary timer's
-// abort names a cut: see the exchange the boundary's own deadline cancelled, further down.)
+// (the boundary's, which follows a raise, or the lifecycle's) or at the client's HTTP timeout; of these aborts, only the
+// boundary timer's names a cut: see the exchange the boundary's own deadline cancelled, further down.)
 describe("a Codex credential reconcile held across the old deadline ends on the bound it ran on", () => {
   test("a refresh that returns after the old deadline while a later one is armed: wall_exceeded at the old deadline, the delivery refused, nothing uploaded", async () => {
     const wallMs = Date.now() + 3500;
@@ -604,8 +604,8 @@ describe("a Codex failure is the wall's only when it carries the cut, not when a
   // The counterpart of the reconcile refusal above: the same hand-fired timer, but what ends the reconcile is that timer's own
   // abort (the exchange is rejected as cancelled by the signal it was handed), so the refusal names the abort's reason, and that
   // reason is the cut the timer recorded. Nothing here reads the clock: when the timer fires the wall's clock has reached
-  // neither deadline. The exchange is in flight when the delivery arrives, and only the signal it was handed ends it: that
-  // signal follows the raise, so the cut it names is the raised deadline's.
+  // neither deadline. The exchange is in flight when the delivery arrives, and only the signal it was handed ends it here (the
+  // fake client has no HTTP timeout): that signal follows the raise, so the cut it names is the raised deadline's.
   for (const authMode of ["subscription", "api_key"] as const) {
     test(`${authMode}: a credential exchange the boundary's own deadline cancelled is the wall's, though the clock has not reached the deadline`, async () => {
       const wallMs = Date.now() + 3500;
