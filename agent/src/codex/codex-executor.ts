@@ -1028,7 +1028,9 @@ export function createRunLaneInstallerReconcile(
   // How a bounded join ended (issue #5142): `aborted` is its abort listener or its entry `signal?.aborted` check, `deadline`
   // is its own timer, its entry `left() <= 0` check or the install finishing after its time was spent, and `failed` is
   // every other refusal (the install rejected, or its ownership proof did not verify). A caller that must know why a
-  // join refused reads this and never infers it from the clock or the signal afterwards.
+  // join refused reads this, and does not re-read the wall clock or the signal to decide how the join ended. The one read it
+  // may add is a veto: `reconcile` below withholds the `deadline` name when the wait's signal has aborted or the maintenance
+  // budget is spent, because then the wait's own deadline did not alone end it.
   type SettleEnd = "settled" | "aborted" | "deadline" | "failed";
   const settleEnd = async (deadlineAt?: number, signal?: AbortSignal, remaining?: () => number): Promise<SettleEnd> => {
     state.abort.abort();
@@ -1081,13 +1083,16 @@ export function createRunLaneInstallerReconcile(
         ...[cause ? MaintenanceBudget.signal() : undefined].filter((s): s is AbortSignal => s !== undefined)]);
       const maintenanceLeft = () => cause ? (MaintenanceBudget.current()?.remainingMs() ?? Infinity) : Infinity;
       const remaining = () => Math.max(0, Math.min(deadlineAt - now(), maintenanceLeft()));
-      // Issue #5142: what a raisable deadline is told about a refusal, from how the wait ended (see ReconcileOutcome). The
-      // deadline is named only when the wait's own deadline ended it (`deadline`) and neither a signal it was waiting on nor a
-      // spent maintenance budget did; the clock is not read, because the wait's timer can fire before `now()` reaches the
-      // deadline. An abort is reported by its reason only when it is the abort of the signal the boundary handed this
-      // reconcile that ended the wait (the wait's signal reports that signal's own reason, whichever source aborted first), so
-      // an authority, stop or maintenance abort that ended it first names no reason. A join that failed, or that ended any
-      // other way, names neither.
+      // Issue #5142: what a raisable deadline is told about a refusal, from how the wait ended (see ReconcileOutcome and
+      // SettleEnd). `refused` does not compare the clock with the deadline afterwards, because the wait's timer can fire
+      // before `now()` reaches it: the deadline is named when the wait itself ended on its deadline (`deadline`), and two
+      // reads only withhold that name, the wait's signal having aborted and the maintenance budget being spent. An abort is
+      // named by its reason only when the abort of the signal the boundary handed this reconcile ended the wait: the wait's
+      // signal reports the reason of whichever source aborted first, so it must equal that signal's own reason. A lifecycle
+      // or checkpoint-stop abort that signal does not follow names none. Under a graceful shutdown the handed signal also
+      // follows the stop and the maintenance budget, so their reason is named; the boundary tags only its own timer's cut,
+      // which such a boundary never has (`withBoundary` refuses a raisable deadline given with a checkpoint stop or a
+      // shutdown checkpoint). A join that failed, or that ended any other way, names neither.
       const refused = (ended: Exclude<SettleEnd, "settled">, waitSignal: AbortSignal): ReconcileOutcome => ({ kind: "blocked", errors: [{
         category: cause ? (authoritySignal.aborted ? "authorization" : "timeout") : "protocol",
         message: cause && authoritySignal.aborted ? "codex dependency install reconcile refused: lifecycle cancelled"

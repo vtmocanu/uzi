@@ -120,10 +120,11 @@ export type ReconcileOutcome =
        *  and the runner must prove credential-free capture before parking for recovery. */
       deferral?: "vault_locked" | "refresh_unknown" | "account_unavailable";
       /** Issue #5142: the reconcile ended because its own deadline ran out, as opposed to any other refusal: the dependency
-       *  install wait ended on its own deadline (its timer, or no time left when it began), or the credential exchange's clock
-       *  reached its deadline (before it began or while it ran), and in neither case did a signal, an authority loss or a spent
-       *  maintenance budget end it. A refusal for any other reason, however late it is handled (a failed install, an abort, an
-       *  HTTP refusal), leaves it unset. The boundary reports it to a raisable deadline as the cut that ended the step. */
+       *  install wait ended on its own deadline (its timer, no time left when it began, or an install that finished after its
+       *  time was spent), or the credential exchange's clock reached its deadline (before it began or while it ran), and in
+       *  neither case did a signal, an authority loss or a spent maintenance budget end it. A refusal for any other reason,
+       *  however late it is handled (a failed install, an abort, an HTTP refusal), leaves it unset. The boundary reports it to
+       *  a raisable deadline as the cut that ended the step. */
       deadlineExhausted?: true;
       /** Issue #5142: the reason of the abort of the signal the reconcile was handed, when that abort is what ended it: the
        *  dependency install wait ended on the abort, or the credential exchange was refused because the signal was aborted (it
@@ -871,10 +872,12 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
     // Issue #5142: a raise before this boundary aborted moves the one deadline every later bound reads: the timer is
     // re-armed, `deadlineAt` (read by requireRemaining and the stage budgets) follows, and in the action stage so does
     // `currentDeadlineAt` (child admission and budgets). The permit is never re-minted. A step already running on a
-    // fixed bound (the reconcile, the reap, a child launched before the raise, for its own wait) keeps it. A child's
-    // post-exit dispose and reap run on `postExitDeadlineAt` (startOwnedProcess): `currentDeadlineAt` for a non-reaper child;
-    // for a reaper child `min(ownedDeadlineAt, currentDeadlineAt)`, where `ownedDeadlineAt` was fixed at its admission
-    // (the live deadline then, or the closed reaper deadline if that was earlier).
+    // fixed bound keeps it: the reap, a child launched before the raise (for its own wait), and the reconcile's own bound
+    // (its dependency install wait, and its credential reconcile's checks before and after an exchange). What a raise does
+    // move is the timer behind `boundarySignal`, so a credential exchange already in flight, which only that signal cancels,
+    // runs on to the raised bound. A child's post-exit dispose and reap run on `postExitDeadlineAt` (startOwnedProcess):
+    // `currentDeadlineAt` for a non-reaper child; for a reaper child `min(ownedDeadlineAt, currentDeadlineAt)`, where
+    // `ownedDeadlineAt` was fixed at its admission (the live deadline then, or the closed reaper deadline if that was earlier).
     const unsubscribeRaise = raisable?.subscribe(next => {
       if (boundaryAbort.signal.aborted || authorityAbort.signal.aborted || !(next > deadlineAt)) return;
       deadlineAt = next;
@@ -892,7 +895,10 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
     // retained separately. Absent seam ⇒ no reconcile step (Claude/tests unaffected). Only
     // the neutral outcome crosses back in; this generic code never sees authMode.
     if (this.reconcileBeforeBoundary) {
-      // The reconcile runs on the bound it was handed; a raise during it does not lengthen it (issue #5142).
+      // Issue #5142: the reconcile's own bound is the one it was handed, and a raise during it does not lengthen it: the
+      // dependency install wait runs its timer on that bound, and the credential reconcile checks it before and after an
+      // exchange (a refusal there names this bound). An exchange already in flight is ended only by `boundarySignal`,
+      // which follows a raise (its timer is re-armed), so cancelling it names the cut of the bound the timer fired at.
       const reconcileBound = deadlineAt;
       const reconciled = await this.reconcileBeforeBoundary(
         { ...request, deadlineMs: this.remainingMs(deadlineAt) },

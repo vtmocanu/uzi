@@ -459,8 +459,10 @@ describe("a Codex capture's credential scan child launched before a delivery end
   }
 });
 
-// The credential reconcile runs on the bound it was handed, and a raise during it does not lengthen it. A refresh that comes
-// back after that bound ended the step at it: the refusal names the reconcile's own deadline, so the trial is the wall's.
+// The credential reconcile checks the bound it was handed before and after an exchange, and a raise during it does not
+// lengthen that bound. A refresh that comes back after it ended the step at it: the refusal names the reconcile's own
+// deadline, so the trial is the wall's. (An exchange still in flight is ended only by the boundary's signal, which follows a
+// raise: see the exchange the boundary's own deadline cancelled, further down.)
 describe("a Codex credential reconcile held across the old deadline ends on the bound it ran on", () => {
   test("a refresh that returns after the old deadline while a later one is armed: wall_exceeded at the old deadline, the delivery refused, nothing uploaded", async () => {
     const wallMs = Date.now() + 3500;
@@ -600,7 +602,9 @@ describe("a Codex failure is the wall's only when it carries the cut, not when a
 
   // The counterpart of the reconcile refusal above: the same hand-fired timer, but what ends the reconcile is that timer's own
   // abort (the exchange is rejected as cancelled by the signal it was handed), so the refusal names the abort's reason, and that
-  // reason is the cut the timer recorded. Nothing here reads the clock: the wall's clock has reached neither deadline.
+  // reason is the cut the timer recorded. Nothing here reads the clock: when the timer fires the wall's clock has reached
+  // neither deadline. The exchange is in flight when the delivery arrives, and only the signal it was handed ends it: that
+  // signal follows the raise, so the cut it names is the raised deadline's.
   for (const authMode of ["subscription", "api_key"] as const) {
     test(`${authMode}: a credential exchange the boundary's own deadline cancelled is the wall's, though the clock has not reached the deadline`, async () => {
       const wallMs = Date.now() + 3500;
@@ -626,9 +630,11 @@ describe("a Codex failure is the wall's only when it carries the cut, not when a
       await Promise.race([exchanging.opened, run.then(() => { throw new Error("execute settled before the reconcile"); })]);
       api.deliverEvalWall(claim.run_id, delivered);
       await until(() => deadline.armed() >= 2, "the boundary to re-arm for the raised deadline");
+      // The claim is about the clock when the timer fired, not about how long the report path took after it.
+      const firedAt = Date.now();
       deadline.fire();
       await run;
-      assert.ok(Date.now() < wallMs, "the wall's clock had not reached even the old deadline");
+      assert.ok(firedAt < wallMs, "the wall's clock had not reached even the old deadline when the boundary's timer fired");
       const last = lastReport(claim.run_id);
       assert.equal(last?.status, "failed");
       assert.equal(last?.failure_reason, "wall_exceeded", "the refusal carries the cut of the timer that cancelled it");

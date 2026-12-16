@@ -527,16 +527,40 @@ describe("the dependency install wait of a graceful shutdown and its maintenance
     assert.deepEqual(refusal(await shutdownWait(t, true)), { deferral: undefined, deadlineExhausted: undefined });
   });
 
-  it("a shutdown whose stop authority had already aborted refuses before waiting, naming neither an abort nor the deadline", async t => {
+  const shutdownOf = (stop: AbortSignal, deadlineMs = 0): BoundaryRequest => ({
+    boundary: "shutdown", deadlineMs, gracefulShutdownCheckpoint: { stopSignal: stop, deadlineAt: T0 + 1_000_000 },
+  });
+
+  // A boundary hands the reconcile a signal that follows the stop and the maintenance budget. The first test below hands a
+  // fresh signal that follows neither, which is not what a boundary does: it pins only what the reconcile does with such a
+  // signal. The second hands one that follows the stop, as the boundary's does.
+  it("a shutdown whose stop authority had already aborted, handed a signal that does not follow the stop, refuses before waiting naming neither an abort nor the deadline", async t => {
     const wait = installerWait(t);
     const stop = new AbortController();
     stop.abort();
-    const shutdown: BoundaryRequest = {
-      boundary: "shutdown", deadlineMs: 0, gracefulShutdownCheckpoint: { stopSignal: stop.signal, deadlineAt: T0 + 1_000_000 },
-    };
-    const out = await wait.installer.reconcile(shutdown, new AbortController().signal);
+    const out = await wait.installer.reconcile(shutdownOf(stop.signal), new AbortController().signal);
     assert.deepEqual(refusal(out), { deferral: undefined, deadlineExhausted: undefined });
     assert.equal(out.kind === "blocked" && out.errors[0]?.message, "codex dependency install reconcile refused: lifecycle cancelled");
+  });
+
+  it("a shutdown whose stop authority had already aborted, handed a signal that follows the stop as the boundary's does, refuses before waiting naming the stop's abort", async t => {
+    const wait = installerWait(t);
+    const stop = new AbortController();
+    const reason = cutToken();
+    stop.abort(reason);
+    const handed = AbortSignal.any([new AbortController().signal, stop.signal]);
+    const out = await wait.installer.reconcile(shutdownOf(stop.signal), handed);
+    assert.deepEqual(abortedRefusal(out, reason), { deferral: undefined, deadlineExhausted: undefined });
+    assert.equal(out.kind === "blocked" && out.errors[0]?.message, "codex dependency install reconcile refused: lifecycle cancelled");
+  });
+
+  it("a shutdown whose handed signal had already aborted on the boundary's own abort carries that signal's reason, and no deadline", async t => {
+    const wait = installerWait(t);
+    const boundary = new AbortController();
+    const reason = cutToken();
+    boundary.abort(reason);
+    const out = await wait.installer.reconcile(shutdownOf(new AbortController().signal, 100), boundary.signal);
+    assert.deepEqual(abortedRefusal(out, reason), { deferral: undefined, deadlineExhausted: undefined });
   });
 });
 
@@ -592,6 +616,40 @@ describe("the dependency install wait names the abort that ended it, by its reas
     boundary.abort(reason);
     wait.elapse(100);
     assert.deepEqual(abortedRefusal(await out, reason), { deferral: undefined, deadlineExhausted: undefined });
+  });
+});
+
+// A checkpoint stop whose signal has already aborted ends the first join at once. The cleanup join that follows ignores that
+// signal (cleanup grants no credential authority) and is ended by the boundary's own signal or by the original deadline, so
+// its refusal is read against the signal the cleanup join waited on, never against the first join's.
+describe("the dependency install wait's cleanup join after a checkpoint stop", () => {
+  const stopped = (): BoundaryRequest["checkpointStop"] => {
+    const stop = new AbortController();
+    stop.abort(new Error("soft stop"));
+    return { signal: stop.signal } as never;
+  };
+
+  it("the boundary's own abort ending the cleanup join carries the boundary's reason, not the checkpoint stop's", async t => {
+    const wait = installerWait(t);
+    const boundary = new AbortController();
+    const reason = cutToken();
+    let ended = false;
+    const out = wait.installer.reconcile(request(100, { checkpointStop: stopped() }), boundary.signal).then(outcome => {
+      ended = true;
+      return outcome;
+    });
+    await flush();
+    assert.equal(ended, false, "the checkpoint stop's abort did not end the cleanup join");
+    boundary.abort(reason);
+    assert.deepEqual(abortedRefusal(await out, reason), { deferral: undefined, deadlineExhausted: undefined });
+  });
+
+  it("the cleanup join's own deadline names the deadline, though the checkpoint stop's signal is aborted", async t => {
+    const wait = installerWait(t);
+    const out = wait.installer.reconcile(request(100, { checkpointStop: stopped() }), new AbortController().signal);
+    await flush();
+    wait.elapse(100);
+    assert.deepEqual(refusal(await out), { deferral: undefined, deadlineExhausted: true });
   });
 });
 
