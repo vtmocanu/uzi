@@ -48,8 +48,6 @@ for (const harness of ["claude", "codex"] as const) {
       const nextRevision = barrier();
       const nextRevisionBlocked = barrier();
       const appliedReceipt = barrier();
-      const revisedPlanMayPublish = barrier();
-      let releaseApplied = () => {};
       let restore = () => {};
       const oldFlight = runner(old.executor, fakeGitlab().gitlab, undefined, {
         planRevisionRetryPolicy: { random: () => 0, sleep: async (ms, signal) => {
@@ -112,18 +110,27 @@ for (const harness of ["claude", "codex"] as const) {
         const zeroWallReclaim = harness === "codex" && stage === "expired";
         const firstSuccessorState = api.states.length;
         let ranBeforeRevision = false;
+        let revisedGateVisibleAtApply: boolean | undefined;
+        const retryBackoffs: number[] = [];
         const successor = providerFixture(harness, attempt => {
           if (zeroWallReclaim && attempt === 1) {
             ranBeforeRevision = api.states.slice(firstSuccessorState).some(state => state.runId === id &&
               state.body.status === "running" && state.body.claim_generation === 2);
             return { ask: true };
           }
-          if (zeroWallReclaim && attempt === 2) return { failure: true };
-          return harness === "claude" ? { failure: true } : {
-            plan: CODEX_SUCCESSOR,
-            ...(zeroWallReclaim ? { waitFor: revisedPlanMayPublish.promise } : {}),
+          if (zeroWallReclaim && attempt <= 3) return { failure: true };
+          return harness === "claude" ? { failure: true } : { plan: CODEX_SUCCESSOR };
+        }, false, zeroWallReclaim ? { deps: { wallMs: 0, transientRetryMax: 2, transientBackoffBaseMs: 100 } } : {});
+        if (zeroWallReclaim) {
+          // Record the real retry driver's requested delays. The executor test advances
+          // the backoff clock separately, so this flight needs no timed retry sleeps.
+          const delays = successor.executor as unknown as {
+            transientBackoff(context: RunContext, pause: unknown, wall: unknown, delayMs: number): Promise<void>;
           };
-        }, false, zeroWallReclaim ? { deps: { wallMs: 0, transientBackoffBaseMs: 0 } } : {});
+          t.mock.method(delays, "transientBackoff", async (_ctx: RunContext, _pause: unknown, _wall: unknown, delayMs: number) => {
+            retryBackoffs.push(delayMs);
+          });
+        }
         if (harness === "claude" && !committed) {
           const run = successor.executor.run.bind(successor.executor);
           t.mock.method(successor.executor, "run", (ctx: RunContext) => run({
@@ -161,9 +168,11 @@ for (const harness of ["claude", "codex"] as const) {
           // the revision receipt's own acknowledgement, apart from the answer's receipt.
           const apply = client.applyInputs.bind(client);
           t.mock.method(client, "applyInputs", async (...args: Parameters<typeof apply>) => {
+            const appliesRevision = args[0] === id && args[2] === 2 && args[1].includes(i!.id);
+            if (appliesRevision) revisedGateVisibleAtApply ??= gates(id).slice(before).some(gate =>
+              gate.plan_md === CODEX_SUCCESSOR && gate.claim_generation === 2);
             const receipt = await apply(...args);
-            if (args[0] === id && args[2] === 2 && receipt.active && receipt.inputs.some(input => input.id === i!.id))
-              appliedReceipt.release();
+            if (appliesRevision && receipt.active && receipt.inputs.some(input => input.id === i!.id)) appliedReceipt.release();
             return receipt;
           });
         }
@@ -183,10 +192,7 @@ for (const harness of ["claude", "codex"] as const) {
           assert.equal(successor.starts.length, 1);
           assert.equal(api.wallParkRequests.length, 0);
           const [answer] = send(id, row("answer", JSON.stringify({ question_id: questionId, answers: ["use the staging database"] })));
-          assert.ok(await until(() => api.isApplied(id, answer!.id)), "the answer applied before the revision receipt is held");
-          assert.equal(api.isApplied(id, i!.id), false);
-          releaseApplied = api.holdNextInputReceipt("applied");
-          revisedPlanMayPublish.release();
+          assert.ok(await until(() => api.isApplied(id, answer!.id)), "the clarification answer applied");
         }
         if (harness === "claude" && !committed) {
           assert.ok(await until(() => successor.starts.length === 8), "new claim gets a fresh three-redrive allowance");
@@ -210,18 +216,20 @@ for (const harness of ["claude", "codex"] as const) {
           assert.equal(publication.revision_input_id, undefined);
           assert.equal(publication.superseded_revision_input_ids, undefined, "no reconstructed predecessors");
           if (harness === "codex") {
-            assert.equal(successor.starts.length, zeroWallReclaim ? 3 : 1);
+            assert.equal(successor.starts.length, zeroWallReclaim ? 4 : 1);
             assert.ok(successor.starts.every(start => start.threadId === "th-revision"), "turn/start uses the provider thread identity");
             if (stage === "expired") {
               assert.ok(ranBeforeRevision, "the reclaimed revision reported running before provider dispatch");
               assert.equal(api.wallParkRequests.length, 0, "the reclaimed owner revision runs at zero local wall");
               assert.match(successor.starts[1]!.prompt, /use the staging database/);
-              assert.equal(successor.starts[2]!.prompt, successor.starts[1]!.prompt, "the transient retry keeps the answered prompt");
+              assert.ok(successor.starts.slice(2).every(start => start.prompt === successor.starts[1]!.prompt),
+                "both transient retries keep the answered prompt");
+              assert.deepEqual(retryBackoffs, [100, 200], "the retry driver requests base times the attempt number");
               const prompt = successor.starts[0]!.prompt;
               assert.ok(prompt.includes(SOURCE), "the revision uses the persisted source plan");
               assert.equal(prompt.split("old I").length - 1, 1, "pending feedback is replayed exactly once");
-              queueMicrotask(releaseApplied);
               await waitForTestEvent(appliedReceipt.promise, "reclaimed revise APPLIED receipt");
+              assert.equal(revisedGateVisibleAtApply, true, "the revised gate was persisted before the worker sent APPLIED");
               assert.equal(api.isApplied(id, i!.id), true, "the persisted revised plan applies the pending input");
               assert.equal(api.isInputSuperseded(id, i!.id), false, "replay is application, not stale disposal");
               assert.equal(feed(id).some(t => /ignored.*re-send/.test(t)), false, "replayed feedback needs no re-send notice");
@@ -274,8 +282,6 @@ for (const harness of ["claude", "codex"] as const) {
         nextRevision.release();
         await nextDone;
       } finally {
-        revisedPlanMayPublish.release();
-        releaseApplied();
         hold.release();
         oldFlight.shutdown();
         await oldDone;
