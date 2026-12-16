@@ -84,6 +84,22 @@ async function send(duration = "1 hour") {
 
 const alertText = () => within(dialog()).findByRole("alert").then((el) => el.textContent);
 
+interface Deferred {
+  promise: Promise<void>;
+  resolve: () => void;
+  reject: (err: unknown) => void;
+}
+
+function deferred(): Deferred {
+  let resolve!: () => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<void>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
 const ledger = async () => (await evalsApi.getEval(EVAL)).wall_extensions;
 
 beforeEach(() => {
@@ -575,6 +591,43 @@ describe("a request that got no clear answer", () => {
     expect(await ledger()).toHaveLength(1);
     expect(stored()).toBeNull();
     expect(screen.queryByTestId("pending-extend-notice")).toBeNull();
+  });
+
+  it.each([
+    ["a success", (first: Deferred) => first.resolve()],
+    ["a definite refusal", (first: Deferred) =>
+      first.reject(new ApiError(409, "text", { error: "text", reason: "eval_extend_over_cap" }))],
+  ])("is not erased by %s that arrives late for an earlier request", async (_name, answerFirst) => {
+    // Request A goes out and its page is left before the answer.
+    const first = deferred();
+    mocked.extendEval.mockImplementationOnce(async (id, body) => {
+      await first.promise;
+      return evalsApi.extendEval(id, body);
+    });
+    renderAt();
+    await heading();
+    await send();
+    await waitFor(() => expect(mocked.extendEval).toHaveBeenCalledTimes(1));
+    cleanup();
+    // Back on the page, A's retry succeeds, and then request B loses its answer.
+    renderAt();
+    await heading();
+    fireEvent.click(screen.getByRole("button", { name: "Review the request" }));
+    fireEvent.click(within(dialog()).getByRole("button", { name: RETRY }));
+    await waitFor(() => expect(stored()).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    mocked.extendEval.mockRejectedValueOnce(new TypeError("Failed to fetch"));
+    await send("2 hours");
+    await alertText();
+    const keyB = sentBodies()[2].idempotency_key;
+    expect(keyB).not.toBe(sentBodies()[0].idempotency_key);
+    // A's first answer lands last: B is still the request to retry.
+    await act(async () => {
+      answerFirst(first);
+      await first.promise.catch(() => undefined);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(JSON.parse(stored() ?? "null")).toEqual({ key: keyB, seconds: 7200 });
   });
 
   it("is kept per signed-in user and per eval", async () => {

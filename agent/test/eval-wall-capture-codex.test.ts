@@ -569,6 +569,35 @@ describe("a Codex failure is the wall's only when it carries the cut, not when a
     assert.equal(hooks.uploads.length, 0);
   });
 
+  // The counterpart of the case above: the same unrelated failure, reported once the clock has passed the deadline now armed.
+  // dispatchFailure checks that deadline first, so the trial stopped at its wall whatever the capture failed on.
+  test("an unrelated failure of the action reported after the armed deadline passed is the wall's, at that deadline", async t => {
+    const wallMs = Date.now() + 3000;
+    const claim = trialClaim(stamp(wallMs));
+    const delivered = stamp(wallMs + 900, "789");
+    const deadline = manualDeadline("finalize");
+    const rig = codexRig({ armDeadline: deadline.armDeadline });
+    const entered = latch();
+    const release = latch();
+    holdCapture(t, entered, release.opened, () => { throw new Error("capture exploded"); });
+    const run = startRunner(codexExecutor(rig)).execute(claim);
+    try {
+      await Promise.race([entered.opened, run.then(() => { throw new Error("execute settled before the capture"); })]);
+      api.deliverEvalWall(claim.run_id, delivered);
+      await until(() => deadline.armed() >= 2, "the boundary to re-arm for the raised deadline");
+      // The boundary's own timer never fires here, so the failure carries no cut of it.
+      await until(() => Date.now() > wallMs + 1050, "the raised deadline to pass");
+    } finally {
+      release.open();
+    }
+    await run;
+    const last = lastReport(claim.run_id);
+    assert.equal(last?.status, "failed");
+    assert.equal(last?.failure_reason, "wall_exceeded");
+    assert.equal(last?.eval_wall_stopped_at, delivered, "the stop is the armed deadline, by its own string");
+    assert.equal(hooks.uploads.length, 0);
+  });
+
   test("an unrelated reconcile refusal after the boundary's own deadline fired keeps its reason, with no stop deadline", async () => {
     const wallMs = Date.now() + 3500;
     const claim = trialClaim(stamp(wallMs));

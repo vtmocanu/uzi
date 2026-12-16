@@ -116,7 +116,12 @@ export function writeIntent(userId: string, evalId: string, intent: ExtendIntent
   }
 }
 
-export function clearIntent(userId: string, evalId: string): void {
+/**
+ * Forgets the stored request. With `key`, only when it is still that request: an answer can arrive
+ * after its page has gone and a newer request has been stored, and it settles only its own.
+ */
+export function clearIntent(userId: string, evalId: string, key?: string): void {
+  if (key !== undefined && readIntent(userId, evalId)?.key !== key) return;
   const k = storageKey(userId, evalId);
   held.delete(k);
   try {

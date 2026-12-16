@@ -84,7 +84,7 @@ export function useExtendTimeLimit(
       .then(() => api.extendEval(evalId, { seconds: next.seconds, idempotency_key: next.key }))
       .then(
         (view) => {
-          clearIntent(ownerId, evalId);
+          clearIntent(ownerId, evalId, next.key);
           setIntent(null);
           setBusy(false);
           setFresh(false);
@@ -98,7 +98,7 @@ export function useExtendTimeLimit(
             setAnswer({ kind: "unclear", text: extendUnclearText(err) });
             return;
           }
-          clearIntent(ownerId, evalId);
+          clearIntent(ownerId, evalId, next.key);
           setIntent(null);
           const text = extendRefusalText(err);
           if (text.reason === "eval_state_conflict" || text.reason === "eval_resource_not_found") {

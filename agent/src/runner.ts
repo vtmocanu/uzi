@@ -11604,7 +11604,8 @@ export class RunRunner {
    *
    * A failure is the wall's own only when it CARRIES a cut by identity (`wall.cutOf`): a bound of this capture that expired
    * records the cut, and the typed error, abort reason or boundary error that bound raised names it. Whether any cut was
-   * recorded, or when the wall's timer fired, decides nothing: an unrelated failure keeps its own reason. A carried cut is
+   * recorded, or when the wall's timer fired, decides nothing: an unrelated failure keeps its own reason here. `dispatchFailure`
+   * checks the deadline armed when it reports separately: past it, any failure is reported as the wall's. A carried cut is
    * latched at its own deadline, which can be earlier than the current one (a step bounded before the extension arrived), so
    * the report names that deadline and the later delivery is refused.
    */
