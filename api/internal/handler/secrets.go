@@ -507,6 +507,12 @@ func (h *Handler) PatchAnthropicToken(w http.ResponseWriter, r *http.Request) {
 			}
 			return gerr
 		}
+		// The route names the kind; an id of another kind (a codex_auth or
+		// openai_api_key alias) is not addressable here → 404, never a cross-kind
+		// rotate, rename or default change.
+		if cur.Kind != store.KindAnthropicToken {
+			return nil // found stays false → 404
+		}
 		found = true
 		disabledAt = cur.DisabledAt
 		if cur.DisabledAt.Valid && req.Default != nil && *req.Default {
@@ -723,6 +729,11 @@ func (h *Handler) DeleteAnthropicTokenByID(w http.ResponseWriter, r *http.Reques
 				return nil // found stays false → 404
 			}
 			return gerr
+		}
+		// Another kind's id is a 404: the default guard below counts the anthropic
+		// slot only, so a cross-kind delete could strand another slot without a default.
+		if cur.Kind != store.KindAnthropicToken {
+			return nil // found stays false → 404
 		}
 		found = true
 		if cur.IsDefault {
