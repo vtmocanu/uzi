@@ -4,6 +4,7 @@
 # comment after the manual rerun. Use the edit time of the completed artifact.
 # The qodo-self-review-slot marker is optional: auto-reviews on #5174 and #5177
 # omitted it, so the title line plus the commit marker identify the review.
+# Earlier verdicts folded into an edited review are ignored (#5164).
 # Read an array of issue comments from stdin. Output the matching review comment
 # ID or an empty string. API/parse failures are handled by the caller.
 qodo_head_review_id() { # OWNER/REPO HEAD
@@ -22,10 +23,19 @@ qodo_head_review_id() { # OWNER/REPO HEAD
       | select(.user.login == "qodo-free-for-open-source-projects[bot]")
       | (.body | split("\n")) as $lines
       | select(first($lines[] | select(length > 0)) == "<h3>Code Review by Qodo</h3>")
-      | [$lines[] | select(startswith($prefix) and endswith(" -->"))
+      # An edited review folds earlier verdicts, with their own commit markers,
+      # between these lines (#5164). Only the text outside the fold is current;
+      # an unbalanced fold fails closed.
+      | ($lines | indices("<!-- qodo-previous-reviews:start -->")) as $fs
+      | ($lines | indices("<!-- qodo-previous-reviews:end -->")) as $fe
+      | (if ($fs | length) == 0 and ($fe | length) == 0 then $lines
+         elif ($fs | length) == 1 and ($fe | length) == 1 and $fs[0] < $fe[0]
+         then $lines[:$fs[0]] + $lines[$fe[0] + 1:]
+         else empty end) as $current
+      | [$current[] | select(startswith($prefix) and endswith(" -->"))
            | ltrimstr($prefix) | rtrimstr(" -->")
            | select(test("^[0-9a-f]{40}$"))] as $commits
-      | select(($commits | unique) == [$head])
+      | select($commits == [$head])
       | (.updated_at | github_time) as $reviewed
       | select($trigger == null or $reviewed > $trigger)
       | {reviewed: $reviewed, id, node_id, body}
