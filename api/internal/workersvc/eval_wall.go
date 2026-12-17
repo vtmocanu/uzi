@@ -216,7 +216,7 @@ type evalWallDelivery struct {
 }
 
 // evalWallDeliveries reads the locked trial's delivery rows at the run's current claim generation, under the run
-// lock the caller holds. The extend (migration 00617 writer contract), the acknowledgement and the claim finish
+// lock the caller holds. The extend (migration 00619 writer contract), the acknowledgement and the claim finish
 // each write these rows under that same run lock.
 func (l lockedEvalTrial) evalWallDeliveries(ctx context.Context, tx pgx.Tx) ([]evalWallDelivery, error) {
 	rows, err := tx.Query(ctx, `SELECT target_deadline_at, state FROM eval_wall_extension_deliveries

@@ -20,7 +20,7 @@ import (
 )
 
 // Issue #5142: the owner of a running eval extends its per-trial wall limit. One READ COMMITTED transaction,
-// written to the migration 00617 WRITER CONTRACT: settings admission, the held workers, the owner, the eval
+// written to the migration 00619 WRITER CONTRACT: settings admission, the held workers, the owner, the eval
 // row, the usage and run rows of every running trial, then each trial row. It appends one ledger row, moves
 // the locked stamped trials, runs the backstop and records one pending delivery per moved trial. The caller
 // answers with Get, a REPEATABLE READ snapshot that includes the commit.

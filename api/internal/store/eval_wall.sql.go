@@ -44,7 +44,7 @@ type CreateEvalWallExtensionParams struct {
 // shared extend writes (the eval service's Extend writer and the worker-protocol seam) and the
 // worker-facing reads and delivery bookkeeping around them.
 //
-// WRITER CONTRACT (migration 00617, eval_wall_extensions): one READ COMMITTED transaction takes the
+// WRITER CONTRACT (migration 00619, eval_wall_extensions): one READ COMMITTED transaction takes the
 // eval row lock (LockEvalForOwner), then the run row lock of every running trial in id order
 // (LockRunningEvalTrialRuns), then each trial row (LockEvalTrialByRun), appends ONE ledger row
 // (CreateEvalWallExtension), moves the locked stamped running trials (ExtendEvalTrialWalls), runs the

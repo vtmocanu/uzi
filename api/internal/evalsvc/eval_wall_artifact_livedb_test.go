@@ -18,7 +18,7 @@ import (
 
 const artifactExtendSeconds = 6
 
-// extendArtifactWall is the owner's extend written to the migration 00617 WRITER CONTRACT through the shared store
+// extendArtifactWall is the owner's extend written to the migration 00619 WRITER CONTRACT through the shared store
 // queries, as the workersvc test helper (evalWallExtend) does: ONE READ COMMITTED transaction that locks the eval
 // row, then the run row of every running trial, then each trial row, appends one ledger row, moves the locked
 // stamped running trials, runs the backstop, records one pending delivery per moved trial and commits. It returns

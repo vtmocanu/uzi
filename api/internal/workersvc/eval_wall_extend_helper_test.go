@@ -10,7 +10,7 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// evalWallExtend is the test-side writer of the owner's extend, written to the migration 00617 WRITER CONTRACT
+// evalWallExtend is the test-side writer of the owner's extend, written to the migration 00619 WRITER CONTRACT
 // and the shared store queries (CreateEvalWallExtension, ExtendEvalTrialWalls, BackstopEvalTrialWalls,
 // CreateEvalWallExtensionDeliveries): ONE READ COMMITTED transaction that locks the eval row, then the run row of
 // every running trial (id order), then each trial row, appends one ledger row, moves the locked stamped running

@@ -319,7 +319,7 @@ pending, and the flag ships off. See
 [Extending the time limit](../docs/evals.md#extending-the-time-limit) for the user
 contract.
 
-**D2: the deadline is a ledger fact.** Migration 00617 adds an append-only ledger of
+**D2: the deadline is a ledger fact.** Migration 00619 adds an append-only ledger of
 extensions, a per-trial counter and a delivery table, and replaces the deadline
 trigger. A deadline moves only forward, and only when a ledger row that the same
 transaction appended pays for exactly that move. The first stamp is anchored to claim
@@ -410,14 +410,14 @@ a running trial, where a stopped paired eval's running peer counts and a cancell
 eval's needs operator repair; complete the steps of any other same-release
 migration's rollback that need this release running (for paired admission, steps 1
 to 3 of its rollback in the evals docs); stop every API and maintenance process of
-this release, because boot reapplies 00617; goose down stepwise, starting with 00617,
+this release, because boot reapplies 00619; goose down stepwise, starting with 00619,
 and stop at the previous release's head version (the highest migration that release
 ships), rediscovering the version each time, and if Down refuses, restart this
 release with the flag off and repeat; start the previous release only at that head.
-A paired admission Down that refuses has its own restart, which reapplies 00617, so
-00617 is rolled back again first. Any other migration
+A paired admission Down that refuses has its own restart, which reapplies 00619, so
+00619 is rolled back again first. Any other migration
 above that head, one that ships in this same release, is rolled back in turn as its own
-notes describe. The previous release must never run on 00617: health reports Danger,
+notes describe. The previous release must never run on 00619: health reports Danger,
 `setup` refuses and its first claim of a trial of an eval that has a recorded extension
 stalls on `40001`. Down drops finished evals' extension history, so only a backup or
 point-in-time recovery restores it.

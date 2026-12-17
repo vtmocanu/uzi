@@ -229,7 +229,7 @@ BEGIN
         WHERE e.finished_at IS NULL
            OR EXISTS (SELECT 1 FROM eval_trials t WHERE t.eval_id = e.id AND t.status = 'running')
     ) THEN
-        RAISE EXCEPTION 'refusing to roll back 00617: an eval with an extended trial time limit is unfinished or has a running trial; let it finish or cancel it first';
+        RAISE EXCEPTION 'refusing to roll back 00619: an eval with an extended trial time limit is unfinished or has a running trial; let it finish or cancel it first';
     END IF;
 END;
 $$;

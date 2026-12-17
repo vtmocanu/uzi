@@ -19,7 +19,7 @@ import (
 // eval_wall_livedb_test.go is issue #5142's worker-protocol seam against a real Postgres: the claim marker and
 // raised in-turn wall, the claim finish re-sync of the trial deadline, the re-key or failure of an older
 // generation's pending extension deliveries, and the worker's read and acknowledgement. The extend itself is
-// written by the test-side evalWallExtend helper (the migration 00617 writer contract). Skipped unless
+// written by the test-side evalWallExtend helper (the migration 00619 writer contract). Skipped unless
 // UZI_TEST_DATABASE_URL points at a throwaway Postgres; run via ./e2e/run-store-it.sh.
 
 // evalWallMaxSeconds pins the wire value of the raised in-turn wall (24 days) independently of the constant.
