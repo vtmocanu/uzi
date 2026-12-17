@@ -35,7 +35,7 @@ qodo_head_review_id() { # OWNER/REPO HEAD
       | [$current[] | select(startswith($prefix) and endswith(" -->"))
            | ltrimstr($prefix) | rtrimstr(" -->")
            | select(test("^[0-9a-f]{40}$"))] as $commits
-      | select(($commits | unique) == [$head])
+      | select($commits == [$head])
       | (.updated_at | github_time) as $reviewed
       | select($trigger == null or $reviewed > $trigger)
       | {reviewed: $reviewed, id, node_id, body}

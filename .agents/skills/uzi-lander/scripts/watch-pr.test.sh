@@ -888,6 +888,10 @@ qodo_fold '.[0].body |= (sub("(?m)^<!-- https://github.com/test/repo/commit/" + 
 ack "c900042@$(digest_of c900042)" > /dev/null
 wb qodo_folded_head_inside --require-qodo
 [ "$rc" -eq 6 ] || fail "a head marker only inside the fold supplied readiness, rc=$rc: $(cat "$WORK/wb.qodo_folded_head_inside")"
+qodo_fold '.[0].body |= sub("(?m)^(?<m><!-- https://github.com/test/repo/commit/" + $head + " -->)$"; "\(.m)\n\(.m)")' > "$COMMENTS"
+ack "c900042@$(digest_of c900042)" > /dev/null
+wb qodo_folded_dup_current --require-qodo
+[ "$rc" -eq 6 ] || fail "two current head markers supplied readiness, rc=$rc: $(cat "$WORK/wb.qodo_folded_dup_current")"
 printf '[]\n' > "$COMMENTS"
 
 # A CodeQL review thread (github-advanced-security) blocks: #1817 read "0 live" over three.
