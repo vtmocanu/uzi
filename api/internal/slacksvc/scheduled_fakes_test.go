@@ -304,6 +304,32 @@ func (f *fakeSched) MarkSlackDecisionAnchored(_ context.Context, a store.MarkSla
 	return 1, nil
 }
 
+// GetSlackDeferredItemByKey mirrors the statement: the user's unconsumed row of the key first, else
+// the newest consumed one, else pgx.ErrNoRows. errs["GetSlackDeferredItemByKey"] fails it.
+func (f *fakeSched) GetSlackDeferredItemByKey(_ context.Context, a store.GetSlackDeferredItemByKeyParams) (store.SlackDeferredItem, error) {
+	if err := f.enter("GetSlackDeferredItemByKey"); err != nil {
+		return store.SlackDeferredItem{}, err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var newest *fsItem
+	for _, it := range f.items {
+		if it.user != a.UserID || it.key != a.ItemKey {
+			continue
+		}
+		if !it.consumed {
+			return it.row(), nil
+		}
+		if newest == nil || !it.created.Before(newest.created) {
+			newest = it
+		}
+	}
+	if newest == nil {
+		return store.SlackDeferredItem{}, pgx.ErrNoRows
+	}
+	return newest.row(), nil
+}
+
 // --- recovery, selection and claims
 
 func (f *fakeSched) release(claim uuid.UUID, stamp bool) int {
