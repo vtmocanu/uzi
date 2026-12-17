@@ -30,6 +30,16 @@ esac
 # pushrace* modes: the PR #1698 race, shared with the other entrypoints' tests.
 case "$MODE" in pushrace*) . "$RACE_FIXTURE"; shift; race_api "$@"; exit $? ;; esac
   case "$*" in
+    *'node(id:$id)'*)
+      [ "${QODO_NODE_FAIL:-0}" -eq 0 ] || exit 1
+      jq -c --arg editor "${QODO_EDITOR:-qodo-free-for-open-source-projects}" '
+        [.[] | select(.node_id == "qodo-node") | {
+          author:{login:"qodo-free-for-open-source-projects"}, body,
+          createdAt:.created_at,
+          lastEditedAt:(if .updated_at == .created_at then null else .updated_at end),
+          editor:(if .updated_at == .created_at then null else {login:$editor} end)
+        }] | {data:{node:first}}
+      ' "$COMMENTS_FILE" ;;
     *'graphql'*)
       if [ -n "${THREADS_JSON:-}" ]; then
         printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":%s,"pageInfo":{"hasNextPage":false}}}}}}\n' "$THREADS_JSON"
@@ -485,6 +495,17 @@ jq '(.[] | select(.id == 42001) | .updated_at) = "2026-09-27T18:00:00Z"' "$COMME
 mv "$COMMENTS_FILE.next" "$COMMENTS_FILE"
 pb human_edited
 [ "$rc" -eq 3 ] || fail "an edit after the ack did not re-block, rc=$rc: $(cat "$WORK/pb.human_edited")"
+# Show the exact-head review and its comment ID, including after acknowledgement.
+jq -n '[{id:42002,node_id:"qodo-node",user:{login:"qodo-free-for-open-source-projects[bot]",type:"Bot"},
+  created_at:"2026-12-17T07:27:56Z",updated_at:"2026-12-17T07:27:56Z",
+  body:"<h3>Code Review by Qodo</h3>\n<!-- qodo-self-review-slot -->\n<!-- https://github.com/test/repo/commit/deadbeefdeadbeefdeadbeefdeadbeefdeadbeef -->"}]' > "$COMMENTS_FILE"
+pb qodo_unacked
+[ "$rc" -eq 3 ] || fail "Qodo issue comment did not block, rc=$rc: $(cat "$WORK/pb.qodo_unacked")"
+grep -qF 'Qodo: reviewed this head (comment c42002)' "$WORK/pb.qodo_unacked" || fail "Qodo review row missing"
+ackc "c42002@$(digest comment c42002)" > /dev/null
+pb qodo_acked
+[ "$rc" -eq 0 ] || fail "Qodo issue comment still blocked after ack, rc=$rc: $(cat "$WORK/pb.qodo_acked")"
+grep -qF 'Qodo: reviewed this head (comment c42002)' "$WORK/pb.qodo_acked" || fail "acked Qodo review row missing"
 unset REVIEWS_FILE COMMENTS_FILE
 
 echo "PASS pr-findings: settled, resolved current-head scope, earlier-verdict Greptile scope, change_assessment head marker, Greptile run on an older commit, CodeRabbit title after <details>, every-author threads, code-scanning alerts, acknowledged comments"

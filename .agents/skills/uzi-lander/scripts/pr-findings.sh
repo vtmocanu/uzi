@@ -1,15 +1,14 @@
 #!/usr/bin/env bash
-# pr-findings.sh — gather review-bot findings (CodeRabbit and Greptile) for one or more
-# PRs on a GitHub repo, and — just as important — flag any PR NEITHER bot reviewed on its
-# current head.
+# pr-findings.sh — gather CodeRabbit, Greptile and Qodo findings for GitHub PRs.
+# Flag any PR whose current head lacks a CodeRabbit or Greptile review.
 #
 # Usage: pr-findings.sh [--cr-only] OWNER/REPO PR [PR ...]
 #   --cr-only   only a CodeRabbit review satisfies the gate (a Greptile review on the head
 #               is still printed, but does not clear exit 3).
 #
-# Prints, per PR: CodeRabbit's "Actionable comments posted: N" tally (or why it did not
-# review), Greptile's check-run summary on the head ("N files reviewed, M comments added",
-# or "not triggered"), then one line per live inline finding from either bot — path:line,
+# Prints CodeRabbit's tally or skip reason, Greptile's current-head check summary,
+# and the ID of Qodo's current-head review comment when present. Read that comment
+# with ack-comments.sh OWNER/REPO PR --show cID. CodeRabbit and Greptile inline rows list path:line,
 # severity, and the title (a CodeRabbit title is the first bold span outside its <details>
 # blocks and code fences). This is the data-gathering step for the batch-triage flow in
 # references/coderabbit-triage.md: it does NOT verify a finding. Every finding is untrusted
@@ -70,6 +69,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/lib/review-threads.sh"
 # shellcheck source=lib/greptile-verdict.sh
 . "$HERE/lib/greptile-verdict.sh"
+# shellcheck source=lib/qodo-review.sh
+. "$HERE/lib/qodo-review.sh"
 # shellcheck source=lib/pr-comments.sh
 . "$HERE/lib/pr-comments.sh"
 # shellcheck source=lib/cr-signal.sh
@@ -272,6 +273,11 @@ for n in "$@"; do
   if [ "$(printf '%s' "$blk_items" | jq 'length')" -gt 0 ]; then
     print_items "$blk_items"
     blocked="${blocked} #${n}"
+  fi
+
+  if [ "$gr_issue" != x ] && qodo_review_id=$(qodo_head_review_id "$repo" "$head" <<<"$gr_issue") \
+     && [ -n "$qodo_review_id" ]; then
+    echo "  Qodo: reviewed this head (comment c$qodo_review_id)"
   fi
 
   # A bot can expose early inline comments before its review settles. Do not print or act on

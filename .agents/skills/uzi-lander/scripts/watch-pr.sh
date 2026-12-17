@@ -21,7 +21,7 @@
 #
 # Usage: watch-pr.sh OWNER/REPO PR [interval_secs] [max_polls]
 #                    [--reviewer any|coderabbit|greptile|none] [--reviewer-grace MIN]
-#                    [--max-unknown N]
+#                    [--require-qodo] [--max-unknown N]
 #   --since SHA       wait for contributor activity instead of merge-readiness. Use the
 #                     full reviewed commit SHA. Exit 13 on a changed head, a PR-author
 #                     comment/review/thread reply created after watcher startup, or a head
@@ -46,6 +46,9 @@
 #                     reverse). `any` waits for and counts both. `none` gates on CI + mr_rework
 #                     only (the local-review fallback path; live findings from either bot still
 #                     count). The poll log always prints the raw per-bot counts either way.
+#   --require-qodo   also require a completed Qodo OSS review comment for the exact head,
+#                     newer than the latest /agentic_review command if one exists.
+#                     Missing Qodo uses the reviewer grace and exits 6 with qodo_missing.
 #   --reviewer-grace  minutes to wait for an ABSENT reviewer before exit 6 (default 10,
 #                     measured from the first poll). CodeRabbit's walkthrough normally
 #                     lands a few minutes after the PR opens; Greptile's check-run appears
@@ -86,6 +89,8 @@
 #   6  no reviewer will come on its own: CodeRabbit skipped this head (its status names
 #      the reason: base branch, >100 files, ignored title keyword) or is absent past the
 #      grace, and Greptile has not reviewed it. Trigger a bot or use a local reviewer.
+#      With --require-qodo, reason=qodo_missing means the selected reviewer gate cleared
+#      and Qodo's exact-head review is still absent after the grace.
 #   7  CodeRabbit rejected `@coderabbitai review` because it considers the last commit
 #      already reviewed; post `@coderabbitai full review` once, then re-run this watcher.
 #   8  conflict — the PR conflicts with its base (mergeable=CONFLICTING). GitHub runs no
@@ -131,6 +136,8 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/lib/review-threads.sh"
 # shellcheck source=lib/greptile-verdict.sh
 . "$HERE/lib/greptile-verdict.sh"
+# shellcheck source=lib/qodo-review.sh
+. "$HERE/lib/qodo-review.sh"
 # shellcheck source=lib/required-checks.sh
 . "$HERE/lib/required-checks.sh"
 # shellcheck source=lib/pr-comments.sh
@@ -141,9 +148,9 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$HERE/lib/ci-fix.sh"
 net_retry_install
 
-usage() { echo "usage: watch-pr.sh OWNER/REPO PR [--since FULL_SHA [--after ISO8601] | --writers-only] [interval_secs] [max_polls] [--reviewer any|coderabbit|greptile|none] [--reviewer-grace MIN] [--max-unknown N] [--ci-grace MIN]" >&2; exit 2; }
+usage() { echo "usage: watch-pr.sh OWNER/REPO PR [--since FULL_SHA [--after ISO8601] | --writers-only] [interval_secs] [max_polls] [--reviewer any|coderabbit|greptile|none] [--reviewer-grace MIN] [--require-qodo] [--max-unknown N] [--ci-grace MIN]" >&2; exit 2; }
 
-REVIEWER="any"; GRACE_MIN=10; MAX_UNKNOWN="${WATCH_PR_MAX_UNKNOWN:-5}"; CI_GRACE_MIN="${WATCH_PR_CI_GRACE:-15}"
+REVIEWER="any"; REQUIRE_QODO=0; GRACE_MIN=10; MAX_UNKNOWN="${WATCH_PR_MAX_UNKNOWN:-5}"; CI_GRACE_MIN="${WATCH_PR_CI_GRACE:-15}"
 SINCE=""; AFTER=""; activity_after=""; WRITERS_ONLY=0; held_head=""; approval_baseline=""
 POS=()
 while [ $# -gt 0 ]; do
@@ -152,6 +159,7 @@ while [ $# -gt 0 ]; do
     --after) [ $# -ge 2 ] && [ -n "$2" ] || usage; AFTER=$2; shift 2;;
     --writers-only) WRITERS_ONLY=1; shift;;
     --reviewer) REVIEWER="${2:?}"; shift 2;;
+    --require-qodo) REQUIRE_QODO=1; shift;;
     --reviewer-grace) GRACE_MIN="${2:?}"; shift 2;;
     --max-unknown) MAX_UNKNOWN="${2:?}"; shift 2;;
     --ci-grace) CI_GRACE_MIN="${2:?}"; shift 2;;
@@ -531,6 +539,15 @@ while [ "$i" -lt "$MAX" ]; do
     unk issue_comments
   fi
 
+  qodo_review_id=""; qodo_note=""
+  if [ "$REQUIRE_QODO" -eq 1 ]; then
+    if pages_are_arrays "${issue_c:-}"; then
+      qodo_review_id=$(printf '%s' "$issue_c" | jq -sc 'add' | qodo_head_review_id "$REPO" "$head") || unk qodo_review
+    fi
+    qodo_note=" qodo_review=${qodo_review_id:+c${qodo_review_id}}"
+    [ -n "$qodo_review_id" ] || qodo_note=" qodo_review=missing"
+  fi
+
   # CodeRabbit liveness comes from GraphQL reviewThreads: REST line anchors survive a human
   # resolving the thread and therefore over-count settled findings. Fail closed when the
   # thread listing is unreadable or paginated beyond the bounded query.
@@ -784,7 +801,7 @@ while [ "$i" -lt "$MAX" ]; do
   [ "$equiv" -eq 1 ] && eqnote=" equiv=1"
   [ "$gr_reviewed" -eq 1 ] && grnote=" gr_scope=$gr_scoped_total+${god_head}od/${gr_added:-?}"
   [ -n "$gr_prior" ] && grnote=" gr_prior=$gr_prior"
-  echo "try $i: head=${head:0:8} req_fail=$fail req_pend=$pend${missing:+ req_missing=$missing} req_cancel=$cancel mrw_active=$mrw_active cr_reviewed=$cr_reviewed${eqnote} cr_status='${cr_desc:-absent}' cr_full_required=$cr_full_required greptile=$gr_state$gr_via${gr_summary:+ ($gr_summary)}${grnote} live=$live (cr=$cr_live gr=$gr_live cr_unconfirmed=$cr_unconfirmed threads=$threads_open code_scanning=$cs_shown unacked=$unacked)${ci_wait:+ ci_unregistered=${ci_wait}s}${unknown:+ unknown=$unknown}${gr_last:+ greptile_last_reviewed=$gr_last}${unk_why:+ unknown_lookups=$unk_why}"
+  echo "try $i: head=${head:0:8} req_fail=$fail req_pend=$pend${missing:+ req_missing=$missing} req_cancel=$cancel mrw_active=$mrw_active cr_reviewed=$cr_reviewed${eqnote} cr_status='${cr_desc:-absent}' cr_full_required=$cr_full_required greptile=$gr_state$gr_via${gr_summary:+ ($gr_summary)}${grnote}$qodo_note live=$live (cr=$cr_live gr=$gr_live cr_unconfirmed=$cr_unconfirmed threads=$threads_open code_scanning=$cs_shown unacked=$unacked)${ci_wait:+ ci_unregistered=${ci_wait}s}${unknown:+ unknown=$unknown}${gr_last:+ greptile_last_reviewed=$gr_last}${unk_why:+ unknown_lookups=$unk_why}"
 
   # A failed lookup this iteration: defer, do not decide on masked values.
   if [ "$unknown" -ne 0 ]; then unknown_streak; sleep "$INTERVAL"; continue; fi
@@ -803,6 +820,14 @@ while [ "$i" -lt "$MAX" ]; do
        || { [ "$gr_counts" -eq 1 ] && { [ "$gr_state" = "in_progress" ] || [ "$gr_state" = "queued" ] || [ "$gr_pending" -eq 1 ]; }; }; then
       : # a counted review is in flight; keep polling
     elif [ "$reviewed_head" -eq 1 ]; then
+      if [ "$REQUIRE_QODO" -eq 1 ] && [ -z "$qodo_review_id" ]; then
+        elapsed_min=$(( ( $(date +%s) - start_ts ) / 60 ))
+        if [ "$elapsed_min" -ge "$GRACE_MIN" ]; then
+          echo "RESULT=no_reviewer reason=qodo_missing grace_elapsed_min=$elapsed_min head=$head"
+          exit 6
+        fi
+        sleep "$INTERVAL"; continue
+      fi
       # Revalidate the head right before deciding (TOCTOU): a push during this iteration would
       # otherwise let an exit 0 describe an unreviewed head. Proceed to ready ONLY when the
       # re-read succeeds AND matches; an empty (failed) re-read is unknown, not a match — defer.

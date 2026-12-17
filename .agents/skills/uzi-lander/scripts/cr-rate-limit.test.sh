@@ -367,10 +367,10 @@ MODE="available"; AVAILABLE_NOW=1; export MODE AVAILABLE_NOW
 printf '[]\n' > "$COMMENTS"
 rm -f "$POSTED"
 rm -f "$WATCHED"
-bash "$SCRIPT" test/repo 42 --trigger-review --interval 0 --max-wait-min 1 > "$WORK/trigger-replay.out" 2>&1
+bash "$SCRIPT" test/repo 42 --trigger-review --require-qodo --interval 0 --max-wait-min 1 > "$WORK/trigger-replay.out" 2>&1
 [ "$(cat "$POSTED")" = '@coderabbitai rate limit' ] || fail "callback replay posted a duplicate review command: $(cat "$POSTED")"
 grep -q '^CR_REVIEW_TRIGGER=already_current_head$' "$WORK/trigger-replay.out" || fail "callback replay did not report current-head idempotence: $(cat "$WORK/trigger-replay.out")"
-[ "$(cat "$WATCHED")" = 'test/repo 42 60 60 --reviewer coderabbit' ] || fail "callback replay did not resume the existing review watch: $(cat "$WATCHED")"
+[ "$(cat "$WATCHED")" = 'test/repo 42 60 60 --reviewer coderabbit --require-qodo' ] || fail "callback replay did not preserve the Qodo requirement: $(cat "$WATCHED")"
 
 # A new head is a new review target, so the prior head marker must not suppress its trigger.
 MODE="available"; AVAILABLE_NOW=1; HEAD_OID=feedface; export MODE AVAILABLE_NOW HEAD_OID
