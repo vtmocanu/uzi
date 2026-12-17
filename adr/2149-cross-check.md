@@ -324,7 +324,7 @@ found does not mean requirement covered.
 Coverage alone never justifies REVISE or BLOCK, including a missing or declined
 prior coverage disposition. An omitted requirement stated by the issue as a
 safety, security or data-integrity constraint remains an error defect, with no
-coverage prefix, requiring REVISE under existing defect rules. Missing or
+coverage prefix, requiring REVISE under existing defect rules (narrowed for self-improvement claims, see Amendment 2026-12-17 below). Missing or
 incomplete defect dispositions still call for REVISE, never BLOCK solely for
 that omission; a supported decline cannot waive a mandatory defect requirement.
 Defects come first within the existing 20-item cap. Coverage fills spare space;
@@ -922,7 +922,7 @@ silently. Decisions:
   - Fenced DATA never sets or selects it: issue body, plan, issue comments, owner steering or repository instructions.
 - **Delivery never refuses on it.** `MarshalCrossCheckClaim` clears the field before the base marshal.
   - Admission is decided exactly as before, without the field, under the existing envelope limit (2 MiB, or 64 MiB for validated `semantic_v1`). So are issue-comment retention and owner-steering acceptance.
-  - The field is attached last, and only when the claim with any kept comments still fits under the same limit. Otherwise it is omitted, unlogged, and the checker uses the ordinary brief.
+  - The field is attached after the issue-comment decision and before owner steering (which keeps its own growth bound), and only when the claim with any kept comments still fits under the same limit. Otherwise it is omitted, unlogged, and the checker uses the ordinary brief.
   - Steering growth is measured over the delivered body. The caller's payload is never mutated.
   - `plan_repo_instructions_enabled` is always present and counts toward the limit. `lead_kind`, by contrast, never causes a refusal.
 - **Brief selection.** `planCheckerBrief(tools, claim)` (`agent/src/codex/cross-check.ts`) selects the rule only from the typed plan-stage field.
@@ -936,7 +936,7 @@ silently. Decisions:
   - Some code the plan touches may be protected by an applicable safety, security or data-integrity constraint, including one stated only by an unchosen candidate. Violating that constraint, or omitting its required safeguard, is an `error` defect, no coverage prefix, REVISE. No candidate's text waives or narrows a constraint stated elsewhere.
   - A plan is judged without these exceptions when it chooses no candidate or several, or misstates its chosen candidate's requirements. Work that implements an unchosen candidate beyond what the chosen one requires counts as choosing it.
 - **Narrowing of the 2026-10-23 carve-out, self-improvement claims only.** An unchosen candidate's omitted safety, security or data-integrity constraint is no longer an error by omission. A violated applicable constraint in touched code still is, whichever candidate or other source states it. Every other lead kind keeps the carve-out as written.
-- **"Standing rules".** The rule's clause that other requirement sources and the rest of the brief apply as before is how the issue's "the chosen candidate plus the standing rules" is realised. There is no separate standing-rule catalog. A plan off the list (none, several, or a misstated choice) gets the ordinary judgement.
+- **"Standing rules".** The lead's self-improvement plan prompt carries its own standing-rules block (`buildSelfImprovePlanPrompt` in `agent/src/prompt.ts`), which the plan checker does not receive. By owner decision the checker brief adds no catalog of those rules. The issue's "the chosen candidate plus the standing rules" is realised instead by the rule's clause that other requirement sources and the rest of the brief apply as before. A plan off the list (none chosen, several chosen, or misstating what its chosen candidate requires) gets the ordinary judgement.
 - **Mixed versions.**
   - Issue and code claims never carry the field, so their prompts are identical across worker versions.
   - A worker released before this change does not recognise the field on a self-improvement claim. It uses the ordinary brief, and its model sees `"lead_kind":"self_improve"` inside the candidate DATA, where the whole-list rule still applies.

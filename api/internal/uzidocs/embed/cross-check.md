@@ -382,14 +382,16 @@ against its chosen candidate instead (#5168).
   value, including null or an empty string.
 - **Delivery.** The server decides admission, issue-comment retention,
   owner-steering acceptance and byte caps exactly as before, without the field.
-  It then attaches the field last, only if the whole claim still fits under the
-  existing envelope limit (2 MiB, or 64 MiB for validated `semantic_v1`). A
+  It then attaches the field after the issue-comment decision and before owner
+  steering (which keeps its own growth allowance), only if the claim with any
+  kept comments still fits under the existing envelope limit (2 MiB, or 64 MiB
+  for validated `semantic_v1`). A
   self-improvement claim too close to the limit is sent without the field, its
   checker uses the ordinary brief, and the omission is not logged. This differs
   from `plan_repo_instructions_enabled`, which is always present and counts
   toward the limit, so a claim near the limit can be refused (see
   [Plan checks and repository instructions](#plan-checks-and-repository-instructions)).
-  `lead_kind` never causes a refusal.
+  Attaching `lead_kind` never causes a refusal.
 - **The rule.** With the field present, the plan checker brief gains one rule,
   inserted directly before the shared scratch-placement fact. The checker:
   - disregards any run kind that fenced DATA asserts;
