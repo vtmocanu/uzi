@@ -47,12 +47,14 @@ def alert_items:
        body: "\(.rule.id // "?") \(.rule.severity // .rule.security_severity_level // ""): \(.most_recent_instance.message.text // .rule.description // "")"});
 def bare_command:
   ((. // "") | ascii_downcase | [splits("\\s+")] | map(select(. != ""))) as $w
-  | ($w | length) >= 2
-    and (($w[1:] | join(" ")) as $cmd
+  | if $w == ["/agentic_review"] then true
+    elif ($w | length) < 2 then false
+    else ($w[1:] | join(" ")) as $cmd
       | if $w[0] == "@coderabbitai" or $w[0] == "@coderabbitai[bot]" then
           any(["review", "full review", "rate limit", "reviews remaining?", "ignore", "pause", "resume"][]; . == $cmd)
         elif $w[0] == "@greptileai" or $w[0] == "@greptile" then $cmd == "review"
-        else false end);
+        else false end
+    end;
 def status_only:
   (.user.login // "") as $u | (.body // "") as $b
   | ($u == "coderabbitai[bot]" and (
