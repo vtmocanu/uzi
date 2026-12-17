@@ -14,7 +14,7 @@
 #            for a person per lib/owner-gate.jq: act on it now
 #   REARM    a claimed run still working: the watch-run.sh line to relaunch. No plan
 #            watermark is passed (any later gate is a new one), except for a plan gate whose
-#            lead is re-planning (is_revising): its newest plan seq, so only the revised plan stops it
+#            lead is re-planning (is_revising): its newest plan_revising seq, so only the revised plan stops it
 #   NEXT     a claimed run that ended, or a claimed PR: re-snapshot with takeover.sh
 #   ORPHANED a claim under this session's name whose owner uuid the registry reports dead
 #            (a restart that changed identity): confirm, then claim it again (no --force;
@@ -58,13 +58,16 @@ while IFS= read -r key; do
     run-*)
       id="${key#run-}"
       run="$(uzi run get "$id" --json 2>/dev/null)" || broken "uzi run get $id failed"
-      # A plan gate whose lead is re-planning: watch for the REVISED plan (min-plan-seq = the
-      # newest plan now), or the poller would stop at once on the old gate.
+      # A plan gate whose lead is re-planning: watch for the REVISED plan, or the poller stops
+      # at once on the old gate. The watermark is the newest plan_revising marker (the server
+      # derives is_revising from it), not the newest plan: a revised plan landing between the
+      # two reads would otherwise be its own watermark and go unseen.
       seq=''
       if jq -e '.status == "awaiting_approval" and .is_revising == true' >/dev/null 2>&1 <<<"$run"; then
         logs="$(uzi run logs "$id" --json 2>/dev/null)" || broken "uzi run logs $id failed"
-        seq="$(jq -rs '[.[] | select(.kind == "plan") | .seq | numbers] | max // 0' <<<"$logs" 2>/dev/null)" \
+        seq="$(jq -rs '[.[] | select(.kind == "plan_revising") | .seq | numbers] | max // empty' <<<"$logs" 2>/dev/null)" \
           || broken "uzi run logs $id: not JSON"
+        [ -n "$seq" ] || broken "uzi run logs $id: re-planning but no plan_revising marker"
       fi
       line="$(jq -r -L "$HERE/lib" --arg k "$key" --arg id "$id" --arg w "$WATCH_RUN" --arg t "$TAKEOVER" \
         --arg repo "$repo" --arg stops "$STOPS" --arg seq "$seq" '

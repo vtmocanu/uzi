@@ -306,6 +306,14 @@ rc=0; out=$(PATH="$WORK/bin:$PATH" bash "$SCRIPT" rid completed,failed,cancelled
 case "$out" in *"STOP=awaiting_approval (revised plan seq=9 > 5)"*"RESULT=stop:awaiting_approval") ;; *) fail "re-plan watch stopped on the old gate: $out";; esac
 [ "$(cat "$WORK/planlog.n")" -eq 4 ] || fail "re-plan watch did not poll through the old gate: reads=$(cat "$WORK/planlog.n") $out"
 
+# 14d. the race: the revised plan (9) already exists when the watcher starts with rearm.sh's
+#      plan_revising watermark (6): it stops at once on plan 9, never ignoring it.
+reset awaiting_approval ok "" '[]'
+printf '%s\n' '{"seq":5,"kind":"plan"}' '{"seq":6,"kind":"plan_revising"}' '{"seq":9,"kind":"plan"}' > "$WORK/logs"
+rc=0; out=$(PATH="$WORK/bin:$PATH" bash "$SCRIPT" rid completed,failed,cancelled,awaiting_approval,awaiting_input,paused,awaiting_followup 0 3 6) || rc=$?
+[ "$rc" -eq 0 ] || fail "race watch: want exit 0, got $rc: $out"
+case "$out" in *"STOP=awaiting_approval (revised plan seq=9 > 6)"*) ;; *) fail "race watch missed plan 9: $out";; esac
+
 # 14b. the defaulted stop set stops on paused too
 reset paused ok "" '[]'
 rc=0; out=$(PATH="$WORK/bin:$PATH" WATCH_ATTENTION_POLLS=0 bash "$SCRIPT" rid "" 0 3) || rc=$?

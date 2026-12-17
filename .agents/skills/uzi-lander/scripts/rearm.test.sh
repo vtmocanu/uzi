@@ -67,9 +67,13 @@ grep -qF 'RESULT=items COUNT=3' <<<"$out" || fail "count: $out"
 claims '[{key:"run-v1",repo:"test/repo",owner:"me",owner_uuid:"u-me",live:"live"}]'
 runs '[{id:"v1",status:"awaiting_approval",is_revising:true,budget_total_seconds:120,budget_used_seconds:60}]'
 run_it
-printf '%s\n' '{"seq":3,"kind":"plan"}' '{"seq":7,"kind":"plan_feedback"}' '{"seq":5,"kind":"plan"}' > "$WORK/logs-v1"
+# The race: the revised plan (9) lands after is_revising was read; the watermark is the
+# plan_revising marker (6), so plan 9 still stops the watcher.
+printf '%s\n' '{"seq":5,"kind":"plan"}' '{"seq":6,"kind":"plan_revising"}' '{"seq":9,"kind":"plan"}' > "$WORK/logs-v1"
 run_it
-grep -qE "^REARM key=run-v1 run=v1 status=awaiting_approval: .* 60 1 '5'\$" <<<"$out" || fail "revising gate not re-armed with its plan watermark: $out"
+grep -qE "^REARM key=run-v1 run=v1 status=awaiting_approval: .* 60 1 '6'\$" <<<"$out" || fail "revising gate not re-armed with its plan_revising watermark: $out"
+printf '%s\n' '{"seq":5,"kind":"plan"}' > "$WORK/logs-v1"; run_it
+[ "$rc" -eq 3 ] || fail "revising gate without a plan_revising marker must fail closed: rc=$rc out=$out"
 rm -f "$WORK/logs-v1"; run_it
 [ "$rc" -eq 3 ] || fail "revising gate with unreadable logs must fail closed: rc=$rc out=$out"
 
