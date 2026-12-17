@@ -2129,3 +2129,172 @@ it("checkpoint: no offer behind a backlog, an unacknowledged optional frame, a t
   assert.equal(emits.seen.length, 0, "spill");
  } finally { emits.restore(); }
 });
+
+// ── issue #5162: a refused unjournaled terminal report from the checker lane ─────────────────────────────────
+// The checker's three terminal sites (the plan and code `completed` after the verdict, and the `failed` report) read
+// no result: a refused or deferred report never throws, so the catch that sends `failed` is not entered. These tests
+// run the REAL WorkerClient over a scripted fetch against a store failed closed (the unjournaled path), so every
+// answer is lifted the way production lifts it. They pin: one fixed warning for a refusal, zero `failed` wires, the
+// fence of the closed batcher on the wire, the controls (stale claim or source, a dropped connection) on their old
+// paths, a held selection turning a later report into a no-op, and a pending policy outcome deferring with no wire.
+const CC_WARN = "outbox: unjournaled terminal report unresolved; holding the outcome and sending no competing one";
+const CC_OUTSTANDING = "outbox: unjournaled terminal outstanding; deferring competing outcome";
+const CC_WINNER_UNAVAILABLE = "outbox: selected terminal winner unavailable; deferring outcome";
+const CC_SENTINEL = "leak-marker-" + "7f3a9c" + "-body-text";
+type CcLine = Record<string, unknown>;
+type CcAnswer = { status: number; body?: unknown } | Error;
+type CcWire = { path: string; body: Record<string, unknown> };
+const ccLines = (lines: unknown[], msg: string): CcLine[] => (lines as CcLine[]).filter((l) => l.msg === msg);
+const ccRun = (status: string, id = "check", extra: Record<string, unknown> = {}) => ({ run: { id, status }, ...extra });
+
+async function ccRefusal(opts: {
+  outbox: Outbox; root: string; stage?: "plan" | "code"; runId?: string; generation?: number;
+  terminal: (call: number) => CcAnswer; failModel?: boolean;
+}) {
+  const stage = opts.stage ?? "plan";
+  const runId = opts.runId ?? "check";
+  const { logger, lines } = recordingLogger();
+  const wires: CcWire[] = [];
+  const landed: Array<{ seq: number }> = [];
+  let terminalCalls = 0;
+  const client = new WorkerClient("http://ack.test", "join-token", "0.1.0-test", logger, {
+    fetch: (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      wires.push({ path: new URL(String(input)).pathname, body });
+      if (body.status !== "completed" && body.status !== "failed") return Response.json(ccRun("running", runId));
+      const answer = opts.terminal(++terminalCalls);
+      if (answer instanceof Error) throw answer;
+      return answer.body === undefined ? new Response(null, { status: answer.status }) : Response.json(answer.body, { status: answer.status });
+    }) as typeof fetch,
+    sleep: async () => {},
+    terminalRetrySchedule: [],
+  }) as any;
+  client.protocolFeatures = ["claim_generation_fence", "terminal_fence"];
+  client.getInputs = async () => ({ inputs: [] });
+  client.postMessages = async (_id: string, batch: Array<{ seq: number }>) => { landed.push(...batch); };
+  client.reportCrossCheckVerdict = async () => {};
+  client.reportCodeCrossCheckVerdict = async () => {};
+  client.releaseCodex = async () => ({ auth_mode: "api_key", access_token: "released-token" });
+  client.getCodeSnapshotCleanup = async () => ({ row_present: false });
+  const git = { ensureClone: async () => "/bare", existingBarePathFor: async () => "/bare",
+    runnerCloneAtCommit: async () => "/checkout", removeRunnerClone: async () => {},
+    readBare: async () => ({ text: "", bytes: Buffer.alloc(0), truncated: false }) } as unknown as GitCache;
+  const c = { ...claim(), run_id: runId, claim_generation: opts.generation ?? 8 };
+  if (stage === "code") c.cross_check = { ...c.cross_check!, stage: "code", round: 1, head_commit: "b".repeat(40),
+    candidate_digest: "c".repeat(64), code_context: { task: "Review" }, guidance_snapshot: "" } as typeof c.cross_check;
+  const model = { run: async (_c: unknown, _co: unknown, _h: unknown, _s: unknown, usage: (p: Record<string, unknown>) => Promise<void>,
+    confirm?: () => void, activity?: { modelStarted(): void }) => {
+    activity?.modelStarted(); confirm?.();
+    await usage({ event: "init" });
+    if (opts.failModel) throw new Error("model exploded");
+    await usage({ event: "result", is_error: false });
+    return stage === "code" ? '{"findings":[]}' : verdict;
+  } };
+  const runner = new CrossCheckRunner(client as WorkerClient, git, logger, { homeRoot: opts.root, pollMs: 1, batchMs: 5,
+    modelTimeoutMs: 5000, outbox: opts.outbox, model: model as never });
+  const terminals = () => wires.filter((w) => w.body.status === "completed" || w.body.status === "failed");
+  return { runner, claim: c, lines, wires, landed, terminals };
+}
+
+const ccRefusals: Array<[string, (id: string) => CcAnswer, string]> = [
+  ["409 messages_pending", (id) => ({ status: 409, body: ccRun("running", id, { reason: "messages_pending" }) }), "messages_pending"],
+  ["409 gap_unrecoverable", (id) => ({ status: 409, body: ccRun("running", id, { reason: "gap_unrecoverable" }) }), "gap_unrecoverable"],
+  ["a thrown 422 whose body carries server text", () => ({ status: 422, body: { error: "refused " + CC_SENTINEL, reason: CC_SENTINEL } }), "not_applied"],
+  // raw 200 answers that never confirm the delivery (applied:false, or no usable confirming shape)
+  ["a 200 with applied:false", (id) => ({ status: 200, body: ccRun("completed", id, { applied: false }) }), "not_applied"],
+  ["a 200 with a non-boolean applied", (id) => ({ status: 200, body: ccRun("completed", id, { applied: "yes" }) }), "malformed_ack"],
+  ["a 200 {\"error\":\"denied\"}", () => ({ status: 200, body: { error: "denied" } }), "malformed_ack"],
+  ["a 200 {}", () => ({ status: 200, body: {} }), "malformed_ack"],
+  ["a 200 {\"run\":{}}", () => ({ status: 200, body: { run: {} } }), "malformed_ack"],
+  ["a 200 naming a foreign run", () => ({ status: 200, body: ccRun("completed", "someone-else") }), "malformed_ack"],
+];
+
+for (const stage of ["plan", "code"] as const) for (const [name, make, refusal] of ccRefusals) {
+  if (stage === "code" && !["409 messages_pending", "a 200 {}"].includes(name)) continue;
+  it("issue #5162 cross-check " + stage + ": a refused unjournaled completion (" + name + ") is logged once and sends no failed", async () => {
+    const { root, outbox } = await r1DisabledStore("empty");
+    try {
+      const h = await ccRefusal({ outbox, root, stage, terminal: () => make("check") });
+      await h.runner.execute(h.claim);
+      assert.deepEqual(h.terminals().map((w) => w.body.status), ["completed"], "one terminal send and no `failed` fallback");
+      const warned = ccLines(h.lines, CC_WARN);
+      assert.equal(warned.length, 1);
+      assert.deepEqual(
+        [warned[0]!.level, warned[0]!.run_id, warned[0]!.claim_generation, warned[0]!.status, warned[0]!.refusal],
+        ["warn", "check", 8, "completed", refusal],
+      );
+      assert.ok(h.landed.length > 0, "the batcher closed with rows");
+      assert.equal(h.terminals()[0]!.body.messages_through_seq, h.landed.at(-1)!.seq, "the wire carries the closed batcher's tail as its fence");
+      assert.equal(JSON.stringify(h.lines).includes(CC_SENTINEL), false, "no log record carries response text");
+      assert.equal(outbox.hasUnjournaledSelection("check", 8), true, "the refused outcome keeps the selection");
+    } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+  });
+}
+
+for (const [name, answer] of [
+  ["a stale claim", { status: 409, body: ccRun("running", "check", { disposition: "stale_claim" }) }],
+  ["a stale revision source", { status: 409, body: ccRun("running", "check", { reason: "stale_revision_source" }) }],
+  ["an already-terminal run", { status: 409, body: ccRun("completed", "check") }],
+  ["an applied report", { status: 200, body: ccRun("completed", "check") }],
+] as Array<[string, CcAnswer]>) {
+  it("issue #5162 cross-check control: " + name + " is delivered and releases the selection", async () => {
+    const { root, outbox } = await r1DisabledStore("empty");
+    try {
+      const h = await ccRefusal({ outbox, root, terminal: () => answer });
+      await h.runner.execute(h.claim);
+      assert.deepEqual(h.terminals().map((w) => w.body.status), ["completed"]);
+      assert.equal(ccLines(h.lines, CC_WARN).length, 0);
+      assert.equal(outbox.hasUnjournaledSelection("check", 8), false);
+    } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+  });
+}
+
+it("issue #5162 cross-check control: a dropped connection still reaches the failed fallback", async () => {
+  const { root, outbox } = await r1DisabledStore("empty");
+  try {
+    const h = await ccRefusal({ outbox, root, terminal: () => new TypeError("fetch failed") });
+    await h.runner.execute(h.claim);
+    assert.deepEqual(h.terminals().map((w) => w.body.status), ["completed", "failed"], "the fallback `failed` is attempted");
+    assert.equal(ccLines(h.lines, CC_WARN).length, 0);
+  } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+});
+
+it("issue #5162 cross-check: a refused failed report is logged once and sends nothing further", async () => {
+  const { root, outbox } = await r1DisabledStore("empty");
+  try {
+    const h = await ccRefusal({ outbox, root, failModel: true,
+      terminal: () => ({ status: 409, body: ccRun("running", "check", { reason: "messages_pending" }) }) });
+    await h.runner.execute(h.claim);
+    assert.deepEqual(h.terminals().map((w) => w.body.status), ["failed"], "the model failed, so the one report is the failed one");
+    const warned = ccLines(h.lines, CC_WARN);
+    assert.equal(warned.length, 1);
+    assert.deepEqual([warned[0]!.status, warned[0]!.refusal], ["failed", "messages_pending"]);
+    assert.equal(h.terminals()[0]!.body.messages_through_seq, h.landed.at(-1)!.seq, "the failed report carries the closed tail too");
+  } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+});
+
+it("issue #5162 cross-check: a later report of the same run and generation is outstanding while a refused one is held", async () => {
+  const { root, outbox } = await r1DisabledStore("empty");
+  try {
+    const h = await ccRefusal({ outbox, root,
+      terminal: () => ({ status: 409, body: ccRun("running", "check", { reason: "messages_pending" }) }) });
+    await h.runner.execute(h.claim);
+    await h.runner.execute(h.claim);
+    assert.equal(h.terminals().length, 1, "the second report neither installs nor sends");
+    assert.equal(ccLines(h.lines, CC_OUTSTANDING).length, 1);
+    assert.equal(ccLines(h.lines, CC_WARN).length, 1, "the deferral warns nothing further");
+  } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+});
+
+it("issue #5162 cross-check: a pending policy outcome defers the completion with no wire", async () => {
+  const { root, outbox } = await r1DisabledStore("empty");
+  try {
+    const current = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    await r1LateEvidence(outbox, "same-policy", current);
+    const h = await ccRefusal({ outbox, root, runId: current, terminal: () => ({ status: 200, body: ccRun("completed", current) }) });
+    await h.runner.execute(h.claim);
+    assert.equal(h.terminals().length, 0, "nothing is sent");
+    assert.equal(ccLines(h.lines, CC_WINNER_UNAVAILABLE).length, 1);
+    assert.equal(ccLines(h.lines, CC_WARN).length, 0);
+  } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+});

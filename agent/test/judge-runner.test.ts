@@ -23,7 +23,7 @@ import type {
   ReviewRequest,
   StateRequest,
 } from "../src/protocol.js";
-import { nullLogger } from "./helpers.js";
+import { nullLogger, recordingLogger } from "./helpers.js";
 import { testOwnedPassHomeRoot } from "./teardown-fixtures.js";
 
 const PASS_HOME_ROOT = testOwnedPassHomeRoot();
@@ -2202,5 +2202,146 @@ for (const mode of r1Modes) it("R1 disabled judge-runner cached empty then " + m
   assert.equal(calls.reviewPosts, 1, "the actual judge posted its result");
   assert.equal(calls.terminalAcks, expected);
 
+  } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+});
+
+// ── issue #5162: a refused unjournaled terminal report is not a completed judge run ─────────────────────────
+// With the store failed closed the judge's `completed` goes out unjournaled. A received refusal must be logged once,
+// leave no `judge run completed` line and trigger no `failed` fallback; a stale claim or source and a dropped
+// connection keep their old paths; a later report for the same run and generation sends nothing while a refused or
+// outstanding unjournaled terminal is held; a pending policy outcome defers the report with no wire at all.
+const REFUSAL_WARN = "outbox: unjournaled terminal report unresolved; holding the outcome and sending no competing one";
+const OUTSTANDING_INFO = "outbox: unjournaled terminal outstanding; deferring competing outcome";
+const WINNER_UNAVAILABLE_INFO = "outbox: selected terminal winner unavailable; deferring outcome";
+const REFUSAL_SENTINEL = "leak-marker-" + "7f3a9c" + "-body-text";
+const REFUSAL_OK_JSON = JSON.stringify({ verdict: "ok", summary: "s", recommendations: [] });
+type RefusalLine = Record<string, unknown>;
+
+type TerminalAnswer = (body: StateRequest, terminalCall: number) => StateAck | Error;
+function refusingClient(answer: TerminalAnswer) {
+  const states: { id: string; body: StateRequest }[] = [];
+  const client = {
+    getTrace: async () => emptyTrace,
+    postReview: async () => undefined,
+    reportState: async (id: string, body: StateRequest): Promise<StateAck> => {
+      states.push({ id, body });
+      if (body.status !== "completed" && body.status !== "failed") return { applied: true, status: "running" };
+      const reply = answer(body, states.filter((s) => s.body.status === "completed" || s.body.status === "failed").length);
+      if (reply instanceof Error) throw reply;
+      return reply;
+    },
+    postMessages: async () => undefined,
+    hasFeature: (f: string) => f === "terminal_fence",
+    getMessageGaps: async () => ({ gaps: [] }),
+  } as unknown as WorkerClient;
+  const terminals = () => states.filter((s) => s.body.status === "completed" || s.body.status === "failed");
+  return { client, states, terminals };
+}
+
+function refusalLines(lines: unknown[], msg: string): RefusalLine[] {
+  return (lines as RefusalLine[]).filter((l) => l.msg === msg);
+}
+
+async function refusalJudge(
+  answer: TerminalAnswer,
+  outbox: Outbox,
+  logger: ReturnType<typeof recordingLogger>["logger"],
+) {
+  const fake = refusingClient(answer);
+  const runner = new JudgeRunner(fake.client, logger, { homeRoot: PASS_HOME_ROOT,
+    queryFn: replyingQueryFn(REFUSAL_OK_JSON), outbox, outboxTerminalMaxBytes: 1 << 20, gapFillMax: 100 });
+  return { ...fake, runner };
+}
+
+const refusedAcks: Array<[string, TerminalAnswer, string]> = [
+  ["409 messages_pending", () => ({ applied: false, status: "running", runId: "judge-1", reason: "messages_pending" }), "messages_pending"],
+  ["409 gap_unrecoverable", () => ({ applied: false, status: "running", runId: "judge-1", reason: "gap_unrecoverable" }), "gap_unrecoverable"],
+  ["a thrown 422 whose body carries server text", () => new RequestError("POST", "/api/worker/runs/judge-1/state", 422, "refused " + REFUSAL_SENTINEL), "not_applied"],
+];
+
+for (const [name, answer, refusal] of refusedAcks) {
+  it("issue #5162 judge: a refused unjournaled completion (" + name + ") is logged once and is not a completed run", async () => {
+    const { root, outbox } = await r1DisabledStore("empty");
+    try {
+      const { logger, lines } = recordingLogger();
+      const { runner, terminals, states } = await refusalJudge(answer, outbox, logger);
+      await runner.execute(judgeClaim({ claim_generation: 8 }));
+      assert.deepEqual(terminals().map((s) => s.body.status), ["completed"], "one terminal send and no `failed` fallback");
+      assert.equal(states.some((s) => s.body.status === "failed"), false);
+      const warned = refusalLines(lines, REFUSAL_WARN);
+      assert.equal(warned.length, 1);
+      assert.deepEqual(
+        [warned[0]!.level, warned[0]!.run_id, warned[0]!.claim_generation, warned[0]!.status, warned[0]!.refusal],
+        ["warn", "judge-1", 8, "completed", refusal],
+      );
+      assert.equal(refusalLines(lines, "judge run completed").length, 0, "no success line for an undelivered completion");
+      assert.equal(refusalLines(lines, "judge post/complete failed").length, 0, "the refusal is not the failure catch");
+      assert.equal(JSON.stringify(lines).includes(REFUSAL_SENTINEL), false, "no log record carries response text");
+      assert.equal(outbox.hasUnjournaledSelection("judge-1", 8), true, "the refused outcome keeps the selection");
+    } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+  });
+}
+
+for (const [name, ack] of [
+  ["a stale claim", { applied: false, status: "running", runId: "judge-1", staleClaim: true }],
+  ["a stale revision source", { applied: false, status: "running", runId: "judge-1", staleRevisionSource: true }],
+  ["an already-terminal run", { applied: false, status: "completed", runId: "judge-1" }],
+  ["an applied report", { applied: true, status: "completed", runId: "judge-1" }],
+] as Array<[string, StateAck]>) {
+  it("issue #5162 judge control: " + name + " is delivered, logged as completed and releases the selection", async () => {
+    const { root, outbox } = await r1DisabledStore("empty");
+    try {
+      const { logger, lines } = recordingLogger();
+      const { runner, terminals } = await refusalJudge(() => ack, outbox, logger);
+      await runner.execute(judgeClaim({ claim_generation: 8 }));
+      assert.deepEqual(terminals().map((s) => s.body.status), ["completed"]);
+      assert.equal(refusalLines(lines, REFUSAL_WARN).length, 0);
+      assert.equal(refusalLines(lines, "judge run completed").length, 1);
+      assert.equal(outbox.hasUnjournaledSelection("judge-1", 8), false);
+    } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+  });
+}
+
+it("issue #5162 judge control: a dropped connection still reaches the failed fallback", async () => {
+  const { root, outbox } = await r1DisabledStore("empty");
+  try {
+    const { logger, lines } = recordingLogger();
+    const { runner, terminals } = await refusalJudge(() => new Error("api unreachable"), outbox, logger);
+    await runner.execute(judgeClaim({ claim_generation: 8 }));
+    assert.deepEqual(terminals().map((s) => s.body.status), ["completed", "failed"], "the fallback `failed` is attempted");
+    assert.equal(refusalLines(lines, REFUSAL_WARN).length, 0);
+    assert.equal(refusalLines(lines, "judge post/complete failed").length, 1);
+    assert.equal(refusalLines(lines, "judge run completed").length, 0);
+  } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+});
+
+it("issue #5162 judge: a later report of the same run and generation is outstanding while a refused one is held", async () => {
+  const { root, outbox } = await r1DisabledStore("empty");
+  try {
+    const { logger, lines } = recordingLogger();
+    const { runner, terminals } = await refusalJudge(
+      () => ({ applied: false, status: "running", runId: "judge-1", reason: "messages_pending" }), outbox, logger);
+    await runner.execute(judgeClaim({ claim_generation: 8 }));
+    await runner.execute(judgeClaim({ claim_generation: 8 }));
+    assert.equal(terminals().length, 1, "the second report neither installs nor sends");
+    assert.equal(refusalLines(lines, OUTSTANDING_INFO).length, 1);
+    assert.equal(refusalLines(lines, REFUSAL_WARN).length, 1, "the deferral warns nothing further");
+    assert.equal(refusalLines(lines, "judge run completed").length, 0);
+  } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+});
+
+it("issue #5162 judge: a pending policy outcome defers the completion with no wire, no success line and no failed", async () => {
+  const { root, outbox } = await r1DisabledStore("empty");
+  try {
+    const current = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    await r1LateEvidence(outbox, "same-policy", current);
+    const { logger, lines } = recordingLogger();
+    const { runner, terminals } = await refusalJudge(() => ({ applied: true, status: "completed", runId: current }), outbox, logger);
+    await runner.execute(judgeClaim({ run_id: current, claim_generation: 8 }));
+    assert.equal(terminals().length, 0, "nothing is sent");
+    assert.equal(refusalLines(lines, WINNER_UNAVAILABLE_INFO).length, 1);
+    assert.equal(refusalLines(lines, REFUSAL_WARN).length, 0);
+    assert.equal(refusalLines(lines, "judge run completed").length, 0);
+    assert.equal(refusalLines(lines, "judge post/complete failed").length, 0);
   } finally { await r1fs.rm(root, { recursive: true, force: true }); }
 });

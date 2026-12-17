@@ -207,6 +207,8 @@ export class IsolatedRunner {
         ? { status: "failed", rate_limit_type: cause.rateLimitType, limit_resets_at: cause.resetsAtMs, claim_generation: generation }
         : { status: "failed", failure_reason: reason.slice(0, MAX_FAILURE_REASON_LEN), claim_generation: generation };
     try {
+      // Issue #5162: the final step, so the result is not read: a refused or deferred `failed` has been logged by
+      // terminal-resolve and nothing further is sent.
       await postTerminalState(this.terminalDeps, this.client, {
         runId,
         claimGeneration: generation,
@@ -312,15 +314,21 @@ export class IsolatedRunner {
         await b.close().catch(() => undefined);
         return;
       }
-      b.emit({ kind: "status", agent: "worker", payload: { text: "research run completed" } });
+      // Issue #5162: said before the report is answered, so it only announces the report; the completion itself is
+      // logged below once the api has confirmed it.
+      b.emit({ kind: "status", agent: "worker", payload: { text: "research finished; reporting the result" } });
       await b.close();
-      await postTerminalState(this.terminalDeps, this.client, {
+      const reported = await postTerminalState(this.terminalDeps, this.client, {
         runId,
         claimGeneration: generation,
         phase: "running",
         messagesThroughSeq: b.currentSeq(),
         body: { status: "completed", claim_generation: generation },
       });
+      // Issue #5162: a refused (`unresolved`) or deferred (`outstanding`, `winner_unavailable`) completion was not
+      // delivered. terminal-resolve already logged it; return before the success line, so no `failed` follows
+      // (the catch below is reached only by a throw, such as a transport failure).
+      if (reported.kind !== "handled") return;
       runLog.info("isolated run completed");
     } catch (err) {
       await source?.stop().catch(() => undefined);

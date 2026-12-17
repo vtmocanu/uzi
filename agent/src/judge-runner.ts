@@ -536,13 +536,17 @@ export class JudgeRunner {
       // then resolve it. Fence 0 — the judge's own trace is a single advisory usage frame that gates
       // no api sub-work. The completion still carries the claim generation (#1247 M2 fix round: a
       // direct report, not the RunRunner stamping closure) so it is fenced not 409'd.
-      await postTerminalState(terminalDeps, this.client, {
+      const reported = await postTerminalState(terminalDeps, this.client, {
         runId: judgeRunId,
         claimGeneration: claim.claim_generation ?? 0,
         phase: "running",
         messagesThroughSeq: 0,
         body: { status: "completed", claim_generation: claim.claim_generation },
       });
+      // Issue #5162: a refused (`unresolved`) or deferred (`outstanding`, `winner_unavailable`) completion was not
+      // delivered. terminal-resolve already logged it; return before the success line, so no `failed` follows
+      // (the catch below is reached only by a throw, such as a transport failure).
+      if (reported.kind !== "handled") return;
       this.log.info("judge run completed", { run_id: judgeRunId, target: targetId, verdict: review.verdict });
     } catch (err) {
       this.log.warn("judge post/complete failed", { run_id: judgeRunId, error: providerScrub(errMessage(err)) });

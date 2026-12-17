@@ -8,13 +8,13 @@ import os from "node:os";
 import path from "node:path";
 
 import { ActiveRunRegistry } from "../src/active-run-registry.js";
-import type { WorkerClient } from "../src/client.js";
+import { RequestError, type WorkerClient } from "../src/client.js";
 import type { Config } from "../src/config.js";
 import type { ChatRunner } from "../src/chat-runner.js";
 import type { IsolatedContext } from "../src/isolated-executor.js";
 import { IsolatedRunner, preflightReason, type IsolatedRunnerOptions } from "../src/isolated-runner.js";
 import type { JudgeRunner } from "../src/judge-runner.js";
-import type { ChatClaimResponse, ClaimResponse, StateRequest } from "../src/protocol.js";
+import type { ChatClaimResponse, ClaimResponse, StateAck, StateRequest } from "../src/protocol.js";
 import type { ReviewRunner } from "../src/review-runner.js";
 import type { RunRunner } from "../src/runner.js";
 import { JobRunner } from "../src/job-runner.js";
@@ -646,4 +646,150 @@ describe("preflightReason: provider mode (PRD #4322 M3)", () => {
     assert.match(preflightReason(isolatedClaim({ secrets: { forge_pat: "" } as never }), mode) ?? "", /no Anthropic OAuth token/);
     assert.equal(preflightReason(isolatedClaim(), mode), undefined);
   });
+});
+
+// ── issue #5162: a refused unjournaled terminal report is not a completed research run ──────────────────────
+// With the store failed closed the run's `completed` goes out unjournaled. A received refusal is logged once, leaves
+// no `isolated run completed` line and triggers no `failed` fallback; the feed only announces that the result is
+// being reported (it never says the run completed); a stale claim or source and a dropped connection keep their old
+// paths; a later report of the same run and generation sends nothing while a refused one is held; a pending policy
+// outcome defers with no wire.
+const REFUSAL_WARN = "outbox: unjournaled terminal report unresolved; holding the outcome and sending no competing one";
+const OUTSTANDING_INFO = "outbox: unjournaled terminal outstanding; deferring competing outcome";
+const WINNER_UNAVAILABLE_INFO = "outbox: selected terminal winner unavailable; deferring outcome";
+const REFUSAL_SENTINEL = "leak-marker-" + "7f3a9c" + "-body-text";
+const FEED_REPORTING = "research finished; reporting the result";
+type RefusalLine = Record<string, unknown>;
+type TerminalAnswer = (runId: string) => StateAck | Error;
+
+function refusalLines(lines: unknown[], msg: string): RefusalLine[] {
+  return (lines as RefusalLine[]).filter((l) => l.msg === msg);
+}
+
+function refusalIsolated(answer: TerminalAnswer, outbox: Outbox) {
+  const states: StateRequest[] = [];
+  const feed: string[] = [];
+  const client = {
+    reportState: async (runId: string, body: StateRequest): Promise<StateAck> => {
+      states.push(body);
+      if (body.status !== "completed" && body.status !== "failed") return { applied: true, status: "running" };
+      const reply = answer(runId);
+      if (reply instanceof Error) throw reply;
+      return reply;
+    },
+    postMessages: async (_runId: string, messages: Array<{ payload?: { text?: unknown } }>) => {
+      for (const m of messages) if (typeof m.payload?.text === "string") feed.push(m.payload.text);
+      return {};
+    },
+    hasFeature: () => false,
+  } as unknown as WorkerClient;
+  const { logger, lines } = recordingLogger();
+  const ran: IsolatedContext[] = [];
+  // `runner` pins a null logger, so build with the recording one over the same options.
+  const recorded = new IsolatedRunner(client, logger, {
+    dataDir, fetcherUrl: "https://uzi-fetcher.test:8443", fetcherCaFile: caFile, batchMs: 5, makeSource: noCancel(),
+    splitActive: false, executor: { run: async (ctx) => { ran.push(ctx); } },
+    outbox, outboxTerminalMaxBytes: 1 << 20, gapFillMax: 100,
+  });
+  const terminals = () => states.filter((s) => s.status === "completed" || s.status === "failed");
+  return { runner: recorded, states, feed, lines, terminals, ran };
+}
+
+const refusedAcks: Array<[string, TerminalAnswer, string]> = [
+  ["409 messages_pending", (id) => ({ applied: false, status: "running", runId: id, reason: "messages_pending" }), "messages_pending"],
+  ["409 gap_unrecoverable", (id) => ({ applied: false, status: "running", runId: id, reason: "gap_unrecoverable" }), "gap_unrecoverable"],
+  ["a thrown 422 whose body carries server text", (id) => new RequestError("POST", `/api/worker/runs/${id}/state`, 422, "refused " + REFUSAL_SENTINEL), "not_applied"],
+];
+
+for (const [name, answer, refusal] of refusedAcks) {
+  it("issue #5162 isolated: a refused unjournaled completion (" + name + ") is logged once and is not a completed run", async () => {
+    const { root, outbox } = await r1DisabledStore("empty");
+    try {
+      const { runner: r, lines, terminals, feed } = refusalIsolated(answer, outbox);
+      await r.execute(isolatedClaim({ claim_generation: 8 }));
+      assert.deepEqual(terminals().map((s) => s.status), ["completed"], "one terminal send and no `failed` fallback");
+      const warned = refusalLines(lines, REFUSAL_WARN);
+      assert.equal(warned.length, 1);
+      assert.deepEqual(
+        [warned[0]!.level, warned[0]!.run_id, warned[0]!.claim_generation, warned[0]!.status, warned[0]!.refusal],
+        ["warn", "iso-1", 8, "completed", refusal],
+      );
+      assert.equal(refusalLines(lines, "isolated run completed").length, 0, "no success line for an undelivered completion");
+      assert.equal(refusalLines(lines, "isolated run failed").length, 0, "the refusal is not the failure catch");
+      assert.deepEqual(feed.filter((t) => /research/.test(t)), [FEED_REPORTING], "the feed only announces the report");
+      assert.equal(feed.some((t) => t === "research run completed"), false, "the retired literal is gone");
+      assert.equal(JSON.stringify([lines, feed]).includes(REFUSAL_SENTINEL), false, "no log record or feed line carries response text");
+      assert.equal(outbox.hasUnjournaledSelection("iso-1", 8), true, "the refused outcome keeps the selection");
+    } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+  });
+}
+
+for (const [name, make] of [
+  ["a stale claim", (id: string): StateAck => ({ applied: false, status: "running", runId: id, staleClaim: true })],
+  ["a stale revision source", (id: string): StateAck => ({ applied: false, status: "running", runId: id, staleRevisionSource: true })],
+  ["an already-terminal run", (id: string): StateAck => ({ applied: false, status: "completed", runId: id })],
+  ["an applied report", (id: string): StateAck => ({ applied: true, status: "completed", runId: id })],
+] as Array<[string, (id: string) => StateAck]>) {
+  it("issue #5162 isolated control: " + name + " is delivered, logged as completed and releases the selection", async () => {
+    const { root, outbox } = await r1DisabledStore("empty");
+    try {
+      const { runner: r, lines, terminals } = refusalIsolated(make, outbox);
+      await r.execute(isolatedClaim({ claim_generation: 8 }));
+      assert.deepEqual(terminals().map((s) => s.status), ["completed"]);
+      assert.equal(refusalLines(lines, REFUSAL_WARN).length, 0);
+      assert.equal(refusalLines(lines, "isolated run completed").length, 1);
+      assert.equal(outbox.hasUnjournaledSelection("iso-1", 8), false);
+    } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+  });
+}
+
+it("issue #5162 isolated: the feed announces the report, never a completion the api has not confirmed", async () => {
+  const { root, outbox } = await r1DisabledStore("empty");
+  try {
+    const { runner: r, feed } = refusalIsolated((id) => ({ applied: true, status: "completed", runId: id }), outbox);
+    await r.execute(isolatedClaim({ claim_generation: 8 }));
+    assert.ok(feed.includes(FEED_REPORTING), "the feed line says the result is being reported");
+    assert.equal(feed.includes("research run completed"), false, "the retired completion literal is not emitted");
+  } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+});
+
+it("issue #5162 isolated control: a dropped connection still reaches the failed fallback", async () => {
+  const { root, outbox } = await r1DisabledStore("empty");
+  try {
+    const { runner: r, lines, terminals } = refusalIsolated(() => new Error("api unreachable"), outbox);
+    await r.execute(isolatedClaim({ claim_generation: 8 }));
+    assert.deepEqual(terminals().map((s) => s.status), ["completed", "failed"], "the fallback `failed` is attempted");
+    assert.equal(refusalLines(lines, REFUSAL_WARN).length, 0);
+    assert.equal(refusalLines(lines, "isolated run failed").length, 1);
+    assert.equal(refusalLines(lines, "isolated run completed").length, 0);
+  } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+});
+
+it("issue #5162 isolated: a later report of the same run and generation is outstanding while a refused one is held", async () => {
+  const { root, outbox } = await r1DisabledStore("empty");
+  try {
+    const { runner: r, lines, terminals } = refusalIsolated(
+      (id) => ({ applied: false, status: "running", runId: id, reason: "messages_pending" }), outbox);
+    await r.execute(isolatedClaim({ claim_generation: 8 }));
+    await r.execute(isolatedClaim({ claim_generation: 8 }));
+    assert.equal(terminals().length, 1, "the second report neither installs nor sends");
+    assert.equal(refusalLines(lines, OUTSTANDING_INFO).length, 1);
+    assert.equal(refusalLines(lines, REFUSAL_WARN).length, 1, "the deferral warns nothing further");
+    assert.equal(refusalLines(lines, "isolated run completed").length, 0);
+  } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+});
+
+it("issue #5162 isolated: a pending policy outcome defers the completion with no wire, no success line and no failed", async () => {
+  const { root, outbox } = await r1DisabledStore("empty");
+  try {
+    const current = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    await r1LateEvidence(outbox, "same-policy", current);
+    const { runner: r, lines, terminals } = refusalIsolated((id) => ({ applied: true, status: "completed", runId: id }), outbox);
+    await r.execute(isolatedClaim({ run_id: current, claim_generation: 8 }));
+    assert.equal(terminals().length, 0, "nothing is sent");
+    assert.equal(refusalLines(lines, WINNER_UNAVAILABLE_INFO).length, 1);
+    assert.equal(refusalLines(lines, REFUSAL_WARN).length, 0);
+    assert.equal(refusalLines(lines, "isolated run completed").length, 0);
+    assert.equal(refusalLines(lines, "isolated run failed").length, 0);
+  } finally { await r1fs.rm(root, { recursive: true, force: true }); }
 });

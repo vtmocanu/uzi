@@ -8,7 +8,9 @@
 //   journalAndResolveTerminal — the write-ahead helper each terminal SITE calls: canonicalise the
 //   body ONCE, journal it (so the outcome is durable before it is first sent), then resolve it. On
 //   `reserve_exhausted` (the terminal-sized reserve could not admit it) the outcome is sent
-//   UNJOURNALED with an error log, never a silent drop (SC2).
+//   UNJOURNALED with an error log, never a silent drop (SC2). Issue #5162: that unjournaled send's ACK is
+//   classified, not discarded. A refusal or an answer that does not confirm the run leaves the outcome
+//   UNRESOLVED (typed code, one warning, the unjournaled selection held so no competing outcome is sent).
 //
 //   resolvePendingTerminal — the REUSABLE resolve primitive (M4 also calls it at boot): read the
 //   journal, send the canonical bytes (adding the `messages_through_seq` fence ONLY when the api
@@ -29,14 +31,27 @@
 // a direct client.reportState in the judge/review lanes and at M4 boot), so the same primitive
 // serves every terminal producer without importing the runner.
 
-import { isStrict404Body, RequestError, type WorkerClient } from "./client.js";
+import {
+  isResponseBodyOverflow,
+  isStrict404Body,
+  isTransientStatus,
+  RequestError,
+  stateAckEvidence,
+  type TerminalRefusalCode,
+  type WorkerClient,
+} from "./client.js";
 import { resolvePolicyOutcome, type CurrentPolicyAuthority } from "./policy-resolve.js";
 import { WORKER_API_PREFIX } from "./protocol.js";
 import type { Logger } from "./log.js";
 import type { Outbox, ReportRetirementContext } from "./outbox.js";
 import { canonicalizeTerminalBody } from "./outbox.js";
 import type { MessageGapsResponse, OutgoingMessage, StateAck, StateRequest } from "./protocol.js";
+import { KNOWN_RUN_STATUSES } from "./recovery.js";
 import { errMessage } from "./util.js";
+
+// Issue #5162: the typed unresolved-terminal error lives beside the other report errors in client.ts (this module
+// imports client.ts, never the reverse); it is re-exported here so a terminal-report caller reads one module.
+export { TerminalReportUnresolvedError, type TerminalRefusalCode } from "./client.js";
 
 /** Terminal server statuses settle the outcome, while custody can still defer journal retirement. */
 const TERMINAL_STATUSES: ReadonlySet<string> = new Set(["completed", "failed", "cancelled"]);
@@ -111,24 +126,125 @@ export function makeTerminalOutboxDeps(
  * through the RunRunner reportState choke point), so the send is `client.reportState(runId, body)`.
  * They journal their terminal STATE only, NEVER the verdict/review POST (D6) — the caller posts the
  * verdict separately, before this, and never through this path.
+ *
+ * Issue #5162: the result says whether the outcome was delivered. `handled` is a journaled outcome, a send the
+ * api confirmed (applied, a stale claim or source, an already-terminal run), or the un-wired `!deps` send, which
+ * stays unclassified (it mirrors the no-outbox send, out of scope). `unresolved` is a report the api received and
+ * refused or answered without confirming this run, with the typed code; `outstanding` and `winner_unavailable`
+ * are competing calls that neither installed nor sent. A caller must not log a success, settle anything or send
+ * a competing outcome for any of the three non-`handled` kinds.
  */
 export async function postTerminalState(
   deps: TerminalOutboxDeps | undefined,
   client: Pick<WorkerClient, "reportState">,
   args: { runId: string; claimGeneration: number; phase: string; messagesThroughSeq: number; body: StateRequest },
-): Promise<void> {
+): Promise<TerminalPostResult> {
   const send: SendTerminalState = (b, sig) => client.reportState(args.runId, b, sig);
   if (!deps) {
     await send(args.body);
-    return;
+    return { kind: "handled" };
   }
-  await journalAndResolveTerminal(deps, {
+  return journalAndResolveTerminal(deps, {
     runId: args.runId,
     claimGeneration: args.claimGeneration,
     phase: args.phase,
     messagesThroughSeq: args.messagesThroughSeq,
     body: args.body,
     send,
+  });
+}
+
+/** Issue #5162: what a write-ahead terminal call settled (see {@link postTerminalState}). */
+export type TerminalPostResult =
+  | { kind: "handled" }
+  | { kind: "unresolved"; refusal: TerminalRefusalCode }
+  | { kind: "outstanding" }
+  | { kind: "winner_unavailable" };
+
+/** Issue #5162: how an unjournaled terminal send ended, for the reserve-exhausted path only. `applied`,
+ *  `stale_claim`, `stale_source` and `already_terminal` are resolved (the api answered for this run); `unresolved`
+ *  carries the typed refusal and keeps the outcome open. */
+export type UnjournaledTerminalOutcome =
+  | { kind: "applied" }
+  | { kind: "stale_claim" }
+  | { kind: "stale_source" }
+  | { kind: "already_terminal"; status: string }
+  | { kind: "unresolved"; refusal: TerminalRefusalCode };
+
+const unresolved = (refusal: TerminalRefusalCode): UnjournaledTerminalOutcome => ({ kind: "unresolved", refusal });
+
+/**
+ * Issue #5162: classify the ACK of an UNJOURNALED terminal report, evaluated top to bottom. Free text and a bare
+ * HTTP status prove nothing: only an answer that names THIS run confirms it. `ack.applied` alone cannot say, since
+ * for a modelled ACK it is `status === 200`, so the 200 body's own `applied` field is read through
+ * {@link stateAckEvidence}.
+ *
+ *  1. a 200 whose `applied` is present and not a boolean: `malformed_ack`; a 200 with `applied:false`: `not_applied`.
+ *  2. a 200 (or the unmodelled 2xx, which carries no run id) must confirm the run: `run.id` equal, ignoring case, to
+ *     `runId` and `run.status` in {@link KNOWN_RUN_STATUSES}, else `malformed_ack`; one that also carries a stale or
+ *     `messages_pending` / `gap_unrecoverable` marker contradicts itself (`malformed_ack`); otherwise `applied`.
+ *  3. a non-200 naming a foreign run is `malformed_ack`; `staleClaim` / `staleRevisionSource` resolve as
+ *     `stale_claim` / `stale_source`; `messages_pending` / `gap_unrecoverable` stay unresolved with that code; a
+ *     terminal status resolves as `already_terminal` only with this run's id (no id: `malformed_ack`); anything
+ *     else (including the `{applied:false, status:undefined}` an unmodelled 4xx with terminal text returns) is
+ *     `not_applied`.
+ */
+export function classifyUnjournaledTerminalAck(ack: StateAck, runId: string): UnjournaledTerminalOutcome {
+  const evidence = stateAckEvidence(ack);
+  if (evidence.malformedApplied) return unresolved("malformed_ack");
+  if (evidence.explicitUnapplied) return unresolved("not_applied");
+  const sameRun = typeof ack.runId === "string" && ack.runId.toLowerCase() === runId.toLowerCase();
+  if (ack.applied) {
+    if (!sameRun || ack.status === undefined || !KNOWN_RUN_STATUSES.has(ack.status)) return unresolved("malformed_ack");
+    if (ack.staleClaim || ack.staleRevisionSource || ack.reason === "messages_pending" || ack.reason === "gap_unrecoverable")
+      return unresolved("malformed_ack");
+    return { kind: "applied" };
+  }
+  if (ack.runId !== undefined && !sameRun) return unresolved("malformed_ack");
+  if (ack.staleClaim) return { kind: "stale_claim" };
+  if (ack.staleRevisionSource) return { kind: "stale_source" };
+  if (ack.reason === "messages_pending" || ack.reason === "gap_unrecoverable") return unresolved(ack.reason);
+  if (ack.status !== undefined && TERMINAL_STATUSES.has(ack.status))
+    return sameRun ? { kind: "already_terminal", status: ack.status } : unresolved("malformed_ack");
+  return unresolved("not_applied");
+}
+
+/**
+ * Issue #5162: classify a THROWN unjournaled terminal send. Only a received refusal is classified; every other
+ * throw (network loss, a timeout, an abort, a 5xx, 408 or 429 after the client's bounded retries, a status-0
+ * transport `RequestError`) returns `undefined`, so today's fallback path runs for it.
+ *  - a stale-claim 409 resolves as `stale_claim` (defensive: the client returns a `/state` 409 and never throws it);
+ *  - the api's "run not owned" 404 stays unresolved as `not_applied`, as the journaled path keeps that case open;
+ *  - any other 4xx that is not transient (408 and 429 are) is unresolved `not_applied`, `StateReportUnappliedError`
+ *    included;
+ *  - a response body that overflowed its cap is a received but unreadable answer: unresolved `malformed_ack`.
+ */
+export function classifyThrownTerminalRefusal(err: unknown, runId: string): UnjournaledTerminalOutcome | undefined {
+  if (isResponseBodyOverflow(err)) return unresolved("malformed_ack");
+  if (isStaleClaimRefusal(err)) return { kind: "stale_claim" };
+  if (isRunNotOwnedStateRefusal(err, runId)) return unresolved("not_applied");
+  if (err instanceof RequestError && err.status >= 400 && !isTransientStatus(err.status)) return unresolved("not_applied");
+  return undefined;
+}
+
+/** Issue #5162: whether a classified unjournaled outcome lets the caller settle delivery-dependent custody. Only an
+ *  applied report, or an already-terminal run whose status is the one submitted, does; a run that is terminal in
+ *  another status (a `completed` answered by `cancelled`), a stale claim or source, and an unresolved refusal do not. */
+export function unjournaledCustodyAllowed(outcome: UnjournaledTerminalOutcome, submitted: string): boolean {
+  return outcome.kind === "applied" || (outcome.kind === "already_terminal" && outcome.status === submitted);
+}
+
+/** Issue #5162: the ONE warning an unresolved unjournaled terminal report logs. Fixed text and typed fields only:
+ *  never a reason, a response body or an error message from the api, since any of them can echo a credential. */
+export function warnUnjournaledTerminalUnresolved(
+  log: Logger,
+  fields: { runId: string; claimGeneration: number; status: string; refusal: TerminalRefusalCode },
+): void {
+  log.warn("outbox: unjournaled terminal report unresolved; holding the outcome and sending no competing one", {
+    run_id: fields.runId,
+    claim_generation: fields.claimGeneration,
+    status: fields.status,
+    refusal: fields.refusal,
   });
 }
 
@@ -173,7 +289,7 @@ export async function journalAndResolveTerminal(
     send: SendTerminalState;
     signal?: AbortSignal;
   },
-): Promise<void> {
+): Promise<TerminalPostResult> {
   const { runId, claimGeneration, phase, messagesThroughSeq, body, send, signal } = args;
   // #1539: the write-ahead install and the send/resolve are now the two exported primitives
   // {@link installTerminalWriteAhead} / {@link sendUnjournaledTerminal} + {@link resolvePendingTerminal},
@@ -181,13 +297,55 @@ export async function journalAndResolveTerminal(
   // permanent-failure hook's abort-then-reap, RunRunner.journalAndSendTerminal) can. This helper keeps
   // the write-ahead flow for its direct callers (postTerminalState, the terminal-resolve tests):
   // install → resolvePendingTerminal, fallback → sendUnjournaledTerminal, or deferral without a send.
-  const installed = await installTerminalWriteAhead(deps, { runId, claimGeneration, phase, messagesThroughSeq, body });
-  if (!installed.journaled && "deferred" in installed) return;
+  // Issue #5162: every caller of this helper opts in to the unjournaled selection, so a competing call for the same
+  // run and generation defers while this one's unjournaled send is outstanding or refused.
+  const installed = await installTerminalWriteAhead(deps, {
+    runId, claimGeneration, phase, messagesThroughSeq, body, selectUnjournaled: true,
+  });
+  if (!installed.journaled && "deferred" in installed)
+    return installed.outstanding === true ? { kind: "outstanding" } : { kind: "winner_unavailable" };
   if (!installed.journaled) {
-    await sendUnjournaledTerminal(deps, installed.canonical, messagesThroughSeq, send, signal);
-    return;
+    // The selection (when the outbox recorded one) stays held only while the outcome is unresolved. A resolved
+    // outcome releases it, and so does any throw this module cannot classify: that is today's transport-error
+    // path, where the caller's fallback `failed` must be able to install and send as before.
+    const selection = installed.selection;
+    let keepSelection = false;
+    try {
+      const outcome = await sendAndClassifyUnjournaledTerminal(deps, installed.canonical, runId, messagesThroughSeq, send, signal);
+      if (outcome.kind !== "unresolved") return { kind: "handled" };
+      keepSelection = true;
+      warnUnjournaledTerminalUnresolved(deps.log, {
+        runId, claimGeneration, status: typeof body.status === "string" ? body.status : "unknown", refusal: outcome.refusal,
+      });
+      return { kind: "unresolved", refusal: outcome.refusal };
+    } finally {
+      if (selection !== undefined && !keepSelection) deps.outbox.releaseUnjournaledSelection(runId, claimGeneration, selection);
+    }
   }
   await resolvePendingTerminal(deps, { runId, claimGeneration, send, signal });
+  return { kind: "handled" };
+}
+
+/** Send an unjournaled terminal and classify how it ended: a returned ACK through
+ *  {@link classifyUnjournaledTerminalAck}, a thrown received refusal through {@link classifyThrownTerminalRefusal}.
+ *  Any other throw propagates unchanged. */
+async function sendAndClassifyUnjournaledTerminal(
+  deps: TerminalOutboxDeps,
+  canonical: Record<string, unknown>,
+  runId: string,
+  messagesThroughSeq: number,
+  send: SendTerminalState,
+  signal?: AbortSignal,
+): Promise<UnjournaledTerminalOutcome> {
+  let ack: StateAck;
+  try {
+    ack = await sendUnjournaledTerminal(deps, canonical, messagesThroughSeq, send, signal);
+  } catch (err) {
+    const refused = classifyThrownTerminalRefusal(err, runId);
+    if (refused === undefined) throw err;
+    return refused;
+  }
+  return classifyUnjournaledTerminalAck(ack, runId);
 }
 
 /**
@@ -203,17 +361,52 @@ export async function journalAndResolveTerminal(
  * `{journaled:false, canonical}` so the caller sends the canonical body UNJOURNALED via
  * {@link sendUnjournaledTerminal} — never a silent drop. An unavailable selected winner returns
  * `{journaled:false, deferred:true}` so callers preserve it without sending a competing outcome.
+ *
+ * Issue #5162: `selectUnjournaled` is the caller's opt-in to the unjournaled selection (see `Outbox`'s
+ * `unjournaledSelections`). An opted-in `reserve_exhausted` install records the selection under the run lock and
+ * returns its token as `selection` on the `{journaled:false, canonical}` result, so the caller keeps it while its
+ * send is outstanding or unresolved and releases it otherwise; every other return carries none, and the selection
+ * a deferral would have left is released here first. A call that meets a selection already held (an earlier
+ * unjournaled terminal of the same run and generation, outstanding or refused) defers with `outstanding:true`, and
+ * neither installs nor sends. Without the opt-in a reserve-exhausted install records nothing.
  */
 export async function installTerminalWriteAhead(
   deps: TerminalOutboxDeps,
-  args: { runId: string; claimGeneration: number; phase: string; messagesThroughSeq: number; body: StateRequest },
-): Promise<{ journaled: true } | { journaled: false; deferred: true } | { journaled: false; canonical: Record<string, unknown> }> {
+  args: {
+    runId: string; claimGeneration: number; phase: string; messagesThroughSeq: number; body: StateRequest;
+    selectUnjournaled?: true;
+  },
+): Promise<
+  | { journaled: true }
+  | { journaled: false; deferred: true; outstanding?: true }
+  | { journaled: false; canonical: Record<string, unknown>; selection?: symbol }
+> {
   const { outbox, terminalMaxBytes, log } = deps;
   const { runId, claimGeneration, phase, messagesThroughSeq, body } = args;
   const canonical = canonicalizeTerminalBody(body as unknown as Record<string, unknown>, terminalMaxBytes);
-  const result = await outbox.journalTerminal(runId, claimGeneration, phase, messagesThroughSeq, canonical);
+  const result = args.selectUnjournaled === true
+    ? await outbox.journalTerminal(runId, claimGeneration, phase, messagesThroughSeq, canonical, "terminal", { selectUnjournaled: true })
+    : await outbox.journalTerminal(runId, claimGeneration, phase, messagesThroughSeq, canonical);
   if (!result.journaled) {
-    if (result.reason === "winner_unavailable" || await outbox.hasPendingPolicyOutcome(runId)) {
+    if (result.reason === "unjournaled_selection") {
+      // An unjournaled terminal of this run and generation is outstanding or refused: this competing outcome neither
+      // installs nor sends, and it takes no selection of its own.
+      log.info("outbox: unjournaled terminal outstanding; deferring competing outcome", {});
+      return { journaled: false, deferred: true, outstanding: true };
+    }
+    const selection = result.reason === "reserve_exhausted" ? result.selection : undefined;
+    const release = (): void => {
+      if (selection !== undefined) outbox.releaseUnjournaledSelection(runId, claimGeneration, selection);
+    };
+    let deferred: boolean;
+    try {
+      deferred = result.reason === "winner_unavailable" || await outbox.hasPendingPolicyOutcome(runId);
+    } catch (err) {
+      release();
+      throw err;
+    }
+    if (deferred) {
+      release();
       log.info("outbox: selected terminal winner unavailable; deferring outcome", {});
       return { journaled: false, deferred: true };
     }
@@ -225,7 +418,7 @@ export async function installTerminalWriteAhead(
       claim_generation: claimGeneration,
       status: typeof canonical.status === "string" ? canonical.status : "unknown",
     });
-    return { journaled: false, canonical };
+    return selection === undefined ? { journaled: false, canonical } : { journaled: false, canonical, selection };
   }
   // The outcome is now DURABLE on disk (before its first send). Emitted on the success path so an
   // observer can tell the terminal has been journaled write-ahead — the e2e outbox phase (case 3/4/5)
@@ -245,7 +438,8 @@ export async function installTerminalWriteAhead(
  * send the already-canonical body with the fence when advertised. Byte-for-byte today's
  * `send(withTerminalFence(...))`, split out so both {@link journalAndResolveTerminal} and
  * RunRunner.journalAndSendTerminal reuse it. A throw propagates to the caller (the executor catch
- * finds NO journal and takes today's fallback).
+ * finds NO journal and takes today's fallback). Issue #5162: it returns the raw ACK, which the caller
+ * classifies ({@link classifyUnjournaledTerminalAck}); the base discarded it.
  */
 export async function sendUnjournaledTerminal(
   deps: TerminalOutboxDeps,
@@ -253,8 +447,8 @@ export async function sendUnjournaledTerminal(
   messagesThroughSeq: number,
   send: SendTerminalState,
   signal?: AbortSignal,
-): Promise<void> {
-  await send(withTerminalFence(deps, canonical, messagesThroughSeq), signal);
+): Promise<StateAck> {
+  return send(withTerminalFence(deps, canonical, messagesThroughSeq), signal);
 }
 
 /**

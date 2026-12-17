@@ -808,7 +808,10 @@ const ADVICE_FAILURE_REASON_LEN = 500;
  *  sweep excludes judge runs, fact 12). NEVER the verdict/review POST — the caller posts that
  *  separately, before this. The message fence is 0: a judge/review trace is a single advisory usage
  *  frame that never gates api sub-work, so no fence is needed and none can strand the outcome.
- *  Undefined (a test without spill, or a store that failed closed) ⇒ today's un-journaled report.
+ *  Undefined (a test without spill, or no outbox wired) ⇒ today's un-journaled, unclassified report. A store that
+ *  is wired but unusable (disabled, not writable, full) still takes the write-ahead path, reaches reserve
+ *  exhaustion and sends the report unjournaled; issue #5162 classifies that send's answer, so a refused or
+ *  unconfirmed `failed` is logged once by terminal-resolve and the result, the final step here, is not read.
  *
  *  `scrub` (issue #4574, provider judge only) removes the gateway key's forms from the reported
  *  failure_reason and from the log line's error text; absent, both are byte-identical to before. */
@@ -837,6 +840,7 @@ export async function safeReportFailed(
             failure_reason: (scrub ? scrub(reason) : reason).slice(0, ADVICE_FAILURE_REASON_LEN),
             claim_generation: claimGeneration,
           };
+    // The result is deliberately not read (see the contract above): nothing follows the report.
     await postTerminalState(terminalDeps, client, {
       runId,
       claimGeneration: claimGeneration ?? 0,
