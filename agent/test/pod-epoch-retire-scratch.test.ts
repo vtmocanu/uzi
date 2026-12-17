@@ -9,7 +9,6 @@ import { execFileSync, spawn, type ChildProcess, type StdioOptions } from "node:
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { readFile } from "node:fs/promises";
@@ -32,6 +31,7 @@ import type { Logger } from "../src/log.js";
 import { makeFixture, type Fixture } from "./fixture-repo.js";
 import { noProofReseed, nullLogger, testGitCacheOptions } from "./helpers.js";
 import { ENABLE_RETIRE_FOR_TEST } from "./pod-epoch-reclaim-support.js";
+import { listenUnix, shortUnixSocket } from "./unix-socket.js";
 
 const bytes = await readFile(new URL("../../fixtures/pod-epoch/v2/positive.json", import.meta.url));
 const evidence = JSON.parse(bytes.toString());
@@ -1371,12 +1371,11 @@ describe("the pre-effect steps are bounded by the phase window less the settleme
   });
 
   it("a real daemon socket that never answers, aborted at the step deadline, settles inside the reserve with the socket closed", STEP, async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "retire-docker-"));
-    const sock = path.join(dir, "d.sock");
+    const { socket: sock, dispose } = shortUnixSocket();
     let accepted = 0, closed = 0;
     const sockets = new Set<net.Socket>();
     const server = net.createServer(c => { accepted++; sockets.add(c); c.resume(); c.on("error", () => undefined); c.on("close", () => { closed++; }); });
-    await new Promise<void>(resolve => server.listen(sock, resolve));
+    try { await listenUnix(server, sock); } catch (err) { dispose(); throw err; }
     try {
       const window = 1_500;
       const signal = AbortSignal.any([new AbortController().signal, AbortSignal.timeout(window)]);
@@ -1396,7 +1395,7 @@ describe("the pre-effect steps are bounded by the phase window less the settleme
     } finally {
       for (const c of sockets) c.destroy();
       await new Promise<void>(resolve => server.close(() => resolve()));
-      fs.rmSync(dir, { recursive: true, force: true });
+      dispose();
     }
   });
 
