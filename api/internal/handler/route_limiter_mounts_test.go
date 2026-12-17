@@ -628,6 +628,7 @@ var wantRouteMounts = []routeMount{
 	{"GET", "/api/evals/compare", noLimiter},
 	{"PUT", "/api/evals/weights", noLimiter},
 	{"POST", "/api/evals/{id}/cancel", noLimiter},
+	{"POST", "/api/evals/{id}/extend", noLimiter},
 	{"DELETE", "/api/evals/{id}", noLimiter},
 	{"GET", "/api/runs/", noLimiter},
 	{"GET", "/api/runs/{id}", noLimiter},
@@ -700,6 +701,7 @@ var wantRouteMounts = []routeMount{
 	{"GET", "/api/worker/runs/{id}/forge/merge-requests/{iid}", noLimiter},
 	{"GET", "/api/worker/runs/{id}/forge/pipelines/{pipeline_id}/jobs", noLimiter},
 	{"GET", "/api/worker/runs/{id}/inputs", noLimiter},
+	{"GET", "/api/worker/runs/{id}/eval-wall", noLimiter},
 	{"GET", "/api/worker/runs/{id}/memory", noLimiter},
 	{"GET", "/api/worker/runs/{id}/decisions-memo", noLimiter},
 	{"GET", "/api/worker/runs/{id}/interrupted-calls", noLimiter},
@@ -1008,6 +1010,7 @@ var wantRouteMounts = []routeMount{
 	// the worker's own run; the coordinated refresher bounds contention itself and neither
 	// touches the forge → noLimiter, matching the other worker /runs/{id}/... writes.
 	// Worker-only transactional reservation/history writes; no forge or token spend.
+	{"POST", "/api/worker/runs/{id}/eval-wall", noLimiter},
 	{"POST", "/api/worker/runs/{id}/memory/reserve", noLimiter},
 	{"POST", "/api/worker/runs/{id}/memory/outcome", noLimiter},
 	// Rides proposalLimiter.PerWorkerMiddleware (read as noLimiter by this per-USER probe);

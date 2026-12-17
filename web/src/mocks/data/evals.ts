@@ -133,11 +133,15 @@ function mockEvalSummary(opts: {
 
 /** The trial fields a seed may set beyond its identity. */
 export type MockTrialSeed = Pick<EvalTrial, "candidate" | "ordinal" | "status"> &
-  Partial<Omit<EvalTrial, "id" | "candidate" | "ordinal" | "status">> & {
+  Partial<Omit<EvalTrial, "id" | "candidate" | "ordinal" | "status" | "time_limit">> & {
     /** The run reached a terminal state (a run_id with this unset is still running). */
     runTerminal?: boolean;
     /** The usage settled, so the next trial may be admitted. */
     usageFinalized?: boolean;
+    /** A running trial's first claim, which its wall limit counts from. */
+    wallStartedAt?: string;
+    /** Seconds of the wall the trial has used. Mock time never advances, so a control moves this. */
+    wallElapsedSeconds?: number;
   };
 
 export interface MockEvalSeed {
@@ -202,7 +206,10 @@ export const mockEvalSeeds: MockEvalSeed[] = [
     revision: 2,
     summary: mockEvalSummary({ repoId: "repo-uzi", candidates: mockEvalCandidates(2, 2), publication: "local" }),
     trials: [
-      { candidate: "a", ordinal: 1, status: "running", run_id: trialRunId(1), queue_ms: 3_000, limit_wait_count: 0 },
+      {
+        candidate: "a", ordinal: 1, status: "running", run_id: trialRunId(1), queue_ms: 3_000, limit_wait_count: 0,
+        wallStartedAt: minsAgo(20), wallElapsedSeconds: 1_200,
+      },
       notStarted("b", 1),
       notStarted("a", 2),
       notStarted("b", 2),

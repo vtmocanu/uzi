@@ -1445,6 +1445,10 @@ export interface ProcessQuiescence {
   /** issue #3915: the other-attempt roots the scan was given. Set by {@link quiesceRunAttempt} on
    *  the worker side, never by the helper. */
   rootContext?: RootContext;
+  /** Issue #5142: the verdict is `unverified` only because the gate deadline passed (or withdrew a `quiescent` verdict
+   *  at it), and it lists no process, so a caller whose deadline later moved may run the proof again without
+   *  discarding any evidence. Never set on a verdict that lists a process, and never by the helper. */
+  deadlineCut?: true;
 }
 
 /** Reason bases (text before any `:`) an inventory probe ignores: processes tied to another attempt. */
@@ -1571,7 +1575,10 @@ export async function reapProcesses(req: ScanRequest, deps: ReapDeps = {}): Prom
       // incomplete-table failures cannot be hidden by scanOnce's per-PID tryRead.
       const code = (error as NodeJS.ErrnoException).code ?? "";
       const perPidDenial = perPid === true && perPidAccessIsPerProcess && (code === "EACCES" || code === "EPERM");
-      if (!perPidDenial && !["ENOENT", "ESRCH"].includes(code)) tableFailure = error;
+      // Issue #5142: a read the gate deadline refuses never replaces a failure this scan already met (a per-PID access
+      // failure, say): the pass ended on that failure, and reading it as a deadline cut would discard it for a re-run.
+      if (!perPidDenial && !["ENOENT", "ESRCH"].includes(code) &&
+          !(error instanceof ProcessProofDeadlineError && tableFailure !== undefined)) tableFailure = error;
       throw error;
     }
   };
@@ -1609,22 +1616,35 @@ export async function reapProcesses(req: ScanRequest, deps: ReapDeps = {}): Prom
   const killed: number[] = [];
   let last: ScanResult;
   let scanRequest = req;
+  // Issue #5142: what the gate deadline must not discard. The processes the last COMPLETE scan could not attribute stay
+  // in the verdict a gate-deadline return gives, so a persistent unreadable, unattributed process still latches the
+  // worker. A scan a deadline cut short (a read refused at the deadline) adds none. With none, the verdict lists no
+  // process and is marked a deadline cut (see ProcessQuiescence.deadlineCut), the only verdict a caller may re-run.
+  let evidence: QuiesceProcess[] = [];
+  const gateDeadlineVerdict = (): ProcessQuiescence => ({
+    state: "unverified", processes: evidence, killed, detail: PROCESS_PROOF_DEADLINE,
+    ...(evidence.length === 0 && !reportBudget && !ambient && !scoped ? { deadlineCut: true as const } : {}),
+  });
   for (;;) {
     if (ambient && (ambient.signal.aborted || ambient.remainingMs() <= 0)) {
       return { state: "unverified", processes: [], killed, detail: "maintenance deadline exhausted" };
     }
     MaintenanceResources.checkIfActive();
     // issue #3980: a scan is admitted only before the gate deadline.
-    if (gateDeadline !== undefined && now() >= gateDeadline) {
-      return { state: "unverified", processes: [], killed, detail: PROCESS_PROOF_DEADLINE };
-    }
+    if (gateDeadline !== undefined && now() >= gateDeadline) return gateDeadlineVerdict();
     last = scanOnce(scanRequest, table, selfPid, deps.excludeAllDescendants ?? false);
+    // A scan whose reads all completed is evidence even when it finished after the gate deadline.
+    if (!last.tableError && !tableFailure && !helperWork.getStore()?.failed) evidence = [...last.unverified];
     if (last.tableError || tableFailure || helperWork.getStore()?.failed || (ambient && (ambient.signal.aborted || ambient.remainingMs() <= 0)) || (reportBudget && Date.now() >= reportBudget.deadline) ||
         (gateDeadline !== undefined && now() >= gateDeadline)) {
       // A deadline at listPids also has a tableError wrapper. Use the original throw to identify it.
       const detail = tableFailure instanceof ProcessProofDeadlineError
         ? PROCESS_PROOF_DEADLINE
         : last.tableError ?? String(tableFailure ?? (helperWork.getStore()?.failed ? "helper work exhausted" : PROCESS_PROOF_DEADLINE));
+      // The gate deadline is the cause only when no other bound or failure explains the stop.
+      const gateOnly = detail === PROCESS_PROOF_DEADLINE && gateDeadline !== undefined && now() >= gateDeadline &&
+        !(reportBudget && Date.now() >= reportBudget.deadline) && !helperWork.getStore()?.failed;
+      if (gateOnly) return gateDeadlineVerdict();
       return { state: "unverified", processes: [], killed, detail };
     }
     if (exclusiveScans !== undefined) {
@@ -2066,6 +2086,8 @@ async function reapProcessesViaHelper(
   if (scoped) req = { ...req, reportDeadline: Math.floor(Math.min(req.reportDeadline ?? Infinity,
     Date.now() + MaintenanceResources.remainingMsIfActive())) };
   const unverified = (detail: string): ProcessQuiescence => ({ state: "unverified", processes: [], killed: [], detail });
+  // Issue #5142: an `unverified` verdict that lists no process and ends only because the gate deadline passed.
+  const deadlineCut = (detail: string): ProcessQuiescence => ({ ...unverified(detail), deadlineCut: true });
   // issue #3980: the absolute gate-checkpoint deadline. Every stage below is admitted only before it,
   // the helper and the private-temp commands are killed and JOINED at it, and an expiry is unverified.
   const gateDeadline = opts.deadlineAt;
@@ -2081,7 +2103,7 @@ async function reapProcessesViaHelper(
   if (deadlineForwarded)
     req = { ...req, deadlineAt: Math.min(gateDeadline, req.deadlineAt ?? Infinity) };
   const gateExpired = (): boolean => gateDeadline !== undefined && Date.now() >= gateDeadline;
-  if (gateExpired()) return unverified("gate checkpoint deadline exhausted");
+  if (gateExpired()) return deadlineCut("gate checkpoint deadline exhausted");
   const gateBudget = gateDeadline === undefined ? undefined
     : { signal: AbortSignal.timeout(Math.max(1, gateDeadline - Date.now())), deadline: gateDeadline };
   let argv: string[];
@@ -2127,7 +2149,7 @@ async function reapProcessesViaHelper(
   if (gateExpired()) {
     // Setup crossed the deadline: no helper is launched, and the private temp is removed (awaited).
     await Promise.resolve().then(() => helperTmp.remove(tmpDir, cleanupBudget())).catch(() => undefined);
-    return unverified("gate checkpoint deadline exhausted");
+    return deadlineCut("gate checkpoint deadline exhausted");
   }
   const wrapped = runnerCommand(process.execPath, argv);
   const helperEnv: NodeJS.ProcessEnv = { PATH: runnerPath() ?? HELPER_PATH, TMPDIR: tmpDir, TSX_DISABLE_CACHE: "1" };
@@ -2164,7 +2186,8 @@ async function reapProcessesViaHelper(
         // result holding only ignored reasons reads as clear, so it withdraws ANY non-unverified result after expiry.
         Promise.resolve().then(() => helperTmp.remove(tmpDir, cleanupBudget())).then(
           () => resolve(r.state !== "unverified" && gateExpired() && (deadlineForwarded || r.state === "quiescent")
-            ? unverified("gate checkpoint deadline exhausted") : r),
+            // Only a withdrawn `quiescent` verdict lists nothing and so may be re-run; a withdrawn `survivors` one is not a cut.
+            ? (r.state === "quiescent" ? deadlineCut : unverified)("gate checkpoint deadline exhausted") : r),
           () => resolve(unverified("gate checkpoint helper cleanup failed")));
       } else { removeTmp(); resolve(r); }
     };
@@ -2201,13 +2224,20 @@ async function reapProcessesViaHelper(
     ambient?.signal.addEventListener("abort", cancelReport, { once: true });
     opts.reportBudget?.signal.addEventListener("abort", cancelReport, { once: true });
     if (opts.reportBudget?.signal.aborted || ambient?.signal.aborted || resourceSignal?.aborted) cancelReport();
-    timer = setTimeout(() => {
+    const ownTimeoutMs = Math.min(remaining ? Math.max(1, remaining()) : opts.timeoutMs ?? HELPER_TIMEOUT_MS, opts.reportBudget ? Math.max(1, Math.min(opts.timeoutMs ?? HELPER_TIMEOUT_MS,
+      opts.reportBudget.deadline - Date.now())) : opts.timeoutMs ?? HELPER_TIMEOUT_MS);
+    const gateLeftMs = gateDeadline === undefined ? Infinity : Math.max(1, gateDeadline - Date.now());
+    // Issue #5142: the gate deadline, not the helper's own timeout or a budget, is what this timer was armed for.
+    const gateBound = gateDeadline !== undefined && gateLeftMs <= ownTimeoutMs && !opts.reportBudget && !ambient && !scoped;
+    const onHelperTimer = (): void => {
+      // A timer can wake a millisecond before Date.now() reaches the deadline; a cut is only claimed once it has.
+      if (gateBound && Date.now() < gateDeadline!) { timer = setTimeout(onHelperTimer, Math.max(1, gateDeadline! - Date.now())); return; }
       killRunnerGroup(child.pid);
-      if (opts.reportBudget || ambient || scoped || gateDeadline !== undefined) reportFailure = unverified("quiescence helper timed out");
-      else done(unverified("quiescence helper timed out"));
-    }, Math.min(remaining ? Math.max(1, remaining()) : opts.timeoutMs ?? HELPER_TIMEOUT_MS, opts.reportBudget ? Math.max(1, Math.min(opts.timeoutMs ?? HELPER_TIMEOUT_MS,
-      opts.reportBudget.deadline - Date.now())) : opts.timeoutMs ?? HELPER_TIMEOUT_MS,
-      gateDeadline === undefined ? Infinity : Math.max(1, gateDeadline - Date.now())));
+      const timedOut = gateBound ? deadlineCut("quiescence helper timed out") : unverified("quiescence helper timed out");
+      if (opts.reportBudget || ambient || scoped || gateDeadline !== undefined) reportFailure = timedOut;
+      else done(timedOut);
+    };
+    timer = setTimeout(onHelperTimer, Math.min(ownTimeoutMs, gateLeftMs));
     const out: Buffer[] = [];
     let outBytes = 0;
     if (scoped) {
@@ -2979,7 +3009,7 @@ export async function quiesceRunAttempt(req: QuiesceRunRequest, deps: QuiesceRun
   if (dockerLeft <= 0) {
     docker = { state: "docker_error", removed: [], detail: "deadline exhausted" };
     if (processResult?.state === "quiescent") {
-      processResult = { state: "unverified", processes: [], killed: processResult.killed, detail: "gate checkpoint deadline exhausted" };
+      processResult = { state: "unverified", processes: [], killed: processResult.killed, detail: "gate checkpoint deadline exhausted", deadlineCut: true };
     }
   } else {
     docker = await teardownDocker({ ...deps.docker, dockerHost: req.dockerHost, targetPaths: req.targetPaths,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "./apiError";
-import { evalReasonText } from "./evalReasons";
+import { evalReasonText, extendRefusalText, extendUnclearText } from "./evalReasons";
 
 const refusal = (status: number, reason: string, error = "server text") => new ApiError(status, error, { error, reason });
 
@@ -112,5 +112,105 @@ describe("evalReasonText", () => {
     // Where the status is shown is the page's to say (EvalView's cancel notice), not the shared table's.
     expect(text.nextStep).not.toMatch(/below|above/i);
     expect(`${text.message} ${text.nextStep}`).not.toMatch(/reload/i);
+  });
+});
+
+// Issue #5142: the refusals of POST /api/evals/{id}/extend. A refusal that names a limit also carries
+// limit_seconds and room_seconds, which the copy uses.
+const limited = (reason: string, limit?: number, room?: number) =>
+  new ApiError(409, "server text", {
+    error: "server text",
+    reason,
+    ...(limit === undefined ? {} : { limit_seconds: limit }),
+    ...(room === undefined ? {} : { room_seconds: room }),
+  });
+
+describe("extend refusals", () => {
+  it.each([
+    ["eval_extend_disabled", "Extending a trial's time limit is turned off on this instance."],
+    ["eval_extend_contended", "The eval is busy, so the server could not tell whether this request was recorded."],
+    ["eval_extend_wall_exceeded", "A trial already failed at its time limit, so the limit can no longer be extended."],
+    ["eval_extend_deadline_passed", "A running trial is already past its time limit, so the limit can no longer be extended."],
+    ["eval_extend_worker_unsupported", "A worker running a trial cannot extend its time limit."],
+    ["eval_extend_cap_disabled", "Extending a trial's time limit is turned off: one extension may add no time."],
+    ["eval_extend_over_cap", "That is more time than one extension may add."],
+    ["eval_extend_over_ceiling", "That would take the time limit over the instance's maximum."],
+    ["eval_extend_over_timer_limit", "That would take the time limit over the longest a worker can time."],
+  ])("says %s in its own words and gives a next step, ignoring the server text", (reason, message) => {
+    const text = evalReasonText(limited(reason));
+    expect(text.reason).toBe(reason);
+    expect(text.message).toBe(message);
+    expect(text.nextStep).toBeTruthy();
+    expect(`${text.message} ${text.nextStep}`).not.toContain("server text");
+  });
+
+  it("names the cap and what to choose when the server sends the limit", () => {
+    expect(evalReasonText(limited("eval_extend_over_cap", 14400, 14400))).toEqual({
+      message: "That is more than one extension may add, 4 hours.",
+      nextStep: "Choose 4 hours or less.",
+      reason: "eval_extend_over_cap",
+    });
+    expect(evalReasonText(limited("eval_extend_over_cap")).nextStep).toBe("Choose a shorter duration.");
+  });
+
+  it("names the ceiling and the room it leaves, or says the limit is already at it", () => {
+    expect(evalReasonText(limited("eval_extend_over_ceiling", 86400, 3600))).toMatchObject({
+      message: "That would take the time limit over the instance's maximum of 24 hours.",
+      nextStep: "At most 1 hour more fits.",
+    });
+    expect(evalReasonText(limited("eval_extend_over_ceiling", 86400, 0)).nextStep).toBe("The limit is already at the maximum.");
+    expect(evalReasonText(limited("eval_extend_over_ceiling")).nextStep).toBe("Choose a shorter duration.");
+  });
+
+  it("names the longest a worker can time and the room left", () => {
+    expect(evalReasonText(limited("eval_extend_over_timer_limit", 2073600, 2070000))).toMatchObject({
+      message: "That would take the time limit over the longest a worker can time, 576 hours.",
+      nextStep: "At most 575 hours more fits.",
+    });
+    expect(evalReasonText(limited("eval_extend_over_timer_limit", 2073600, 0)).nextStep).toBe(
+      "The limit is already as long as a worker can time.",
+    );
+  });
+
+  it("ignores a limit that is not a whole number of seconds", () => {
+    const bad = new ApiError(409, "x", { error: "x", reason: "eval_extend_over_cap", limit_seconds: "4h", room_seconds: -1 });
+    expect(evalReasonText(bad).message).toBe("That is more time than one extension may add.");
+  });
+
+  it("gives a reused key and a state conflict wording that fits an extend, not a draft", () => {
+    expect(extendRefusalText(refusal(409, "eval_idempotency_conflict"))).toEqual({
+      message: "That request was already used for a different duration.",
+      nextStep: "Choose a duration and start a new extend.",
+      reason: "eval_idempotency_conflict",
+    });
+    expect(extendRefusalText(refusal(409, "eval_state_conflict"))).toEqual({
+      message: "The eval is no longer running, so its trials cannot be extended.",
+      reason: "eval_state_conflict",
+    });
+    // Every other reason is the shared table's.
+    expect(extendRefusalText(limited("eval_extend_disabled"))).toEqual(evalReasonText(limited("eval_extend_disabled")));
+    expect(extendRefusalText(new Error("boom")).message).toBe("The request could not be completed.");
+  });
+});
+
+describe("extendUnclearText", () => {
+  const retry = "Retry sends the same request, so it will not extend twice.";
+
+  it.each([
+    ["a lost connection", new TypeError("Failed to fetch"), "The request did not get an answer.", `Check your connection. ${retry}`],
+    ["a sign-out", new ApiError(401, "request failed (401)"), "Your session ended before the request got an answer.", `Sign in again. ${retry}`],
+    ["a refused write", new ApiError(403, "forbidden", { error: "forbidden" }), "The server did not accept the request.", `Reload the page. ${retry}`],
+    ["a server error", new ApiError(502, "bad gateway"), "The server hit an error before it answered.", retry],
+    ["an unrecognized answer", new ApiError(429, "slow down", { error: "slow down" }), "The server did not give a clear answer.", retry],
+  ])("words %s and ends with the retry that cannot extend twice", (_name, err, message, nextStep) => {
+    expect(extendUnclearText(err)).toEqual({ message, nextStep });
+  });
+
+  it("words the busy eval as the one ambiguous refusal", () => {
+    expect(extendUnclearText(limited("eval_extend_contended"))).toEqual({
+      message: "The eval is busy, so the server could not tell whether this request was recorded.",
+      nextStep: retry,
+      reason: "eval_extend_contended",
+    });
   });
 });

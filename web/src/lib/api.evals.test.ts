@@ -120,6 +120,30 @@ describe("eval writes", () => {
   });
 });
 
+describe("extendEval", () => {
+  it("posts the seconds and the idempotency key to the eval's extend route with the CSRF echo", async () => {
+    vi.stubGlobal("document", { cookie: "uzi_csrf=tok", hidden: false });
+    const fetch = stubFetch(() => new Response(JSON.stringify({ id: "e 1", wall_extensions: [] }), { status: 200 }));
+    await expect(api.extendEval("e 1", { seconds: 3600, idempotency_key: "k-1" })).resolves.toMatchObject({ id: "e 1" });
+    const [url, init] = callsOf(fetch)[0];
+    expect(`${init.method} ${url}`).toBe("POST /api/evals/e%201/extend");
+    expect(JSON.parse(init.body as string)).toEqual({ seconds: 3600, idempotency_key: "k-1" });
+    expect((init.headers as Record<string, string>)["X-CSRF-Token"]).toBe("tok");
+  });
+
+  it("surfaces a refusal with its reason, limit and room, so the page can word it", async () => {
+    vi.stubGlobal("document", { cookie: "", hidden: false });
+    stubFetch(() => new Response(
+      JSON.stringify({ error: "over the cap", reason: "eval_extend_over_cap", limit_seconds: 14400, room_seconds: 14400 }),
+      { status: 409 },
+    ));
+    const err = await api.extendEval("e1", { seconds: 99999, idempotency_key: "k" }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect((err as ApiError).status).toBe(409);
+    expect((err as ApiError).body).toMatchObject({ reason: "eval_extend_over_cap", limit_seconds: 14400, room_seconds: 14400 });
+  });
+});
+
 describe("putEvalHoldout", () => {
   it("sends the raw file as application/json with CSRF, and passive when hidden", async () => {
     vi.stubGlobal("document", { cookie: "uzi_csrf=tok", hidden: true });

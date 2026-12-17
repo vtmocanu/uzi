@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -210,6 +210,51 @@ describe("fail closed: anything that cannot be proven clean is a withhold, never
       throw Object.assign(new Error("Command failed: timed out"), { killed: true, signal: "SIGTERM" });
     });
     assert.equal(withheld(await scan(tip, [base])), "path_scan_incomplete");
+  });
+
+  // Issue #5142: a child that a wall-bound boundary stopped at its own deadline fails carrying that bound's cut. The scan hands the
+  // cut on, on its own verdict only, for a caller that reports which bound ended it (the eval artifact capture); the reason, and
+  // so every other caller's verdict, is what the same failure without a cut gives.
+  describe("a git child's failure that carries a wall cut", () => {
+    const cut = { site: "a wall bound" };
+    const failure = (carries: boolean) => carries
+      ? Object.assign(new Error("stopped at its deadline"), { wallCut: cut }) : new Error("stopped at its deadline");
+    const stopChildren = (t: TestContext, carries: boolean, stopped: (args: string[]) => boolean) => {
+      const real = (cache as unknown as { execScoped: (...a: unknown[]) => Promise<unknown> }).execScoped.bind(cache);
+      t.mock.method(cache as unknown as { execScoped: (...a: unknown[]) => Promise<unknown> }, "execScoped",
+        async (...a: unknown[]) => { if (stopped(a[1] as string[])) throw failure(carries); return real(...a); });
+    };
+    const passes: ReadonlyArray<readonly [string, string, (args: string[]) => boolean]> = [
+      ["the path pass", "path_scan_incomplete", args => args.includes("--parents")],
+      ["the object pass", "scan_failed", args => args.includes("--objects")],
+    ];
+    for (const [label, reason, stopped] of passes) {
+      it(`${label}: the untrusted verdict names the cut, with the reason a failure without one gives`, async (t) => {
+        const tip = commitFile(work, "a.txt", "a\n");
+        syncFeature();
+        stopChildren(t, true, stopped);
+        assert.deepEqual(await cache.scanObjectsForRunEnv(bare, { tip, excludes: [base] }, NEEDLES), { trusted: false, reason, wallCut: cut });
+      });
+
+      it(`${label}: a failure without a cut leaves the verdict exactly as it was, with no cut field`, async (t) => {
+        const tip = commitFile(work, "a.txt", "a\n");
+        syncFeature();
+        stopChildren(t, false, stopped);
+        assert.deepEqual(await cache.scanObjectsForRunEnv(bare, { tip, excludes: [base] }, NEEDLES), { trusted: false, reason });
+      });
+
+      it(`${label}: a caller that reads only the reason (scanRunEnvRange) sees the same withhold with or without the cut`, async (t) => {
+        const tip = commitFile(work, "a.txt", "a\n");
+        syncFeature();
+        stopChildren(t, true, stopped);
+        const withCut = await scan(tip, [base]);
+        t.mock.reset();
+        stopChildren(t, false, stopped);
+        const without = await scan(tip, [base]);
+        assert.deepEqual(withCut, { kind: "withhold", reason });
+        assert.deepEqual(without, withCut);
+      });
+    }
   });
 
   it("more bytes than maxBytes (counted over the objects) and more objects than the cap", async () => {

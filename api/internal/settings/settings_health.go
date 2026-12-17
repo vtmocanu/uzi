@@ -9,7 +9,13 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"github.com/vtmocanu/uzi/api/internal/store"
 )
+
+// ErrHealthNearTimeoutPctUnavailable is what HealthNearTimeoutPctFromRows returns for a nil cache: there
+// is no ENV overlay to resolve the rows against.
+var ErrHealthNearTimeoutPctUnavailable = errors.New("health_near_timeout_pct unavailable")
 
 // healthSecondsMin / healthSecondsMax bound the integer health settings (Decision
 // 5): a value must be 0 (disable that signal) or within [min, max]. The lower bound
@@ -59,6 +65,28 @@ func (c *Cache) HealthToolCallSeconds(ctx context.Context) (int, error) {
 // construction.
 func (c *Cache) HealthNearTimeoutPct(ctx context.Context) (int, error) {
 	return c.intSetting(ctx, KeyHealthNearTimeoutPct)
+}
+
+// HealthNearTimeoutPctFromRows resolves rows the caller already read to the near-timeout percentage with
+// the same precedence and junk tolerance as HealthNearTimeoutPct: ENV over the DB row over the compiled-in
+// default, and an unparseable effective value becomes the compiled-in default. A caller that holds a pooled
+// transaction reads the rows on that transaction and resolves them here, because HealthNearTimeoutPct
+// reloads an expired cache on the pool and would wait for a second connection while holding the first
+// (#1626). This method never consults the cache. A nil receiver is an error, so an unwired cache behind a
+// func value fails closed instead of panicking.
+func (c *Cache) HealthNearTimeoutPctFromRows(rows []store.AppSetting) (int, error) {
+	if c == nil {
+		return 0, fmt.Errorf("%w: no settings cache", ErrHealthNearTimeoutPctUnavailable)
+	}
+	m := make(map[string]string, len(rows))
+	for _, row := range rows {
+		m[row.Key] = row.Value
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(c.effective(KeyHealthNearTimeoutPct, m)))
+	if err != nil {
+		n, _ = strconv.Atoi(Defaults[KeyHealthNearTimeoutPct])
+	}
+	return n, nil
 }
 func (c *Cache) HealthQueuedSeconds(ctx context.Context) (int, error) {
 	return c.intSetting(ctx, KeyHealthQueuedSeconds)

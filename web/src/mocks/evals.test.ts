@@ -1346,3 +1346,263 @@ describe("owner eval report and patch", () => {
     }
   });
 });
+
+// Issue #5142: the owner's extension of a running eval's trial time limit, against the server's
+// refusal order (api/internal/evalsvc/extend.go) and its view fields (wall_view.go).
+describe("extending a running eval's trial time limit", () => {
+  const RUNNING = "eval-running"; // A1 runs on a 3600 s limit with 1200 s used.
+  let n = 0;
+  const extendBody = (seconds: number, key = `extend-key-${++n}`) => ({ seconds, idempotency_key: key });
+  const a1 = async (id = RUNNING) => (await mockApi.getEval(id)).trials!.find((t) => t.candidate === "a" && t.ordinal === 1)!;
+  const ledger = async () => (await mockApi.getEval(RUNNING)).wall_extensions;
+  const refusalBody = async (promise: Promise<unknown>) => {
+    const err = await refusal(promise);
+    return { status: err.status, ...(err.body as Record<string, unknown>) };
+  };
+
+  it("serves the ledger, the effective limit, the threshold and a running trial's time limit on every view", async () => {
+    const view = await mockApi.getEval(RUNNING);
+    expect(view.wall_extensions).toEqual([]);
+    expect(view.effective_trial_wall_seconds).toBe(view.admission_summary.trial_wall_seconds);
+    expect(view.near_limit_percent).toBe(85);
+    expect(await a1()).toMatchObject({
+      time_limit: { wall_seconds: 3600, used_percent: 33, near_limit: false },
+    });
+    // No delivery state until an extension targets the trial.
+    expect((await a1()).time_limit).not.toHaveProperty("extension_delivery");
+    const limit = (await a1()).time_limit!;
+    expect(Date.parse(limit.deadline_at) - Date.parse(limit.started_at)).toBe(3600 * 1000);
+    // Only a running trial has one, and no other view or report differs.
+    const others = (view.trials ?? []).filter((t) => t.status !== "running");
+    expect(others.length).toBeGreaterThan(0);
+    for (const t of others) expect(t).not.toHaveProperty("time_limit");
+    const completed = await mockApi.getEval("eval-completed");
+    expect(completed).toMatchObject({ wall_extensions: [], effective_trial_wall_seconds: 3600, near_limit_percent: 85 });
+    expect((await mockApi.getEvalReport("eval-completed")).wall_extensions).toEqual([]);
+  });
+
+  it("records an extension in the ledger, moves the running trial's limit and leaves it pending until the worker answers", async () => {
+    const view = await mockApi.extendEval(RUNNING, extendBody(3600));
+    expect(view.wall_extensions).toHaveLength(1);
+    expect(view.wall_extensions![0]).toMatchObject({ seconds: 3600, wall_seconds_after: 7200, delivery: "pending" });
+    expect(view.effective_trial_wall_seconds).toBe(7200);
+    // The frozen base never moves.
+    expect(view.admission_summary.trial_wall_seconds).toBe(3600);
+    // 1200 s of 7200 is a whole 16 percent.
+    expect(view.trials!.find((t) => t.candidate === "a")!.time_limit).toMatchObject({
+      wall_seconds: 7200,
+      used_percent: 16,
+      near_limit: false,
+      extension_delivery: "pending",
+    });
+    // A later extension adds to the first, in order.
+    const second = await mockApi.extendEval(RUNNING, extendBody(1800));
+    expect(second.wall_extensions!.map((x) => [x.seconds, x.wall_seconds_after])).toEqual([[3600, 7200], [1800, 9000]]);
+    expect(second.effective_trial_wall_seconds).toBe(9000);
+  });
+
+  it("settles every pending delivery as applied or failed", async () => {
+    await mockApi.extendEval(RUNNING, extendBody(3600));
+    ctl.settleExtensionDeliveries(RUNNING, "applied");
+    let view = await mockApi.getEval(RUNNING);
+    expect(view.wall_extensions![0].delivery).toBe("applied");
+    expect(view.trials![0].time_limit!.extension_delivery).toBe("applied");
+    // A newer extension is pending again, and the trial reports the newest one.
+    await mockApi.extendEval(RUNNING, extendBody(3600));
+    view = await mockApi.getEval(RUNNING);
+    expect(view.wall_extensions!.map((x) => x.delivery)).toEqual(["applied", "pending"]);
+    expect(view.trials![0].time_limit!.extension_delivery).toBe("pending");
+    ctl.settleExtensionDeliveries(RUNNING, "failed");
+    view = await mockApi.getEval(RUNNING);
+    expect(view.wall_extensions!.map((x) => x.delivery)).toEqual(["applied", "failed"]);
+    expect(view.trials![0].time_limit!.extension_delivery).toBe("failed");
+  });
+
+  it("fails an extension no worker can acknowledge any longer, and stamps a later trial with the extended limit", async () => {
+    await mockApi.extendEval(RUNNING, extendBody(3600));
+    ctl.finishTrialRun(RUNNING, "a", 1);
+    ctl.finalizeUsage(RUNNING, "a", 1);
+    ctl.tick(RUNNING);
+    const view = await mockApi.getEval(RUNNING);
+    // A1 finished before it answered: a pending delivery nothing can acknowledge is failed.
+    expect(view.wall_extensions![0].delivery).toBe("failed");
+    const b1 = view.trials!.find((t) => t.candidate === "b" && t.ordinal === 1)!;
+    expect(b1.status).toBe("running");
+    // B1 started after the extension, so it carries the limit with no delivery of its own.
+    expect(b1.time_limit).toMatchObject({ wall_seconds: 7200, used_percent: 0, near_limit: false });
+    expect(b1.time_limit).not.toHaveProperty("extension_delivery");
+  });
+
+  it("flags a trial near its limit at the threshold, never at threshold 0, and drops it back once extended", async () => {
+    ctl.setTrialWallElapsed(RUNNING, "a", 1, 3060); // 85 percent of 3600
+    let view = await mockApi.getEval(RUNNING);
+    expect(view.trials![0].time_limit).toMatchObject({ used_percent: 85, near_limit: true });
+    ctl.setNearLimitPercent(0);
+    view = await mockApi.getEval(RUNNING);
+    expect(view.near_limit_percent).toBe(0);
+    expect(view.trials![0].time_limit).toMatchObject({ used_percent: 85, near_limit: false });
+    ctl.setNearLimitPercent(85);
+    view = await mockApi.extendEval(RUNNING, extendBody(3600));
+    expect(view.trials![0].time_limit).toMatchObject({ used_percent: 42, near_limit: false });
+  });
+
+  it("replays a recorded request by its key and writes nothing again", async () => {
+    const body = extendBody(3600, "replay-key");
+    const first = await mockApi.extendEval(RUNNING, body);
+    const again = await mockApi.extendEval(RUNNING, body);
+    expect(again.wall_extensions).toHaveLength(1);
+    expect(again.wall_extensions![0].id).toBe(first.wall_extensions![0].id);
+    expect(again.effective_trial_wall_seconds).toBe(7200);
+  });
+
+  it("refuses a recorded key with other seconds, and the replay wins over every later refusal", async () => {
+    await mockApi.extendEval(RUNNING, extendBody(3600, "k"));
+    await expectReason(mockApi.extendEval(RUNNING, extendBody(7200, "k")), 409, "eval_idempotency_conflict");
+    // Disabled, past the cap, a cancelled eval: the same key and seconds still answers 200.
+    ctl.setWallExtendEnabled(false);
+    ctl.setExtendCapSeconds(0);
+    await mockApi.cancelEval(RUNNING);
+    const replay = await mockApi.extendEval(RUNNING, extendBody(3600, "k"));
+    expect(replay.status).toBe("cancelled");
+    expect(replay.wall_extensions).toHaveLength(1);
+    // A different key is refused by the first applicable refusal: disabled.
+    await expectReason(mockApi.extendEval(RUNNING, extendBody(3600, "other")), 409, "eval_extend_disabled");
+  });
+
+  it("checks the body before it looks the eval up, so a bad body is a 400 even for a foreign eval", async () => {
+    const bad = [
+      { seconds: 59, idempotency_key: "k" },
+      { seconds: 2_147_483_648, idempotency_key: "k" },
+      { seconds: 90.5, idempotency_key: "k" },
+      { seconds: "3600" as unknown as number, idempotency_key: "k" },
+      { seconds: 3600, idempotency_key: "" },
+      { seconds: 3600, idempotency_key: "k".repeat(257) },
+      { seconds: 3600, idempotency_key: "a\0b" },
+      { seconds: 3600, idempotency_key: "\u00e9".repeat(129) }, // 258 bytes in 129 characters
+    ];
+    for (const body of bad) {
+      await expectReason(mockApi.extendEval(RUNNING, body), 400, "invalid_eval_request");
+      await expectReason(mockApi.extendEval("eval-foreign", body), 400, "invalid_eval_request");
+    }
+    expect(await ledger()).toEqual([]);
+    // 60 seconds and a 256-byte key are the edges that pass.
+    await mockApi.extendEval(RUNNING, { seconds: 60, idempotency_key: "k".repeat(256) });
+    expect((await ledger())![0].seconds).toBe(60);
+  });
+
+  it("answers an unknown or foreign eval 404 like every owner route", async () => {
+    await expectReason(mockApi.extendEval("eval-foreign", extendBody(3600)), 404, "eval_resource_not_found");
+    await expectReason(mockApi.extendEval("nope", extendBody(3600)), 404, "eval_resource_not_found");
+  });
+
+  it("refuses with the flag first, then a state that is not running", async () => {
+    ctl.setWallExtendEnabled(false);
+    // Disabled outranks the state: a completed eval answers disabled too.
+    await expectReason(mockApi.extendEval("eval-completed", extendBody(3600)), 409, "eval_extend_disabled");
+    await expectReason(mockApi.extendEval(RUNNING, extendBody(3600)), 409, "eval_extend_disabled");
+    ctl.setWallExtendEnabled(true);
+    await expectReason(mockApi.extendEval("eval-completed", extendBody(3600)), 409, "eval_state_conflict");
+    const draftView = await draft();
+    await expectReason(mockApi.extendEval(draftView.id, extendBody(3600)), 409, "eval_state_conflict");
+    await mockApi.cancelEval(RUNNING);
+    await expectReason(mockApi.extendEval(RUNNING, extendBody(3600)), 409, "eval_state_conflict");
+  });
+
+  it("refuses a limit that already failed or passed, naming the limit and no room", async () => {
+    ctl.setTrialWallElapsed(RUNNING, "a", 1, 3600);
+    expect(await refusalBody(mockApi.extendEval(RUNNING, extendBody(3600)))).toMatchObject({
+      status: 409,
+      reason: "eval_extend_deadline_passed",
+      limit_seconds: 3600,
+      room_seconds: 0,
+    });
+    // A trial that failed at its wall is refused before one that is merely past it.
+    ctl.failTrialAtWall(RUNNING, "a", 1);
+    expect(await refusalBody(mockApi.extendEval(RUNNING, extendBody(3600)))).toMatchObject({
+      reason: "eval_extend_wall_exceeded",
+      limit_seconds: 3600,
+      room_seconds: 0,
+    });
+    expect(await ledger()).toEqual([]);
+  });
+
+  it("refuses a worker that cannot acknowledge before it looks at the cap", async () => {
+    ctl.setExtendWorkersSupported(false);
+    ctl.setExtendCapSeconds(0);
+    expect(await refusalBody(mockApi.extendEval(RUNNING, extendBody(3600)))).toMatchObject({ reason: "eval_extend_worker_unsupported" });
+    // Nothing runs on a finished-trial eval, so there is no worker to ask.
+    ctl.finishTrialRun(RUNNING, "a", 1);
+    expect(await refusalBody(mockApi.extendEval(RUNNING, extendBody(3600)))).toMatchObject({ reason: "eval_extend_cap_disabled" });
+  });
+
+  it("refuses a cap of 0 and a request over the cap, each with the limit and the room", async () => {
+    ctl.setExtendCapSeconds(0);
+    expect(await refusalBody(mockApi.extendEval(RUNNING, extendBody(3600)))).toMatchObject({
+      reason: "eval_extend_cap_disabled",
+      limit_seconds: 0,
+      room_seconds: 0,
+    });
+    ctl.setExtendCapSeconds(7200);
+    expect(await refusalBody(mockApi.extendEval(RUNNING, extendBody(7260)))).toMatchObject({
+      reason: "eval_extend_over_cap",
+      limit_seconds: 7200,
+      room_seconds: 7200,
+    });
+    // The cap is per request: exactly the cap passes.
+    await mockApi.extendEval(RUNNING, extendBody(7200));
+    expect((await ledger())!).toHaveLength(1);
+  });
+
+  it("refuses past the instance ceiling and past the longest a worker can time, naming the room left", async () => {
+    ctl.setWallCeilingSeconds(7200);
+    expect(await refusalBody(mockApi.extendEval(RUNNING, extendBody(7200)))).toMatchObject({
+      reason: "eval_extend_over_ceiling",
+      limit_seconds: 7200,
+      room_seconds: 3600,
+    });
+    // The cap is checked before the ceiling.
+    ctl.setExtendCapSeconds(60);
+    expect(await refusalBody(mockApi.extendEval(RUNNING, extendBody(120)))).toMatchObject({ reason: "eval_extend_over_cap" });
+    ctl.setExtendCapSeconds(3_000_000);
+    ctl.setWallCeilingSeconds(3_000_000);
+    expect(await refusalBody(mockApi.extendEval(RUNNING, extendBody(2_100_000)))).toMatchObject({
+      reason: "eval_extend_over_timer_limit",
+      limit_seconds: 2_073_600,
+      room_seconds: 2_070_000,
+    });
+    expect(await ledger()).toEqual([]);
+  });
+
+  it("models a lost answer: a recorded request whose reply never arrives replays, never extends twice", async () => {
+    ctl.queueExtendFaults("network_after_record");
+    const body = extendBody(3600, "lost-reply");
+    await expect(mockApi.extendEval(RUNNING, body)).rejects.toBeInstanceOf(TypeError);
+    expect(await ledger()).toHaveLength(1);
+    const replay = await mockApi.extendEval(RUNNING, body);
+    expect(replay.wall_extensions).toHaveLength(1);
+    expect(replay.effective_trial_wall_seconds).toBe(7200);
+  });
+
+  it("injects one fault per call, in order, and a request that never arrived records nothing", async () => {
+    ctl.queueExtendFaults("network", "contended", "unauthorized", "server_error");
+    const body = extendBody(3600, "faults");
+    await expect(mockApi.extendEval(RUNNING, body)).rejects.toBeInstanceOf(TypeError);
+    await expectReason(mockApi.extendEval(RUNNING, body), 409, "eval_extend_contended");
+    await expect(mockApi.extendEval(RUNNING, body)).rejects.toMatchObject({ status: 401 });
+    await expect(mockApi.extendEval(RUNNING, body)).rejects.toMatchObject({ status: 500 });
+    expect(await ledger()).toEqual([]);
+    expect((await mockApi.extendEval(RUNNING, body)).wall_extensions).toHaveLength(1);
+  });
+
+  it("restores the defaults on reset", async () => {
+    ctl.setWallExtendEnabled(false);
+    ctl.setExtendCapSeconds(0);
+    ctl.setNearLimitPercent(0);
+    ctl.queueExtendFaults("network");
+    await mockApi.extendEval(RUNNING, extendBody(3600)).catch(() => undefined);
+    ctl.reset("fixtures");
+    const view = await mockApi.extendEval(RUNNING, extendBody(3600));
+    expect(view.wall_extensions).toHaveLength(1);
+    expect(view.near_limit_percent).toBe(85);
+  });
+});

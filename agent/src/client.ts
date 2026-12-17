@@ -1,6 +1,7 @@
 import { CODEX_PROVIDER_OPERATOR_EVAL_CAPABILITY, currentEvalOutputGuard, EvalOutputGuardError, validateEvalOutputGuard } from "./eval-output-guard.js";
 import { decodeEvalGradeInput, EVAL_GRADE_INPUT_LIMIT, EVAL_GRADE_PROVIDER_CAPABILITY, EVAL_GRADE_RESULT_LIMIT } from "./eval-grade-contract.js";
 import { EvalArtifactUploadUnknownError, type EvalArtifact } from "./eval-trial.js";
+import { EVAL_WALL_EXTEND_FEATURE } from "./eval-wall.js";
 import {
   validatePolicyHoldRequest, decodePolicyHoldReply, POLICY_HOLD_MAX_BYTES, normalizePolicyPreserveClaim,
   validatePolicyRecoveryVerifiedRequest, decodePolicyRecoveryVerifiedReply, POLICY_RECOVERY_VERIFIED_MAX_BYTES,
@@ -3704,6 +3705,8 @@ export class WorkerClient {
     }
     if (!this.hasFeature("provider_progress_on_recovery_park_v1")) delete outbound.provider_progress_turns;
     if (!this.hasFeature("recovery_completed_publication_v1")) delete outbound.completion_final_head;
+    // Issue #5142: an api that does not advertise the extendable eval wall strict-decodes (and refuses) the stop deadline.
+    if (!this.hasFeature(EVAL_WALL_EXTEND_FEATURE)) delete outbound.eval_wall_stopped_at;
     // The initial organization marker comes from an API that requires
     // this generation even before the ordinary feature gate has caught up.
     const included = evalGuard !== undefined || this.includeClaimGeneration(body.claim_generation);
@@ -3727,7 +3730,7 @@ export class WorkerClient {
     // allocating api still answers with its revision and an older api accepts unchanged.
     const evidence: StateAttemptEvidence = { ambiguous: false, refusals: 0 };
     let ack: StateAck;
-    const sendOne = (b: PlanCrossCheckStateRequest, includeField: boolean) =>
+    const sendOneBody = (b: PlanCrossCheckStateRequest, includeField: boolean) =>
       this.reportStateOnce(
         runId,
         path,
@@ -3740,6 +3743,25 @@ export class WorkerClient {
         undefined,
         b.claim_generation,
       );
+    // Issue #5142: eval_wall_stopped_at is the newest field of a wall-stop report, so on the exact strict-decode refusal
+    // (StateDecodeRefusalError) of an api that advertised the feature and cannot decode it, strip ONLY it, drop the
+    // feature from the negotiated set and resend the same report once. The drop is not sticky: the next heartbeat that
+    // advertises the feature restores it (replaceServerFeatures), and a worker restart registers afresh. A refusal of
+    // the resend propagates.
+    const sendOne = async (original: PlanCrossCheckStateRequest, includeField: boolean): Promise<StateAck> => {
+      // Once the feature is dropped no later variant of this report (the legacy generation fallback re-sends the
+      // original body) carries the field again.
+      const { eval_wall_stopped_at: stoppedAt, ...without } = original;
+      const b: PlanCrossCheckStateRequest = stoppedAt === undefined || this.hasFeature(EVAL_WALL_EXTEND_FEATURE) ? original : without;
+      try {
+        return await sendOneBody(b, includeField);
+      } catch (err) {
+        if (b.eval_wall_stopped_at === undefined || !isStrictDecodeError(err) || !(err instanceof StateDecodeRefusalError)) throw err;
+        this.dropFeature(EVAL_WALL_EXTEND_FEATURE);
+        this.log.warn("eval wall stop deadline rejected by an api that cannot decode it; re-sent without it and dropped the eval wall feature until the api advertises it again", { run_id: runId });
+        return sendOneBody(without, includeField);
+      }
+    };
     // Issue #4257: checkpoint_publication is the NEWEST field, so its rollback is resolved first,
     // at the innermost send, ahead of every older-field fallback below: on the exact strict-decode
     // refusal (StateDecodeRefusalError) strip ONLY it, remember that for this registration and
@@ -5217,6 +5239,52 @@ export class WorkerClient {
   async discardInputs(runId: string, ids: number[], claimGeneration: number): Promise<InputReceipt> {
     return (await this.inputJSON("POST", `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/inputs/discarded`,
       { ids, claim_generation: claimGeneration })) as InputReceipt;
+  }
+
+  /** Issue #5142: the deadline the API currently holds for this running eval trial (GET /worker/runs/{id}/eval-wall).
+   *  `deadlineAt` is the API's string, to be echoed back byte for byte. Undefined, with no request, when the API does
+   *  not advertise `eval_wall_extend_v1`, and undefined, silently, for any 404 and any 409 (the API answers 409
+   *  `stale_claim` for a claim that no longer owns a running, stamped trial): there is nothing to deliver. Any other
+   *  refusal, a transport failure or a malformed reply throws; the poller retries on its next tick. */
+  async getEvalWall(runId: string, claim: { claimGeneration: number; registerNonce: string }, signal?: AbortSignal):
+    Promise<{ deadlineAt: string; ackRequested: boolean } | undefined> {
+    if (!this.hasFeature(EVAL_WALL_EXTEND_FEATURE)) return undefined;
+    const bare = `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/eval-wall`;
+    const path = `${bare}?claim_generation=${claim.claimGeneration}&register_nonce=${encodeURIComponent(claim.registerNonce)}`;
+    let reply: unknown;
+    try {
+      reply = await this.inputJSON("GET", path, undefined, signal, EVAL_WALL_RESPONSE_MAX_BYTES);
+    } catch (error) {
+      if (error instanceof RequestError && (error.status === 404 || error.status === 409)) return undefined;
+      // The registration nonce rides the query string; a refusal's message must not carry it into a log.
+      if (error instanceof RequestError)
+        throw new RequestError(error.method, bare, error.status, error.body, error.retryAfterHeaderMs, error.bodyEvidence);
+      throw error;
+    }
+    if (!isRecord(reply) || typeof reply.deadline_at !== "string" || reply.deadline_at === "" ||
+        typeof reply.ack_requested !== "boolean" || reply.claim_generation !== claim.claimGeneration)
+      throw new Error("invalid eval wall response");
+    return { deadlineAt: reply.deadline_at, ackRequested: reply.ack_requested };
+  }
+
+  /** Issue #5142: acknowledge the delivery (POST /worker/runs/{id}/eval-wall). `armedDeadlineAt` is the deadline this
+   *  worker really honours; `refusedDeadlineAt`, when sent, is the later one it refused. Both are the API's own strings.
+   *  A 409 `stale_claim` is "stale" (nothing to acknowledge any more); anything else that is not a 204 throws. */
+  async ackEvalWall(runId: string, request: { claimGeneration: number; registerNonce: string; armedDeadlineAt: string; refusedDeadlineAt?: string },
+    signal?: AbortSignal): Promise<"acked" | "stale"> {
+    const path = `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/eval-wall`;
+    try {
+      await this.inputJSON("POST", path, {
+        claim_generation: request.claimGeneration,
+        register_nonce: request.registerNonce,
+        armed_deadline_at: request.armedDeadlineAt,
+        ...(request.refusedDeadlineAt === undefined ? {} : { refused_deadline_at: request.refusedDeadlineAt }),
+      }, signal);
+      return "acked";
+    } catch (error) {
+      if (isStaleEvalWallClaim(error)) return "stale";
+      throw error;
+    }
   }
 
   /** Issue #1660: the run's ALREADY-CONSUMED follow_up inputs, oldest first (GET
@@ -6968,6 +7036,14 @@ class ResponseBodyOverflowError extends Error {
 
 /** Most bytes of an error response body toError reads. */
 const ERROR_BODY_MAX_BYTES = 4096;
+/** The eval-wall delivery is three small members. */
+const EVAL_WALL_RESPONSE_MAX_BYTES = 4096;
+
+/** The API's typed refusal of an eval-wall request from a claim that no longer owns the trial. */
+function isStaleEvalWallClaim(error: unknown): boolean {
+  if (!(error instanceof RequestError) || error.status !== 409) return false;
+  try { return (JSON.parse(error.body) as { reason?: unknown }).reason === "stale_claim"; } catch { return false; }
+}
 /** The run-env redact answer: at most 2621440 value bytes (RUN_ENV_MAX_REDACT_TOTAL_BYTES), each possibly
  *  escaped to six bytes in JSON, plus per-entry metadata; 24 MiB bounds it with room to spare. */
 const RUN_ENV_REDACT_MAX_RESPONSE_BYTES = 24 * 1024 * 1024;

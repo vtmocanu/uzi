@@ -96,6 +96,11 @@ type Config struct {
 	// only after every API and maintenance process runs this release (every
 	// admission writer is upgraded).
 	EvalPairedAdmissionEnabled bool
+	// EvalWallExtendEnabled lets the owner extend a running eval's per-trial wall limit
+	// (POST /api/evals/{id}/extend). Enable it only after every API and maintenance process
+	// runs this release and trials claimed under the previous release have settled.
+	// While off, an extend that is not a replay answers 409 eval_extend_disabled.
+	EvalWallExtendEnabled bool
 
 	// Addr is the TCP address the API listens on (e.g. ":8080").
 	Addr string
@@ -1124,6 +1129,10 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	cfg.EvalPairedAdmissionEnabled, err = parseBool("UZI_EVAL_PAIRED_ADMISSION_ENABLED", false)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.EvalWallExtendEnabled, err = parseBool("UZI_EVAL_WALL_EXTEND_ENABLED", false)
 	if err != nil {
 		return Config{}, err
 	}

@@ -33,6 +33,10 @@ export const REASON_WORKER_RESIDUE_BLOCKED = "worker_residue_blocked";
  */
 export class RunResidueBlockedError extends Error {
   readonly detail: string;
+  /** Issue #5142: the eval wall's cut (or the stop signal's reason) that ended the proof, when the proof was refused only
+   *  because an eval trial's wall deadline passed. Set by the gate that threw it; absent for every other refusal, so a
+   *  survivors or unverified verdict is never mistaken for a wall stop. */
+  wallCut?: unknown;
   /** `preClone` marks a pre-fetch check, which fails before any clone exists: its text must not
    *  claim a clone was kept, and it names the check that actually refused (`home_reap`: the run's
    *  HOME-attributed reap; `worker_wide`: the worker-wide detection scan). The reason prefix is the

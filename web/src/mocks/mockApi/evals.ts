@@ -7,7 +7,8 @@
 // unknown id), create validation and idempotency, publication resolution, confirm admission in the
 // server's order, serial trial admission, cancel and delete, the holdout bundle/verify lifecycle
 // with instance and image policy generations, per-repo publication policy, and the admin image
-// allowlist. What it leaves out: forge reads (an issue is open unless a control closes it), real
+// allowlist, and the owner's extension of a running eval's trial time limit (issue #5142: the server's
+// refusal order, the idempotent replay, the ledger and per-trial delivery states). What it leaves out: forge reads (an issue is open unless a control closes it), real
 // cost estimates, grading runs (an eval goes running -> completed) and holdout execution.
 //
 // Time does not advance on its own. The seeded running eval stays running until a test drives it
@@ -21,6 +22,8 @@ import type {
   EvalComparisonSelector,
   EvalWeights,
   EvalCreateRequest,
+  EvalExtendRequest,
+  EvalExtensionDelivery,
   EvalHoldoutMetadata,
   EvalListItem,
   EvalListPage,
@@ -33,6 +36,7 @@ import type {
   EvalReviewer,
   EvalStatus,
   EvalTrial,
+  EvalTrialTimeLimit,
   EvalView,
   EvalExpectedCheck,
   HoldoutImageList,
@@ -90,6 +94,18 @@ interface MockAttempt {
   ordinal: number;
 }
 
+/** One entry of an eval's extension ledger. */
+interface MockExtension {
+  id: string;
+  key: string;
+  seconds: number;
+  createdAt: string;
+  /** The eval's effective trial wall once it counted. */
+  wallSecondsAfter: number;
+  /** One row per trial that was running when it was recorded. */
+  deliveries: { trialId: string; state: EvalExtensionDelivery }[];
+}
+
 interface MockEval {
   id: string;
   owned: boolean;
@@ -123,6 +139,7 @@ interface MockEval {
   teardownPending: boolean;
   versions: MockVersion[];
   attempts: MockAttempt[];
+  extensions: MockExtension[];
 }
 
 const TERMINAL: ReadonlySet<EvalStatus> = new Set(["completed", "cancelled", "failed"]);
@@ -152,6 +169,18 @@ let hostingEnabled = true;
 let closedIssues = new Set<string>();
 let cancelConflictNext = false;
 let pairedAdmissionEnabled = true;
+// The owner's extend of a trial time limit (issue #5142): the rollout flag, the per-request cap
+// (run_extension_cap_seconds' default), the instance wall ceiling (RUN_WALL_CEILING's default), whether
+// every worker holding a trial can acknowledge an extension, and the near-limit threshold
+// (health_near_timeout_pct's default). MOCK_TIMER_MAX_WALL_SECONDS is the longest a worker can time.
+const MOCK_TIMER_MAX_WALL_SECONDS = 2_073_600;
+let wallExtendEnabled = true;
+let extendCapSeconds = 57_600;
+let wallCeilingSeconds = 86_400;
+let extendWorkersSupported = true;
+let nearLimitPercent = 85;
+type ExtendFault = "network" | "network_after_record" | "contended" | "unauthorized" | "server_error";
+let extendFaults: ExtendFault[] = [];
 let counter = 0;
 const savedWeightsByOwner = new Map<string, EvalWeights>();
 
@@ -237,12 +266,62 @@ function findEval(id: string): MockEval {
 const orderTrials = (trials: MockTrial[]) =>
   [...trials].sort((a, b) => a.ordinal - b.ordinal || a.candidate.localeCompare(b.candidate));
 
-// The wire row: the model's serial-gate bookkeeping never leaves the mock.
-function trialView(t: MockTrial): EvalTrial {
+// The wire row: the model's serial-gate and wall bookkeeping never leaves the mock.
+function wireTrial(t: MockTrial): EvalTrial {
   const wire: Partial<MockTrial> = { ...t };
   delete wire.runTerminal;
   delete wire.usageFinalized;
+  delete wire.wallStartedAt;
+  delete wire.wallElapsedSeconds;
   return clone(wire) as EvalTrial;
+}
+
+// The limit a trial that starts now is stamped with: the frozen base plus every extension.
+const effectiveWall = (e: MockEval): number => e.summary.trial_wall_seconds + e.extensions.reduce((n, x) => n + x.seconds, 0);
+
+// evalsvc/wall_view.go extensionDelivery: pending while a trial that still runs has not acknowledged it;
+// otherwise failed when a row failed or can no longer be acknowledged, else applied.
+function extensionDelivery(e: MockEval, x: MockExtension): EvalExtensionDelivery {
+  let failed = false;
+  for (const d of x.deliveries) {
+    if (d.state === "pending") {
+      if (e.status === "running" && e.trials.find((t) => t.id === d.trialId)?.status === "running") return "pending";
+      failed = true;
+    } else if (d.state === "failed") {
+      failed = true;
+    }
+  }
+  return failed ? "failed" : "applied";
+}
+
+// The state of the newest extension that targeted this trial.
+function trialDelivery(e: MockEval, t: MockTrial): EvalExtensionDelivery | undefined {
+  let newest: EvalExtensionDelivery | undefined;
+  for (const x of e.extensions) newest = x.deliveries.find((d) => d.trialId === t.id)?.state ?? newest;
+  return newest;
+}
+
+// wall_view.go trialTimeLimit, with the mock's clock: a running trial's elapsed seconds are the control's
+// value, because mock time never advances on its own.
+function timeLimitOf(e: MockEval, t: MockTrial): EvalTrialTimeLimit | undefined {
+  if (t.status !== "running" || t.wallStartedAt === undefined) return undefined;
+  const wall = effectiveWall(e);
+  const elapsed = Math.min(Math.max(t.wallElapsedSeconds ?? 0, 0), wall);
+  const used = Math.floor((100 * elapsed) / wall);
+  const delivery = trialDelivery(e, t);
+  return {
+    started_at: t.wallStartedAt,
+    deadline_at: new Date(Date.parse(t.wallStartedAt) + wall * 1000).toISOString(),
+    wall_seconds: wall,
+    used_percent: used,
+    near_limit: nearLimitPercent > 0 && used >= nearLimitPercent,
+    ...(delivery ? { extension_delivery: delivery } : {}),
+  };
+}
+
+function trialView(e: MockEval, t: MockTrial): EvalTrial {
+  const limit = timeLimitOf(e, t);
+  return { ...wireTrial(t), ...(limit ? { time_limit: limit } : {}) };
 }
 
 function viewOf(e: MockEval): EvalView {
@@ -255,7 +334,16 @@ function viewOf(e: MockEval): EvalView {
     ...(e.failureReason ? { failure_reason: e.failureReason } : {}),
     ...(e.finishedAt ? { finished_at: e.finishedAt } : {}),
     admission_summary: e.summary,
-    trials: orderTrials(e.trials).map(trialView),
+    trials: orderTrials(e.trials).map((t) => trialView(e, t)),
+    wall_extensions: e.extensions.map((x) => ({
+      id: x.id,
+      seconds: x.seconds,
+      created_at: x.createdAt,
+      wall_seconds_after: x.wallSecondsAfter,
+      delivery: extensionDelivery(e, x),
+    })),
+    effective_trial_wall_seconds: effectiveWall(e),
+    near_limit_percent: nearLimitPercent,
   });
 }
 
@@ -310,13 +398,14 @@ function toRecord(seed: MockEvalSeed): MockEval {
     summary,
     trials,
     comparisonFixture: seed.comparison_fixture,
-    ...(seed.comparison_fixture ? { evidence: mockCompletedEvalEvidence(seed.id, trials.map(trialView), mockUuid(0xb)) } : {}),
+    ...(seed.comparison_fixture ? { evidence: mockCompletedEvalEvidence(seed.id, trials.map(wireTrial), mockUuid(0xb)) } : {}),
     baseSha: summary.base_sha,
     implicitBase: summary.publication?.implicit_base ?? true,
     requestedPublication: summary.publication?.reason === "local_requested" ? "local" : "",
     teardownPending: false,
     versions: [],
     attempts: [],
+    extensions: [],
   };
 }
 
@@ -400,6 +489,12 @@ function loadFixtures(seed: "fixtures" | "empty") {
   closedIssues = new Set();
   cancelConflictNext = false;
   pairedAdmissionEnabled = true;
+  wallExtendEnabled = true;
+  extendCapSeconds = 57_600;
+  wallCeilingSeconds = 86_400;
+  extendWorkersSupported = true;
+  nearLimitPercent = 85;
+  extendFaults = [];
 }
 loadFixtures("fixtures");
 
@@ -642,6 +737,7 @@ function create(body: EvalCreateRequest, providers: ProviderDTO[]): EvalView {
     teardownPending: false,
     versions: [],
     attempts: [],
+    extensions: [],
   };
   record.summary.publication = resolvePublication(record, record.requestedPublication, baseSha, MOCK_EVAL_TARGET_REF);
   // Every trial row exists from the start, not_started and without a run.
@@ -744,6 +840,8 @@ function admitTrial(e: MockEval, trial: MockTrial) {
   trial.usageFinalized = false;
   trial.queue_ms = 2_000;
   trial.limit_wait_count = 0;
+  trial.wallStartedAt = nowIso();
+  trial.wallElapsedSeconds = 0;
   syncTrialRun(e, trial);
 }
 
@@ -930,6 +1028,111 @@ function cancel(id: string): EvalView {
   return viewOf(e);
 }
 
+// A refusal that names the limit that refused it and the room it leaves, never below 0 (extend.go limitRefusal).
+function limitRefusal(reason: string, message: string, limit: number, used: number): ApiError {
+  return new ApiError(409, message, { error: message, reason, limit_seconds: limit, room_seconds: Math.max(limit - used, 0) });
+}
+
+// extend.go normalizeExtend: the body is checked before the eval is looked up, so a bad body answers 400
+// for a foreign id too.
+function normalizeExtend(body: EvalExtendRequest): { seconds: number; key: string } {
+  const { seconds, idempotency_key: key } = (body ?? {}) as Partial<EvalExtendRequest>;
+  if (typeof seconds !== "number" || !Number.isInteger(seconds) || seconds < 60 || seconds > 2_147_483_647) {
+    throw invalid("seconds must be from 60 to 2147483647");
+  }
+  if (typeof key !== "string" || key === "" || key.includes("\0") || new TextEncoder().encode(key).length > 256) {
+    throw invalid("idempotency_key must be from 1 to 256 bytes of text");
+  }
+  return { seconds, key };
+}
+
+// extend.go extendOnce, in its refusal order: body, owner scope, the locked replay (which wins over every
+// refusal below it), the rollout flag, the eval's state, a trial that already hit its wall, a running trial
+// already past its deadline, a worker that cannot acknowledge, then the cap, the instance ceiling and the
+// longest a worker can time.
+function extend(id: string, body: EvalExtendRequest): EvalView {
+  const { seconds, key } = normalizeExtend(body);
+  const e = findEval(id);
+  const prior = e.extensions.find((x) => x.key === key);
+  if (prior) {
+    if (prior.seconds !== seconds) {
+      throw refuse(409, "eval_idempotency_conflict", "idempotency key was already used for a different request");
+    }
+    return viewOf(e);
+  }
+  if (!wallExtendEnabled) {
+    throw refuse(409, "eval_extend_disabled", "extending a running eval's trial time limit is not enabled on this instance");
+  }
+  if (e.status !== "running") throw stateConflict();
+  const current = effectiveWall(e);
+  const running = e.trials.filter((t) => t.status === "running");
+  if (e.trials.some((t) => t.status === "failed" && t.failure_reason === "wall_exceeded")) {
+    throw limitRefusal(
+      "eval_extend_wall_exceeded",
+      `a trial already failed at its ${current}-second time limit, which can no longer be extended`,
+      current,
+      current,
+    );
+  }
+  if (running.some((t) => (t.wallElapsedSeconds ?? 0) >= current)) {
+    throw limitRefusal(
+      "eval_extend_deadline_passed",
+      `a running trial is already past its ${current}-second time limit, so the limit can no longer be extended`,
+      current,
+      current,
+    );
+  }
+  if (running.length > 0 && !extendWorkersSupported) {
+    throw refuse(
+      409,
+      "eval_extend_worker_unsupported",
+      "a worker running a trial does not support extending its time limit; wait for the trial to finish on a worker that does, or cancel the eval",
+    );
+  }
+  if (extendCapSeconds <= 0) {
+    throw limitRefusal(
+      "eval_extend_cap_disabled",
+      "extending an eval's trial time limit is turned off: the per-request extension cap is 0",
+      0,
+      0,
+    );
+  }
+  if (seconds > extendCapSeconds) {
+    throw limitRefusal(
+      "eval_extend_over_cap",
+      `${seconds} seconds is over the per-request extension cap of ${extendCapSeconds} seconds`,
+      extendCapSeconds,
+      0,
+    );
+  }
+  const after = current + seconds;
+  if (after > wallCeilingSeconds) {
+    throw limitRefusal(
+      "eval_extend_over_ceiling",
+      `a ${after}-second time limit is over the instance wall ceiling of ${wallCeilingSeconds} seconds`,
+      wallCeilingSeconds,
+      current,
+    );
+  }
+  if (after > MOCK_TIMER_MAX_WALL_SECONDS) {
+    throw limitRefusal(
+      "eval_extend_over_timer_limit",
+      `a ${after}-second time limit is over the longest a worker can time, ${MOCK_TIMER_MAX_WALL_SECONDS} seconds`,
+      MOCK_TIMER_MAX_WALL_SECONDS,
+      current,
+    );
+  }
+  e.extensions.push({
+    id: mockUuid(0xd),
+    key,
+    seconds,
+    createdAt: nowIso(),
+    wallSecondsAfter: after,
+    deliveries: running.map((t) => ({ trialId: t.id, state: "pending" as const })),
+  });
+  return viewOf(e);
+}
+
 function remove(id: string) {
   const e = findEval(id);
   if (e.status === "running" || e.status === "grading") throw stateConflict();
@@ -1065,6 +1268,23 @@ export const evalsApi = {
   cancelEval: async (id: string): Promise<EvalView> => {
     requireSession();
     return delay(cancel(id), 20);
+  },
+
+  // Issue #5142. A queued fault (evalMockControls.queueExtendFaults) stands in for the network, a busy
+  // server or an expired session, consumed one per call: the response to a request that was
+  // recorded can be lost ("network_after_record"), and the retry must then replay, not extend again.
+  extendEval: async (id: string, body: EvalExtendRequest): Promise<EvalView> => {
+    requireSession();
+    const fault = extendFaults.shift();
+    if (fault === "network") throw new TypeError("Failed to fetch");
+    if (fault === "unauthorized") throw new ApiError(401, "request failed (401)", null);
+    if (fault === "server_error") throw new ApiError(500, "request failed (500)", null);
+    if (fault === "contended") {
+      throw refuse(409, "eval_extend_contended", "the eval is busy; retry the extension with the same idempotency key");
+    }
+    const view = extend(id, body);
+    if (fault === "network_after_record") throw new TypeError("Failed to fetch");
+    return delay(view, 20);
   },
 
   deleteEval: async (id: string): Promise<void> => {
@@ -1239,6 +1459,58 @@ export const evalMockControls = {
 
   setHostingEnabled: (enabled: boolean) => {
     hostingEnabled = enabled;
+  },
+
+  /** The owner's extend rollout flag (UZI_EVAL_WALL_EXTEND_ENABLED); on by default so the demo can drive it. */
+  setWallExtendEnabled: (enabled: boolean) => {
+    wallExtendEnabled = enabled;
+  },
+
+  /** The per-request cap on one extension (run_extension_cap_seconds); 0 turns extending off. */
+  setExtendCapSeconds: (seconds: number) => {
+    extendCapSeconds = seconds;
+  },
+
+  /** The instance's wall ceiling (RUN_WALL_CEILING), in seconds: no trial limit may be extended past it. */
+  setWallCeilingSeconds: (seconds: number) => {
+    wallCeilingSeconds = seconds;
+  },
+
+  /** false: a worker holding a trial lacks the eval_wall_extend_v1 capability. */
+  setExtendWorkersSupported: (supported: boolean) => {
+    extendWorkersSupported = supported;
+  },
+
+  /** The near-limit warning threshold in percent; 0 turns the warning off (health_near_timeout_pct). */
+  setNearLimitPercent: (percent: number) => {
+    nearLimitPercent = percent;
+  },
+
+  /** Faults for the next extend calls, one per call in order; see evalsApi.extendEval. */
+  queueExtendFaults: (...faults: ExtendFault[]) => {
+    extendFaults.push(...faults);
+  },
+
+  /** Seconds of its wall a running trial has used. Mock time never advances on its own. */
+  setTrialWallElapsed: (evalId: string, candidate: string, ordinal: number, seconds: number) => {
+    trialOf(ownedOrThrow(evalId), candidate, ordinal).wallElapsedSeconds = seconds;
+  },
+
+  /** The workers answer every pending delivery of the eval's extensions: acknowledged, or refused. */
+  settleExtensionDeliveries: (evalId: string, state: "applied" | "failed") => {
+    for (const x of ownedOrThrow(evalId).extensions) {
+      for (const d of x.deliveries) if (d.state === "pending") d.state = state;
+    }
+  },
+
+  /** A running trial fails at its wall, as the worker settles one that reached its deadline. */
+  failTrialAtWall: (evalId: string, candidate: string, ordinal: number) => {
+    const e = ownedOrThrow(evalId);
+    const t = trialOf(e, candidate, ordinal);
+    t.runTerminal = true;
+    t.status = "failed";
+    t.failure_reason = "wall_exceeded";
+    syncTrialRun(e, t);
   },
 
   setIssueClosed: (repoId: string, issueIid: number, closed = true) => {
