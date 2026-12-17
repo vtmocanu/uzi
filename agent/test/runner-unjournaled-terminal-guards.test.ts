@@ -5,20 +5,29 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import { TerminalReportUnresolvedError } from "../src/client.js";
-import { StubExecutor, type Executor } from "../src/executor.js";
+import type { Readable } from "node:stream";
+
+import { RequestError, TerminalReportUnresolvedError } from "../src/client.js";
+import { StubExecutor, type Executor, type ExecutorResult, type IterationParkOutcome, type RunContext } from "../src/executor.js";
 import { Outbox, type RawWriteSeam } from "../src/outbox.js";
-import type { RunRunner } from "../src/runner.js";
-import type { ClaimResponse, StateAck, StateRequest } from "../src/protocol.js";
-import { nullLogger } from "./helpers.js";
+import { RetainedRecoveryStop, StaleClaimError, type RunnerOptions, type RunRunner } from "../src/runner.js";
+import { TransientRecoveryError } from "../src/sdk-executor.js";
+import type { Logger } from "../src/log.js";
+import {
+  BASE_ATTESTATION_HOLD_REASON, PHASE_SWITCH_HOLD_REASON, REPO_AGENT_SOURCE_HOLD_REASON,
+  type ClaimResponse, type StateAck, type StateRequest,
+} from "../src/protocol.js";
+import { nullLogger, recordingLogger } from "./helpers.js";
 import { FakeRecoveryClient, FakeRecoveryGit, makeRecoveryCoordinator } from "./codex-reap-fixture.js";
-import { api, fakeGitlab, gitlabClaim, installHarness, runnerWith, simulateCommittedWork } from "./runner-harness.js";
+import { codexRig, commitInTree, drain, FakeCodexExecutor, installRecoveryRootCleanup } from "./runner-codex-sinks-fixture.js";
+import { api, client, fakeGitlab, gitlabClaim, installHarness, runnerWith, simulateCommittedWork, worktreeDirFor } from "./runner-harness.js";
 
 // Issue #5162: guard isolation. Each case injects the latch (`flight.terminalUnresolved`) with private access, as
 // test/runner-terminal-journal.test.ts injects its flight state, so one guard is exercised without the classification
 // that normally sets the latch. Each refusal case has a no-latch control where a wire, a send or a retirement is expected.
 
 installHarness();
+installRecoveryRootCleanup();
 
 const GEN = 6;
 const tmpRoots: string[] = [];
@@ -39,24 +48,26 @@ interface Scene {
   outbox: Outbox;
   outboxRoot: string;
   claim: ClaimResponse;
+  recoveryClient: FakeRecoveryClient;
 }
 
-async function scene(opts: { iid?: number; executor?: Executor } = {}): Promise<Scene> {
+async function scene(opts: { iid?: number; executor?: Executor; log?: Logger; runner?: Partial<RunnerOptions> } = {}): Promise<Scene> {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "runner-unjournaled-guards-"));
   tmpRoots.push(dir);
   const outboxRoot = path.join(dir, "outbox");
   const outbox = new Outbox({ root: outboxRoot, log: nullLogger(), runMaxBytes: 64 * 1024 * 1024, maxBytes: 512 * 1024 * 1024,
     retentionMs: 7 * 86_400_000, rawWrite: enospcTerminalWrite });
   await outbox.init();
-  const recovery = makeRecoveryCoordinator(new FakeRecoveryClient(), new FakeRecoveryGit());
+  const recoveryClient = new FakeRecoveryClient();
+  const recovery = makeRecoveryCoordinator(recoveryClient, new FakeRecoveryGit());
   tmpRoots.push(recovery.root);
   const claim = gitlabClaim(opts.iid ?? 9, { claim_generation: GEN });
   simulateCommittedWork();
   const executor = opts.executor ?? new StubExecutor(nullLogger());
-  const run = runnerWith(() => ({ executor }), fakeGitlab().gitlab, undefined, nullLogger(), {
-    outbox, outboxTerminalMaxBytes: 1 << 20, gapFillMax: 100, recovery: recovery.coord,
+  const run = runnerWith(() => ({ executor }), fakeGitlab().gitlab, undefined, opts.log ?? nullLogger(), {
+    outbox, outboxTerminalMaxBytes: 1 << 20, gapFillMax: 100, recovery: recovery.coord, ...opts.runner,
   });
-  return { run, outbox, outboxRoot, claim };
+  return { run, outbox, outboxRoot, claim, recoveryClient };
 }
 
 /** The flight fields journalAndSendTerminal and the finalize retirement read (the shape worker-completed-publication builds). */
@@ -230,4 +241,627 @@ describe("the latch guards, each in isolation (issue #5162)", () => {
     await scn.run.execute(scn.claim);
     assert.deepEqual(seen, { wires: 0, retained: "permanent_failure", aborted: false, winner: undefined, terminalFile: false });
   });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Park, cancel and custody exits behind the latch (C6a, C6b, C6d, I3).
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** The live flight, as these cases drive it through private access. */
+interface LiveFlight {
+  runId: string;
+  claimGeneration: number;
+  worktreePath: string;
+  terminalUnresolved?: { refusal: string; retainedAt?: string };
+  preserveRecoveryClone?: boolean;
+  keepGuardedInventoryOpen?: boolean;
+  iterationParkState?: string;
+  parked?: boolean;
+  reportState(body: StateRequest): Promise<unknown>;
+  steering: Record<string, (...a: unknown[]) => unknown>;
+  batcher: { flush(...a: unknown[]): Promise<unknown> };
+}
+
+/** The first flight the run creates, captured at its evidence registration. */
+function trackFlight(run: RunRunner): () => LiveFlight {
+  let flight: LiveFlight | undefined;
+  const register = methods(run)["registerEvidenceExecutor"]!.bind(run);
+  mock.method(methods(run), "registerEvidenceExecutor", (f: unknown) => { flight ??= f as LiveFlight; return register(f); });
+  return () => { assert.ok(flight, "the run created a flight"); return flight; };
+}
+
+const wiresOf = (runId: string, status: string): number => api.stateWire.filter(x => x.runId === runId && x.body.status === status).length;
+const latch = (): { refusal: string } => ({ ...LATCH });
+
+/** A run whose executor throws a transient recovery error, so the dispatch parks it (`recovery_wait`) through the real
+ *  handleRecoveryExhausted. `atHandler` runs at the handler entry, on the live flight. */
+async function parkFixture(opts: { log?: Logger; atHandler?: (flight: LiveFlight) => void } = {}): Promise<{
+  s: Scene; flight: () => LiveFlight; handled: () => unknown; waits: () => number; runId: string;
+}> {
+  let flightOf!: () => LiveFlight;
+  const s = await scene({
+    ...(opts.log ? { log: opts.log } : {}),
+    executor: { run: async () => { throw new TransientRecoveryError("transient fixture"); } },
+    runner: { recoveryRetryMs: 1 },
+  });
+  flightOf = trackFlight(s.run);
+  api.setOwnershipStatus(s.claim.run_id, "running", GEN);
+  let handled: unknown = "unset";
+  const handler = methods(s.run)["handleRecoveryExhausted"]!.bind(s.run);
+  mock.method(methods(s.run), "handleRecoveryExhausted", async (...a: unknown[]) => {
+    opts.atHandler?.(a[2] as LiveFlight);
+    handled = await handler(...a);
+    return handled;
+  });
+  const wait = methods(s.run)["waitRecoveryRetry"]!.bind(s.run);
+  let waits = 0;
+  mock.method(methods(s.run), "waitRecoveryRetry", (...a: unknown[]) => { waits++; return wait(...a); });
+  return { s, flight: flightOf, handled: () => handled, waits: () => waits, runId: s.claim.run_id };
+}
+
+describe("the recovery park, cancel and custody exits behind the latch (issue #5162, C6, I3)", () => {
+  it("11: a latch that lands while the park report waits retains at park_send and sends no recovery_wait", async () => {
+    let armed = false;
+    const p = await parkFixture({
+      atHandler: flight => {
+        const orig = flight.steering["awaitReceiptSettlement"]!.bind(flight.steering);
+        flight.steering["awaitReceiptSettlement"] = async (...a: unknown[]) => {
+          if (armed) { armed = false; flight.terminalUnresolved = latch(); }
+          return orig(...a);
+        };
+        armed = true;
+      },
+    });
+    await p.s.run.execute(p.s.claim);
+    assert.equal(armed, false, "the latch landed inside the park report's receipt wait");
+    assert.equal(p.handled(), false, "the park handler ended without parking");
+    assert.equal(p.flight().terminalUnresolved?.retainedAt, "park_send");
+    assert.equal(wiresOf(p.runId, "recovery_wait"), 0, "no recovery_wait wire");
+    assert.equal(wiresOf(p.runId, "failed"), 0, "no failed wire");
+    assert.equal(p.flight().preserveRecoveryClone, true);
+    assert.equal(p.waits(), 0, "the park send was not retried");
+    assert.equal(fs.existsSync(worktreeDirFor(9)), true, "the worktree is present");
+  });
+
+  it("11 (control): without the latch the park report is sent and the handler parks", async () => {
+    const p = await parkFixture();
+    await p.s.run.execute(p.s.claim);
+    assert.equal(p.handled(), true);
+    assert.equal(wiresOf(p.runId, "recovery_wait"), 1, "the park reached the wire");
+    assert.equal(p.flight().terminalUnresolved, undefined);
+  });
+
+  for (const latched of [true, false]) {
+    it(`12a: a park answered applied after ${latched ? "the latch lands settles no custody" : "no latch settles the generation (control)"}`, async () => {
+      const p = await parkFixture();
+      const held = api.holdStateAnswer(p.runId, b => b.status === "recovery_wait");
+      const done = p.s.run.execute(p.s.claim);
+      await held.entered;
+      const client = p.s.recoveryClient;
+      const before = { release: client.releaseCalls.length, reserve: client.reserveCalls.length, upload: client.uploadCalls.length };
+      if (latched) p.flight().terminalUnresolved = latch();
+      held.release("continue");
+      await done;
+      const after = { release: client.releaseCalls.length, reserve: client.reserveCalls.length, upload: client.uploadCalls.length };
+      if (latched) {
+        assert.equal(p.flight().terminalUnresolved?.retainedAt, "custody_settle");
+        assert.deepEqual(after, before, "no custody release and no generation capture after the latch");
+        assert.equal(p.flight().preserveRecoveryClone, true);
+        assert.equal(fs.existsSync(worktreeDirFor(9)), true, "the worktree is present");
+      } else {
+        assert.ok(after.release + after.reserve + after.upload > before.release + before.reserve + before.upload,
+          `the unlatched park settled the generation: ${JSON.stringify({ before, after })}`);
+      }
+    });
+  }
+
+  for (const latched of [true, false]) {
+    it(`12b: a park answered with a terminal status ${latched ? "after the latch retains" : "without a latch releases (control)"} the source`, async () => {
+      const p = await parkFixture();
+      const reasons: string[] = [];
+      const retain = methods(p.s.run)["retainStoppedSource"]!.bind(p.s.run);
+      mock.method(methods(p.s.run), "retainStoppedSource", (...a: unknown[]) => { reasons.push(String(a[2])); return retain(...a); });
+      const held = api.holdStateAnswer(p.runId, b => b.status === "recovery_wait");
+      const done = p.s.run.execute(p.s.claim);
+      await held.entered;
+      if (latched) p.flight().terminalUnresolved = latch();
+      held.release({ status: 200, body: JSON.stringify({ run: { id: p.runId, status: "failed" } }) });
+      await done;
+      const releases = reasons.filter(r => r === "recovery_park_ack_terminal");
+      if (latched) {
+        assert.deepEqual(releases, [], "retainStoppedSource is not called for the terminal park answer");
+        assert.equal(p.flight().preserveRecoveryClone, true, "the clone stays kept");
+        assert.equal(fs.existsSync(worktreeDirFor(9)), true, "the worktree is present");
+      } else {
+        assert.deepEqual(releases, ["recovery_park_ack_terminal"], "the unlatched exit asks for the coverage-based release");
+      }
+    });
+  }
+
+  it("15: the cancel arm behind the latch sends no failed report, retains at recovery_cancel and never retries", async () => {
+    let inHandler = false;
+    const p = await parkFixture({
+      atHandler: flight => {
+        inHandler = true;
+        flight.steering["isCancelled"] = () => inHandler;
+        flight.terminalUnresolved = latch();
+      },
+    });
+    await p.s.run.execute(p.s.claim);
+    assert.equal(p.handled(), false);
+    const flight = p.flight();
+    assert.equal(flight.terminalUnresolved?.retainedAt, "recovery_cancel");
+    assert.equal(wiresOf(p.runId, "failed"), 0, "no failed wire behind the latch");
+    assert.equal(wiresOf(p.runId, "recovery_wait"), 0, "no park wire either");
+    assert.equal(p.waits(), 0, "the retry-wait seam was never entered");
+    assert.equal(flight.preserveRecoveryClone, true);
+  });
+
+  it("15 (control): without the latch the same cancel arm reports the cancellation", async () => {
+    let inHandler = false;
+    const p = await parkFixture({
+      atHandler: flight => {
+        inHandler = true;
+        flight.steering["isCancelled"] = () => inHandler;
+      },
+    });
+    await p.s.run.execute(p.s.claim);
+    assert.equal(p.handled(), false);
+    assert.equal(wiresOf(p.runId, "failed"), 1, "the cancel report reached the wire");
+    assert.equal(p.flight().terminalUnresolved, undefined);
+  });
+});
+
+describe("C6d: a latched flight never consumes the deferred Codex terminal release (issue #5162)", () => {
+  for (const latched of [true, false]) {
+    it(`16: a latch ${latched ? "that lands during the held Codex disposal keeps the clone" : "never set releases the covered clone (control)"}`, async () => {
+      const rig = codexRig();
+      const claim = gitlabClaim(285700 + (latched ? 1 : 0), { claim_generation: 3 });
+      simulateCommittedWork();
+      const entered = deferredPromise(), release = deferredPromise();
+      let flight: { worktreePath: string; terminalUnresolved?: { refusal: string; retainedAt?: string }; preserveRecoveryClone?: boolean } | undefined;
+      const behavior: Executor["run"] = async ctx => {
+        fs.writeFileSync(path.join(ctx.worktreePath, "TERMINAL.txt"), "captured bytes\n");
+        api.overrideStateStatus(claim.run_id, "failed");
+        throw new TransientRecoveryError("terminal release recovery");
+      };
+      const executor = new FakeCodexExecutor(rig.safety, behavior);
+      const run = runnerWith(() => ({ executor }), fakeGitlab().gitlab, undefined, nullLogger(), { recoveryRetryMs: 1 });
+      const retain = methods(run)["retainStoppedSource"]!.bind(run);
+      const verdicts: unknown[] = [];
+      mock.method(methods(run), "retainStoppedSource", async (...a: unknown[]) => {
+        flight = a[0] as typeof flight;
+        const verdict = await retain(...a);
+        verdicts.push(verdict);
+        return verdict;
+      });
+      const reserved = rig.registry.reserveLaunch("provider");
+      assert.equal(reserved.kind, "reserved");
+      if (reserved.kind === "reserved") rig.registry.registerRoot(reserved.reservation, {
+        kind: "provider", reap: async () => ({ ok: true }),
+        dispose: async () => { entered.resolve(); await release.promise; },
+      });
+      const done = run.execute(claim);
+      await entered.promise;
+      try {
+        assert.ok(flight, "the handler supplied the flight at its release request");
+        assert.deepEqual(verdicts, ["retained_local"], "the handler entry deferred the release (one call so far)");
+        if (latched) flight.terminalUnresolved = latch();
+      } finally { release.resolve(); }
+      await done;
+      assert.ok(flight);
+      if (latched) {
+        assert.deepEqual(verdicts, ["retained_local"], "retainStoppedSource was not called again after the disposal");
+        assert.equal(flight.preserveRecoveryClone, true);
+        assert.equal(fs.existsSync(flight.worktreePath), true, "the clone is kept");
+      } else {
+        assert.deepEqual(verdicts, ["retained_local", "covered"], "the deferred release was consumed and covered the source");
+        assert.equal(fs.existsSync(flight.worktreePath), false, "the covered clone is retired");
+      }
+    });
+  }
+});
+
+function deferredPromise(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>(r => { resolve = r; });
+  return { promise, resolve };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The seven park and hold dispatch sites (I1b, I1c): a latched flight dispatches no park or hold.
+// ---------------------------------------------------------------------------------------------------------------------
+
+const SITES = ["wall", "iteration", "pause", "completion", "phase", "base", "repo"] as const;
+type Site = (typeof SITES)[number];
+
+/** The client method each site calls, and the path it posts to. */
+const CLIENT_METHOD: Record<Site, string> = {
+  wall: "reportWallPark", iteration: "reportIterationPark", pause: "requestWorkerPause", completion: "requestCompletionHold",
+  phase: "requestPhaseSwitchHold", base: "requestBaseAttestationHold", repo: "requestRepoAgentSourceHold",
+};
+const WIRE: Record<Site, RegExp> = {
+  wall: /\/wall-park$/, iteration: /\/iteration-park$/, pause: /\/pause$/, completion: /\/completion\/hold$/,
+  phase: /\/phase-switch-hold$/, base: /\/base-attestation-hold$/, repo: /\/repo-agent-source-hold$/,
+};
+const HOLD_REASON: Partial<Record<Site, string>> = { phase: PHASE_SWITCH_HOLD_REASON, base: BASE_ATTESTATION_HOLD_REASON, repo: REPO_AGENT_SOURCE_HOLD_REASON };
+const SITE_CLAIM: Record<Site, Record<string, unknown>> = {
+  wall: {}, iteration: { kind: "issue", config: { iteration_park_version: 1 } }, pause: { park_run_supported: true },
+  completion: {}, base: {}, repo: {},
+  phase: { plan_approved: true, plan_source: "seeded", plan_md: "# Seeded plan\n- do it", session_id: null },
+};
+const IMPLEMENT_HELD = {
+  cause: "model_mismatch" as const, phase: "implement" as const,
+  requested: { model: "sonnet", effort: "medium" }, observed: { model: "claude-opus-5-5", effort: "medium" },
+};
+
+/** Count the POSTs the client puts on the wire for `pattern`, below every runner and client seam. */
+function wireCount(pattern: RegExp): () => number {
+  let n = 0;
+  const real = globalThis.fetch;
+  mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : (input as Request).url;
+    if ((init?.method ?? "GET") === "POST" && pattern.test(new URL(url).pathname)) n++;
+    return real(input, init);
+  });
+  return () => n;
+}
+
+/** Count the calls of a client method, passing each through to the real one. */
+function callCount(method: string): () => number {
+  let n = 0;
+  const target = client as unknown as Record<string, (...a: unknown[]) => unknown>;
+  const real = target[method]!.bind(client);
+  mock.method(target, method, (...a: unknown[]) => { n++; return real(...a); });
+  return () => n;
+}
+
+const latchFlight = (flight: LiveFlight): void => { flight.terminalUnresolved ??= latch(); };
+
+interface SiteScene {
+  run: RunRunner;
+  claim: ClaimResponse;
+  rec: ReturnType<typeof recordingLogger>;
+  flight: () => LiveFlight;
+  /** What the executor saw at the site: the call's outcome, the error it threw, and the ownership reads it spent. */
+  seen: { outcome?: unknown; thrown?: unknown; ownershipReads?: number };
+  waits: () => number;
+}
+
+/**
+ * One real `execute(claim)` whose executor reaches `site` once. `latch` lands the latch at the last moment the
+ * runner can still see it before the request: preset for the pause and the preflight holds, the batcher flush for
+ * the wall park and the phase-switch hold, the capture-request settle for the iteration park and the completion hold.
+ */
+function siteScene(site: Site, opts: { latch: boolean; runner?: Partial<RunnerOptions> }): SiteScene {
+  const rec = recordingLogger();
+  const claim = gitlabClaim(51620 + SITES.indexOf(site), { claim_generation: 7, ...SITE_CLAIM[site] });
+  const seen: SiteScene["seen"] = {};
+  let flightRef: LiveFlight | undefined;
+  const flight = (): LiveFlight => { assert.ok(flightRef, "the run created a flight"); return flightRef; };
+  let flushArmed = false;
+  const executor: Executor = {
+    killAgentTree: () => { if (opts.latch && site === "phase") flushArmed = true; },
+    run: async (ctx: RunContext): Promise<ExecutorResult> => {
+      const f = flight();
+      if (opts.latch && ["pause", "base", "repo"].includes(site)) latchFlight(f);
+      if (opts.latch && site === "wall") flushArmed = true;
+      if (site === "wall" || site === "phase") {
+        const flush = f.batcher.flush.bind(f.batcher);
+        f.batcher.flush = async (...a: unknown[]) => { if (flushArmed) latchFlight(f); return flush(...a); };
+      }
+      switch (site) {
+        case "wall":
+          commitInTree(ctx.worktreePath, "WORK.txt", "work before the wall\n");
+          try { seen.outcome = await ctx.parkForWall!({ completedCount: 2, total: 3 }); } catch (e) { seen.thrown = e; throw e; }
+          return { branch: ctx.branch, walled: { reason: "run exceeded its wall-clock timeout" } };
+        case "iteration": {
+          commitInTree(ctx.worktreePath, "COMMITTED.txt", "committed iteration work\n");
+          fs.writeFileSync(path.join(ctx.worktreePath, "DIRTY.txt"), "iteration work\n");
+          const outcome = await ctx.parkForIteration!({ iterationCount: 10, maxIterations: 10 });
+          seen.outcome = outcome;
+          return { branch: ctx.branch, iterationParked: { outcome: outcome as IterationParkOutcome } };
+        }
+        case "pause":
+          try { seen.outcome = await ctx.requestParkRun!({ completedCount: 1, total: 2 }); } catch (e) { seen.thrown = e; throw e; }
+          return { branch: ctx.branch };
+        case "completion": {
+          commitInTree(ctx.worktreePath, "WORK.txt", "work before the hold\n");
+          const held = await ctx.enterCompletionHold!("guard test", { allowDegradedCapture: true });
+          seen.outcome = held;
+          return held ? { branch: ctx.branch, completionHeld: { reason: "guard test" } } : { branch: ctx.branch };
+        }
+        case "phase":
+          return { branch: ctx.branch, phaseSwitchHeld: IMPLEMENT_HELD };
+        case "base":
+        case "repo": {
+          const before = api.ownershipRequests.length;
+          const enter = methods(run)[site === "base" ? "enterBaseAttestationHold" : "enterRepoAgentSourceHold"]!;
+          await enter.call(run, claim, f, site === "base" ? { message: "base not attested" } : { message: "source unavailable", commit: "abc" }, rec.logger);
+          seen.ownershipReads = api.ownershipRequests.length - before;
+          return { branch: ctx.branch, completionHeld: { reason: "preflight hold" } };
+        }
+      }
+    },
+  };
+  const run = runnerWith(() => ({ executor }), fakeGitlab().gitlab, undefined, rec.logger, {
+    checkpointIntervalMs: 0, recoveryRetryMs: 1, ...(site === "phase" ? { phaseSwitchHoldDeadlineMs: 3_000 } : {}), ...opts.runner,
+  });
+  const register = methods(run)["registerEvidenceExecutor"]!.bind(run);
+  mock.method(methods(run), "registerEvidenceExecutor", (f: unknown) => { flightRef ??= f as LiveFlight; return register(f); });
+  const settle = methods(run)["settleCaptureRequest"]!.bind(run);
+  mock.method(methods(run), "settleCaptureRequest", async (...a: unknown[]) => {
+    const out = await settle(...a);
+    if (opts.latch && (site === "iteration" || site === "completion")) latchFlight(a[0] as LiveFlight);
+    return out;
+  });
+  const wait = methods(run)["waitRecoveryRetry"]!.bind(run);
+  let waits = 0;
+  mock.method(methods(run), "waitRecoveryRetry", (...a: unknown[]) => { waits++; return wait(...a); });
+  mock.method(client, "publishCheckpoint", async (_id: string, _tip: string, pack: Readable) => {
+    await drain(pack);
+    return { ok: true as const, body: { published: true, ref: "refs/uzi-checkpoints/site" } };
+  });
+  if (!opts.latch && site === "pause") api.parkRunGeneration = 99;
+  if (!opts.latch && HOLD_REASON[site]) {
+    // The api has no route for these holds: the 404 answers `unknown`, and the ownership read proves the hold.
+    api.ownershipWire.set(claim.run_id, res => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "paused", claim_generation: 7, claim_released: false, hold_reason: HOLD_REASON[site], cancellation_requested: false }));
+    });
+  }
+  return { run, claim, rec, flight, seen, waits: () => waits };
+}
+
+const stateStatusesOf = (runId: string): string[] => api.states.filter(s => s.runId === runId).map(s => s.body.status!);
+const hasLog = (rec: ReturnType<typeof recordingLogger>, text: string): boolean => JSON.stringify(rec.lines).includes(text);
+
+describe("I1b: a latched flight dispatches no park or hold (issue #5162)", () => {
+  it("19a: the wall park that latches during its batcher flush sends no wire and logs no uncertain response", async () => {
+    const s = siteScene("wall", { latch: true });
+    const wire = wireCount(WIRE.wall), calls = callCount("reportWallPark");
+    await s.run.execute(s.claim);
+    assert.ok(s.seen.thrown instanceof TerminalReportUnresolvedError, "the typed error reaches the executor");
+    assert.equal(wire(), 0, "no wall-park wire");
+    assert.equal(api.wallParkRequests.length, 0);
+    assert.equal(calls(), 0, "the runner asked the client for nothing: the I1b check precedes the call");
+    assert.equal(hasLog(s.rec, "wall park report response uncertain"), false, "never reconciled as an uncertain response");
+    assert.equal(s.flight().terminalUnresolved?.retainedAt, "dispatch_entry");
+    assert.deepEqual(stateStatusesOf(s.claim.run_id).filter(x => x === "failed"), []);
+    assert.equal(fs.existsSync(worktreeDirFor(51620)), true, "the clone is retained");
+  });
+
+  it("19a (control): without the latch the wall park reaches the wire and parks", async () => {
+    const s = siteScene("wall", { latch: false });
+    await s.run.execute(s.claim);
+    assert.equal(s.seen.outcome, "parked");
+    assert.equal(api.wallParkRequests.length, 1);
+  });
+
+  it("19b: the iteration park that latches during its capture-request settle sends no wire and ends retained-stop", async () => {
+    const s = siteScene("iteration", { latch: true });
+    const wire = wireCount(WIRE.iteration), calls = callCount("reportIterationPark");
+    await s.run.execute(s.claim);
+    assert.equal(s.seen.outcome, "retained-stop");
+    assert.equal(wire(), 0, "no iteration-park wire");
+    assert.equal(api.iterationParkRequests.length, 0);
+    assert.equal(calls(), 0, "the I1b check precedes the client call");
+    assert.equal(s.flight().iterationParkState, "retained");
+    assert.notEqual(s.flight().terminalUnresolved?.retainedAt, "dispatch_entry", "the sink ending keeps the dispatcher out");
+    assert.equal(fs.existsSync(worktreeDirFor(51621)), true, "the clone is retained");
+  });
+
+  it("19b (control): without the latch the iteration park reaches the wire and parks", async () => {
+    const s = siteScene("iteration", { latch: false });
+    await s.run.execute(s.claim);
+    assert.equal(s.seen.outcome, "parked");
+    assert.equal(api.iterationParkRequests.length, 1);
+  });
+
+  it("19c: the pause behind a preset latch sends no wire and ends as a retained recovery stop", async () => {
+    const s = siteScene("pause", { latch: true });
+    api.parkRunGeneration = 7;
+    const wire = wireCount(WIRE.pause), calls = callCount("requestWorkerPause");
+    await s.run.execute(s.claim);
+    assert.ok(s.seen.thrown instanceof RetainedRecoveryStop, `the pause ended as a retained stop, got ${String(s.seen.thrown)}`);
+    assert.equal(wire(), 0, "no pause wire");
+    assert.equal(api.workerPauseRequests.length, 0);
+    assert.equal(calls(), 0, "the I1b check precedes the client call");
+    assert.equal(fs.existsSync(worktreeDirFor(51622)), true, "the clone is retained");
+  });
+
+  it("19c (control): without the latch the pause request reaches the wire", async () => {
+    const s = siteScene("pause", { latch: false });
+    const wire = wireCount(WIRE.pause);
+    await s.run.execute(s.claim);
+    assert.equal(wire(), 1);
+    assert.ok(s.seen.thrown instanceof StaleClaimError, "the fenced answer is the stale claim the fake models");
+  });
+
+  it("19d: the completion hold that latches during its capture-request settle sends no wire and ends unresolved", async () => {
+    const s = siteScene("completion", { latch: true });
+    const wire = wireCount(WIRE.completion), calls = callCount("requestCompletionHold");
+    await s.run.execute(s.claim);
+    assert.equal(s.seen.outcome, true, "the existing completion hold unresolved result");
+    assert.equal(wire(), 0, "no completion/hold wire");
+    assert.equal(api.completionHoldRequests.length, 0);
+    assert.equal(calls(), 0, "the I1b check precedes the client call");
+    assert.equal(s.flight().terminalUnresolved?.retainedAt, "hold_dispatch");
+    assert.equal(hasLog(s.rec, "completion hold request ambiguous"), false, "not an ambiguous request");
+    assert.equal(fs.existsSync(worktreeDirFor(51623)), true, "the clone is retained");
+  });
+
+  it("19d (control): without the latch the completion hold reaches the wire and holds", async () => {
+    const s = siteScene("completion", { latch: false });
+    await s.run.execute(s.claim);
+    assert.equal(s.seen.outcome, true);
+    assert.equal(api.completionHoldRequests.length, 1);
+    assert.equal(s.flight().parked, true, "the confirmed hold parks the flight");
+  });
+
+  it("19e: the phase-switch hold that latches during its step-3 flush sends no wire and ends not confirmed", async () => {
+    const s = siteScene("phase", { latch: true });
+    const wire = wireCount(WIRE.phase), calls = callCount("requestPhaseSwitchHold");
+    await s.run.execute(s.claim);
+    assert.equal(wire(), 0, "no phase-switch-hold wire");
+    assert.equal(calls(), 1, "the first post is not runner-gated; the client's dispatch guard refuses it");
+    assert.equal(s.waits(), 0, "no backoff after the refusal");
+    assert.equal(s.flight().terminalUnresolved?.retainedAt, "hold_dispatch");
+    assert.equal(hasLog(s.rec, "phase switch hold not confirmed"), true, "the not-confirmed ending");
+    assert.equal(hasLog(s.rec, "the run was cancelled while the hold was unconfirmed"), false, "never the cancel arm");
+    assert.deepEqual(stateStatusesOf(s.claim.run_id).filter(x => x === "failed" || x === "cancelled"), [], "no cancel report");
+    assert.equal(fs.existsSync(worktreeDirFor(51624)), true, "the clone is retained");
+  });
+
+  it("19e (control): without the latch the phase-switch hold reaches the wire and is held", async () => {
+    const s = siteScene("phase", { latch: false });
+    const wire = wireCount(WIRE.phase);
+    await s.run.execute(s.claim);
+    assert.equal(wire(), 1);
+    assert.equal(s.flight().parked, true, "the ownership read proves the hold");
+  });
+
+  for (const site of ["base", "repo"] as const) {
+    it(`19f: the ${site === "base" ? "base-attestation" : "repo-agent-source"} hold behind a preset latch sends no wire, reads no ownership and waits for no backoff`, async () => {
+      const s = siteScene(site, { latch: true });
+      const wire = wireCount(WIRE[site]), calls = callCount(CLIENT_METHOD[site]);
+      await s.run.execute(s.claim);
+      assert.equal(wire(), 0, "no hold wire");
+      assert.equal(calls(), 0, "the request closure answers unknown without a client call");
+      assert.equal(s.seen.ownershipReads, 0, "no ownership read after the refusal");
+      assert.equal(s.waits(), 0, "no backoff after the refusal");
+      assert.equal(s.flight().terminalUnresolved?.retainedAt, "hold_dispatch");
+      assert.equal(hasLog(s.rec, "preflight hold not confirmed"), true, "the not-confirmed ending");
+      assert.equal(fs.existsSync(worktreeDirFor(51620 + SITES.indexOf(site))), true, "the clone is retained");
+    });
+
+    it(`19f (control): without the latch the ${site === "base" ? "base-attestation" : "repo-agent-source"} hold reaches the wire`, async () => {
+      const s = siteScene(site, { latch: false });
+      const wire = wireCount(WIRE[site]);
+      await s.run.execute(s.claim);
+      assert.equal(wire(), 1);
+      assert.equal(s.flight().parked, true, "the ownership read proves the hold");
+    });
+  }
+});
+
+describe("I1c: the dispatch guard reaches the real dispatch (issue #5162)", () => {
+  for (const latched of [true, false]) {
+    it(`19g: a wall park answered with a strict-decode 400 after the latch ${latched ? "is not resent" : "is resent without the field (control)"}`, async () => {
+      const s = siteScene("wall", { latch: false });
+      const held = api.holdWallParkResponse();
+      const done = s.run.execute(s.claim);
+      await held.entered;
+      if (latched) latchFlight(s.flight());
+      held.release({ status: 400, body: JSON.stringify({ error: "invalid request body" }) });
+      await done;
+      if (latched) {
+        assert.equal(api.wallParkRequests.length, 1, "exactly one wall-park wire: the strict-decode resend never left");
+        assert.ok(s.seen.thrown instanceof TerminalReportUnresolvedError, "the typed error ends the park");
+        assert.equal(s.flight().terminalUnresolved?.retainedAt, "dispatch_entry");
+      } else {
+        assert.equal(api.wallParkRequests.length, 2, "the fallback resent the park");
+        assert.equal(s.seen.outcome, "parked");
+      }
+    });
+
+    it(`19h: a failed report whose retry sleep ${latched ? "latches the flight is not retried" : "leaves it unlatched is retried (control)"}`, async () => {
+      let flightOf!: () => LiveFlight;
+      let sleeps = 0;
+      let seen: { wires: number; thrown?: unknown } | undefined;
+      const failedWires = (): number => api.stateWire.filter(x => x.body.status === "failed").length;
+      const retryLogs: string[] = [];
+      const clientLog = (client as unknown as { log: Logger }).log;
+      const warn = clientLog.warn.bind(clientLog);
+      mock.method(clientLog, "warn", (msg: string, ...rest: unknown[]) => { retryLogs.push(msg); return (warn as (...a: unknown[]) => void)(msg, ...rest); });
+      const s = await scene({
+        executor: {
+          run: async () => {
+            const f = flightOf();
+            api.failStateNext(1);
+            mock.method(client as unknown as Record<string, (...a: unknown[]) => unknown>, "sleep", async () => { sleeps++; if (latched) latchFlight(f); });
+            const before = failedWires();
+            let thrown: unknown;
+            await f.reportState({ status: "failed", failure_reason: "retry sleep" }).catch((e: unknown) => { thrown = e; });
+            seen = { wires: failedWires() - before, thrown };
+            throw new Error("end of the retry-sleep fixture");
+          },
+        },
+      });
+      flightOf = trackFlight(s.run);
+      await s.run.execute(s.claim);
+      assert.ok(seen, "the executor reached the report");
+      assert.equal(retryLogs.filter(m => m === "state report failed, retrying").length, 1, "one retry log: the one before the latching sleep");
+      if (latched) {
+        assert.equal(seen.wires, 1, "one wire: the retry never left");
+        assert.ok(seen.thrown instanceof TerminalReportUnresolvedError, "the typed error ends the report");
+        assert.equal(sleeps, 1, "no sleep after the refusal");
+      } else {
+        assert.equal(seen.wires, 2, "the retry was sent");
+        assert.equal(seen.thrown, undefined);
+        assert.equal(sleeps, 1);
+      }
+    });
+  }
+});
+
+describe("19i: every park and hold site threads its dispatch guard to the client (issue #5162)", () => {
+  /** What the client really answers to a guard refusal, per the client table: `unknown` for the iteration park and the
+   *  holds that never throw, a status-0 transport failure for the pause, the typed error itself for the wall park
+   *  and the completion hold. */
+  const refusal = (site: Site, e: unknown): unknown => {
+    if (site === "wall" || site === "completion") throw e;
+    if (site === "pause") throw new RequestError("POST", "/pause", 0, "worker pause transport failed");
+    if (site === "iteration") return { outcome: "unknown" };
+    return { outcome: "unknown", detail: e instanceof Error ? e.message : String(e) };
+  };
+  const delivered: Record<Site, unknown> = {
+    wall: { applied: true, status: "paused" }, iteration: { outcome: "parked" },
+    pause: { applied: false, status: "running", staleClaim: true }, completion: { status: "paused" },
+    phase: { outcome: "held", status: "paused" }, base: { outcome: "held", status: "paused" }, repo: { outcome: "held", status: "paused" },
+  };
+
+  for (const site of SITES) {
+    for (const latched of [true, false]) {
+      it(`19i: ${site} ${latched ? "latched between the runner check and the dispatch sends no transport call" : "unlatched reaches the transport (control)"}`, async () => {
+        const s = siteScene(site, { latch: false });
+        const guards: unknown[] = [];
+        let transport = 0;
+        mock.method(client as unknown as Record<string, (...a: unknown[]) => unknown>, CLIENT_METHOD[site], async (...a: unknown[]) => {
+          const guard = (a.at(-1) as { dispatchGuard?: () => void } | undefined)?.dispatchGuard;
+          guards.push(guard);
+          // The deferred dispatch window: the latch lands after the runner's own check, before the transport.
+          if (latched) latchFlight(s.flight());
+          try { guard?.(); } catch (e) { return refusal(site, e); }
+          transport++;
+          return delivered[site];
+        });
+        await s.run.execute(s.claim);
+        assert.equal(guards.length, 1, "the client was asked exactly once");
+        assert.equal(typeof guards[0], "function", "the runner passed a dispatchGuard");
+        const f = s.flight();
+        if (!latched) {
+          assert.equal(transport, 1, "unlatched, the transport is reached");
+          if (site === "wall" || site === "iteration") assert.equal(s.seen.outcome, "parked");
+          if (site === "pause") assert.ok(s.seen.thrown instanceof StaleClaimError);
+          if (site === "completion") assert.equal(s.seen.outcome, true);
+          if (site === "phase" || site === "base" || site === "repo" || site === "completion") assert.equal(f.parked, true);
+          return;
+        }
+        assert.equal(transport, 0, "latched, no transport call");
+        if (site === "wall") {
+          assert.ok(s.seen.thrown instanceof TerminalReportUnresolvedError);
+          assert.equal(f.terminalUnresolved?.retainedAt, "dispatch_entry");
+        } else if (site === "iteration") {
+          assert.equal(s.seen.outcome, "retained-stop");
+          assert.equal(f.iterationParkState, "retained");
+        } else if (site === "pause") {
+          assert.ok(s.seen.thrown instanceof RetainedRecoveryStop);
+        } else {
+          assert.equal(f.terminalUnresolved?.retainedAt, "hold_dispatch");
+        }
+        assert.notEqual(f.parked, true, "no hold or park was confirmed");
+      });
+    }
+  }
 });

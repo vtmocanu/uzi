@@ -422,6 +422,11 @@ export class FakeApi {
     enter: (body: StateRequest) => void;
     released: Promise<HeldStateAnswer>;
   }>();
+  /** Issue #5162: the one-shot held wall-park answer (see {@link holdWallParkResponse}). */
+  private heldWallPark: {
+    enter: (body: Record<string, unknown>) => void;
+    released: Promise<HeldStateAnswer>;
+  } | undefined;
   // PRD #1247 M5b: the per-batch MessagesRequest wrapper as it landed (the runMatch handler
   // otherwise keeps only the flattened `messages[]`, discarding the top-level claim_generation
   // a capability worker stamps). Additive record; lets a runner test assert the batcher was
@@ -1305,6 +1310,20 @@ export class FakeApi {
     const entered = new Promise<StateRequest>(resolve => { enter = resolve; });
     const released = new Promise<HeldStateAnswer>(resolve => { free = resolve; });
     this.heldStateAnswers.set(runId, { matches, enter, released });
+    return { entered, release: (answer = "continue") => free(answer) };
+  }
+
+  /** Issue #5162: hold the next wall-park POST (any run) after it is recorded in `wallParkRequests`, until `release` is
+   *  called. `entered` resolves with the held request body; `release` ends the hold with `"continue"` (the fake's
+   *  normal wall-park answer), `"drop"` (the connection is destroyed) or a raw `{status, body}` answer sent verbatim.
+   *  One-shot: the client's own retry or strict-decode resend of the same park is not held, and a request the
+   *  client never sends is never recorded. The fixed wall-park answer below is untouched. */
+  holdWallParkResponse(): { entered: Promise<Record<string, unknown>>; release: (answer?: HeldStateAnswer) => void } {
+    let enter!: (body: Record<string, unknown>) => void;
+    let free!: (answer: HeldStateAnswer) => void;
+    const entered = new Promise<Record<string, unknown>>(resolve => { enter = resolve; });
+    const released = new Promise<HeldStateAnswer>(resolve => { free = resolve; });
+    this.heldWallPark = { enter, released };
     return { entered, release: (answer = "continue") => free(answer) };
   }
 
@@ -2528,6 +2547,21 @@ export class FakeApi {
     if (req.method === "POST" && wallParkMatch) {
       const runId = wallParkMatch[1] as string;
       this.wallParkRequests.push({ runId, body: json });
+      const heldPark = this.heldWallPark;
+      if (heldPark) {
+        this.heldWallPark = undefined;
+        heldPark.enter(structuredClone(json));
+        const answer = await heldPark.released;
+        if (answer === "drop") {
+          res.destroy();
+          return;
+        }
+        if (answer !== "continue") {
+          res.writeHead(answer.status, { "Content-Type": "application/json" });
+          res.end(answer.body);
+          return;
+        }
+      }
       if (this.wallParkLoseFirstReply && !this.wallParkCommitted) {
         this.wallParkCommitted = true;
         this.setOwnershipStatus(runId, "paused", json.claim_generation as number);

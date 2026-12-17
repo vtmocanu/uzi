@@ -6848,10 +6848,13 @@ export class RunRunner {
     // HOME/cache/lifecycle cleanup. Catch selection and steering.stop alone are too early.
     const flight = observedFlight;
     const observation = await this.closedSourceObservation(claim, flight);
+    // Issue #5162: a latched flight (an unjournaled terminal the api refused) never counts as resolved evidence,
+    // even when an earlier applied send had set `terminalResolved`: saved-evidence replay would otherwise act on a
+    // terminal whose outcome is unresolved.
     const evidenceReady = !!flight && flight.archiveAccepted === true && flight.evidenceJoinsConfirmed === true &&
       !flight.sourceJoinFailed && !flight.evidenceJoinFailed &&
-      flight.terminalResolved === true && !flight.parked && !flight.active?.shuttingDown &&
-      !this.shuttingDownGlobal && residueQuarantine() === undefined;
+      flight.terminalResolved === true && flight.terminalUnresolved === undefined && !flight.parked &&
+      !flight.active?.shuttingDown && !this.shuttingDownGlobal && residueQuarantine() === undefined;
     evidenceSettled?.(evidenceReady);
     return observation;
   }
@@ -8788,14 +8791,18 @@ export class RunRunner {
       }
       // A completed retained episode keeps its predecessors and shared HOME. Only an
       // authenticated covering FINAL for this exact successor can retire its own clone.
+      // Issue #5162: a latched flight (an unjournaled terminal the api refused) never retires its clone, even when an
+      // earlier applied send set `terminalResolved`; the latch is rechecked in `acknowledged()` and through the
+      // `open` callback at every mutation boundary of `retireRunnerClone`.
       if (!flight.policyHold && !this.cancellationExpired(flight) && flight.completedRetainedSuccessor && flight.terminalResolved && !flight.parked && !flight.stoppedSourceKept &&
+          flight.terminalUnresolved === undefined &&
           claim.inventory_guarded === true && !terminalDisposeUnproven && flight.barePath && flight.branch && flight.worktreePath &&
           flight.attemptId && !flight.retainedLocalCustody) {
         const acknowledged = async () => {
-          if (flight.policyHold || (terminalCodex && !successorProcessProof()) || flight.active?.shuttingDown || this.shuttingDownGlobal || flight.steering.claimFence() !== undefined ||
+          if (flight.policyHold || flight.terminalUnresolved !== undefined || (terminalCodex && !successorProcessProof()) || flight.active?.shuttingDown || this.shuttingDownGlobal || flight.steering.claimFence() !== undefined ||
               residueQuarantine() !== undefined) return false;
           const state = await this.recovery.inventoryCleanupState(runId, flight.claimGeneration);
-          if (flight.policyHold || (terminalCodex && !successorProcessProof()) || flight.active?.shuttingDown || this.shuttingDownGlobal || flight.steering.claimFence() !== undefined ||
+          if (flight.policyHold || flight.terminalUnresolved !== undefined || (terminalCodex && !successorProcessProof()) || flight.active?.shuttingDown || this.shuttingDownGlobal || flight.steering.claimFence() !== undefined ||
               residueQuarantine() !== undefined) return false;
           return state === "acknowledged";
         };
@@ -8807,7 +8814,7 @@ export class RunRunner {
                 discard: true, attemptId: flight.attemptId, dispositionClass: "verified_successor",
                 ...(terminalCodex ? { processProof: successorProcessProof } : {}),
                 verifiedSuccessor: { key: this.cloneCoordinates(claim).key, generation: flight.claimGeneration,
-                  expected: flight.completedRetainedSuccessor!, acknowledged },
+                  expected: flight.completedRetainedSuccessor!, acknowledged, open: () => flight.terminalUnresolved === undefined },
               }));
               flight.preserveRecoveryClone = false;
               ownAttemptRetired = true;
@@ -9273,6 +9280,8 @@ export class RunRunner {
         !["issue", "task", "prompt", "self_improve"].includes(flight.runKind) ||
         !Number.isSafeInteger(flight.claimGeneration) || flight.claimGeneration <= 0 ||
         flight.terminalResolved || flight.completionSendAttempted || flight.workerMemory?.hold ||
+        // Issue #5162: a refused unjournaled terminal is unresolved; a policy hold never races it.
+        flight.terminalUnresolved !== undefined ||
         this.outbox.hasPendingTerminal(flight.runId, flight.claimGeneration) ||
         flight.steering.claimFence() !== undefined || flight.steering.isCancelled() ||
         flight.cancel.signal.aborted || flight.steering.terminalLifecycleSignal().aborted ||
@@ -20707,7 +20716,12 @@ export class RunRunner {
           if (supported && parkContinuation === "attempt") {
             let requested: StateAck;
             try {
-              requested = await this.client.requestWorkerPause(runId, flight.claimGeneration!, steering.lifecycleSignal());
+              // Issue #5162: a latched flight (an unjournaled terminal the api refused) requests no pause; the guard
+              // runs again at the client's real dispatch. The typed refusal takes the catch below like any
+              // transport failure: a retained recovery stop, never ownership loss.
+              this.assertTerminalOpen(flight);
+              requested = await this.client.requestWorkerPause(runId, flight.claimGeneration!, steering.lifecycleSignal(),
+                { dispatchGuard: () => this.assertTerminalOpen(flight) });
             } catch (error) {
               checkLifecycle();
               if (isRunOwnershipLost(error, runId)) throw new StaleClaimError();
@@ -27472,6 +27486,9 @@ export class RunRunner {
     const settleCloneRelease = async (): Promise<void> => {
       const pending = pendingRelease;
       pendingRelease = undefined;
+      // Issue #5162: a latched flight (an unjournaled terminal the api refused) never releases a clone at cleanup
+      // time, whichever exit queued the release: the clone stays kept.
+      if (flight.terminalUnresolved !== undefined) { flight.preserveRecoveryClone = true; return; }
       // A flag cleared by another disposition (an owner-authorized release) is theirs to decide.
       if (this.cancellationExpired(flight) || !pending || !flight.preserveRecoveryClone || flight.predecessorCapture) return;
       if (executor.safety && pending.reason === "recovery_park_keep") {
@@ -27736,6 +27753,14 @@ export class RunRunner {
               return false;
             }
           } catch (cancelError) {
+            if (cancelError instanceof TerminalReportUnresolvedError) {
+              // Issue #5162: the flight's unjournaled terminal report was refused; the cancel report is never sent
+              // behind it and never retried. The clone and custody stay retained.
+              this.retainUnresolvedTerminal(flight, "recovery_cancel");
+              keepClone();
+              await batcher.close().catch(() => undefined);
+              return false;
+            }
             runLog.warn("could not report recovery cancellation; retaining work and retrying", {
               error: errMessage(cancelError),
             });
@@ -28224,6 +28249,14 @@ export class RunRunner {
           // Issue #3767: a throw out of the spend-limit shutdown routine (run from an ACK arm inside
           // this try) propagates; it is never retried into a second shutdown routine.
           if (shutdownExitRan) throw reportError;
+          if (reportError instanceof TerminalReportUnresolvedError) {
+            // Issue #5162: the flight's unjournaled terminal report was refused; the park report is never sent behind
+            // it, retried, or turned into a failure. The clone and custody stay retained.
+            this.retainUnresolvedTerminal(flight, "park_send");
+            keepClone();
+            await batcher.close().catch(() => undefined);
+            return false;
+          }
           if (cause.kind === "publication_forge_unreachable" && reportError instanceof RequestError && reportError.status === 409) {
             let reason: string | undefined;
             try { reason = publicationParkRefusal(JSON.parse(reportError.body) as { reason?: string }); } catch { /* not a refusal body */ }
@@ -29529,14 +29562,26 @@ export class RunRunner {
     try {
       options.signal?.throwIfAborted();
       if (progress) progress.dispositionStarted = true;
+      // Issue #5162: a latched flight (an unjournaled terminal the api refused) requests no hold; the client re-runs
+      // the guard at its real dispatch.
+      this.assertTerminalOpen(flight);
       const ack = await this.client.requestCompletionHold(flight.runId, {
         head,
         claimGeneration: flight.claimGeneration,
-      }, options.signal);
+      }, options.signal, { dispatchGuard: () => this.assertTerminalOpen(flight) });
       status = ack?.status;
       if (status === "cancelled") this.observeCancellation(flight);
     } catch (holdError) {
       options.signal?.throwIfAborted();
+      if (holdError instanceof TerminalReportUnresolvedError) {
+        // Nothing was requested and nothing is reconciled: the clone and custody stay retained and the flight ends
+        // non-terminal, the existing "completion hold unresolved" ending.
+        this.retainUnresolvedTerminal(flight, "hold_dispatch");
+        runLog.warn("completion hold not requested; terminal report unresolved, ending nonterminal with artifacts retained", {
+          run_id: flight.runId,
+        });
+        return true;
+      }
       runLog.warn("completion hold request ambiguous; retaining artifacts for ownership reconciliation", {
         run_id: flight.runId,
         error: errMessage(holdError),
@@ -29630,7 +29675,8 @@ export class RunRunner {
     const identity = { head: flight.runnerClone?.adoptedSource ?? "", claimGeneration: flight.claimGeneration };
     await this.enterPreflightHold(claim, flight, runLog, {
       reason: BASE_ATTESTATION_HOLD_REASON,
-      request: (signal) => this.client.requestBaseAttestationHold(runId, identity, signal),
+      request: (signal) => this.client.requestBaseAttestationHold(runId, identity, signal,
+        { dispatchGuard: () => this.assertTerminalOpen(flight) }),
       heldText: `${refusal.message}. The agent did not start and this worker keeps the work. ` +
         `Inspect it with \`uzi run recovery ${runId}\`, recover it with ` +
         `\`uzi run export ${runId} --output <path>\`, or start a successor run.`,
@@ -29650,7 +29696,8 @@ export class RunRunner {
     const identity = { commit: refusal.commit, claimGeneration: flight.claimGeneration };
     await this.enterPreflightHold(claim, flight, runLog, {
       reason: REPO_AGENT_SOURCE_HOLD_REASON,
-      request: (signal) => this.client.requestRepoAgentSourceHold(runId, identity, signal),
+      request: (signal) => this.client.requestRepoAgentSourceHold(runId, identity, signal,
+        { dispatchGuard: () => this.assertTerminalOpen(flight) }),
       heldText: `${refusal.message}. The agent did not start and this worker keeps the work. ` +
         `Resume the run once the repository can be fetched again, or cancel it.`,
       unconfirmedText: "the repo-agent source revision could not be read, so the agent did not start. " +
@@ -29683,10 +29730,17 @@ export class RunRunner {
     const remaining = () => deadline - Date.now();
     // The client classifies every answer and never throws; the catch keeps a defect there from
     // escaping into the dispatcher, which would skip the retain-and-stop below.
-    const request = () => hold.request(AbortSignal.timeout(Math.max(1, remaining())))
-      .catch((e: unknown): BaseAttestationHoldOutcome => ({ outcome: "unknown", detail: errMessage(e) }));
+    // Issue #5162: a latched flight (an unjournaled terminal the api refused) dispatches no hold: the request
+    // answers `unknown` without a call, and the loop below stops on the latch itself (never on the detail text), so
+    // no ownership read or backoff follows. The not-confirmed ending below retains the clone and custody.
+    const request = (): Promise<BaseAttestationHoldOutcome> => {
+      if (flight.terminalUnresolved !== undefined) return Promise.resolve({ outcome: "unknown", detail: "terminal report unresolved" });
+      return hold.request(AbortSignal.timeout(Math.max(1, remaining())))
+        .catch((e: unknown): BaseAttestationHoldOutcome => ({ outcome: "unknown", detail: errMessage(e) }));
+    };
     let ack = await request();
     for (let attempt = 1; ack.outcome === "unknown" && attempt < BASE_ATTESTATION_HOLD_ATTEMPTS; attempt++) {
+      if (flight.terminalUnresolved !== undefined) break;
       if (remaining() <= 0) break;
       const proof = await this.observeBaseAttestationHold(flight, deadline, runLog, hold.reason);
       if (proof) {
@@ -29697,7 +29751,7 @@ export class RunRunner {
       await this.waitRecoveryRetry(flight, false);
       ack = await request();
     }
-    if (ack.outcome === "unknown" && remaining() > 0)
+    if (ack.outcome === "unknown" && remaining() > 0 && flight.terminalUnresolved === undefined)
       ack = (await this.observeBaseAttestationHold(flight, deadline, runLog, hold.reason)) ?? ack;
     if (ack.outcome === "held") {
       flight.parked = true;
@@ -29709,6 +29763,7 @@ export class RunRunner {
       });
       runLog.info("run held before the agent started; clone, HOME and custody retained", { run_id: runId, hold_reason: hold.reason });
     } else {
+      this.retainUnresolvedTerminal(flight, "hold_dispatch");
       batcher.emit({
         kind: "status",
         agent: "worker",
@@ -29811,12 +29866,14 @@ export class RunRunner {
     const deadline = Date.now() + this.phaseSwitchHoldDeadlineMs;
     const perRequest = (): AbortSignal =>
       AbortSignal.timeout(Math.max(1, Math.min(this.completionHoldReconcileTimeoutMs, deadline - Date.now())));
+    // Issue #5162: the dispatch guard makes a latched flight's post answer `unknown` with no transport call.
     const post = (at: "plan" | "implement"): Promise<PhaseSwitchHoldOutcome> =>
-      this.client.requestPhaseSwitchHold(runId, { ...(head !== undefined ? { head } : {}), claimGeneration: flight.claimGeneration, phase: at }, perRequest())
+      this.client.requestPhaseSwitchHold(runId, { ...(head !== undefined ? { head } : {}), claimGeneration: flight.claimGeneration, phase: at }, perRequest(),
+        { dispatchGuard: () => this.assertTerminalOpen(flight) })
         .catch((e: unknown): PhaseSwitchHoldOutcome => ({ outcome: "unknown", detail: errMessage(e) }));
     const stopped = (): boolean =>
       flight.active?.shuttingDown === true || this.shuttingDownGlobal || flight.steering.isCancelled() ||
-      flight.steering.claimFence() !== undefined || Date.now() >= deadline;
+      flight.steering.claimFence() !== undefined || flight.terminalUnresolved !== undefined || Date.now() >= deadline;
     let postPhase = phase;
     let planRepostSpent = false;
     let backoff = this.recoveryRetryMs;
@@ -29863,8 +29920,10 @@ export class RunRunner {
     }
     // A cancel observed in the loop (either signal) wins over every unconfirmed outcome; a confirmed
     // hold or resume stands, since the server already owns that row's state.
+    // Issue #5162: a latched flight never takes the cancel arm (which releases the provisional retention): the
+    // hold is reported not confirmed, with the clone and custody retained.
     const cancelled = outcome !== "held" && outcome !== "resumed" && outcome !== "server_parked" &&
-      flight.steering.isCancelled() && flight.steering.claimFence() === undefined;
+      flight.steering.isCancelled() && flight.steering.claimFence() === undefined && flight.terminalUnresolved === undefined;
     if (outcome === "held") {
       flight.parked = true;
       flight.holdOrWallParkConfirmed = true;
@@ -29893,6 +29952,7 @@ export class RunRunner {
       });
       return true;
     } else {
+      this.retainUnresolvedTerminal(flight, "hold_dispatch");
       if (outcome === "nonlive") {
         runLog.info("phase switch hold: this claim is no longer live; ending the flight", { run_id: runId, phase, cause });
       } else {
@@ -30101,7 +30161,11 @@ export class RunRunner {
       check();
       progress.dispositionStarted = true;
       progress.iterationReportCount = (progress.iterationReportCount ?? 0) + 1;
-      const ack = await this.client.reportIterationPark(flight.runId, report, options.signal);
+      // Issue #5162: a latched flight dispatches no park (the throw ends the sink as "retained-stop", local work
+      // retained); the client re-runs the guard at its real dispatch, and a guard refusal there answers `unknown`.
+      this.assertTerminalOpen(flight);
+      const ack = await this.client.reportIterationPark(flight.runId, report, options.signal,
+        { dispatchGuard: () => this.assertTerminalOpen(flight) });
       // WorkerClient validates the matching generation and hold reason. Preserve this
       // evidence before authority checks can observe a racing deadline or stop.
       if (ack.outcome === "parked") progress.iterationOutcome = "parked";
@@ -30278,9 +30342,16 @@ export class RunRunner {
       try {
         options.signal?.throwIfAborted();
         if (progress) progress.dispositionStarted = true;
-        ack = await this.client.reportWallPark(flight.runId, report, options.signal);
+        // Issue #5162: a latched flight (an unjournaled terminal the api refused) dispatches no park; the same guard
+        // runs again at the client's real dispatch, so no deferred attempt is sent behind the latch either.
+        this.assertTerminalOpen(flight);
+        ack = await this.client.reportWallPark(flight.runId, report, options.signal,
+          { dispatchGuard: () => this.assertTerminalOpen(flight) });
         break;
       } catch (err) {
+        // The typed refusal is never retried or reconciled as an uncertain response; dispatchFailure retains at
+        // `dispatch_entry`.
+        if (err instanceof TerminalReportUnresolvedError) throw err;
         runLog.warn("wall park report response uncertain", { run_id: flight.runId, error: errMessage(err) });
       }
     }
@@ -31647,7 +31718,9 @@ export class RunRunner {
   }
 
   private terminalReleaseAllowed(flight: RunFlight, request: DeferredTerminalRelease): boolean {
-    return flight.iterationParkState === "none" && this.terminalProcessProof(flight) && this.terminalSourceCurrent(flight, request) &&
+    // Issue #5162: a latched flight (`terminalUnresolved`) never releases its clone behind a refused terminal.
+    return flight.iterationParkState === "none" && flight.terminalUnresolved === undefined &&
+      this.terminalProcessProof(flight) && this.terminalSourceCurrent(flight, request) &&
       !flight.terminalReleaseOwner?.veto && !flight.parked && !flight.active?.shuttingDown &&
       !this.shuttingDownGlobal &&
       flight.steering.claimFence() === undefined && !this.cancellationExpired(flight) &&
@@ -31884,7 +31957,8 @@ export class RunRunner {
       if (outbox.isTerminalResolveHeld(flight.runId, flight.claimGeneration)) return false;
       if (flight.policyHold || flight.iterationParkState !== "none" || flight.workerMemory?.hold ||
           flight.completionHoldOutcome === "unresolved") return false;
-      if (flight.terminalResolved || flight.completionSendAttempted) return false;
+      // Issue #5162: a latched flight has an unresolved terminal outcome; a held-seam cancel report never races it.
+      if (flight.terminalResolved || flight.completionSendAttempted || flight.terminalUnresolved !== undefined) return false;
       return true;
     } catch { return false; }
   }

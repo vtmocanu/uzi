@@ -18,7 +18,7 @@ import { resolvePendingTerminal } from "../src/terminal-resolve.js";
 import { codexRig, commitInTree, FakeCodexExecutor, installRecoveryRootCleanup } from "./runner-codex-sinks-fixture.js";
 import { FULL, QUIESCENT, ROOMY, parks } from "./runner-terminal-disk-deferral-fixture.js";
 import { randomUUID } from "node:crypto";
-import { api, client, fakeGitlab, fx, homeDir, gitlabClaim, installHarness, runnerWith, simulateCommittedWork, worktreeDirFor } from "./runner-harness.js";
+import { api, client, fakeGitlab, fx, git, homeDir, gitlabClaim, installHarness, runnerWith, simulateCommittedWork, worktreeDirFor } from "./runner-harness.js";
 
 // Issue #5162: a refused unjournaled (reserve-exhausted) terminal report is never treated as delivered. Every case here
 // drives the real `execute(claim)` and the real `flight.reportState`, with the outbox's terminal writes failing ENOSPC
@@ -796,4 +796,146 @@ describe("a completion that neither installed nor sent delivers nothing (issue #
     assert.equal(fs.existsSync(path.join(r.outboxRoot, runId, `finalize-${GEN}.json`)), true, "the finalize record is kept");
     assert.equal(r.wires("failed").length, 0);
   });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// C7: the retained-successor retirement and evidence readiness never act on a latched flight, even when an earlier
+// applied send had set `terminalResolved`.
+// ---------------------------------------------------------------------------------------------------------------------
+
+interface SuccessorFlight extends FlightView {
+  completedRetainedSuccessor?: unknown;
+  attemptId?: string;
+  parked?: boolean;
+  archiveAccepted?: boolean;
+}
+
+type RetireArgs = Parameters<typeof git.retireRunnerClone>;
+
+/**
+ * A Claude flight at its teardown holding a completed retained successor, as the real retained-episode flow leaves it:
+ * `completedRetainedSuccessor` and `attemptId` set, an `inventory_guarded` claim, `inventoryCleanupState` answering
+ * `acknowledged` and an unblocked quiesce. Only the retained-successor retirement is observed: a `verified_successor`
+ * `retireRunnerClone` is recorded and answered without moving anything, so the clone path stays inspectable.
+ */
+async function successorRig(opts: {
+  /** The latch lands on this call of `inventoryCleanupState` (1 = the first read, 2 = the read after the quiesce). */
+  latchOnRead?: 1 | 2;
+  /** The latch is already set when the successor fixture is installed at the teardown. */
+  latchAtEntry?: boolean;
+  /** The `completed` answer: absent = applied (an earlier applied send set `terminalResolved`). */
+  refuse?: boolean;
+} = {}) {
+  const r = await buildRig({ claim: { inventory_guarded: true }, runner: { quiesceRun: async () => QUIESCENT } });
+  if (opts.refuse) api.answerStateOnce(r.claim.run_id, completedAnswer, { httpStatus: 409, runStatus: "running", gateRevision: 0, reason: "messages_pending" });
+  const flightOf = (): SuccessorFlight => r.flight() as SuccessorFlight;
+  const retires: RetireArgs[] = [];
+  const retire = git.retireRunnerClone.bind(git);
+  mock.method(git, "retireRunnerClone", async (...args: RetireArgs) => {
+    retires.push(args);
+    if (args[4]?.dispositionClass === "verified_successor") return undefined as never;
+    return retire(...args);
+  });
+  let installed = false;
+  let reads = 0;
+  const state = r.coord.inventoryCleanupState.bind(r.coord);
+  mock.method(r.coord, "inventoryCleanupState", async (...a: Parameters<typeof state>) => {
+    if (!installed) return state(...a);
+    reads++;
+    if (opts.latchOnRead === reads) flightOf().terminalUnresolved ??= { refusal: "not_applied" };
+    return "acknowledged" as const;
+  });
+  const retain = git.retainCurrentOwedCandidate.bind(git);
+  mock.method(git, "retainCurrentOwedCandidate", async (...a: Parameters<typeof retain>) => {
+    const out = await retain(...a);
+    // The teardown call: by then the completed report was answered (applied: resolved; refused: latched).
+    const answered = r.flight().terminalResolved || r.flight().terminalUnresolved !== undefined;
+    if (!installed && answered) {
+      installed = true;
+      const f = flightOf();
+      f.completedRetainedSuccessor = { fixture: "completed retained successor" };
+      f.attemptId = "attempt-fixture";
+      if (opts.latchAtEntry) f.terminalUnresolved ??= { refusal: "not_applied" };
+    }
+    return out;
+  });
+  const successorRetires = (): RetireArgs[] => retires.filter(a => a[4]?.dispositionClass === "verified_successor");
+  return { r, flightOf, retires, successorRetires, reads: () => reads, installed: () => installed };
+}
+
+describe("the retained-successor retirement behind the latch (issue #5162, C7)", () => {
+  it("18 (control): an applied completed retires the verified successor and hands git a live open callback", async () => {
+    const s = await successorRig();
+    await s.r.run.execute(s.r.claim);
+    assert.equal(s.installed(), true, "the successor fixture reached the teardown");
+    assert.equal(s.r.flight().terminalResolved, true);
+    assert.equal(s.successorRetires().length, 1, "the retained successor is retired");
+    const open = s.successorRetires()[0]![4]!.verifiedSuccessor!.open;
+    assert.equal(typeof open, "function", "the runner forwards its latch to git");
+    assert.equal(open!(), true, "open while the flight is unlatched");
+    s.flightOf().terminalUnresolved = { refusal: "not_applied" };
+    assert.equal(open!(), false, "closed once the flight latches");
+  });
+
+  it("18: a refused completed leaves the retained successor unretired and the clone in place", async () => {
+    const s = await successorRig({ refuse: true });
+    await s.r.run.execute(s.r.claim);
+    assert.equal(s.installed(), true, "the successor fixture reached the teardown");
+    assert.equal(s.r.flight().terminalUnresolved?.refusal, "messages_pending");
+    assert.equal(s.successorRetires().length, 0, "no verified-successor retirement");
+    assert.equal(s.reads(), 0, "no FINAL read");
+    assert.equal(fs.existsSync(worktreeDirFor(7)), true, "the clone is present");
+  });
+
+  for (const read of [1, 2] as const) {
+    it(`18b: a latch that lands during the ${read === 1 ? "first" : "post-quiesce"} FINAL read, after an earlier applied send, retires nothing`, async () => {
+      const s = await successorRig({ latchOnRead: read });
+      await s.r.run.execute(s.r.claim);
+      assert.equal(s.r.flight().terminalResolved, true, "an earlier applied send resolved the flight");
+      assert.equal(s.r.flight().terminalUnresolved !== undefined, true, "the latch landed during the read");
+      assert.ok(s.reads() >= read, "the FINAL read the latch landed in ran");
+      assert.equal(s.successorRetires().length, 0, "no verified-successor retirement");
+    });
+  }
+
+  it("18b: a latch already set when the teardown reaches the successor block retires nothing and reads no FINAL state", async () => {
+    const s = await successorRig({ latchAtEntry: true });
+    await s.r.run.execute(s.r.claim);
+    assert.equal(s.r.flight().terminalResolved, true);
+    assert.equal(s.reads(), 0, "no FINAL read behind the latch");
+    assert.equal(s.successorRetires().length, 0, "no verified-successor retirement");
+  });
+});
+
+describe("evidence readiness behind the latch (issue #5162, C7)", () => {
+  for (const latched of [true, false]) {
+    it(`21: an earlier applied send with ${latched ? "a later latch settles the evidence not ready and replays nothing" : "no latch settles it ready and replays (control)"}`, async () => {
+      const r = await buildRig();
+      const m = methods(r.run);
+      const seen: boolean[] = [];
+      const execute = m["executeClaim"]!.bind(r.run);
+      mock.method(m, "executeClaim", (...a: unknown[]) => {
+        const settled = a[3] as ((ready: boolean) => void) | undefined;
+        a[3] = (ready: boolean) => { seen.push(ready); settled?.(ready); };
+        return execute(...a);
+      });
+      let replays = 0;
+      mock.method(r.coord as unknown as Record<string, AnyFn>, "resumeTerminalEvidence", async () => { replays++; });
+      const register = m["registerEvidenceExecutor"]!.bind(r.run);
+      mock.method(m, "registerEvidenceExecutor", (f: SuccessorFlight) => { f.archiveAccepted = true; return register(f); });
+      // Every other readiness input holds at the end of the teardown; the latch lands after the applied send.
+      const endSource = m["endFlightSourceUse"]!.bind(r.run);
+      mock.method(m, "endFlightSourceUse", async (...a: unknown[]) => {
+        const f = a[0] as SuccessorFlight & { evidenceJoinsConfirmed?: boolean };
+        f.evidenceJoinsConfirmed = true;
+        if (latched) f.terminalUnresolved = { refusal: "not_applied" };
+        return endSource(...a);
+      });
+      await r.run.execute(r.claim);
+      assert.equal(r.flight().terminalResolved, true, "an earlier applied send resolved the flight");
+      await new Promise(resolve => setTimeout(resolve, 20));
+      assert.deepEqual(seen, [!latched], "the readiness the runner reported");
+      assert.equal(replays, latched ? 0 : 1, "saved-evidence replay runs only for ready evidence");
+    });
+  }
 });

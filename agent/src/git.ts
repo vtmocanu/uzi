@@ -23385,7 +23385,12 @@ export class GitCache {
       processProof?: () => boolean;
       onRetirementUnproven?: () => void;
       verifiedSuccessor?: { key: string; generation: number; expected: RecoveryJournalEntry;
-        acknowledged: () => Promise<boolean> };
+        acknowledged: () => Promise<boolean>;
+        /** Issue #5162: synchronous deny-only observation of the caller's retirement authority, evaluated at every
+         *  mutation boundary (the same ones as `processProof`). `false` (or a throw) revokes the retirement: the
+         *  revocation rollback restores the journal and ledger, moves the clone back and disposes nothing. It never
+         *  grants authority, and works for a harness with no `processProof`. */
+        open?: () => boolean };
       completionSource?: { expectedHead: string; canDelete: () => boolean;
         /** issue #3404 M2: the journal fence the caller certified. Required whenever `authorityRequired`
          *  is set; restart retirement (recovery.ts forgetCompletedGeneration, through the runner's completion
@@ -23415,7 +23420,12 @@ export class GitCache {
       processProof?: () => boolean;
       onRetirementUnproven?: () => void;
       verifiedSuccessor?: { key: string; generation: number; expected: RecoveryJournalEntry;
-        acknowledged: () => Promise<boolean> };
+        acknowledged: () => Promise<boolean>;
+        /** Issue #5162: synchronous deny-only observation of the caller's retirement authority, evaluated at every
+         *  mutation boundary (the same ones as `processProof`). `false` (or a throw) revokes the retirement: the
+         *  revocation rollback restores the journal and ledger, moves the clone back and disposes nothing. It never
+         *  grants authority, and works for a harness with no `processProof`. */
+        open?: () => boolean };
       completionSource?: { expectedHead: string; canDelete: () => boolean;
         /** issue #3404 M2: the journal fence the caller certified. Required whenever `authorityRequired`
          *  is set; restart retirement (recovery.ts forgetCompletedGeneration, through the runner's completion
@@ -23435,9 +23445,22 @@ export class GitCache {
         let valid: boolean;
         try { valid = opts.processProof(); }
         catch (error) { processRevokedHere = true; throw error; }
-        if (valid === true) return;
-        processRevokedHere = true;
-        throw new Error("runner clone process proof revoked");
+        if (valid !== true) {
+          processRevokedHere = true;
+          throw new Error("runner clone process proof revoked");
+        }
+      }
+      // Issue #5162: the verified successor's own authority callback is observed at the same boundaries, so a
+      // closed authority takes the same revocation rollback whichever harness retires the clone.
+      const open = opts.verifiedSuccessor?.open;
+      if (open !== undefined) {
+        let stillOpen: boolean;
+        try { stillOpen = open(); }
+        catch (error) { processRevokedHere = true; throw error; }
+        if (stillOpen !== true) {
+          processRevokedHere = true;
+          throw new Error("verified successor retirement authority closed");
+        }
       }
     };
     checkProcessProof();
@@ -23903,7 +23926,7 @@ export class GitCache {
         return result;
       } catch (error) {
         if (rb.bound) await this.closeRetirePin(rb.bound);
-        if (!opts.completionSource && !dispatched && opts.processProof) {
+        if (!opts.completionSource && !dispatched && (opts.processProof || opts.verifiedSuccessor?.open)) {
           // Preserve an already observed denial even if a later callback returns true.
           try { checkProcessProof(); } catch { /* rollback below */ }
         }
