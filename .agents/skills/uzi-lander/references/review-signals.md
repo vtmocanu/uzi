@@ -67,16 +67,19 @@ started that way is not seen until its check-run exists.
 App `qodo-free-for-open-source-projects[bot]` (Qodo's OSS plan; no published quota).
 Auto-review does not re-run on later pushes, so a high-stakes PR's final head usually needs
 a `/agentic_review` comment. The bot answers the trigger with an `eyes` reaction, then posts
-(measured PR #5165, 2026-12-17: 80 files, ~6 min).
+(measured 2026-12-17: PR #5165, 80 files, ~6 min; PR #5169, 2 files, ~1.5-3 min).
 
 | Surface | Endpoint | What it tells you |
 |---|---|---|
-| Issue comment | `issues/N/comments`, login exact | The whole review: `<h3>Code Review by Qodo</h3>`, findings in `<details>` with a severity badge and a category (`📎 Requirement gap`). No review object, no inline comments, no check-run observed. |
-| Commit marker | inside that comment | `<!-- qodo-self-review-slot -->` plus `<!-- https://github.com/O/R/commit/<full-40-hex> -->` names the reviewed commit. Match the full head; only the bot can write its own comment. Whether a re-review edits this comment or posts a new one is not yet measured: until it is, `watch-pr.sh --require-qodo` is the authority, not a hand-rolled read. |
+| Review comment | `issues/N/comments`, login exact | The whole review, ONE persistent comment edited in place on every rerun (measured on #5169): `<h3>Code Review by Qodo</h3>`, a tally header (`🐞 Bugs (N)`, `📘 Rule violations (N)`, `📜 Skill insights (N)`), findings in `<details>` with a severity badge. No review object, inline comment or check-run. |
+| Commit marker | inside the review comment | `<!-- qodo-self-review-slot -->` plus `<!-- https://github.com/O/R/commit/<full-40-hex> -->` names the reviewed commit. Only this pair, in the review comment, is a verdict: ~20 s after a push Qodo rewrites its code links to the new head and DROPS the marker without re-reviewing, and the PR Summary comment carries a commit marker too. Freshness comes from the bot's own edit in the authenticated edit history (`userContentEdits`), after the newest `/agentic_review`. `watch-pr.sh --require-qodo` implements this. |
+| Busy placeholder | `issues/N/comments` | `<h3>Qodo is busy working</h3>`, posted on each run and deleted when it ends: in progress, never complete. |
+| Rerun notice | `issues/N/comments` | `[Code review](…#issuecomment-<id>) by qodo was updated up to the latest commit https://github.com/O/R/commit/<sha>`, a new comment per rerun. A notice, not the verdict. |
+| PR Summary | `issues/N/comments` | `<h3>PR Summary by Qodo</h3>`, posted on open, edited per head. Description only; no findings. |
 | Reaction | `issues/comments/<trigger id>/reactions` | `eyes` = request accepted; not completion. |
 
-The comment is an every-author comment (below): it blocks until acknowledged on every PR,
-`--require-qodo` or not.
+The review comment is an every-author comment (below): it blocks until acknowledged on every
+PR, `--require-qodo` or not.
 
 ## Every author (any login, not only the two bots)
 
