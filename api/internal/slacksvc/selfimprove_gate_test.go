@@ -484,3 +484,40 @@ func TestSelfImproveGateStaysSilentOtherwise(t *testing.T) {
 		}
 	})
 }
+
+// An awaiting_approval event for a run that has since left its gate sends nothing: the reloaded run
+// must still be at the gate.
+func TestSelfImproveGateIgnoresALateEventForARunThatMovedOn(t *testing.T) {
+	e := newSIEnv(t, true, quietInside)
+	e.gateAt(1)
+	e.rc.Status = "running"
+	e.n.handle(context.Background(), stateEvent{runID: e.id, status: "awaiting_approval"})
+	if len(e.sp.requests("")) != 0 || e.fs.callCount("DeferSlackItem") != 0 || e.fs.callCount("GetSlackDeferredItemByKey") != 0 {
+		t.Fatalf("posts %+v, calls %v", e.sp.requests(""), e.fs.calls)
+	}
+}
+
+// A legacy gate with no allocated revision (gate_revision 0) is never deferred, as on the card path:
+// inside an opted-in window it posts at once and writes no row.
+func TestSelfImproveGateRevisionZeroIsNeverDeferred(t *testing.T) {
+	e := newSIEnv(t, true, quietInside)
+	e.gateAt(0)
+	e.fire("awaiting_approval")
+	if len(e.dms()) != 1 || e.fs.callCount("DeferSlackItem") != 0 || e.fs.callCount("GetSlackDeferredItemByKey") != 0 {
+		t.Fatalf("posts %+v, calls %v", e.sp.requests(""), e.fs.calls)
+	}
+}
+
+// A terminal event forgets the run's delivered gate, so the per-process dedupe tracks only live runs.
+func TestSelfImproveGateTerminalEventForgetsTheGate(t *testing.T) {
+	e := newSIEnv(t, true, quietMidday)
+	e.gateAt(1)
+	e.fire("awaiting_approval")
+	if _, ok := e.n.siGates[e.id]; !ok || len(e.dms()) != 1 {
+		t.Fatalf("the delivered gate is recorded: %v, posts %d", e.n.siGates, len(e.dms()))
+	}
+	e.fire("completed")
+	if _, ok := e.n.siGates[e.id]; ok {
+		t.Fatalf("a terminal event forgets the gate: %v", e.n.siGates)
+	}
+}

@@ -14,14 +14,15 @@ import (
 )
 
 // The self_improve gate DM. A scheduled self_improve run that stops at awaiting_approval is waiting
-// on a real human gate (an auto-approved run never parks there), yet the run-state path drops every
+// on a real human gate (an auto-approved run parks there only when the plan cross-check or
+// coverage forces a human gate), yet the run-state path drops every
 // self_improve event and the card writer excludes the kind. This file gives the owner one standalone
 // DM per gate: no root, no card, no anchor, no thread, and fixed content only (never the repo, the
 // run title, the plan or the checker's text, all of which derive from repo content). The owner
 // decides in the web UI through the run link.
 //
-// It follows the decision class's delivery rules: the owner delivery checks, a decision preference
-// of none holds it back, and inside an opted-in quiet window it is deferred as a decision row
+// It follows the decision class's delivery rules: the owner delivery checks, no notification
+// preference holds it back, and inside an opted-in quiet window it is deferred as a decision row
 // (gate:<run>:<revision>) and delivered later by the flush and the retry pass without an anchor.
 
 // selfImproveGateBlocks is the DM's fixed content: a headline plus the run link, and the fallback
@@ -93,8 +94,8 @@ func (n *Notifier) handleSelfImproveGate(ctx context.Context, rc store.GetSlackR
 		}
 	}
 	view := n.viewFor(ctx, rc.UserID)
-	// A run with no allocated revision (gate_revision 0) has no key a row could be settled by, so it
-	// is never deferred, as for the card path.
+	// A run with no allocated revision (gate_revision 0, a legacy gate published before revisions
+	// were allocated) is never deferred, kept identical to handleGate: it posts at once.
 	if rc.GateRevision > 0 && n.decisionDeferred(ctx, view, rc, deferItem{classOfGate, keyGate(rc.ID, rc.GateRevision), "gate"}) {
 		return
 	}
