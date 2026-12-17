@@ -47,14 +47,20 @@ func selfImproveGateBlocks(base string, runID uuid.UUID) ([]slack.Block, string)
 // decision-class send (classOfGate); the quiet-hours policy is applied by the callers through
 // decisionDeferred.
 func (n *Notifier) postSelfImproveGate(ctx context.Context, rc store.GetSlackRunContextRow) (delivered bool) {
-	channel, _, v := n.verifier.VerifiedDM(ctx, rc.UserID)
-	if v != VerdictMatch {
-		return false
-	}
+	// Build the message first, then post through the delivery verifier, which re-resolves the
+	// owner's DM immediately before the call (PRD #4845): a relink or opt-out after this point
+	// sends nothing.
 	base, _ := n.baseURL(ctx)
 	blocks, fallback := selfImproveGateBlocks(base, rc.ID)
-	if _, err := n.poster.PostBlocks(ctx, channel, "", fallback, blocks); err != nil {
-		n.logf("post self-improve gate", err)
+	res := n.verifier.sendRun(ctx, rc.UserID, Destination{}, func(channel string) error {
+		_, err := n.poster.PostBlocks(ctx, channel, "", fallback, blocks)
+		return err
+	})
+	if res.Verdict != VerdictMatch {
+		return false
+	}
+	if res.Err != nil {
+		n.logf("post self-improve gate", res.Err)
 		return false
 	}
 	n.siGates[rc.ID] = rc.GateRevision

@@ -491,6 +491,26 @@ func TestSelfImproveGateStaysSilentOtherwise(t *testing.T) {
 	})
 }
 
+// The gate DM goes through the delivery verifier at send time: an owner who becomes undeliverable
+// after the message is built (here, while the base URL is read) gets no DM, and the gate is not
+// recorded as delivered.
+func TestSelfImproveGateReverifiesTheOwnerAtSendTime(t *testing.T) {
+	e := newSIEnv(t, true, quietMidday)
+	e.gateAt(1)
+	base := e.n.baseURL
+	e.n.baseURL = func(ctx context.Context) (string, error) {
+		e.ls.slackID = ""
+		return base(ctx)
+	}
+	e.fire("awaiting_approval")
+	if len(e.sp.requests("")) != 0 {
+		t.Fatalf("posts = %+v", e.sp.requests(""))
+	}
+	if _, ok := e.n.siGates[e.id]; ok {
+		t.Fatal("an undelivered gate was recorded in siGates")
+	}
+}
+
 // An awaiting_approval event for a run that has since left its gate sends nothing: the reloaded run
 // must still be at the gate.
 func TestSelfImproveGateIgnoresALateEventForARunThatMovedOn(t *testing.T) {
