@@ -574,8 +574,8 @@ Tracked as GitLab issue vtmocanu/uzi#46; PRD at `prds/done/46-run-judge-self-imp
   cross-check used its automatic revision rounds), its owner gets one standalone
   Slack DM ("waiting for plan approval" + run link; no card, no plan or checker
   text) under the plan-decision delivery and quiet-hours rules; every other
-  self-improvement transition stays silent. Dedupe is per api process. (#5170)
-  (AI-synced 2026-12-17, #5170)
+  self-improvement transition stays silent. A pending quiet-hours row dedupes
+  durably; otherwise dedupe is per api process. (AI-synced 2026-12-17, #5170)
 - One PRD covers both, phased: judge first, job second (shared settings
   plumbing). [user 2026-07-12] (AI-synced 2026-09-25: inbox retired, #1650)
 - Token for the job: each user can enable the job (on a repo they own) using their

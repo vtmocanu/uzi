@@ -556,8 +556,8 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   uzi's scheduled retry after the window, and a repeated state change for
   the same gate does not send a second copy in the meantime. While it is
   still waiting it can appear in the *While you were away* summary; rarely
-  (when uzi fails to record a delivered DM) a delivered gate can still be
-  listed there. Delivery is best-effort: after an api restart, or when
+  (when uzi fails to record a delivered DM, or Slack's reply to the post is
+  lost) a delivered gate can still be listed there. Delivery is best-effort: after an api restart, or when
   Slack's reply to the post is lost, the same gate can be DM'd again.
 - **Cross-check runs**: a plan or code cross-check run gets no DM of its
   own, neither for its state changes nor for a health flag. A plan
@@ -801,7 +801,9 @@ summary instead:
 - A plan gate or question that waited is posted to the run's thread as a normal
   actionable card, but only if the run still waits on that exact plan revision
   or question. One you approved or answered elsewhere in the meantime, or a
-  plan revision that a newer one replaced, is dropped.
+  plan revision that a newer one replaced, is dropped. A self-improvement
+  run's gate is sent as its standalone DM instead (see *Run judge and
+  self-improvement* above).
 - One **While you were away** DM lists what survived. Decision lines read
   `Plan ready` or `Question`, the repository, issue number and title, and an **Open in uzi**
   link (no link when uzi has no base URL configured); a decision whose card is
