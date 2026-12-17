@@ -316,8 +316,8 @@ For a queued sweep issue without a run ID, use the watcher's `watch-issue.sh` at
    disables automatic reviews while it remains there. Remove it to resume on the next
    commit. This does not waive independent review: use a local reviewer pinned to the head
    and `watch-pr.sh --reviewer none`, and assess any already-live bot findings.
-3. **The selected bot review is absent.** This step applies only when step 2 selected
-   CodeRabbit or Greptile; `--reviewer none` is an intentional local-review or
+3. **The selected bot review is absent.** Its bot fallbacks apply only when step 2 selected
+   CodeRabbit or Greptile; the Qodo hold whenever `--require-qodo` is set. `--reviewer none` is an intentional local-review or
    CI-sufficient Renovate lane, not a missing review. First run `S/review-quota.sh
    OWNER/REPO`, then batch fixes into one push.
    - **`reason=qodo_missing` (exit 6):** references/qodo.md. Without Qodo only the
