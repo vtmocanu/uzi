@@ -1042,8 +1042,9 @@ except for a self-improvement lead: its plan claim carries the server-set
 `lead_kind` (outside the candidate digest, attached only when it fits), and
 the brief judges `issue_body` coverage against the plan's chosen candidate
 only, so an unchosen candidate's omission, its constraint wording included, is
-not a defect, while violating an applicable constraint in code the plan
-touches, or omitting its required safeguard, stays an error requiring REVISE
+not a defect, while violating an applicable safety, security or
+data-integrity constraint in code the plan touches, or omitting its required
+safeguard, stays an error requiring REVISE
 (see [Cross-check](docs/cross-check.md#self-improvement-candidate-lists)).
 Coverage alone never justifies REVISE or BLOCK. Defects take priority within
 the 20-item cap; spare slots hold coverage, with overflow summarized literally

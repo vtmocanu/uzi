@@ -418,22 +418,23 @@ against its chosen candidate instead (#5168).
   the human gate and the lead's prompts are unchanged.
 - **Mixed versions.** A claim whose lead is not a self-improvement run, and any
   code claim, never carries the field, so those prompts are identical on old and
-  new workers. A released worker from v0.86.0 (the first stable release with a
-  cross-check runner) up to the last release without this change does not
-  recognise the field on a self-improvement claim (earlier workers run no
-  checker). Such a worker uses the ordinary brief, and the field is
-  visible in the candidate DATA the model reads, as `"lead_kind":"self_improve"`;
-  the whole-list coverage rule still applies there. A new worker on an older API
-  receives no field and uses the ordinary brief.
+  new workers. A worker image without this change does not recognise the field
+  on a self-improvement claim: the image each stable release from v0.86.0 on
+  pins (v0.86.0, the first stable release with a cross-check runner, pins worker
+  image `0.86.0-rc.32`) and every later image up to this change. Such a worker
+  uses the ordinary brief, and the field is visible in the candidate DATA the
+  model reads, as `"lead_kind":"self_improve"`; the whole-list coverage rule
+  still applies there. Stable releases before v0.86.0 run no checker. A new
+  worker on an older API receives no field and uses the ordinary brief.
 - **Known limits, not fixed here.** The code-stage checker brief (see
   [Code cross-check](#code-cross-check)) can still raise unchosen candidates on
   a self-improvement code check. An unchosen candidate's explicit placement
   wording may still be read under the
-  [placement-severity rule](#automatic-plan-revision-contract) above. Of the
-  constraints an unchosen candidate states, the rule keeps only safety, security
-  and data-integrity constraints binding on code the plan touches; another kind,
-  such as a compatibility requirement stated only by an unchosen candidate, is
-  not itemised.
+  [placement-severity rule](#automatic-plan-revision-contract) above. Of
+  constraints stated only by an unchosen candidate, the candidate-list rule
+  keeps only safety, security and data-integrity constraints binding on code the
+  plan touches; for another kind, such as a compatibility requirement, the rule
+  does not make violating it a defect.
 
 Like the rest of this section this is a prompt contract: the rule instructs the
 checker, and no parser enforces it or rewrites verdicts. Tests pin the brief
