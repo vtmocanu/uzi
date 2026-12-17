@@ -2,6 +2,8 @@
 # Qodo OSS posts the review as an issue comment (#5165). On #5169 it stripped
 # the reviewed SHA after a push and restored it for the new head in the same
 # comment after the manual rerun. Use the edit time of the completed artifact.
+# The qodo-self-review-slot marker is optional: auto-reviews on #5174 and #5177
+# omitted it, so the title line plus the commit marker identify the review.
 # Read an array of issue comments from stdin. Output the matching review comment
 # ID or an empty string. API/parse failures are handled by the caller.
 qodo_head_review_id() { # OWNER/REPO HEAD
@@ -19,8 +21,7 @@ qodo_head_review_id() { # OWNER/REPO HEAD
     | [$comments[]
       | select(.user.login == "qodo-free-for-open-source-projects[bot]")
       | (.body | split("\n")) as $lines
-      | select(first($lines[] | select(length > 0)) == "<h3>Code Review by Qodo</h3>"
-           and ($lines | index("<!-- qodo-self-review-slot -->")) != null)
+      | select(first($lines[] | select(length > 0)) == "<h3>Code Review by Qodo</h3>")
       | [$lines[] | select(startswith($prefix) and endswith(" -->"))
            | ltrimstr($prefix) | rtrimstr(" -->")
            | select(test("^[0-9a-f]{40}$"))] as $commits
