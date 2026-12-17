@@ -380,6 +380,8 @@ type promptCall struct {
 	// prove the prompt path threads scheduleHarness(sched) onto the prompt run. nil for a
 	// NULL-harness schedule.
 	explicit *workersvc.Harness
+	// outputMode is the fire-time resolved prompt output mode (#5157) the scheduler froze onto the run.
+	outputMode string
 }
 
 type fakeRuns struct {
@@ -548,11 +550,11 @@ func (f *fakeRuns) CreateScheduledAutopilotRun(ctx context.Context, userID, repo
 	f.autopilot = append(f.autopilot, autopilotCall{userID, repoID, issueIID, description, waitOnLimit, mrReworkEnabled, model, overrideSubagentModel, credOverride, explicit})
 	return f.finishOnce(progress, issueIID, store.Run{ID: uuid.New()})
 }
-func (f *fakeRuns) CreatePromptRun(_ context.Context, userID, repoID, scheduleID uuid.UUID, title, prompt string, autoApprove, waitOnLimit bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, credOverride *workersvc.CredentialOverride, explicit *workersvc.Harness) (store.Run, error) {
+func (f *fakeRuns) CreatePromptRun(_ context.Context, userID, repoID, scheduleID uuid.UUID, title, prompt string, autoApprove, waitOnLimit bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, credOverride *workersvc.CredentialOverride, explicit *workersvc.Harness, outputMode string) (store.Run, error) {
 	if f.err != nil {
 		return store.Run{}, f.err
 	}
-	f.prompts = append(f.prompts, promptCall{userID, repoID, scheduleID, title, prompt, autoApprove, waitOnLimit, mrReworkEnabled, model, overrideSubagentModel, credOverride, explicit})
+	f.prompts = append(f.prompts, promptCall{userID, repoID, scheduleID, title, prompt, autoApprove, waitOnLimit, mrReworkEnabled, model, overrideSubagentModel, credOverride, explicit, outputMode})
 	return store.Run{ID: uuid.New()}, nil
 }
 
@@ -4400,4 +4402,53 @@ func TestTickSelfImproveCapForgeErrorRetriesTransiently(t *testing.T) {
 func (s *fakeStore) CountInProgressRunsForUser(context.Context, uuid.UUID) (int64, error) {
 	s.capacityCalls++
 	return s.inFlight, s.inFlightErr
+}
+
+// TestFirePromptFreezesResolvedOutputMode proves the fire passes the RESOLVED output mode
+// (#5157) to CreatePromptRun: a stored issues, a NULL on an issues-default catalog slug, a
+// stored mr, and a NULL slugless schedule.
+func TestFirePromptFreezesResolvedOutputMode(t *testing.T) {
+	cases := []struct {
+		name   string
+		slug   string
+		stored pgtype.Text
+		want   string
+	}{
+		{name: "stored_issues", stored: pgtype.Text{String: "issues", Valid: true}, want: "issues"},
+		{name: "null_on_issues_default_slug", slug: "feature-bingo", want: "issues"},
+		{name: "stored_mr_on_issues_default_slug", slug: "feature-bingo", stored: pgtype.Text{String: "mr", Valid: true}, want: "mr"},
+		{name: "null_slugless", want: "mr"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness()
+			sched := store.RunSchedule{
+				ID:          uuid.New(),
+				UserID:      h.owner,
+				RepoID:      h.repoID,
+				Target:      "prompt",
+				Origin:      "user",
+				Prompt:      pgtype.Text{String: "a prompt", Valid: true},
+				OutputMode:  tc.stored,
+				Timing:      "recurring",
+				CronExpr:    pgtype.Text{String: "0 * * * *", Valid: true},
+				Timezone:    "UTC",
+				AutoApprove: true,
+				Status:      "active",
+				Enabled:     true,
+			}
+			if tc.slug != "" {
+				sched.CatalogSlug = pgtype.Text{String: tc.slug, Valid: true}
+			}
+			if _, err := h.sched.firePrompt(context.Background(), sched); err != nil {
+				t.Fatalf("firePrompt: %v", err)
+			}
+			if len(h.runs.prompts) != 1 {
+				t.Fatalf("CreatePromptRun calls = %d, want 1", len(h.runs.prompts))
+			}
+			if got := h.runs.prompts[0].outputMode; got != tc.want {
+				t.Fatalf("frozen output mode = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }

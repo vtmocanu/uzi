@@ -36,6 +36,8 @@ var classifiedSites = map[string]int{
 	"notifier_state.go:handleQuestion": 1,
 	// The plan body in the thread and the gate card (classOfGate, same).
 	"notifier_state.go:handleGate": 2,
+	// The self_improve gate DM (classOfGate; quiet hours through decisionDeferred in its callers).
+	"selfimprove_gate.go:postSelfImproveGate": 1,
 	// The milestone line (classOfMilestone).
 	"notifier_state.go:handleMilestone": 1,
 	// The health nudge (classOfHealthNudge); handleHealthWith is the body of handleHealth, which also

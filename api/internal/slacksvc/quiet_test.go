@@ -136,6 +136,15 @@ func (f *fakeQuiet) DeferSlackNotificationDurable(_ context.Context, a store.Def
 	return []store.DeferSlackNotificationDurableRow{{ID: uuid.New(), Inserted: inserted}}, nil
 }
 
+// GetSlackDeferredItemByKey answers the live row of the user and key (a fakeQuiet keeps no consumed
+// rows), else pgx.ErrNoRows.
+func (f *fakeQuiet) GetSlackDeferredItemByKey(_ context.Context, a store.GetSlackDeferredItemByKeyParams) (store.SlackDeferredItem, error) {
+	if w, ok := f.live[liveKey(a.UserID, a.ItemKey)]; ok {
+		return store.SlackDeferredItem{UserID: w.UserID, RunID: w.RunID, Class: w.Class, ItemKey: w.ItemKey, Route: w.Route, Kind: w.Kind}, nil
+	}
+	return store.SlackDeferredItem{}, pgx.ErrNoRows
+}
+
 func (f *fakeQuiet) MarkSlackDecisionAnchored(_ context.Context, a store.MarkSlackDecisionAnchoredParams) (int64, error) {
 	f.anchored = append(f.anchored, a)
 	if f.anchoredErr != nil {

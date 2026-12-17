@@ -1294,6 +1294,13 @@ function isCheckedLifecycleControl(error: unknown): boolean {
     isInputReceiptError(error) || codexDeferralOf(error) !== undefined;
 }
 
+/** Worker-reported fail_origin for an issues-mode prompt run stopped before publication because its
+ *  diff could not be computed. */
+export const PROMPT_PUBLICATION_UNVERIFIED = "prompt_publication_unverified";
+/** Fixed, proposal-free failure_reason for that stop. */
+export const REASON_ISSUES_PROMPT_DIFF_UNKNOWN =
+  "Proposal not filed: the worker could not compute this prompt run's diff, so it stopped before pushing a branch or opening a merge request.";
+
 /** PRD #974 follow-up (#1077): a terminal push_secret_blocked report whose reportState
  *  exhausted its bounded retries and threw. Carrying the typed origin + safe reason through
  *  execute()'s generic catch preserves fail_origin=push_secret_blocked (instead of defaulting
@@ -1303,6 +1310,8 @@ class TerminalReportError extends Error {
     readonly reason: string,
     readonly failOrigin: string,
     cause?: unknown,
+    /** Already-redacted run summary to resend as `report_md` on the generic failed report. */
+    readonly reportMd?: string,
   ) {
     super("terminal state report failed", { cause });
     this.name = "TerminalReportError";
@@ -9933,6 +9942,7 @@ export class RunRunner {
         status: "failed",
         failure_reason: reportedReason,
         fail_origin: failOrigin,
+        ...(err instanceof TerminalReportError && err.reportMd !== undefined ? { report_md: err.reportMd } : {}),
         ...(requiresRevisionSourceFence && err instanceof PlanRejectedError
           ? { expected_gate_revision: err.sourceGateRevision } : {}),
       },
@@ -12586,6 +12596,39 @@ export class RunRunner {
     // normal push/MR path unchanged.
     if (claim.kind === "prompt") {
       const changedForPrompt = await this.git.changedFiles(barePath, trackingRef);
+      // Issues-mode prompt run whose diff could not be computed: the fail-open push/MR below would
+      // publish a branch the issues-mode contract forbids, so stop BEFORE any push or MR. The
+      // terminal is a typed failure carrying the redacted summary as report_md. The message fence
+      // (messages_through_seq) rides only on the journaled and reserve-exhausted paths; a
+      // no-outbox send stores the origin and reason but not the summary. closeBatcher() first so
+      // nothing is sent after the fenced seq.
+      if (changedForPrompt === null && claim.config?.output_mode === "issues") {
+        batcher.emit({
+          kind: "status",
+          agent: "worker",
+          payload: {
+            text: "prompt run could not compute its diff: stopping before publication; the proposal is not filed",
+          },
+        });
+        await closeBatcher();
+        const body = {
+          status: "failed" as const,
+          fail_origin: PROMPT_PUBLICATION_UNVERIFIED,
+          failure_reason: REASON_ISSUES_PROMPT_DIFF_UNKNOWN,
+          ...(result.summary ? { report_md: redactText(result.summary) } : {}),
+        };
+        try {
+          await journalTerminalReport(body);
+        } catch (e) {
+          if (isCheckedLifecycleControl(e)) throw e;
+          throw new TerminalReportError(REASON_ISSUES_PROMPT_DIFF_UNKNOWN, PROMPT_PUBLICATION_UNVERIFIED, e, body.report_md);
+        }
+        runLog.info("prompt run failed: diff unknown in issues mode, nothing published", {
+          run_id: runId,
+          has_proposal: result.proposal !== undefined,
+        });
+        return;
+      }
       // Preserve the null-vs-[] split: changedFiles returns null on diff-FAILURE (keep
       // pushing — fail open) and [] on a CONFIRMED-empty diff. Only a confirmed-empty
       // diff completes report-only; a diff-failure must NOT be treated as empty.

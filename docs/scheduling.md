@@ -297,6 +297,23 @@ and summaries do not include this detail. Source-issue fields still identify
 the run's originating issue; created issues are separate outputs, independent
 of any MR.
 
+**The mode is frozen at fire time.** When a prompt schedule fires, uzi resolves
+its output mode and stores it on the run (`runs.output_mode`); every claim or
+reclaim of that run delivers it to the worker as `config.output_mode`. Editing
+or deleting the schedule afterwards does not change an in-flight run's mode.
+CI-repair runs and runs created before this field existed carry none and keep
+today's behavior. An older API drops the field
+and an older worker ignores it, so both behave as before.
+
+**An unknown diff stops an issues-mode run.** An issues-mode run whose diff the
+worker cannot compute fails with `fail_origin = prompt_publication_unverified`
+before any branch push or merge request, and files no proposal. The failure
+reason reads "Proposal not filed: the worker could not compute this prompt
+run's diff, so it stopped before pushing a branch or opening a merge request."
+`mr`-mode, CI-repair and legacy prompt runs still push and open a merge
+request. See [the failure origin](./run-activity.md#when-a-proposal-run-cannot-verify-its-diff)
+for the summary message and its limits.
+
 **Dedup at fire time.** An issues-mode schedule does not re-file a proposal it
 already filed. Each time it fires, uzi lists that schedule's existing
 `proposal::<slug>` issues — open **and** closed, newest first, capped — and

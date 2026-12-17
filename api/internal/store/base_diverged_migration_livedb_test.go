@@ -30,7 +30,8 @@ func TestBaseDivergedMigrationLifecycleLiveDB(t *testing.T) {
 	}
 	insert(old, "provider_policy_refusal")
 	for _, origin := range workersvc.AllFailOrigins() {
-		if origin != "base_diverged" && origin != "provider_policy_refusal" {
+		// Origins added by later migrations are refused by the version-344 constraint.
+		if origin != "base_diverged" && origin != "provider_policy_refusal" && origin != "prompt_publication_unverified" {
 			insert(uuid.New(), origin)
 		}
 	}

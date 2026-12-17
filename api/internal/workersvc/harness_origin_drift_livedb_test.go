@@ -167,7 +167,7 @@ func runOriginDriftOrigins(t *testing.T, env codexTestEnv, svc *Service, userID,
 
 	t.Run("prompt (Service.CreatePromptRun)", func(t *testing.T) {
 		schedID := seedPromptScheduleRow(t, env, userID, repoID)
-		run, err := svc.CreatePromptRun(env.ctx, userID, repoID, schedID, "t", "p", false, false, nil, nil, false, nil, nil)
+		run, err := svc.CreatePromptRun(env.ctx, userID, repoID, schedID, "t", "p", false, false, nil, nil, false, nil, nil, "")
 		if err != nil {
 			t.Fatalf("CreatePromptRun: %v", err)
 		}

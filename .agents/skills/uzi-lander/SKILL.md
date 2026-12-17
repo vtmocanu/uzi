@@ -57,6 +57,8 @@ Below, `RUN` is a run id, `PR` a PR number, `S` this skill's `scripts/` director
   Skip that wait only when the PR must merge ASAP or the user asks. For a longer or
   unknown reset, switch: a large or trust-boundary PR goes to Greptile (the buddy
   reviews too); a small PR to the buddy alone (step 3).
+- **High-stakes PRs also need Qodo** (large, trust-boundary, auth, data-integrity,
+  untrusted-input, migration): `--require-qodo` on every watch. Read references/qodo.md.
 - **Claim what you land.** `takeover.sh` records this session as the PR's lander
   (`claims.sh`), so other landers see who holds what and message you instead of
   double-driving it. A PR another live session holds stops you at `NEXT=claimed_by_other`:
@@ -261,7 +263,7 @@ For a queued sweep issue without a run ID, use the watcher's `watch-issue.sh` at
    PRs, select CodeRabbit or Greptile and let an auto-review already in progress finish.
 
    ```
-   S/watch-pr.sh OWNER/REPO PR 60 60 [--reviewer any|coderabbit|greptile|none] [--reviewer-grace MIN]
+   S/watch-pr.sh OWNER/REPO PR 60 60 [--reviewer any|coderabbit|greptile|none] [--require-qodo] [--reviewer-grace MIN]
    ```
 
    | exit | meaning | next |
@@ -314,10 +316,12 @@ For a queued sweep issue without a run ID, use the watcher's `watch-issue.sh` at
    disables automatic reviews while it remains there. Remove it to resume on the next
    commit. This does not waive independent review: use a local reviewer pinned to the head
    and `watch-pr.sh --reviewer none`, and assess any already-live bot findings.
-3. **The selected bot review is absent.** This step applies only when step 2 selected
-   CodeRabbit or Greptile; `--reviewer none` is an intentional local-review or
+3. **The selected bot review is absent.** Its bot fallbacks apply only when step 2 selected
+   CodeRabbit or Greptile; the Qodo hold whenever `--require-qodo` is set. `--reviewer none` is an intentional local-review or
    CI-sufficient Renovate lane, not a missing review. First run `S/review-quota.sh
    OWNER/REPO`, then batch fixes into one push.
+   - **`reason=qodo_missing` (exit 6):** references/qodo.md. Without Qodo only the
+     user's explicit exception lands a high-stakes PR.
    - **Rate-limited (exit 5).** Read the live reset first: `S/cr-rate-limit.sh OWNER/REPO PR
      --query` (never the walkthrough's figure). `CR_RESET_MIN` ≤ 20 → normally wait
      for CodeRabbit (below), conserving Greptile quota. Switch earlier only when
@@ -775,7 +779,7 @@ unattributed process. Tell dependent peers which obligation remains.
   merge SHA; `scripts/watch-prs-ci.sh` CI-only for a batch of PRs (shared
   `scripts/lib/pr-checks-classify.sh`). The sibling and `lib/*.test.sh` scripts are the
   hermetic regressions, wired through `task test:uzi-lander` and `gate:repo`.
-- `references/review-signals.md` every pollable surface per bot; `references/ci-red.md` attributing a red CI test locally; `references/coderabbit-triage.md`
+- `references/review-signals.md` every pollable surface per bot; `references/qodo.md` the high-stakes Qodo gate; `references/ci-red.md` attributing a red CI test locally; `references/coderabbit-triage.md`
   verifying and deciding findings; `references/mr-rework.md` coordinating with uzi's own
   rework; `references/merge-mechanics.md` ruleset, red `main`, post-merge CI;
   `references/batch.md` landing the whole open-PR set in order; `references/self-serve.md` the merge-lane gate; `references/renovate.md`

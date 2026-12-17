@@ -71,12 +71,19 @@ var botControlCommands = map[string][]string{
 	"@greptile":          {"review"},
 }
 
+// botSlashCommands are standalone review-bot commands with no mention handle: Qodo's
+// documented on-demand review trigger. Matched as the whole normalized body.
+var botSlashCommands = []string{"/agentic_review"}
+
 // isBotControlComment recognizes a body consisting solely of one allowlisted bot
 // command. A loose mention-prefix check would hide real human feedback such as
 // "@coderabbitai review; please also rename X", so normalized bodies containing any
 // extra words remain actionable.
 func isBotControlComment(body string) bool {
 	fields := strings.Fields(strings.ToLower(body))
+	if len(fields) == 1 && slices.Contains(botSlashCommands, fields[0]) {
+		return true
+	}
 	if len(fields) < 2 {
 		return false
 	}
@@ -89,7 +96,8 @@ func isBotControlComment(body string) bool {
 // their findings inline. A summary / top-level note does NOT count when it is a bot
 // walkthrough/status/tips note: authored by a GitHub App bot (login ends in "[bot]"),
 // carrying one of CodeRabbit's summary/walkthrough markers, or consisting solely of a
-// recognized review-bot control command (botControlCommands: CodeRabbit, Greptile). A
+// recognized review-bot control command (botControlCommands: CodeRabbit, Greptile;
+// botSlashCommands: Qodo). A
 // human top-level note ("please also rename X") stays actionable, including one that
 // adds prose after a bot command. Anything whose review state is not the summary
 // sentinel defaults to actionable, so the trigger set can only ever shrink relative to

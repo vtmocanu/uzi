@@ -36,6 +36,9 @@ type QuietStore interface {
 	DeferSlackItem(ctx context.Context, arg store.DeferSlackItemParams) (store.DeferSlackItemRow, error)
 	DeferSlackNotificationDurable(ctx context.Context, arg store.DeferSlackNotificationDurableParams) ([]store.DeferSlackNotificationDurableRow, error)
 	MarkSlackDecisionAnchored(ctx context.Context, arg store.MarkSlackDecisionAnchoredParams) (int64, error)
+	// GetSlackDeferredItemByKey is the self_improve gate DM's lookup of its own deferral row
+	// (selfimprove_gate.go): the live row first, else the newest consumed one; pgx.ErrNoRows = none.
+	GetSlackDeferredItemByKey(ctx context.Context, arg store.GetSlackDeferredItemByKeyParams) (store.SlackDeferredItem, error)
 }
 
 var _ QuietStore = (*store.Queries)(nil)

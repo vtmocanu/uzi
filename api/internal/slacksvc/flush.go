@@ -13,6 +13,7 @@ import (
 	"github.com/slack-go/slack"
 
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -32,6 +33,9 @@ import (
 // one post, finish. The claim and its rows are committed before the Slack call, so a crash leaves a
 // state recovery resolves exactly (scheduled.go recoverClaims); an ambiguous result is never sent
 // again.
+//
+// A pending gate of a self_improve run is the one decision with no card and no anchor: its attempt
+// posts a standalone DM instead (attemptSelfImproveGate in selfimprove_gate.go).
 
 // handleFlush is a flush event on the drain.
 func (n *Notifier) handleFlush(ctx context.Context, ev schedEvent) {
@@ -207,7 +211,9 @@ func (n *Notifier) markDecisionAnchored(ctx context.Context, d decisionRef, run 
 
 // attemptDecision gives one pending decision its attempt: revalidate it by identity through the run,
 // retire it when stale, mark it anchored when a live anchor already shows it, and otherwise re-post
-// it through handleGate / handleQuestion under the call-time pacer at decision priority.
+// it through handleGate / handleQuestion under the call-time pacer at decision priority. A
+// self_improve run's gate has no anchor and no card: it takes attemptSelfImproveGate
+// (selfimprove_gate.go) before the anchor is read, and a delivered DM settles the row as stale.
 //
 // A refused attempt (readiness says wait, or the pacer made no request) records no failure and
 // gives the attempt stamp back, so it is not this flush's attempt. A failure is recorded
@@ -241,6 +247,9 @@ func (n *Notifier) attemptDecision(ctx context.Context, d decisionRef, channel s
 	}
 	if !awaitingDecision(run, d.key) {
 		return retire()
+	}
+	if run.Kind == runkind.SelfImprove && d.isGate() {
+		return n.attemptSelfImproveGate(ctx, d, runID, channel, view)
 	}
 	anchor, aerr := n.store.GetSlackRunMessage(ctx, runID)
 	haveAnchor := aerr == nil

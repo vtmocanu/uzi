@@ -150,7 +150,7 @@ func TestCreateOnLegacyLedgerRowRefusesLiveDB(t *testing.T) {
 	before := readLedger(t, env, repoID, branch)
 
 	res := reviewResultOf(sampleReviewSnapshot())
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 1199040, source, "t", "d", res, 5); !errors.Is(err, ErrReworkLedgerChanged) {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 1199040, source, "t", "d", res, "head", 5); !errors.Is(err, ErrReworkLedgerChanged) {
 		t.Fatalf("auto create on a legacy row = %v, want ErrReworkLedgerChanged", err)
 	}
 	// Manual with guidance (no freshness recheck) must refuse too.
@@ -168,7 +168,7 @@ func TestCreateOnLegacyLedgerRowRefusesLiveDB(t *testing.T) {
 	if _, err := svc.BootstrapReviewLedger(env.ctx, repoID, branch, before, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 1199040, source, "t", "d", res, 5); err != nil {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 1199040, source, "t", "d", res, "head", 5); err != nil {
 		t.Fatalf("auto create after the bootstrap = %v", err)
 	}
 }
@@ -189,7 +189,7 @@ func TestFirstAutoCreateWritesNamespacedMarksLiveDB(t *testing.T) {
 		class:      map[CommentKey]reviewClass{},
 		inSnapshot: map[CommentKey]bool{},
 	}
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 1199050, source, "t", "d", res, 5); err != nil {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 1199050, source, "t", "d", res, "head", 5); err != nil {
 		t.Fatalf("first create with no ledger row = %v", err)
 	}
 	row := readLedger(t, env, repoID, branch)
@@ -221,7 +221,7 @@ func TestConcurrentBootstrapAndAdvanceLoserWritesNothingLiveDB(t *testing.T) {
 	// The winner also advances: a review comment the bootstrap marks did not cover.
 	fresh := assessedResultState(t, stateOf(map[string]int64{nsIssue: 5_580_000_000, nsReview: 3_960_000_000}),
 		append(listing, rcNS(nsReview, 3_960_000_001, eligibleAuthor, "fresh inline"))...)
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 1199060, source, "t", "d", fresh, 5); err != nil {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 1199060, source, "t", "d", fresh, "head", 5); err != nil {
 		t.Fatalf("winner advance: %v", err)
 	}
 	winner := readLedger(t, env, repoID, branch)

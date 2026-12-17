@@ -12,7 +12,7 @@
 # Every countdown is relative to the comment's own timestamp, so this script converts it
 # to an absolute reset instant and prints the REMAINING minutes as of now.
 #
-# Usage: cr-rate-limit.sh OWNER/REPO PR [--ask] [--query] [--wait] [--trigger-review] [--max-wait-min N] [--interval S]
+# Usage: cr-rate-limit.sh OWNER/REPO PR [--ask] [--query] [--wait] [--trigger-review] [--require-qodo] [--max-wait-min N] [--interval S]
 #   --ask            when limited and no reset time is on the PR, post `@coderabbitai rate
 #                    limit` ONCE and parse the reply (polls up to ~3 min for it).
 #   --query          post that exact query even when the head status is stale/non-limited;
@@ -32,6 +32,7 @@
 #                    reads CodeRabbit's reply; a "Review rate limited" refusal records nothing
 #                    and restarts with a fresh exact query, up to 3 attempts in all
 #                    (CR_TRIGGER_RETRY=N), then exits 1 with NEXT=switch_reviewer.
+#   --require-qodo   pass the Qodo requirement to the watcher in --trigger-review mode.
 #   --max-wait-min   ceiling for --wait (default 180).
 #   --interval       poll seconds for --wait (default 60).
 #
@@ -69,13 +70,14 @@ TRIGGER_MARGIN="${UZI_LANDER_CR_TRIGGER_MARGIN:-60}"
 TRIGGER_REPLY_POLLS="${UZI_LANDER_CR_TRIGGER_REPLY_POLLS:-8}"   # x 15 s
 TRIGGER_RETRIES_MAX=3
 TRIGGER_ATTEMPT="${UZI_LANDER_CR_TRIGGER_ATTEMPT:-1}"
-REPO=""; PR=""; ASK=0; QUERY=0; WAIT=0; TRIGGER_REVIEW=0; MAX_WAIT=180; INTERVAL=60
+REPO=""; PR=""; ASK=0; QUERY=0; WAIT=0; TRIGGER_REVIEW=0; REQUIRE_QODO=0; MAX_WAIT=180; INTERVAL=60
 while [ $# -gt 0 ]; do
   case "$1" in
     --ask) ASK=1; shift;;
     --query) QUERY=1; ASK=1; shift;;
     --wait) WAIT=1; shift;;
     --trigger-review) TRIGGER_REVIEW=1; QUERY=1; ASK=1; WAIT=1; shift;;
+    --require-qodo) REQUIRE_QODO=1; shift;;
     --max-wait-min) MAX_WAIT="${2:?}"; shift 2;;
     --interval) INTERVAL="${2:?}"; shift 2;;
     -h|--help) sed -n '2,36p' "$0"; exit 3;;
@@ -83,7 +85,13 @@ while [ $# -gt 0 ]; do
     *) if [ -z "$REPO" ]; then REPO="$1"; elif [ -z "$PR" ]; then PR="$1"; else echo "unexpected arg: $1" >&2; exit 3; fi; shift;;
   esac
 done
-[ -n "$REPO" ] && [ -n "$PR" ] || { echo "usage: cr-rate-limit.sh OWNER/REPO PR [--ask] [--query] [--wait] [--trigger-review] [--max-wait-min N] [--interval S]" >&2; exit 3; }
+[ -n "$REPO" ] && [ -n "$PR" ] || { echo "usage: cr-rate-limit.sh OWNER/REPO PR [--ask] [--query] [--wait] [--trigger-review] [--require-qodo] [--max-wait-min N] [--interval S]" >&2; exit 3; }
+
+WATCH_ARGS=(--reviewer coderabbit)
+if [ "$REQUIRE_QODO" -eq 1 ]; then
+  [ "$TRIGGER_REVIEW" -eq 1 ] || { echo '--require-qodo requires --trigger-review' >&2; exit 3; }
+  WATCH_ARGS+=(--require-qodo)
+fi
 
 # ISO-8601 (GitHub's "2026-09-17T05:57:46Z") -> epoch seconds, via jq so it is portable
 # across BSD and GNU date. Fractional seconds are stripped first.
@@ -264,7 +272,7 @@ exit_safe() {
     # replacing the process with watch-pr, or every successful atomic handoff leaves a live
     # lock behind and the next invocation reads as an ask already in flight.
     if [ -n "${ask_lock:-}" ]; then rm -rf "$ask_lock"; ask_lock=""; trap - EXIT; fi
-    exec "$WATCH_PR_SCRIPT" "$REPO" "$PR" 60 60 --reviewer coderabbit
+    exec "$WATCH_PR_SCRIPT" "$REPO" "$PR" 60 60 "${WATCH_ARGS[@]}"
   fi
   exit 0
 }

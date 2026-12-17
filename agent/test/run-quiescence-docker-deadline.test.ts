@@ -1,11 +1,9 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
-import path from "node:path";
 import { dockerRunningContainers, recordMaintenanceBootstrap, teardownDocker, terminalMaintenanceProof } from "../src/run-quiescence.js";
+import { listenUnix, shortUnixSocket } from "./unix-socket.js";
 
 async function listen(server: http.Server): Promise<number> {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -176,13 +174,12 @@ describe("dockerRequest cancellation is joined", () => {
   // left a closing socket behind. The rejection must follow the request's close (and the response's, when one arrived).
   for (const peer of ["silent", "headers then stalled body"] as const) {
     it(`an abort while the peer is ${peer} settles only after the request and response closed`, { timeout: 10_000 }, async () => {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "docker-join-"));
-      const sock = path.join(dir, "d.sock");
+      const { socket: sock, dispose } = shortUnixSocket();
       const sockets = new Set<net.Socket>();
       const server = peer === "silent"
         ? net.createServer(c => { sockets.add(c); c.on("error", () => undefined); })
         : http.createServer((_req, res) => { res.writeHead(200, { "content-type": "application/json" }); res.flushHeaders(); });
-      await new Promise<void>(resolve => server.listen(sock, resolve));
+      try { await listenUnix(server, sock); } catch (err) { dispose(); throw err; }
       const realRequest = http.request;
       let requestClosed = false, responseSeen = false, responseClosed = false;
       (http as { request: unknown }).request = (...args: unknown[]) => {
@@ -203,7 +200,7 @@ describe("dockerRequest cancellation is joined", () => {
         if (server instanceof http.Server) server.closeAllConnections();
         for (const c of sockets) c.destroy();
         await new Promise<void>(resolve => server.close(() => resolve()));
-        fs.rmSync(dir, { recursive: true, force: true });
+        dispose();
       }
     });
   }
@@ -212,12 +209,11 @@ describe("dockerRequest cancellation is joined", () => {
 describe("terminalMaintenanceProof under a caller bound", () => {
   it("its process scan and inter-scan sleep end at the bound, and nothing starts once the bound has passed", { timeout: 20_000 }, async () => {
     recordMaintenanceBootstrap([]);
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "proof-bound-"));
-    const sock = path.join(dir, "d.sock");
+    const { socket: sock, dispose } = shortUnixSocket();
     const sockets = new Set<net.Socket>();
     let accepted = 0;
     const server = net.createServer(c => { accepted++; sockets.add(c); c.resume(); c.on("error", () => undefined); });
-    await new Promise<void>(resolve => server.listen(sock, resolve));
+    try { await listenUnix(server, sock); } catch (err) { dispose(); throw err; }
     try {
       // Three scans 250 ms apart take ~650 ms unbounded; the bound must cut that short (the scan itself is not quiescent here,
       // so the daemon is never reached: its own bound is covered by the dockerRunningContainers tests).
@@ -236,7 +232,7 @@ describe("terminalMaintenanceProof under a caller bound", () => {
     } finally {
       for (const c of sockets) c.destroy();
       await new Promise<void>(resolve => server.close(() => resolve()));
-      fs.rmSync(dir, { recursive: true, force: true });
+      dispose();
     }
   });
 });

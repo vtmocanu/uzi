@@ -73,13 +73,13 @@ func TestScheduleOriginRunsStampSchedulePinLiveDB(t *testing.T) {
 	t.Run("CreatePromptRun", func(t *testing.T) {
 		fx := newOverflowFix(t)
 		sched := seedPromptScheduleRow(t, fx.env, fx.userID, fx.repoID)
-		with, err := fx.svc.CreatePromptRun(fx.env.ctx, fx.userID, fx.repoID, sched, "t", "p", false, false, nil, &model, false, nil, nil)
+		with, err := fx.svc.CreatePromptRun(fx.env.ctx, fx.userID, fx.repoID, sched, "t", "p", false, false, nil, &model, false, nil, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}
 		wantPair(t, "with model", mustRun(t, fx.env, with.ID), "opus", "schedule_pin")
 		fx.env.exec(`UPDATE runs SET status = 'cancelled' WHERE id = $1`, with.ID)
-		without, err := fx.svc.CreatePromptRun(fx.env.ctx, fx.userID, fx.repoID, sched, "t", "p", false, false, nil, nil, false, nil, nil)
+		without, err := fx.svc.CreatePromptRun(fx.env.ctx, fx.userID, fx.repoID, sched, "t", "p", false, false, nil, nil, false, nil, nil, "")
 		if err != nil {
 			t.Fatal(err)
 		}

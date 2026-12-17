@@ -99,7 +99,7 @@ func TestTerminalConsumerGatePositiveControlsLiveDB(t *testing.T) {
 	sched := uuid.New()
 	f.e.exec(t, `INSERT INTO run_schedules (id, user_id, repo_id, target, prompt, timing, run_at, timezone)
 		VALUES ($1, $2, $3, 'prompt', 'positive control', 'once', now(), 'UTC')`, sched, f.e.userID, f.e.repoID)
-	if _, err := svc.CreatePromptRun(f.e.ctx, f.e.userID, f.e.repoID, sched, "t", "p", false, false, nil, nil, false, nil, nil); err != nil {
+	if _, err := svc.CreatePromptRun(f.e.ctx, f.e.userID, f.e.repoID, sched, "t", "p", false, false, nil, nil, false, nil, nil, ""); err != nil {
 		g.release()
 		t.Fatalf("prompt run on the gated repository: %v", err)
 	}
@@ -249,7 +249,7 @@ func TestTerminalConsumerGateBusyRollsBackLedgerLiveDB(t *testing.T) {
 
 	release := holdGateExclusive(env.ctx, t, env.pool, repoID)
 	start := time.Now()
-	_, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 448840, source, "Rework", "d", res, 5)
+	_, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 448840, source, "Rework", "d", res, "head", 5)
 	if !errors.Is(err, ErrTerminalConsumerGateBusy) {
 		t.Fatalf("create behind an exclusive holder = %v, want ErrTerminalConsumerGateBusy", err)
 	}
@@ -264,7 +264,7 @@ func TestTerminalConsumerGateBusyRollsBackLedgerLiveDB(t *testing.T) {
 	}
 
 	release()
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 448840, source, "Rework", "d", res, 5); err != nil {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 448840, source, "Rework", "d", res, "head", 5); err != nil {
 		t.Fatalf("create after the holder ended: %v", err)
 	}
 	if led, lerr := env.q.GetMRReworkLedger(env.ctx, store.GetMRReworkLedgerParams{RepoID: repoID, Ref: branch}); lerr != nil || led.AttemptCount != 1 {
@@ -303,7 +303,7 @@ func TestTerminalConsumerGateRollbackAfterWritesLiveDB(t *testing.T) {
 		}
 		cancel()
 	}
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(ctx, userID, repoID, branch, 448850, source, "Rework", "d", res, 5); err == nil {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(ctx, userID, repoID, branch, 448850, source, "Rework", "d", res, "head", 5); err == nil {
 		t.Fatal("create whose commit ran on an ended context succeeded")
 	}
 	if hookRun.ID == uuid.Nil {
@@ -336,7 +336,7 @@ func TestTerminalConsumerGateRollbackAfterWritesLiveDB(t *testing.T) {
 	}
 
 	svc.createBeforeCommitHook = nil
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 448850, source, "Rework", "d", res, 5); err != nil {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 448850, source, "Rework", "d", res, "head", 5); err != nil {
 		t.Fatalf("retried create: %v", err)
 	}
 	if led, lerr := env.q.GetMRReworkLedger(env.ctx, store.GetMRReworkLedgerParams{RepoID: repoID, Ref: branch}); lerr != nil || led.AttemptCount != 1 {
@@ -357,7 +357,7 @@ func TestTerminalConsumerGateNoBeginnerFallbackLiveDB(t *testing.T) {
 	// Ungated: a prompt run is not held up by the gate.
 	sched := seedPromptScheduleRow(t, env, userID, repoID)
 	start := time.Now()
-	if _, err := svc.CreatePromptRun(env.ctx, userID, repoID, sched, "t", "p", false, false, nil, nil, false, nil, nil); err != nil {
+	if _, err := svc.CreatePromptRun(env.ctx, userID, repoID, sched, "t", "p", false, false, nil, nil, false, nil, nil, ""); err != nil {
 		t.Fatalf("ungated prompt run behind a holder: %v", err)
 	}
 	if n := gateShareWaiters(env.ctx, t, env, repoID); n != 0 {

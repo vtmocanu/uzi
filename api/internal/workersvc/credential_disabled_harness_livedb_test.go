@@ -101,7 +101,7 @@ func TestExplicitHarnessNoEnabledCredentialRefusedLiveDB(t *testing.T) {
 		key := env.seedStaticAPIKey(t, userID, "codex-key-"+uuid.NewString(), codexToken("sk"))
 		makeCodexDefault(t, env, key)
 		schedID := seedPromptScheduleRow(t, env, userID, repoID)
-		_, err := svc.CreatePromptRun(env.ctx, userID, repoID, schedID, "t", "p", false, false, nil, nil, false, nil, &claude)
+		_, err := svc.CreatePromptRun(env.ctx, userID, repoID, schedID, "t", "p", false, false, nil, nil, false, nil, &claude, "")
 		if !errors.Is(err, ErrHarnessCredentialDisabled) || !errors.Is(err, ErrNoCredentialForHarness) {
 			t.Fatalf("CreatePromptRun err = %v, want ErrHarnessCredentialDisabled (wrapping ErrNoCredentialForHarness)", err)
 		}
@@ -115,7 +115,7 @@ func TestExplicitHarnessNoEnabledCredentialRefusedLiveDB(t *testing.T) {
 		key := env.seedStaticAPIKey(t, userID, "codex-key-"+uuid.NewString(), codexToken("sk"))
 		disableSecret(env, key, true)
 		schedID := seedPromptScheduleRow(t, env, userID, repoID)
-		_, err := svc.CreatePromptRun(env.ctx, userID, repoID, schedID, "t", "p", false, false, nil, nil, false, nil, &codex)
+		_, err := svc.CreatePromptRun(env.ctx, userID, repoID, schedID, "t", "p", false, false, nil, nil, false, nil, &codex, "")
 		if !errors.Is(err, ErrHarnessCredentialDisabled) {
 			t.Fatalf("CreatePromptRun err = %v, want ErrHarnessCredentialDisabled", err)
 		}
@@ -127,7 +127,7 @@ func TestExplicitHarnessNoEnabledCredentialRefusedLiveDB(t *testing.T) {
 		userID, _, repoID := env.seedCodexInfra(t)
 		env.seedAnthropicSecret(t, userID, "a-"+uuid.NewString(), true)
 		schedID := seedPromptScheduleRow(t, env, userID, repoID)
-		_, err := svc.CreatePromptRun(env.ctx, userID, repoID, schedID, "t", "p", false, false, nil, nil, false, nil, &codex)
+		_, err := svc.CreatePromptRun(env.ctx, userID, repoID, schedID, "t", "p", false, false, nil, nil, false, nil, &codex, "")
 		if !errors.Is(err, ErrNoCredentialForHarness) || errors.Is(err, ErrHarnessCredentialDisabled) {
 			t.Fatalf("CreatePromptRun err = %v, want the plain ErrNoCredentialForHarness", err)
 		}
@@ -152,7 +152,7 @@ func TestScheduledRunDisabledStoredPinStartsNoRunLiveDB(t *testing.T) {
 	disableSecret(env, pin, false)
 
 	schedID := seedPromptScheduleRow(t, env, userID, repoID)
-	if _, err := svc.CreatePromptRun(env.ctx, userID, repoID, schedID, "t", "p", false, false, nil, nil, false, override, nil); !errors.Is(err, ErrCredentialDisabled) {
+	if _, err := svc.CreatePromptRun(env.ctx, userID, repoID, schedID, "t", "p", false, false, nil, nil, false, override, nil, ""); !errors.Is(err, ErrCredentialDisabled) {
 		t.Fatalf("prompt fire err = %v, want ErrCredentialDisabled", err)
 	}
 	seedEligibleIssue(t, env, repoID, 4101)
@@ -164,7 +164,7 @@ func TestScheduledRunDisabledStoredPinStartsNoRunLiveDB(t *testing.T) {
 	}
 
 	env.exec(`UPDATE user_secrets SET disabled_at = NULL WHERE id = $1`, pin)
-	run, err := svc.CreatePromptRun(env.ctx, userID, repoID, schedID, "t", "p", false, false, nil, nil, false, override, nil)
+	run, err := svc.CreatePromptRun(env.ctx, userID, repoID, schedID, "t", "p", false, false, nil, nil, false, override, nil, "")
 	if err != nil || uuid.UUID(run.CredentialOverrideSecretID.Bytes) != pin {
 		t.Fatalf("enabled pin fire = (%v, %v), want a run pinned to %s", run.CredentialOverrideSecretID, err, pin)
 	}
