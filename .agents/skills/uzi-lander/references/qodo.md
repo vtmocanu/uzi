@@ -39,3 +39,8 @@ Qodo's review comment and its PR Summary block until acknowledged, like any auth
 comment; the PR Summary can carry a merge-risk assessment and recommendations. A bare
 `/agentic_review` and Qodo's whole-body rerun notice do not block. Signals, the commit
 marker and the authentication rule: [review-signals.md](review-signals.md) *Qodo*.
+
+Qodo edits both comments after a push (it re-anchors links and refreshes the
+summary, often with no new finding), and every edit changes the digest, so expect
+`watch-pr.sh` exit 3 once per push. Read each edited comment with `--show`, check it
+for a new finding, then ack the new digest. Never ack an edit unread.
