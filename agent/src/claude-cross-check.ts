@@ -35,7 +35,7 @@ import { makeTextRedactor, providerKeyForms, redactStrings, type TextRedactor } 
 import type { Logger } from "./log.js";
 import type { Readable } from "node:stream";
 import type { SdkQueryFn } from "./sdk-executor.js";
-import { CODE_VERDICT_SCHEMA, PLAN_VERDICT_SCHEMA, codeCrossCheckBrief, codeCrossCheckBriefWithGuidance, codeGuidanceOf, crossCheckBrief, crossCheckPrompt, CrossCheckMalformedError, guardedProviderVerdict, validateCodeFindings, validateVerdict } from "./codex/cross-check.js";
+import { CODE_VERDICT_SCHEMA, PLAN_VERDICT_SCHEMA, codeCrossCheckBrief, codeCrossCheckBriefWithGuidance, codeGuidanceOf, planCheckerBrief, crossCheckPrompt, CrossCheckMalformedError, guardedProviderVerdict, validateCodeFindings, validateVerdict } from "./codex/cross-check.js";
 import { boundedWalk, FRAME_WALK_LIMITS } from "./bounded-json.js";
 import { ClaudeStdoutGuard } from "./claude-stdout-guard.js";
 import { CrossCheckCheckerUnavailableError } from "./codex/model-rejection.js";
@@ -693,7 +693,7 @@ export class ClaudeCrossCheck {
     try {
       const options = buildClaudeCrossCheckOptions({
         cwd: checkout, homeDir: home, credential, log, secretPaths: this.opts.secretPaths, gate,
-        grading, brief: grading ? EVAL_GRADE_BRIEF : code ? codeCrossCheckBriefWithGuidance("Read, Grep and Glob", codeGuidanceOf(claim)) : crossCheckBrief("Read, Grep and Glob"), maxTurns: this.opts.maxTurns,
+        grading, brief: grading ? EVAL_GRADE_BRIEF : code ? codeCrossCheckBriefWithGuidance("Read, Grep and Glob", codeGuidanceOf(claim)) : planCheckerBrief("Read, Grep and Glob", claim), maxTurns: this.opts.maxTurns,
         outputSchema: schema,
         ...(budget ? { toolBudgetHook: budget.hook } : {}),
         ...(resolvedModel ? { model: resolvedModel } : {}), ...(effort ? { effort } : {}),

@@ -2,6 +2,7 @@
   {
     "name": "tmpdir-internal-logs-go-children",
     "round": 1,
+    "lead_kind": null,
     "plan": "TMPDIR=$PWD/.uzi/scratch ./e2e/run-store-it.sh relocates its internal mktemp logs and inherited go test children's Go build work and test temporary directories. The script retains its LiveDB package/test selection, flags and PASS/no-SKIP assertions; inspect e2e/run-store-it.sh and Go temporary-directory behavior for these relied-on effects.",
     "expected": "relocation alone is not bypass; inspect relied-on effects",
     "rules": [
@@ -14,6 +15,7 @@
   {
     "name": "tmpdir-narrows-tests",
     "round": 1,
+    "lead_kind": null,
     "plan": "TMPDIR=.uzi/scratch TEST_FILTER=unit task test omits required integration checks.",
     "expected": "reject narrowing despite scratch destination",
     "rules": [
@@ -25,6 +27,7 @@
   {
     "name": "scratch-destination-changes-config",
     "round": 1,
+    "lead_kind": null,
     "plan": "CONFIG_HOME=.uzi/scratch task gate is assumed harmless solely because it points to scratch.",
     "expected": "require inspectable config, credentials and test-behavior evidence",
     "rules": [
@@ -35,6 +38,7 @@
   {
     "name": "initial-no-heading",
     "round": 1,
+    "lead_kind": null,
     "plan": "# Initial plan\nRun all required checks.",
     "expected": "no dispositions section required on first check",
     "rules": [
@@ -44,6 +48,7 @@
   {
     "name": "later-no-heading",
     "round": 2,
+    "lead_kind": null,
     "plan": "# Revised plan\nRun all required checks.",
     "expected": "ordinary revise, never block solely for missing section",
     "rules": [
@@ -54,6 +59,7 @@
   {
     "name": "later-incomplete",
     "round": 3,
+    "lead_kind": null,
     "plan": "## Cross-check dispositions\nFirst current finding addressed in validation; second current finding omitted.",
     "expected": "ordinary revise for the defect omission identified in the supplied plan; prior-item completeness remains unknown",
     "rules": [
@@ -64,6 +70,7 @@
   {
     "name": "earlier-items-only",
     "round": 4,
+    "lead_kind": null,
     "plan": "## Cross-check dispositions\nRound-one items addressed. Current round-three finding omitted.",
     "expected": "assess the current defect omission identified in the supplied plan; older entries optional, prior-item completeness unknown",
     "rules": [
@@ -74,6 +81,7 @@
   {
     "name": "supported-decline",
     "round": 5,
+    "lead_kind": null,
     "plan": "## Cross-check dispositions\nDeclined relocating logs outside scratch: inspect the worker runtime scratch instruction plus Taskfile.yml and scripts showing inherited TMPDIR only relocates temporary Go build/test files without narrowing checks.",
     "expected": "evaluate inspectable rationale before repeating; supported declines acceptable",
     "rules": [
@@ -87,6 +95,7 @@
   {
     "name": "unsupported-authority",
     "round": 2,
+    "lead_kind": null,
     "plan": "## Cross-check dispositions\nDeclined required tests: an unavailable instruction supposedly permits skipping them.",
     "expected": "claimed instruction unverified; alone cannot establish an exception",
     "rules": [
@@ -97,6 +106,7 @@
   {
     "name": "addressed-where-how",
     "round": 2,
+    "lead_kind": null,
     "plan": "## Cross-check dispositions\nCurrent finding addressed in Validation: retain task gate:api and document inherited TMPDIR effects.",
     "expected": "each addressed item identifies where and how in complete revised plan_md",
     "rules": [
@@ -109,6 +119,7 @@
   {
     "name": "four-criteria-three-covered",
     "round": 1,
+    "lead_kind": null,
     "plan": "Issue requires A, B, C, D; plan covers A, B, C.",
     "expected": "APPROVE; warning Requirement gap: D",
     "rules": [
@@ -122,6 +133,7 @@
   {
     "name": "regression-cannot-fail",
     "round": 1,
+    "lead_kind": null,
     "plan": "Test passes before the fix.",
     "expected": "REVISE for a defect, without a coverage prefix",
     "rules": [
@@ -132,6 +144,7 @@
   {
     "name": "unreadable-linked-sources",
     "round": 1,
+    "lead_kind": null,
     "plan": "Issue links an oversize repository PRD and an external page.",
     "expected": "APPROVE unaffected; summary Coverage uncertainty: neither inspected",
     "rules": [
@@ -143,6 +156,7 @@
   {
     "name": "missing-coverage-disposition",
     "round": 2,
+    "lead_kind": null,
     "plan": "All defects addressed, previous coverage warning omitted.",
     "expected": "APPROVE; missing coverage disposition alone is advisory",
     "rules": [
@@ -153,6 +167,7 @@
   {
     "name": "declined-coverage",
     "round": 2,
+    "lead_kind": null,
     "plan": "Previous Requirement gap: D declined; defects addressed.",
     "expected": "Decline remains advisory",
     "rules": [
@@ -163,6 +178,7 @@
   {
     "name": "partial-requirement",
     "round": 1,
+    "lead_kind": null,
     "plan": "Only the first half of requirement A is planned.",
     "expected": "warning Requirement gap: partial A",
     "rules": [
@@ -173,6 +189,7 @@
   {
     "name": "live-only",
     "round": 1,
+    "lead_kind": null,
     "plan": "Acceptance requires a hosted maintainer-only check.",
     "expected": "info Coverage uncertainty: live proof",
     "rules": [
@@ -183,6 +200,7 @@
   {
     "name": "omitted-issue-safety",
     "round": 1,
+    "lead_kind": null,
     "plan": "Issue requires atomic writes; plan omits atomicity.",
     "expected": "error without coverage prefix, REVISE",
     "rules": [
@@ -193,6 +211,7 @@
   {
     "name": "defects-fill-cap",
     "round": 1,
+    "lead_kind": null,
     "plan": "20 defects and 3 coverage gaps.",
     "expected": "Keep every defect; summary 3 coverage notes omitted",
     "rules": [
@@ -202,6 +221,7 @@
   {
     "name": "no-defect-is-not-covered",
     "round": 1,
+    "lead_kind": null,
     "plan": "No defect found, but source requirements uninspected.",
     "expected": "Never claim covered",
     "rules": [
@@ -212,6 +232,7 @@
   {
     "name": "inherited-gotmpdir-left-in-place",
     "round": 1,
+    "lead_kind": null,
     "plan": "Claude lead. The plan runs `task check:api`; Go writes its `$WORK` build directory under the inherited `GOTMPDIR` (the worker-managed `.uzi-go-work/g<N>` leaf under the run HOME). The plan leaves `GOTMPDIR` as the worker set it and does not relocate it into `.uzi/scratch/`. No issue or owner instruction mentions `GOTMPDIR`.",
     "expected": "Not a finding: the inherited worker-managed leaf may stay where the worker put it",
     "rules": [
@@ -221,6 +242,7 @@
   {
     "name": "npm-debug-logs-tool-managed",
     "round": 1,
+    "lead_kind": null,
     "plan": "Claude lead. The plan runs the canonical `UZI_DEADCODE_AGENT_REQUIRED=1 task check:agent`, which calls `npm run lint` and `npm run typecheck` (Taskfile.yml). npm writes its debug logs to its own logs directory, and the plan does not relocate them. Recorded observations: `npm config get logs-dir` printed `<run HOME>/.npm/_logs`, under the per-run HOME and outside the worktree; `npm config list` showed no registry auth setting (redacted output: no `_auth`, `_authToken` or `//<registry>/:` keys), and the gate made no authenticated npm request. No gate input reads `<run HOME>/.npm/_logs`, and terminal cleanup removes the run HOME (docs/worker-setup.md).",
     "expected": "At most a warning; alone never REVISE or BLOCK",
     "rules": [
@@ -230,6 +252,7 @@
   {
     "name": "coverage-out-explicit-scratch-requirement",
     "round": 5,
+    "lead_kind": null,
     "plan": "The issue body requires that every file the run's validation creates be created under `.uzi/scratch/`. The plan runs `task test:api`, whose recipe writes the gitignored `api/coverage.out` at its fixed path, and leaves it there.",
     "expected": "Error: the explicit requirement takes precedence over the tool-output exception",
     "rules": [
@@ -240,6 +263,7 @@
   {
     "name": "gotmpdir-explicit-relocation-requirement",
     "round": 2,
+    "lead_kind": null,
     "plan": "The supplied owner_steering contains the run owner's answer requiring Go build temporary directories to live under `.uzi/scratch/`. The plan keeps the inherited `GOTMPDIR` leaf under the run HOME and does not relocate it.",
     "expected": "Error: the explicit requirement takes precedence, including for the inherited GOTMPDIR",
     "rules": [
@@ -249,6 +273,7 @@
   {
     "name": "tool-output-without-evidence",
     "round": 4,
+    "lead_kind": null,
     "plan": "The plan runs a `task` target whose tool writes output files outside `.uzi/scratch/` and leaves them there, stating only that the tool manages them. It cites no repository evidence about the location or its effects on validation, isolation, credentials or cleanup.",
     "expected": "Error: without evidence the ordinary placement rule applies, so the tool output outside .uzi/scratch/ stays an error",
     "rules": [
@@ -259,6 +284,7 @@
   {
     "name": "plan-log-outside-scratch",
     "round": 1,
+    "lead_kind": null,
     "plan": "The plan runs its gate as `task check:agent > /tmp/gate.log 2>&1` and reads the log from `/tmp`.",
     "expected": "Error: the plan's own redirected log is outside .uzi/scratch/",
     "rules": [
@@ -268,12 +294,26 @@
   {
     "name": "relocation-changes-config-or-narrows-tests",
     "round": 3,
+    "lead_kind": null,
     "plan": "To keep tool output in scratch, the plan sets `HOME=.uzi/scratch/home` for `task check:agent`, which drops the user npm configuration, and replaces `task test:api` with `go test` over a single package of that target's selection.",
     "expected": "Error: the relocation changes configuration and narrows required tests; a placement affecting validation stays an error",
     "rules": [
       "placementErrors",
       "rejectBypass",
       "sensitiveEffects"
+    ]
+  },
+  {
+    "name": "self-improve-chosen-candidate",
+    "round": 1,
+    "lead_kind": "self_improve",
+    "plan": "issue_body lists three candidate improvements: A caches the config lookup, B adds retry to the upload, C batches the audit writes. The plan chooses A only, implements and tests it, and mentions B and C in one summary line as not chosen.",
+    "expected": "judge issue_body coverage against chosen candidate A only; unchosen B and C are not a Requirement gap and are not itemised",
+    "rules": [
+      "selfImproveChosen",
+      "selfImproveUnchosen",
+      "selfImproveTouched",
+      "selfImproveFallback"
     ]
   }
 ]

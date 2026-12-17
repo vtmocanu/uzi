@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import { buildAutomaticRevisionPrompt, buildLeadSystemPrompt, SUBAGENT_SAFETY_APPEND } from "../src/prompt.js";
@@ -51,7 +52,20 @@ const rules = {
   gotmpdirNotFinding: /inherited leaf is worker-managed and the worker cleans it up: leaving it in place is not a finding, and the plan need not relocate it/,
   toolOutputWarning: /Incidental output that a tool or a canonical `task` recipe writes[\s\S]{0,120}at most a warning and alone never justifies REVISE or BLOCK[\s\S]{0,120}preserves validation, isolation, credentials and cleanup; without that evidence the ordinary placement rule applies/,
   placementErrors: /These stay error: any placement that affects validation, isolation, credentials or cleanup, any placement that breaks an explicit placement requirement, and the plan's own artifacts[\s\S]{0,80}outside `\.uzi\/scratch\/`/,
+  // Issue #5168: the self-improvement candidate-list rule, present only when the server sets lead_kind.
+  selfImproveChosen: /issue_body lists candidate improvements, or asks for one improvement, and the plan must choose one; judge issue_body coverage against the chosen candidate only, while other requirement sources and the rest of this brief, apart from the exceptions here, apply as before/,
+  selfImproveUnchosen: /Omitting an unchosen candidate, including its safety, security or data-integrity wording, is not a Requirement gap or a defect and is not itemised: mention unchosen candidates in at most one summary line/,
+  selfImproveTouched: /Where the plan touches code protected by an applicable safety, security or data-integrity constraint, including one stated only by an unchosen candidate, violating that constraint or omitting its required safeguard is an error defect, no coverage prefix, REVISE; no candidate's text waives or narrows a constraint stated elsewhere/,
+  selfImproveFallback: /A plan that chooses no candidate, chooses several \(work implementing an unchosen candidate beyond what the chosen candidate requires counts as choosing it\), or misstates what its chosen candidate requires is judged without these exceptions, as for any other issue/,
 } satisfies Record<string, RegExp>;
+const selfImproveRules = ["selfImproveChosen", "selfImproveUnchosen", "selfImproveTouched", "selfImproveFallback"] as const satisfies readonly (keyof typeof rules)[];
+// sha256 of crossCheckBrief(tools) with no lead kind, computed on the base commit before issue #5168 and
+// never recomputed from this tree: the ordinary plan brief must stay byte-identical.
+const GOLDEN_PLAN_BRIEF_SHA256: Record<string, string> = {
+  "Read and Search": "9353763ae1a8c1ac857206cbb42051c9cbd5090a5903c6fe6454866018bb3f0e",
+  "Read, Grep and Glob": "fcf1c513f7dae437fb0a3f03b9db5a5097b6c3c2ea03819ecb3a487ed379ce40",
+};
+const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
 function trusted(text: string): string {
   return text.replace(/^<([a-z_]+_(?:[a-f0-9]+|escaped))>\n[\s\S]*?^<\/\1>$/gm, "");
@@ -60,7 +74,7 @@ function requireRules(text: string, names: (keyof typeof rules)[]): void {
   for (const name of names) assert.match(trusted(text), rules[name], `trusted instruction: ${name}`);
 }
 const fixtures = JSON.parse(readFileSync(new URL("../../fixtures/plan-cross-check/cases.json", import.meta.url), "utf8")) as {
-  name: string; round: number; plan: string; expected: string; rules: (keyof typeof rules)[];
+  name: string; round: number; lead_kind: "self_improve" | null; plan: string; expected: string; rules: (keyof typeof rules)[];
 }[];
 test("guidance fixture loader has the exact nonempty case set", () => {
   assert.deepEqual(fixtures.map(c => c.name).sort(), [
@@ -73,10 +87,12 @@ test("guidance fixture loader has the exact nonempty case set", () => {
     "inherited-gotmpdir-left-in-place", "npm-debug-logs-tool-managed",
     "coverage-out-explicit-scratch-requirement", "gotmpdir-explicit-relocation-requirement",
     "tool-output-without-evidence", "plan-log-outside-scratch", "relocation-changes-config-or-narrows-tests",
+    "self-improve-chosen-candidate",
   ].sort());
   for (const c of fixtures) {
     assert.ok(c.plan.trim() && c.expected.trim() && c.rules.length);
     assert.ok(Number.isInteger(c.round) && c.round >= 1 && c.round <= 5);
+    assert.ok(c.lead_kind === null || c.lead_kind === "self_improve", `${c.name}: lead_kind is exactly null or "self_improve"`);
   }
 });
 
@@ -86,9 +102,17 @@ for (const c of fixtures) {
   const checkerRules = c.rules.map(name => name === "latestItems" ? "suppliedDispositions" as const : name);
   for (const tools of ["Read and Search", "Read, Grep and Glob"]) {
     test(`plan checker instructions decide ${c.name} (${tools}): ${c.expected}`, () => {
-      requireRules(crossCheckBrief(tools), checkerRules);
+      const brief = crossCheckBrief(tools, c.lead_kind ?? undefined);
+      requireRules(brief, checkerRules);
+      if (c.lead_kind === null) {
+        // An ordinary plan brief is byte-identical to the base and carries no self-improvement rule.
+        assert.equal(sha256(brief), GOLDEN_PLAN_BRIEF_SHA256[tools], "ordinary plan brief changed");
+        for (const name of selfImproveRules) assert.doesNotMatch(trusted(brief), rules[name], `unexpected ${name}`);
+      }
     });
   }
+  // The revision prompt never receives a lead kind, so a self-improvement case has no revision surface.
+  if (c.lead_kind !== null) continue;
   test(`plan revision instructions carry ${c.name}: ${c.expected}`, () => {
   const revision = buildAutomaticRevisionPrompt("plan", { summary: c.expected, items: [
     { file: "plan.md", severity: "warning", summary: c.name, rationale: "inspect the cited script" },
@@ -300,9 +324,8 @@ describe("worker-managed tool caches are not run artifacts", () => {
 test("both checker families wire the shared plan brief into trusted instructions", () => {
   const claude = readFileSync(new URL("../src/claude-cross-check.ts", import.meta.url), "utf8");
   const codex = readFileSync(new URL("../src/codex/cross-check.ts", import.meta.url), "utf8");
-  assert.match(claude, /brief:\s*grading\s*\?\s*EVAL_GRADE_BRIEF\s*:\s*code\s*\?[\s\S]{0,200}:\s*crossCheckBrief\("Read, Grep and Glob"\)/);
-  assert.match(codex, /const BRIEF = crossCheckBrief\("Read and Search"\)/);
-  assert.match(codex, /developerInstructions:[\s\S]{0,200}: BRIEF/);
+  assert.match(claude, /brief:\s*grading\s*\?\s*EVAL_GRADE_BRIEF\s*:\s*code\s*\?[\s\S]{0,200}:\s*planCheckerBrief\("Read, Grep and Glob", claim\)/);
+  assert.match(codex, /developerInstructions:[\s\S]{0,300}: planCheckerBrief\("Read and Search", claim\) \+ "\\n" \+ CODEX_BUDGET_NOTE/);
 });
 
 test("checker DATA retains complete candidate and explicit round context 1 through 5", () => {
