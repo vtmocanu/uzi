@@ -65,7 +65,7 @@ func (f *crFix) startPlainPromptRun(t *testing.T) uuid.UUID {
 	if err != nil {
 		t.Fatal(err)
 	}
-	run, err := f.svc.CreatePromptRun(f.env.ctx, f.user, f.repo, other.ID, "t", "p", false, false, nil, nil, false, nil, nil)
+	run, err := f.svc.CreatePromptRun(f.env.ctx, f.user, f.repo, other.ID, "t", "p", false, false, nil, nil, false, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

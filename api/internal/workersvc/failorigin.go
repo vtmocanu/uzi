@@ -135,6 +135,12 @@ var failOrigins = []string{
 	// #2321: a worker-reported provider safety refusal. Judge eligibility matches
 	// agent_failure, including resumed runs; no judge skip set includes this origin.
 	"provider_policy_refusal",
+	// #5157: an issues-mode prompt run whose diff could not be computed, so the worker stopped
+	// before push/MR and the proposal was not filed. WORKER-REPORTABLE (see
+	// workerReportableFailOrigins); never judged (neverJudgeFailOrigins) and NOT human-landable
+	// (see humanLandableFailOrigins). The failed arm appends the scrubbed run summary to the
+	// transcript (SetState).
+	"prompt_publication_unverified",
 }
 
 // failOriginSet is the lookup form. Built once; failOrigins stays the declaration so
@@ -182,7 +188,9 @@ func AllFailOrigins() []string {
 // path, so it refused to push, capture or reseed), and skills_plugin_load_failed (issue #1888:
 // the Claude SDK reported load errors for the run's selected-skills plugin at session start, so
 // the worker failed the run rather than run it without its skills), and provider_policy_refusal
-// (#2321: a provider safety refusal); agent_failure is included because it is the judgeable
+// (#2321: a provider safety refusal), and prompt_publication_unverified (#5157: an
+// issues-mode prompt run whose diff could not be computed, so the worker stopped before
+// push/MR and did not file the proposal); agent_failure is included because it is the judgeable
 // default the `failed` arm applies anyway, so an explicit worker agent_failure is
 // harmless and semantically correct. The partition (worker-reportable + server-only ==
 // vocabulary) is pinned by TestCoerceFailOrigin.
@@ -209,6 +217,9 @@ var workerReportableFailOrigins = map[string]bool{
 	"skills_plugin_load_failed": true,
 	"base_diverged":             true,
 	"provider_policy_refusal":   true,
+	// #5157: issues-mode prompt run whose diff could not be computed; stopped before
+	// push/MR, proposal not filed (never judged; see failOrigins and neverJudgeFailOrigins).
+	"prompt_publication_unverified": true,
 }
 
 // CoerceFailOrigin maps a worker-reported fail_origin onto the WORKER-REPORTABLE subset.
@@ -241,6 +252,10 @@ const (
 // humanLandableFailOrigins: the fail_origins whose committed work a human can land — the
 // finalize-time publish failures (PRD #377/#456/#974/#1416). A STRICT SUBSET of failOrigins
 // (pinned by TestHumanLandableFailOriginsExact).
+//
+// prompt_publication_unverified (#5157) is DELIBERATELY NOT a member: an issues-mode run's
+// output is a proposal, not a branch to land, so its landing state stays none. Any committed
+// work it holds still goes through failed-run custody, not this set.
 var humanLandableFailOrigins = map[string]bool{
 	"finalize_base_align_conflict": true,
 	"workflow_scope_missing":       true,

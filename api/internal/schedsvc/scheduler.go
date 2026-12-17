@@ -146,7 +146,7 @@ type RunCreator interface {
 	// instead of the owner default. It is a distinct method so the poller's
 	// CreateAutopilotRun inherits owner defaults (see workersvc.CreateScheduledAutopilotRun).
 	CreateScheduledAutopilotRun(ctx context.Context, userID, repoID uuid.UUID, issueIID int64, description string, waitOnLimit *bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, credOverride *workersvc.CredentialOverride, explicit *workersvc.Harness, progress *workersvc.OnceFireProgress, dispatch ...workersvc.ScheduleDispatch) (store.Run, error)
-	CreatePromptRun(ctx context.Context, userID, repoID, scheduleID uuid.UUID, title, prompt string, autoApprove, waitOnLimit bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, credOverride *workersvc.CredentialOverride, explicit *workersvc.Harness) (store.Run, error)
+	CreatePromptRun(ctx context.Context, userID, repoID, scheduleID uuid.UUID, title, prompt string, autoApprove, waitOnLimit bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, credOverride *workersvc.CredentialOverride, explicit *workersvc.Harness, outputMode string) (store.Run, error)
 	// CreateCIRepairRun is the ci_watch fire's guarded prompt-run insert (PRD #2865): the repo,
 	// schedule and episode locks, the configuration and episode rechecks, the run INSERT and the
 	// episode write all commit in one transaction. TransitionCIWatchEpisode records a halt or a
@@ -1255,7 +1255,7 @@ func (e *Scheduler) firePrompt(ctx context.Context, sched store.RunSchedule) (Fi
 	// PRD #1247 M6: the schedule's stored credential override is threaded onto the fired
 	// prompt run (nil ⇒ inherit the worker binding, a pre-#1247 fire).
 	// PRD #1429 M2: the schedule's pinned harness is threaded as explicit (nil ⇒ implicit D11).
-	run, err := e.runs.CreatePromptRun(ctx, sched.UserID, sched.RepoID, sched.ID, title, instruction, sched.AutoApprove, sched.WaitOnLimit, scheduleMrRework(sched), scheduleModel(sched), scheduleOverrideSubagentModel(sched), scheduleCredentialOverride(sched), scheduleHarness(sched))
+	run, err := e.runs.CreatePromptRun(ctx, sched.UserID, sched.RepoID, sched.ID, title, instruction, sched.AutoApprove, sched.WaitOnLimit, scheduleMrRework(sched), scheduleModel(sched), scheduleOverrideSubagentModel(sched), scheduleCredentialOverride(sched), scheduleHarness(sched), mode)
 	switch {
 	case err == nil:
 		return FireOutcome{Matched: 1, Started: []Started{{RunID: run.ID, Title: title}}}, nil

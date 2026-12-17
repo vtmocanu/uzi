@@ -234,7 +234,7 @@ func TestCreateCIRepairRunStartsGuardedRunLiveDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pr, err := plain.CreatePromptRun(f.env.ctx, f.user, f.repo, other.ID, "t", "p", false, false, nil, nil, false, nil, nil)
+	pr, err := plain.CreatePromptRun(f.env.ctx, f.user, f.repo, other.ID, "t", "p", false, false, nil, nil, false, nil, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -99,7 +99,7 @@ func codexOpFreshKinds() []codexOpFresh {
 		}},
 		{runkind.Prompt, func(t *testing.T, f *opClaim) (store.Run, error) {
 			schedID := seedPromptScheduleRow(t, f.env, f.userID, f.repoID)
-			return f.svc.CreatePromptRun(f.env.ctx, f.userID, f.repoID, schedID, "codex organization prompt", "do the thing", false, false, nil, nil, false, nil, nil)
+			return f.svc.CreatePromptRun(f.env.ctx, f.userID, f.repoID, schedID, "codex organization prompt", "do the thing", false, false, nil, nil, false, nil, nil, "")
 		}},
 		{runkind.SelfImprove, func(t *testing.T, f *opClaim) (store.Run, error) {
 			return f.svc.CreateSelfImproveRun(f.env.ctx, f.userID, f.repoID, freshIID(), "codex organization self-improve", "d", nil, nil, false, nil)

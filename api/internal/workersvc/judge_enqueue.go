@@ -41,14 +41,15 @@ var preStartInfraFailOrigins = map[string]bool{
 
 // neverJudgeFailOrigins is the fail_origin set that skips the judge REGARDLESS of
 // iteration_count (PRD #1392 M1, SC3). Its members are origins that are never a real agent
-// defect, so there is nothing to retrospect however far the run got. All but three are
+// defect, so there is nothing to retrospect however far the run got. All but four are
 // SERVER-DERIVED. forge_unreachable is retained for legacy server-derived cap
 // outcomes; current finite forge exhaustion holds for the owner instead. It is never set by
 // a worker report (workerReportableFailOrigins excludes it, and CoerceFailOrigin drops a worker
 // forging it), so an untrusted report can never steer its skip. worker_residue_blocked (issue
-// #1783), skills_plugin_load_failed (issue #1888), and base_diverged are the WORKER-REPORTABLE
-// members. The agent can induce worker_residue_blocked (see its entry below); skipping
-// the judge for any of these three is a spend/accuracy trade-off, not a security boundary.
+// #1783), skills_plugin_load_failed (issue #1888), base_diverged, and
+// prompt_publication_unverified (#5157) are the WORKER-REPORTABLE members. The agent can induce
+// worker_residue_blocked (see its entry below); skipping the judge for any of these four is a
+// spend/accuracy trade-off, not a security boundary.
 // Unlike preStartInfraFailOrigins it is NOT gated on iteration_count == 0, because a
 // resumed run's legacy forge cap-fail carries iteration_count > 0 (see preStartInfraFailOrigins). A
 // strict subset of failorigin.go's vocabulary. TestNeverJudgeFailOriginsExact pins the exact set.
@@ -57,6 +58,10 @@ var neverJudgeFailOrigins = map[string]bool{
 	// Worker-reportable: its judge skip is a spend/accuracy trade-off, not a security boundary.
 	"base_diverged":     true,
 	"forge_unreachable": true,
+	// #5157: an issues-mode prompt run whose diff could not be computed; the worker stopped
+	// before push/MR. A publication-environment failure, not an agent defect. Worker-reportable:
+	// the skip is a spend/accuracy trade-off, not a security boundary.
+	"prompt_publication_unverified": true,
 	// issue #1367: an undispatched handoff terminalized by SweepTaskNeverDispatched was never
 	// claimed (no worker, no agent attempt or trace), so there is nothing to retrospect — it
 	// skips the judge regardless of iteration_count. Server-derived (see failorigin.go); the

@@ -1324,6 +1324,9 @@ export interface CodexCatalogDefaultBody {
  *  Field names + units match M1's claim.go: timeouts are in *seconds*; any
  *  future ms consumer converts at the use site. */
 export interface ClaimConfig {
+  /** Prompt-run output mode, frozen at fire time by the server: "issues" or "mr". Absent on
+   *  older servers, legacy runs and unscheduled prompt runs. */
+  output_mode?: string;
   run_timeout_seconds?: number;
   idle_timeout_seconds?: number;
   /** PRD #517 M5: the interactive-task park idle backstop (env WORKER_TASK_IDLE_TIMEOUT).

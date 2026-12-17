@@ -6,6 +6,10 @@ describe("failOriginLabel", () => {
     expect(failOriginLabel("provider_policy_refusal")).toBe("provider safety-policy refusal");
   });
 
+  it("labels the prompt_publication_unverified origin (issue #5157)", () => {
+    expect(failOriginLabel("prompt_publication_unverified")).toBe("proposal not published: diff unknown");
+  });
+
   it("labels the plan_missing origin (issue #1593)", () => {
     expect(failOriginLabel("plan_missing")).toBe("plan missing");
   });

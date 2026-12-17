@@ -99,7 +99,7 @@ func TestTerminalConsumerGatePositiveControlsLiveDB(t *testing.T) {
 	sched := uuid.New()
 	f.e.exec(t, `INSERT INTO run_schedules (id, user_id, repo_id, target, prompt, timing, run_at, timezone)
 		VALUES ($1, $2, $3, 'prompt', 'positive control', 'once', now(), 'UTC')`, sched, f.e.userID, f.e.repoID)
-	if _, err := svc.CreatePromptRun(f.e.ctx, f.e.userID, f.e.repoID, sched, "t", "p", false, false, nil, nil, false, nil, nil); err != nil {
+	if _, err := svc.CreatePromptRun(f.e.ctx, f.e.userID, f.e.repoID, sched, "t", "p", false, false, nil, nil, false, nil, nil, ""); err != nil {
 		g.release()
 		t.Fatalf("prompt run on the gated repository: %v", err)
 	}
@@ -357,7 +357,7 @@ func TestTerminalConsumerGateNoBeginnerFallbackLiveDB(t *testing.T) {
 	// Ungated: a prompt run is not held up by the gate.
 	sched := seedPromptScheduleRow(t, env, userID, repoID)
 	start := time.Now()
-	if _, err := svc.CreatePromptRun(env.ctx, userID, repoID, sched, "t", "p", false, false, nil, nil, false, nil, nil); err != nil {
+	if _, err := svc.CreatePromptRun(env.ctx, userID, repoID, sched, "t", "p", false, false, nil, nil, false, nil, nil, ""); err != nil {
 		t.Fatalf("ungated prompt run behind a holder: %v", err)
 	}
 	if n := gateShareWaiters(env.ctx, t, env, repoID); n != 0 {
