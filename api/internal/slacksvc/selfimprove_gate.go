@@ -48,8 +48,8 @@ func selfImproveGateBlocks(base string, runID uuid.UUID) ([]slack.Block, string)
 // decisionDeferred.
 func (n *Notifier) postSelfImproveGate(ctx context.Context, rc store.GetSlackRunContextRow) (delivered bool) {
 	// Build the message first, then post through the delivery verifier, which re-resolves the
-	// owner's DM immediately before the call (PRD #4845): a relink or opt-out after this point
-	// sends nothing.
+	// owner's DM immediately before the call (PRD #4845): a relink before that check sends to
+	// the newly verified DM, and an owner no longer deliverable at that check gets nothing.
 	base, _ := n.baseURL(ctx)
 	blocks, fallback := selfImproveGateBlocks(base, rc.ID)
 	res := n.verifier.sendRun(ctx, rc.UserID, Destination{}, func(channel string) error {
