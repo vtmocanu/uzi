@@ -1,0 +1,799 @@
+import { afterEach, describe, it, mock } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+
+import { StubExecutor, type Executor } from "../src/executor.js";
+import { Outbox, type RawWriteSeam } from "../src/outbox.js";
+import { RecoveryCoordinator } from "../src/recovery.js";
+import type { RunRunner, RunnerOptions } from "../src/runner.js";
+import type { ClaimResponse, StateRequest } from "../src/protocol.js";
+import { nullLogger, recordingLogger } from "./helpers.js";
+import { DataVolumeGuard } from "../src/disk-full.js";
+import { FakeRecoveryClient, FakeRecoveryGit, makeRecoveryCoordinator } from "./codex-reap-fixture.js";
+import { RequestError } from "../src/client.js";
+import { resolvePendingTerminal } from "../src/terminal-resolve.js";
+import { codexRig, commitInTree, FakeCodexExecutor, installRecoveryRootCleanup } from "./runner-codex-sinks-fixture.js";
+import { FULL, QUIESCENT, ROOMY, parks } from "./runner-terminal-disk-deferral-fixture.js";
+import { randomUUID } from "node:crypto";
+import { api, client, fakeGitlab, fx, homeDir, gitlabClaim, installHarness, runnerWith, simulateCommittedWork, worktreeDirFor } from "./runner-harness.js";
+
+// Issue #5162: a refused unjournaled (reserve-exhausted) terminal report is never treated as delivered. Every case here
+// drives the real `execute(claim)` and the real `flight.reportState`, with the outbox's terminal writes failing ENOSPC
+// so the terminal outcome takes the reserve-exhausted unjournaled send. Refusal cases are red on the base by assertion;
+// controls (applied, stale claim, stale source, a dropped connection) are green on both.
+
+installHarness();
+installRecoveryRootCleanup();
+
+const GEN = 4;
+const tmpRoots: string[] = [];
+afterEach(async () => {
+  mock.restoreAll();
+  for (const r of tmpRoots.splice(0)) await fsp.rm(r, { recursive: true, force: true }).catch(() => undefined);
+});
+
+/** Fails every terminal write with ENOSPC (the store stays enabled), so the journal reports reserve_exhausted. */
+const enospcTerminalWrite: RawWriteSeam = async (write, ctx) => {
+  if (ctx.kind === "terminal") throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+  await write();
+};
+
+type OutboxOptions = ConstructorParameters<typeof Outbox>[0];
+
+async function mkOutbox(rawWrite: RawWriteSeam | null): Promise<{ outbox: Outbox; root: string; options: OutboxOptions }> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "runner-unjournaled-refusal-"));
+  tmpRoots.push(dir);
+  const root = path.join(dir, "outbox");
+  const options: OutboxOptions = { root, log: nullLogger(), runMaxBytes: 64 * 1024 * 1024, maxBytes: 512 * 1024 * 1024,
+    retentionMs: 7 * 86_400_000, ...(rawWrite ? { rawWrite } : {}) };
+  const outbox = new Outbox(options);
+  await outbox.init();
+  return { outbox, root, options };
+}
+
+/** The flight fields these cases read, through private access. */
+interface FlightView {
+  runId: string;
+  claimGeneration: number;
+  terminalResolved: boolean;
+  completionSendAttempted: boolean;
+  preserveRecoveryClone?: boolean;
+  keepGuardedInventoryOpen?: boolean;
+  heldTerminal?: unknown;
+  terminalUnresolved?: { refusal: string; retainedAt?: string };
+  batcher: { trip(reason: string, lastSeq: number): void; awaitPermanentFailureSettled(): Promise<void> };
+  prepareTerminalInventory: (...args: unknown[]) => Promise<void>;
+  steering: { isCancelled(): boolean };
+  cancel: AbortController;
+  reportState(body: StateRequest, signal?: AbortSignal): Promise<unknown>;
+}
+
+interface Rig {
+  run: RunRunner;
+  outbox: Outbox;
+  outboxRoot: string;
+  outboxOptions: OutboxOptions;
+  claim: ClaimResponse;
+  coord: RecoveryCoordinator;
+  lines: Array<Record<string, unknown>>;
+  /** The flight the run created (captured at its first registration). */
+  flight: () => FlightView;
+  calls: { settleAfterCompletion: number; settleRun: number; settleRecoveryGeneration: number; settleUnadoptedGuardedClaim: number;
+    release: number; prepare: number; prepareWhileLatched: number; tripCredentialSwitch: number };
+  /** The `completed` / `failed` reports as they hit the wire (applied or refused). */
+  wires: (status: string) => StateRequest[];
+  warnings: () => Array<Record<string, unknown>>;
+  /** Every retention exit that was entered, in order (the flight records only the first in `retainedAt`). */
+  sites: string[];
+}
+
+const WARNING = "outbox: unjournaled terminal report unresolved; holding the outcome and sending no competing one";
+
+interface RigOptions {
+  iid?: number;
+  generation?: number;
+  executor?: Executor;
+  rawWrite?: RawWriteSeam | undefined;
+  claim?: Partial<ClaimResponse>;
+  /** "fake" (default) injects a coordinator over fakes; "own" lets the runner build its own, which carries the runner's
+   *  `pendingGenerationReport` predicate. */
+  recovery?: "fake" | "own";
+  runner?: Partial<RunnerOptions>;
+  /** The per-run HOME the executor factory reports (the terminal-disk deferral needs one). */
+  home?: string;
+  log?: ReturnType<typeof recordingLogger>;
+}
+
+async function buildRig(opts: RigOptions = {}): Promise<Rig> {
+  const { gitlab } = fakeGitlab();
+  const { outbox, root, options: outboxOptions } = await mkOutbox("rawWrite" in opts ? (opts.rawWrite ?? null) : enospcTerminalWrite);
+  const injected = opts.recovery === "own" ? undefined : makeRecoveryCoordinator(new FakeRecoveryClient(), new FakeRecoveryGit());
+  if (injected) tmpRoots.push(injected.root);
+  const { logger, lines: recorded } = opts.log ?? recordingLogger();
+  const lines = recorded as Array<Record<string, unknown>>;
+  const claim = gitlabClaim(opts.iid ?? 7, { claim_generation: opts.generation ?? GEN, ...opts.claim });
+  simulateCommittedWork();
+  // The api's ownership read answers as it would once the report applied (an unguarded completed claim), so a retirement
+  // the guards must refuse is observable: an applied report retires the finalize record, a refused one must not.
+  api.setOwnershipStatus(claim.run_id, "completed", opts.generation ?? GEN, false);
+  const executor = opts.executor ?? new StubExecutor(nullLogger());
+  const run = runnerWith(() => ({ executor, ...(opts.home ? { homeDir: opts.home } : {}) }), gitlab, undefined, logger, {
+    outbox, outboxTerminalMaxBytes: 1 << 20, gapFillMax: 100, ...(injected ? { recovery: injected.coord } : {}), ...opts.runner,
+  });
+  const calls = { settleAfterCompletion: 0, settleRun: 0, settleRecoveryGeneration: 0, settleUnadoptedGuardedClaim: 0,
+    release: 0, prepare: 0, prepareWhileLatched: 0, tripCredentialSwitch: 0 };
+  const priv = run as unknown as Record<string, (...a: unknown[]) => unknown> & { settler: Record<string, (...a: unknown[]) => unknown> };
+  let captured: FlightView | undefined;
+  const register = priv["registerEvidenceExecutor"]!.bind(run);
+  mock.method(priv, "registerEvidenceExecutor", (f: FlightView) => {
+    if (captured === undefined) {
+      captured = f;
+      const prepare = f.prepareTerminalInventory.bind(f);
+      f.prepareTerminalInventory = async (...a: unknown[]) => {
+        calls.prepare++;
+        if (f.terminalUnresolved !== undefined) calls.prepareWhileLatched++;
+        return prepare(...a);
+      };
+      const steering = f.steering as unknown as Record<string, (...a: unknown[]) => unknown>;
+      const trip = steering["tripCredentialSwitch"]!.bind(steering);
+      steering["tripCredentialSwitch"] = (...a: unknown[]) => { calls.tripCredentialSwitch++; return trip(...a); };
+    }
+    return register(f);
+  });
+  for (const name of ["settleAfterCompletion", "settleRecoveryGeneration", "settleUnadoptedGuardedClaim"] as const) {
+    const real = priv[name]!.bind(run);
+    mock.method(priv, name, (...a: unknown[]) => { calls[name]++; return real(...a); });
+  }
+  const sites: string[] = [];
+  const retain = priv["retainUnresolvedTerminal"]!.bind(run);
+  mock.method(priv, "retainUnresolvedTerminal", (f: FlightView, site: string) => {
+    if (f.terminalUnresolved !== undefined) sites.push(site);
+    return retain(f, site);
+  });
+  const settleRun = priv.settler["settleRun"]!.bind(priv.settler);
+  mock.method(priv.settler, "settleRun", (...a: unknown[]) => { calls.settleRun++; return settleRun(...a); });
+  const coord = (injected?.coord ?? (priv as unknown as { recovery: RecoveryCoordinator }).recovery);
+  const release = coord.release.bind(coord);
+  mock.method(coord, "release", (...a: Parameters<typeof coord.release>) => { calls.release++; return release(...a); });
+  return {
+    run, outbox, outboxRoot: root, outboxOptions, claim, coord, lines, calls, sites,
+    flight: () => { assert.ok(captured, "the run created a flight"); return captured; },
+    wires: (status) => api.stateWire.filter(s => s.runId === claim.run_id && s.body.status === status).map(s => s.body),
+    warnings: () => lines.filter(l => l["msg"] === WARNING),
+  };
+}
+
+/** Every file under the outbox root, concatenated: the durable records a refusal could leak into. */
+function outboxText(root: string): string {
+  const out: string[] = [];
+  const walk = (dir: string): void => {
+    if (!fs.existsSync(dir)) return;
+    for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) walk(p); else out.push(fs.readFileSync(p, "utf8"));
+    }
+  };
+  walk(root);
+  return out.join("\n");
+}
+
+/** A sentinel carried by every free-text field of a refusal; it must appear in no record the worker keeps. */
+const SENTINEL = "SENTINEL-" + "refusal-text-do-not-record";
+
+function assertNoSentinel(r: Rig, sentinel = SENTINEL): void {
+  assert.equal(JSON.stringify(r.lines).includes(sentinel), false, "no log record carries the api's text");
+  assert.equal(outboxText(r.outboxRoot).includes(sentinel), false, "no outbox record carries the api's text");
+  assert.equal(JSON.stringify(api.messages(r.claim.run_id)).includes(sentinel), false, "no emitted message carries the api's text");
+}
+
+/** The shared refusal expectations of a `completed` the api received and left unresolved. */
+async function assertRetainedRefusal(r: Rig, refusal: string): Promise<void> {
+  const flight = r.flight();
+  assert.equal(r.wires("failed").length, 0, "no competing failed");
+  assert.ok(r.wires("completed").length >= 1, "the completed report reached the wire");
+  assert.equal(flight.terminalResolved, false, "an unresolved refusal never latches the flight resolved");
+  assert.equal(flight.terminalUnresolved?.refusal, refusal);
+  assert.ok(flight.terminalUnresolved?.retainedAt !== undefined, "a retention exit recorded its site");
+  assert.equal(flight.keepGuardedInventoryOpen, true, "the guarded inventory stays open");
+  assert.equal(flight.preserveRecoveryClone, true, "the clone is preserved");
+  assert.equal(r.outbox.listPendingFinalizes().some(p => p.run_id === r.claim.run_id && p.claim_generation === GEN), true,
+    "the finalize record is kept");
+  assert.equal(fs.existsSync(worktreeDirFor(7)), true, "the worktree is present");
+  assert.equal(r.calls.settleAfterCompletion, 0, "no post-completion settlement");
+  assert.equal(r.calls.settleRun, 0, "no settleRun");
+  assert.equal(r.calls.settleRecoveryGeneration, 0, "no generation settlement");
+  assert.equal(r.calls.release, 0, "no recovery release");
+  assert.equal(r.calls.prepareWhileLatched, 0, "no inventory preparation after the latch");
+  const warnings = r.warnings();
+  assert.equal(warnings.length, 1, "exactly one warning");
+  assert.equal(warnings[0]!["refusal"], refusal);
+  assert.equal(warnings[0]!["status"], "completed");
+}
+
+const completedAnswer = (b: StateRequest): boolean => b.status === "completed";
+
+/** One-shot raw answers for the next matching /state reports, in order (the first request is answered with the first). */
+function answerSequence(runId: string, matches: (b: StateRequest) => boolean, answers: Array<{ status: number; body: string }>): void {
+  const arm = (i: number): void => {
+    if (i >= answers.length) return;
+    const held = api.holdStateAnswer(runId, matches);
+    void held.entered.then(() => arm(i + 1));
+    held.release(answers[i]!);
+  };
+  arm(0);
+}
+
+const raw = (status: number, body: unknown): { status: number; body: string } => ({ status, body: JSON.stringify(body) });
+
+/** The shared expectations of a run whose completed report resolved: no latch, no warning, the settlement ran. */
+function assertResolved(r: Rig): void {
+  const flight = r.flight();
+  assert.equal(flight.terminalUnresolved, undefined, "no latch");
+  assert.equal(r.warnings().length, 0, "no warning");
+  assert.equal(r.wires("failed").length, 0, "no failed report");
+}
+
+describe("a refused unjournaled completed report is never delivered (issue #5162)", () => {
+  it("1: a 409 messages_pending is retained: no failed, no settlement, finalize and worktree kept", async () => {
+    const r = await buildRig();
+    api.answerStateOnce(r.claim.run_id, completedAnswer, { httpStatus: 409, runStatus: "running", gateRevision: 0, reason: "messages_pending" });
+    await r.run.execute(r.claim);
+    await assertRetainedRefusal(r, "messages_pending");
+    assert.equal(r.flight().terminalUnresolved?.retainedAt, "dispatch_entry", "the dispatch entry guard is the first retention exit");
+  });
+
+  it("1 (applied control): the same run resolves, settles and retires its finalize record", async () => {
+    const r = await buildRig();
+    await r.run.execute(r.claim);
+    assertResolved(r);
+    assert.equal(r.flight().terminalResolved, true);
+    assert.equal(r.calls.settleAfterCompletion, 1, "the post-completion settlement ran");
+    assert.equal(r.outbox.listPendingFinalizes().some(p => p.run_id === r.claim.run_id), false, "the finalize record is retired");
+  });
+
+  it("1b: a thrown 422 whose text carries a sentinel is retained and the sentinel appears in no record", async () => {
+    const r = await buildRig();
+    api.failStateWhen(r.claim.run_id, completedAnswer, { httpStatus: 422, error: SENTINEL });
+    await r.run.execute(r.claim);
+    await assertRetainedRefusal(r, "not_applied");
+    assertNoSentinel(r);
+  });
+
+  it("1c: a 409 gap_unrecoverable is retained with its own code", async () => {
+    const r = await buildRig();
+    api.answerStateOnce(r.claim.run_id, completedAnswer, { httpStatus: 409, runStatus: "running", gateRevision: 0, reason: "gap_unrecoverable" });
+    await r.run.execute(r.claim);
+    await assertRetainedRefusal(r, "gap_unrecoverable");
+  });
+
+  it("1d: a 200 with applied:false and completed is not a delivery", async () => {
+    const r = await buildRig();
+    answerSequence(r.claim.run_id, completedAnswer, [raw(200, { applied: false, run: { id: r.claim.run_id, status: "completed" } })]);
+    await r.run.execute(r.claim);
+    await assertRetainedRefusal(r, "not_applied");
+  });
+
+  it("1e: two decode refusals (the Unit 2 shape) send two completed wires, no failed, and one not_applied warning", async () => {
+    const r = await buildRig();
+    client.protocolFeatures = ["claim_generation_fence"];
+    const decode = raw(400, { error: "invalid request body" });
+    answerSequence(r.claim.run_id, completedAnswer, [decode, decode]);
+    await r.run.execute(r.claim);
+    await assertRetainedRefusal(r, "not_applied");
+    assert.equal(r.wires("completed").length, 2, "the client's strip-and-retry sent the report twice");
+  });
+
+  it("1f: sentinels in reason, error, disposition and run.status appear in no record", async () => {
+    const r = await buildRig();
+    api.holdStateAnswer(r.claim.run_id, completedAnswer).release(raw(409, {
+      error: SENTINEL, reason: SENTINEL, disposition: SENTINEL, run: { id: r.claim.run_id, status: SENTINEL },
+    }));
+    await r.run.execute(r.claim);
+    await assertRetainedRefusal(r, "not_applied");
+    assertNoSentinel(r);
+  });
+
+  it("1g: a 200 applied:false carrying stale_claim, cancelled and a credential switch drives no stale teardown, switch or cancellation", async () => {
+    const r = await buildRig();
+    answerSequence(r.claim.run_id, completedAnswer, [raw(200, {
+      applied: false, disposition: "stale_claim", run: { id: r.claim.run_id, status: "cancelled" },
+      credential_switch: { generation: GEN + 1, op_id: "op-5162" },
+    })]);
+    await r.run.execute(r.claim);
+    await assertRetainedRefusal(r, "not_applied");
+    assert.equal(r.calls.tripCredentialSwitch, 0, "the unconfirmed credential switch signal is not acted on");
+    assert.equal(r.flight().steering.isCancelled(), false, "the unconfirmed cancelled status is not observed as a cancellation");
+    assert.equal(r.lines.some(l => String(l["msg"]).includes("(stale_claim); stopping this flight")), false, "no stale-claim teardown");
+  });
+
+  for (const [name, answer] of [
+    ["an empty run object", (): unknown => ({ run: {} })],
+    ["a foreign run id", (): unknown => ({ run: { id: "00000000-0000-4000-8000-000000000bad", status: "completed" } })],
+  ] as const) {
+    it(`1h: a raw 200 with ${name} is an unresolved malformed_ack`, async () => {
+      const r = await buildRig();
+      answerSequence(r.claim.run_id, completedAnswer, [raw(200, answer())]);
+      await r.run.execute(r.claim);
+      await assertRetainedRefusal(r, "malformed_ack");
+    });
+  }
+
+  it("1h (control): a raw 200 naming this run and a known status resolves", async () => {
+    const r = await buildRig();
+    answerSequence(r.claim.run_id, completedAnswer, [raw(200, { run: { id: r.claim.run_id, status: "completed" } })]);
+    await r.run.execute(r.claim);
+    assertResolved(r);
+    assert.equal(r.flight().terminalResolved, true);
+  });
+
+  it("2: a refused generic failed is retained at generic_failure_send with no second failed and no unreported-failure record", async () => {
+    const r = await buildRig({ executor: { run: async () => { throw new Error("agent boom"); } } });
+    api.failStateWhen(r.claim.run_id, b => b.status === "failed", { httpStatus: 422, error: SENTINEL });
+    await r.run.execute(r.claim);
+    const flight = r.flight();
+    assert.equal(r.wires("failed").length, 1, "exactly one failed wire");
+    assert.equal(flight.terminalUnresolved?.refusal, "not_applied");
+    assert.equal(flight.terminalUnresolved?.retainedAt, "generic_failure_send");
+    assert.equal(r.lines.some(l => String(l["msg"]).includes("could not report failed state")), false);
+    assert.equal(r.warnings().length, 1);
+    assert.equal(r.warnings()[0]!["status"], "failed");
+    assert.equal(r.calls.settleRecoveryGeneration, 0, "no generation settlement behind the refused failed");
+    assertNoSentinel(r);
+  });
+
+  it("5: a completed answered by a 409 cancelled settles nothing and records the held terminal", async () => {
+    const r = await buildRig();
+    mock.method(client, "hasHeldPublicationV2", () => true);
+    api.failStateWhen(r.claim.run_id, completedAnswer, { httpStatus: 409, runStatus: "cancelled" });
+    await r.run.execute(r.claim);
+    const flight = r.flight();
+    assert.equal(flight.terminalUnresolved, undefined, "an answer naming this run's terminal status is resolved, not unresolved");
+    assert.deepEqual(flight.heldTerminal, { status: "cancelled" });
+    assert.equal(r.calls.settleAfterCompletion, 0, "a completed answered by cancelled grants no completion custody");
+    assert.equal(r.calls.settleRun, 0);
+    assert.equal(r.wires("failed").length, 0);
+  });
+
+  it("5 (applied control): the same completed applied settles", async () => {
+    const r = await buildRig();
+    await r.run.execute(r.claim);
+    assert.equal(r.calls.settleAfterCompletion, 1);
+    assert.equal(r.flight().heldTerminal, undefined);
+  });
+
+  it("6: a stale claim ends without a latch, a warning or a failed report", async () => {
+    const r = await buildRig();
+    api.failStateWhen(r.claim.run_id, completedAnswer, { httpStatus: 409, runStatus: "running", disposition: "stale_claim" });
+    await r.run.execute(r.claim);
+    assertResolved(r);
+  });
+
+  it("6: a stale revision source ends without a latch, a warning or a failed report", async () => {
+    const r = await buildRig();
+    api.answerStateOnce(r.claim.run_id, completedAnswer, { httpStatus: 409, runStatus: "running", gateRevision: 0, reason: "stale_revision_source" });
+    await r.run.execute(r.claim);
+    assertResolved(r);
+  });
+
+  it("6: a connection dropped on every retry is not a refusal: the fallback failed is sent once as at base", async () => {
+    const r = await buildRig();
+    api.dropStatesWhen(r.claim.run_id, completedAnswer);
+    await r.run.execute(r.claim);
+    const flight = r.flight();
+    assert.equal(flight.terminalUnresolved, undefined, "a transport loss is not a received refusal");
+    assert.equal(r.warnings().length, 0);
+    assert.equal(r.wires("failed").length, 1, "the fallback failed reaches the wire once");
+  });
+
+  it("6b: a thrown 409 stale-claim RequestError ends exactly like the returned stale claim", async () => {
+    const r = await buildRig();
+    const real = client.reportState.bind(client);
+    mock.method(client, "reportState", (async (id: string, body: StateRequest, ...rest: unknown[]) => {
+      if (body.status === "completed")
+        throw new RequestError("POST", `/api/worker/v1/runs/${id}/state`, 409, JSON.stringify({ disposition: "stale_claim" }));
+      return (real as (...a: unknown[]) => unknown)(id, body, ...rest);
+    }) as typeof client.reportState);
+    await r.run.execute(r.claim);
+    assertResolved(r);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Selection authority (I4): a held unjournaled selection is an unresolved terminal outcome no journal records.
+// ---------------------------------------------------------------------------------------------------------------------
+
+type AnyFn = (...a: unknown[]) => unknown;
+interface Priv {
+  handlePermanentFailure(claim: ClaimResponse, flight: FlightView, reason: string): Promise<void>;
+  reportGenericFailure(claim: ClaimResponse, flight: FlightView, err: unknown, opts: { keepCustody: boolean }): Promise<void>;
+  gateQueuedDuplicate(claim: ClaimResponse): Promise<boolean>;
+  recovery: { pendingGenerationReport?: (runId: string, generation: number) => boolean };
+}
+const privOf = (run: RunRunner): Priv => run as unknown as Priv;
+const methods = (run: RunRunner): Record<string, AnyFn> => run as unknown as Record<string, AnyFn>;
+
+async function until(cond: () => boolean, what: string, ms = 8000): Promise<void> {
+  const end = Date.now() + ms;
+  while (!cond() && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.equal(cond(), true, `timed out waiting for ${what}`);
+}
+
+const failedAnswer = (b: StateRequest): boolean => b.status === "failed";
+const messagesPending = (runId: string): { status: number; body: string } => raw(409, { run: { id: runId, status: "running" }, reason: "messages_pending" });
+const failedBody: Record<string, unknown> = { status: "failed", failure_reason: "competing failure" };
+
+describe("the unjournaled selection is the single authority for the generation's terminal outcome (issue #5162, I4)", () => {
+  it("17a: a competing failed meets outstanding while the completed is held; a refusal latches and the selection survives a fresh outbox", async () => {
+    const r = await buildRig({ recovery: "own" });
+    const runId = r.claim.run_id;
+    const held = api.holdStateAnswer(runId, completedAnswer);
+    const done = r.run.execute(r.claim);
+    try {
+      await held.entered;
+      const flight = r.flight();
+      const reaps: unknown[][] = [];
+      const realReap = methods(r.run)["reapRecoveryProviderForSettle"]!.bind(r.run);
+      mock.method(methods(r.run), "reapRecoveryProviderForSettle", (...a: unknown[]) => { reaps.push(a); return realReap(...a); });
+      await privOf(r.run).handlePermanentFailure(r.claim, flight, "competing permanent failure");
+      await privOf(r.run).reportGenericFailure(r.claim, flight, new Error("competing failure"), { keepCustody: true });
+      assert.equal(r.wires("failed").length, 0, "the competing outcomes sent nothing");
+      assert.equal(fs.existsSync(path.join(r.outboxRoot, runId, `terminal-${GEN}.json`)), false, "no terminal file was written");
+      assert.equal(r.outbox.hasPendingTerminal(runId, GEN), false);
+      assert.equal(flight.terminalResolved, false, "only the holder resolves the flight");
+      assert.equal(flight.cancel.signal.aborted, false, "the held send was not aborted by the competing hook");
+      assert.equal(reaps.length, 0, "the competing hook reaped nothing");
+      assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), true);
+      assert.equal(privOf(r.run).recovery.pendingGenerationReport?.(runId, GEN), true, "the generation reads as pending while held");
+    } finally { held.release(messagesPending(runId)); }
+    await done;
+    const flight = r.flight();
+    assert.equal(flight.terminalUnresolved?.refusal, "messages_pending");
+    assert.equal(r.wires("failed").length, 0);
+    assert.deepEqual(await r.outbox.journalTerminal(runId, GEN, "running", 0, failedBody), { journaled: false, reason: "unjournaled_selection" },
+      "a later install of the generation is refused while the selection is kept");
+    const fresh = new Outbox(r.outboxOptions);
+    await fresh.init();
+    assert.deepEqual(fresh.listPendingTerminals(), [], "nothing durable lists the refused outcome after a restart");
+    let sends = 0;
+    await resolvePendingTerminal({ outbox: r.outbox, client, gapFillMax: 100, terminalMaxBytes: 1 << 20, log: nullLogger() }, {
+      runId, claimGeneration: GEN, send: async () => { sends++; return { applied: true }; },
+    });
+    assert.equal(sends, 0, "no resolver sends the refused outcome");
+  });
+
+  it("17b (control): an applied answer releases the selection and resolves the flight", async () => {
+    const r = await buildRig({ recovery: "own" });
+    const runId = r.claim.run_id;
+    const held = api.holdStateAnswer(runId, completedAnswer);
+    const done = r.run.execute(r.claim);
+    await held.entered;
+    assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), true, "held while the answer is outstanding");
+    held.release("continue");
+    await done;
+    assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), false);
+    assert.equal(r.flight().terminalResolved, true);
+    assertResolved(r);
+  });
+
+  it("17c (control): a connection dropped on every retry releases the selection; the fallback failed installs and sends once", async () => {
+    const r = await buildRig({ recovery: "own" });
+    const runId = r.claim.run_id;
+    api.dropStatesWhen(runId, completedAnswer);
+    await r.run.execute(r.claim);
+    assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), false);
+    assert.equal(r.flight().terminalUnresolved, undefined);
+    assert.equal(r.wires("failed").length, 1, "one fallback failed, as at base");
+  });
+
+  it("17d: after the latch a same-generation queued duplicate ends in the gate with no probe, execution or wire", async () => {
+    const r = await buildRig({ recovery: "own" });
+    const runId = r.claim.run_id;
+    api.answerStateOnce(runId, completedAnswer, { httpStatus: 409, runStatus: "running", gateRevision: 0, reason: "messages_pending" });
+    await r.run.execute(r.claim);
+    assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), true);
+    const probes = mock.method(client, "getRunOwnership");
+    const executed = mock.method(methods(r.run), "executeClaim");
+    const wires = api.stateWire.length;
+    assert.equal(await privOf(r.run).gateQueuedDuplicate(r.claim), false);
+    assert.equal(probes.mock.callCount(), 0, "no ownership probe");
+    assert.equal(executed.mock.callCount(), 0, "no execution");
+    assert.equal(api.stateWire.length, wires, "no wire");
+    const ended = r.lines.filter(l => l["msg"] === "queued duplicate claim ended without executing (ownership probe)");
+    assert.equal(ended.length, 1);
+    assert.equal(ended[0]!["reason"], "an unresolved unjournaled terminal outcome is held");
+    // Control: with no selection the same gate probes the api and lets a claimed or running row proceed.
+    const control = await buildRig({ recovery: "own", iid: 8 });
+    api.setOwnershipStatus(control.claim.run_id, "running", GEN);
+    assert.equal(await privOf(control.run).gateQueuedDuplicate(control.claim), true);
+    assert.equal(probes.mock.callCount(), 1, "the probe ran for the run holding no selection");
+  });
+
+  it("20: a latched flight that is shutting down still publishes its shutdown checkpoint and sends no state or park report", async () => {
+    const r = await buildRig({ recovery: "own" });
+    const runId = r.claim.run_id;
+    const checkpoints = mock.method(methods(r.run), "publishCheckpointOutcome");
+    const held = api.holdStateAnswer(runId, completedAnswer);
+    const done = r.run.execute(r.claim);
+    await held.entered;
+    const wiresBefore = api.stateWire.filter(s => s.runId === runId).length;
+    r.run.shutdown();
+    held.release(messagesPending(runId));
+    await done;
+    const flight = r.flight();
+    assert.equal(flight.terminalUnresolved?.retainedAt, "dispatch_entry");
+    assert.ok(checkpoints.mock.callCount() >= 1, "the shutdown checkpoint publication was attempted");
+    const after = api.stateWire.filter(s => s.runId === runId).slice(wiresBefore).map(s => s.body.status);
+    assert.deepEqual(after, [], "no state or park report followed the refusal");
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Non-delivery (H2-1): a completion that neither installed nor sent logs no success and settles nothing.
+// ---------------------------------------------------------------------------------------------------------------------
+
+const MESSAGE_TRANSPORT_FAILURE = "could not journal/report the message-transport failure";
+
+interface CompletionObserver {
+  results: Array<{ status: unknown; result: unknown }>;
+  retireSites: string[];
+  completionResult(): unknown;
+}
+
+/** Records every journalAndSendTerminal result and finalize retirement site, and runs `atGate` once, at the persistence
+ *  gate of the first `completed` report (after admission, before the completion installs). */
+function observeCompletion(r: Rig, atGate: (flight: FlightView) => Promise<void>): CompletionObserver {
+  const m = methods(r.run);
+  const results: CompletionObserver["results"] = [];
+  const retireSites: string[] = [];
+  const journal = m["journalAndSendTerminal"]!.bind(r.run);
+  mock.method(m, "journalAndSendTerminal", async (...a: unknown[]) => {
+    const result = await journal(...a);
+    results.push({ status: (a[2] as StateRequest).status, result });
+    return result;
+  });
+  const retire = m["retireFinalizeRecord"]!.bind(r.run);
+  mock.method(m, "retireFinalizeRecord", (...a: unknown[]) => { retireSites.push(String(a[1])); return retire(...a); });
+  const persist = m["persistSettlementPushedHead"]!.bind(r.run);
+  let gated = false;
+  mock.method(m, "persistSettlementPushedHead", async (...a: unknown[]) => {
+    if (!gated && (a[2] as StateRequest).status === "completed") {
+      gated = true;
+      await atGate(a[1] as FlightView);
+    }
+    return persist(...a);
+  });
+  return { results, retireSites, completionResult: () => results.find(x => x.status === "completed")?.result };
+}
+
+function assertNoCompletionEffects(r: Rig, obs: CompletionObserver): void {
+  assert.equal(r.wires("completed").length, 0, "no completed wire");
+  assert.equal(r.lines.some(l => l["msg"] === "run completed"), false, "no success log");
+  assert.equal(r.calls.settleAfterCompletion, 0, "no post-completion settlement");
+  assert.equal(obs.retireSites.some(s => s === "unjournaled_terminal_sent" || s === "completion_ack_observed"), false,
+    "no completion-path finalize retirement");
+}
+
+const POLICY_OUTCOME = {
+  outcome_id: "22222222-2222-4222-8222-222222222222", source_generation: GEN, claim_generation: GEN,
+  detail: "refused", cause: "refused", continuation_mode: "same_conversation", published: false,
+  tag: "cyberPolicy", phase: "implementation", correlation_id: "pr-" + "b".repeat(32) + "-1", session_id: "original-session",
+} as const;
+
+describe("a completion that neither installed nor sent delivers nothing (issue #5162, H2-1)", () => {
+  for (const variant of ["dropped", "applied"] as const) {
+    it(`17f: the hook holds the selection with its failed answer held; the completion is outstanding (holder ${variant})`, async () => {
+      const r = await buildRig({ recovery: "own" });
+      const runId = r.claim.run_id;
+      const failedHeld = api.holdStateAnswer(runId, failedAnswer);
+      let hook: Promise<void> | undefined;
+      const obs = observeCompletion(r, async (flight) => {
+        hook = privOf(r.run).handlePermanentFailure(r.claim, flight, "message persistence failed permanently");
+        await failedHeld.entered;
+      });
+      const done = r.run.execute(r.claim);
+      try {
+        await until(() => obs.completionResult() !== undefined, "the completion call to return");
+        assert.equal(obs.completionResult(), "outstanding");
+        assertNoCompletionEffects(r, obs);
+        assert.notEqual(r.flight().completionSendAttempted, true, "no completion send was attempted");
+        assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), true, "the hook still holds the selection");
+        assert.equal(r.wires("failed").length, 1, "exactly the hook's failed is on the wire");
+      } finally {
+        if (variant === "dropped") api.dropStatesWhen(runId, failedAnswer);
+        failedHeld.release("continue");
+      }
+      await done;
+      await hook;
+      assert.equal(r.wires("completed").length, 0, "the completion is never sent afterwards");
+      assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), false, "the selection is released");
+      assert.equal(r.flight().terminalUnresolved, undefined, "no latch");
+      assert.equal(r.outbox.hasPendingTerminal(runId, GEN), false, "no terminal journal");
+      if (variant === "dropped") {
+        assert.equal(r.lines.some(l => l["msg"] === MESSAGE_TRANSPORT_FAILURE), true, "the hook's base transport-error record");
+        assert.equal(r.outbox.listPendingFinalizes().some(p => p.run_id === runId && p.claim_generation === GEN), true,
+          "recovery stays available through the finalize record");
+      } else {
+        assert.equal(r.flight().terminalResolved, true, "the holder resolved the flight");
+        assert.equal(r.wires("failed").length, 1, "one failed, the hook's");
+      }
+    });
+  }
+
+  for (const variant of ["dropped", "applied"] as const) {
+    it(`17g: the deferred publish closure of a Codex run delivers nothing while the hook holds the selection (holder ${variant})`, async () => {
+      const rig = codexRig();
+      const exec = new FakeCodexExecutor(rig.safety, async (ctx) => {
+        commitInTree(ctx.worktreePath, "DEFERRED.txt", "work for the deferred publish\n");
+        return { branch: ctx.branch };
+      }, undefined, rig.capture);
+      const r = await buildRig({ recovery: "own", iid: 1221, executor: exec });
+      const runId = r.claim.run_id;
+      const failedHeld = api.holdStateAnswer(runId, failedAnswer);
+      const obs = observeCompletion(r, async (flight) => {
+        void privOf(r.run).handlePermanentFailure(r.claim, flight, "message persistence failed permanently");
+        await failedHeld.entered;
+      });
+      const done = r.run.execute(r.claim);
+      try {
+        await until(() => obs.completionResult() !== undefined, "the deferred completion call to return");
+        assert.equal(obs.completionResult(), "outstanding");
+        assertNoCompletionEffects(r, obs);
+      } finally {
+        if (variant === "dropped") api.dropStatesWhen(runId, failedAnswer);
+        failedHeld.release("continue");
+      }
+      await done;
+      assert.equal(r.wires("completed").length, 0, "the completion is never sent afterwards");
+      assert.equal(r.lines.some(l => l["msg"] === "run completed"), false);
+      assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), false, "the selection is released");
+    });
+  }
+
+  for (const variant of ["refused", "applied"] as const) {
+    it(`17h: a generic failure that trips the hook meets outstanding and settles nothing while the hook's failed is held (${variant})`, async () => {
+      const r = await buildRig({ recovery: "own" });
+      const runId = r.claim.run_id;
+      const m = methods(r.run);
+      // A finalize-bound failure: the finalize record is journaled before phasePublish, which then throws.
+      mock.method(m, "phasePublish", async () => { throw new Error("finalize boom"); });
+      // One permanent 403 for the next message send, armed right after the diagnostic frame is queued: the generic
+      // failure's own batcher close then trips the hook.
+      const emit = m["emitWorkerDiagnostic"]!.bind(r.run);
+      mock.method(m, "emitWorkerDiagnostic", (...a: unknown[]) => {
+        const out = emit(...a);
+        if (a[1] === "error") api.failMessagesNext(1, 403);
+        return out;
+      });
+      let genericSettled = false;
+      const generic = m["reportGenericFailure"]!.bind(r.run);
+      mock.method(m, "reportGenericFailure", async (...a: unknown[]) => {
+        try { return await generic(...a); } finally { genericSettled = true; }
+      });
+      const failedHeld = api.holdStateAnswer(runId, failedAnswer);
+      let executed = false;
+      const done = r.run.execute(r.claim).finally(() => { executed = true; });
+      try {
+        await failedHeld.entered;
+        await until(() => genericSettled, "the generic failure to return");
+        const flight = r.flight();
+        assert.equal(r.wires("failed").length, 1, "exactly one failed wire, the hook's");
+        assert.equal(r.calls.settleRecoveryGeneration, 0, "no generation settlement while held");
+        assert.equal(r.calls.settleUnadoptedGuardedClaim, 0, "no unadopted-claim settlement while held");
+        assert.ok(r.calls.prepare >= 1, "the loser reached its terminal inventory preparation, so its reap confirmed");
+        assert.equal(flight.preserveRecoveryClone, true);
+        assert.equal(r.outbox.listPendingFinalizes().some(p => p.run_id === runId && p.claim_generation === GEN), true, "the finalize record is kept");
+        assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), true);
+        assert.equal(privOf(r.run).recovery.pendingGenerationReport?.(runId, GEN), true);
+        assert.equal(executed, false, "execute is still joined on the hook");
+      } finally {
+        failedHeld.release(variant === "refused" ? messagesPending(runId) : "continue");
+      }
+      await done;
+      assert.equal(r.wires("failed").length, 1, "still the hook's failed only");
+      assert.equal(r.calls.settleRecoveryGeneration, 0, "settlement is left to the existing recovery path");
+      assert.equal(r.calls.settleUnadoptedGuardedClaim, 0);
+      assert.equal(fs.existsSync(worktreeDirFor(7)), true, "the worktree is present");
+      if (variant === "refused") {
+        assert.equal(r.flight().terminalUnresolved?.refusal, "messages_pending");
+        assert.equal(r.flight().terminalUnresolved?.retainedAt, "permanent_failure");
+        assert.equal(r.lines.some(l => l["msg"] === MESSAGE_TRANSPORT_FAILURE), false, "no unreported-failure record");
+      } else {
+        assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), false, "the selection is released");
+        assert.equal(r.flight().terminalResolved, true, "the holder resolved the flight");
+        assert.equal(privOf(r.run).recovery.pendingGenerationReport?.(runId, GEN), false);
+      }
+    });
+  }
+
+  for (const timing of ["generic join", "occupancy read"] as const) {
+    // An opaque executor rejection on a full data volume would park `recovery_wait` (the terminal-disk deferral). The hook's
+    // failed, refused while that rejection is dispatched, latches the flight: neither the park nor the generic failure
+    // may follow it, and the flight keeps its clone and custody.
+    it(`${timing === "generic join" ? "3" : "4"}: a hook refusal during the ${timing} then a full-volume executor rejection parks nothing and settles nothing`, async () => {
+      let full = false;
+      let readHook: (() => Promise<void>) | undefined;
+      let occupancyRead = false;
+      let rejectHook: ((flight: FlightView) => Promise<void>) | undefined;
+      let rig!: Rig;
+      const guard = new DataVolumeGuard({
+        dataDir: fx.dataDir,
+        statfs: () => (full ? FULL : ROOMY),
+        stat: async () => {
+          const hook = full ? readHook : undefined;
+          readHook = undefined;
+          await hook?.();
+          return { dev: 7 };
+        },
+        reclaim: async () => {},
+      });
+      client.protocolFeatures = ["recovery_cause_data_volume_full", "claim_generation_fence"];
+      const runId = randomUUID();
+      const home = path.join(homeDir, runId);
+      const executor: Executor = {
+        run: async () => {
+          fs.mkdirSync(home, { recursive: true });
+          full = true;
+          api.setOwnershipStatus(rig.claim.run_id, "running", GEN);
+          await rejectHook?.(rig.flight());
+          throw new Error("opaque executor failure");
+        },
+      };
+      const r = await buildRig({ recovery: "own", executor, home, claim: { run_id: runId },
+        runner: { dataVolume: guard, recoveryRetryMs: 1, quiesceRun: async () => QUIESCENT } });
+      rig = r;
+      const failedHeld = api.holdStateAnswer(runId, failedAnswer);
+      const trip = (flight: FlightView): void => flight.batcher.trip("message persistence failed permanently", 1);
+      if (timing === "generic join") {
+        // The hook is tripped before the rejection and answers only once the dispatch joins it.
+        rejectHook = async (flight) => {
+          trip(flight);
+          await failedHeld.entered;
+          const real = flight.batcher.awaitPermanentFailureSettled.bind(flight.batcher);
+          flight.batcher.awaitPermanentFailureSettled = async () => { failedHeld.release(messagesPending(runId)); return real(); };
+        };
+      } else {
+        // The hook is tripped and refused while the occupancy read of the full volume is in progress.
+        readHook = async () => {
+          occupancyRead = true;
+          const flight = r.flight();
+          trip(flight);
+          await failedHeld.entered;
+          failedHeld.release(messagesPending(runId));
+          await until(() => flight.terminalUnresolved !== undefined, "the hook's refusal to latch");
+        };
+      }
+      try {
+        await r.run.execute(r.claim);
+      } finally { failedHeld.release("continue"); }
+      const flight = r.flight();
+      assert.equal(flight.terminalUnresolved?.refusal, "messages_pending");
+      assert.equal(parks().length, 0, "no recovery_wait park behind the refused failed");
+      assert.equal(r.wires("failed").length, 1, "the hook's failed is the only terminal report");
+      assert.equal(r.lines.some(l => l["msg"] === MESSAGE_TRANSPORT_FAILURE), false, "no unreported-failure record");
+      assert.equal(r.calls.settleRecoveryGeneration, 0, "no custody settlement");
+      assert.equal(r.calls.settleUnadoptedGuardedClaim, 0);
+      assert.equal(r.calls.release, 0, "no recovery release");
+      assert.equal(flight.preserveRecoveryClone, true);
+      assert.equal(flight.keepGuardedInventoryOpen, true);
+      assert.equal(fs.existsSync(worktreeDirFor(7)), true, "the worktree is present");
+      if (timing === "occupancy read") assert.equal(occupancyRead, true, "the terminal-disk occupancy read of the full volume ran");
+      if (timing === "generic join")
+        assert.ok(r.sites.includes("dispatch_generic"), `the dispatch retained at the generic join; sites ${JSON.stringify(r.sites)}`);
+    });
+  }
+
+  it("17i: a completion meeting a pending policy outcome defers: no wire, success log or settlement; the flight resolves and finalize stays", async () => {
+    const r = await buildRig({ recovery: "own" });
+    const runId = r.claim.run_id;
+    const obs = observeCompletion(r, async () => { await r.outbox.journalPolicyHold(runId, { ...POLICY_OUTCOME }); });
+    await r.run.execute(r.claim);
+    assert.equal(obs.completionResult(), "winner_unavailable");
+    assertNoCompletionEffects(r, obs);
+    assert.equal(r.flight().terminalResolved, true, "the deferral latches the flight resolved, as at base");
+    assert.equal(fs.existsSync(path.join(r.outboxRoot, runId, `finalize-${GEN}.json`)), true, "the finalize record is kept");
+    assert.equal(r.wires("failed").length, 0);
+  });
+});
