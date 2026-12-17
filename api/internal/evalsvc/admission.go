@@ -35,7 +35,7 @@ func (s *Service) Create(ctx context.Context, ownerID uuid.UUID, req CreateReque
 		return View{}, err
 	}
 	key := store.GetEvalByIdempotencyKeyParams{OwnerUserID: ownerID, IdempotencyKey: req.IdempotencyKey}
-	if view, err := s.replayCreate(ctx, s.db, s.q, key, requestDigest, pairwiseDigest); !errors.Is(err, pgx.ErrNoRows) {
+	if view, err := s.replayCreateSnapshot(ctx, key, requestDigest, pairwiseDigest); !errors.Is(err, pgx.ErrNoRows) {
 		return view, err
 	}
 	if req.Paired && !s.pairedAdmissionEnabled {
@@ -285,6 +285,17 @@ func estimateSpend(ctx context.Context, q *store.Queries, ownerID, repoID uuid.U
 		total += cost.Float64 * float64(candidate.Trials)
 	}
 	return &total, nil
+}
+
+// replayCreateSnapshot is the optimistic replay outside any write transaction. It reads in one repeatable-read
+// snapshot, as Get does, so trial deadlines and the extension ledger come from the same moment.
+func (s *Service) replayCreateSnapshot(ctx context.Context, key store.GetEvalByIdempotencyKeyParams, requestDigest, pairwiseDigest string) (View, error) {
+	tx, err := s.beginEvalRead(ctx)
+	if err != nil {
+		return View{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	return s.replayCreate(ctx, tx, s.q.WithTx(tx), key, requestDigest, pairwiseDigest)
 }
 
 func (s *Service) replayCreate(ctx context.Context, db store.DBTX, q *store.Queries, key store.GetEvalByIdempotencyKeyParams, requestDigest, pairwiseDigest string) (View, error) {

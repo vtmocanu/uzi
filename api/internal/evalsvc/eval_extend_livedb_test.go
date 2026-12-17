@@ -992,6 +992,47 @@ func TestEvalExtendGetSnapshotIsCoherentLiveDB(t *testing.T) {
 	}
 }
 
+// A Create replayed by its idempotency key builds the same view as Get, so a replay paused after it read the
+// trial rows also returns one coherent snapshot while an extension commits (Qodo on #5164).
+func TestEvalExtendCreateReplaySnapshotIsCoherentLiveDB(t *testing.T) {
+	f := newExtendFixture(t, extendOpts{})
+	f.claim(0, f.worker(extendCapable), 100)
+	old := f.deadline(f.trials[0])
+	var repo uuid.UUID
+	if err := f.pool.QueryRow(t.Context(), `SELECT repo_id FROM evals WHERE id=$1`, f.evalID).Scan(&repo); err != nil {
+		t.Fatal(err)
+	}
+	req, err := normalize(CreateRequest{RepoID: repo, IssueIID: 9, IdempotencyKey: "extend",
+		Candidates: []Candidate{{Label: "a", Harness: "claude", Model: "sonnet", Trials: 1}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := digestJSON(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE evals SET admission_summary=jsonb_build_object('request_digest',$2::text) WHERE id=$1`, f.evalID, digest)
+	committed := false
+	ctx := withExtendHooks(t.Context(), &extendHooks{afterTrialViews: func(context.Context) {
+		if committed {
+			return
+		}
+		committed = true
+		if _, err := f.extend(3600, "during-replay"); err != nil {
+			t.Errorf("extension during the paused replay: %v", err)
+		}
+	}})
+	view, err := f.svc.Create(ctx, f.owner, req)
+	if err != nil || !committed || view.ID != f.evalID {
+		t.Fatalf("paused replay = %v (hook ran: %t, id %s want %s)", err, committed, view.ID, f.evalID)
+	}
+	limit := trialView(t, view, f.trials[0]).TimeLimit
+	if len(view.WallExtensions) != 0 || view.EffectiveTrialWallSeconds != int64(f.base) ||
+		limit == nil || !limit.DeadlineAt.Equal(old) || limit.WallSeconds != int64(f.base) || limit.ExtensionDelivery != "" {
+		t.Fatalf("paused replay is not the old snapshot: extensions %d, effective %d, time_limit %+v", len(view.WallExtensions), view.EffectiveTrialWallSeconds, limit)
+	}
+}
+
 // The delivery of an extension is derived at read time from its rows and the trials' live claims.
 func TestEvalExtendDeliveryViewLiveDB(t *testing.T) {
 	deliveryOf := func(t *testing.T, view View, trial uuid.UUID) string {
