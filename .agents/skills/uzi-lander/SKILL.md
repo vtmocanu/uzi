@@ -281,6 +281,8 @@ For a queued sweep issue without a run ID, use the watcher's `watch-issue.sh` at
    its watcher), and every post-push or rebase recheck. The small-fix rule, the rebase lane
    and the docs-only re-review call waive a CodeRabbit/Greptile re-review only, never Qodo:
    any new head of a high-stakes PR gets `/agentic_review` (no published quota).
+   While Qodo is pending, keep the default 10-minute `--reviewer-grace` on that watch, also
+   on the Greptile fallback, instead of the usual `--reviewer-grace 2`.
 
    | exit | meaning | next |
    |---|---|---|
