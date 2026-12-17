@@ -53,11 +53,20 @@ runs '[{id:"g1",status:"awaiting_approval",status_since:"2026-01-01T00:00:00Z"},
 run_it
 [ "$rc" -eq 1 ] || fail "incident: rc=$rc out=$out"
 grep -qF 'GATE key=run-g1 run=g1 status=awaiting_approval since=2026-01-01T00:00:00Z' <<<"$out" || fail "gate missing: $out"
-grep -qE '^REARM key=run-a1 run=a1 status=running: .*/uzi-watcher/scripts/watch-run.sh a1 completed,failed,cancelled,awaiting_approval,awaiting_input,paused 60 44$' <<<"$out" \
-  || fail "rearm line wrong (MAX must be ceil((3600-1000)/60)=44, no plan seq): $out"
-grep -qF 'NEXT key=run-d1 run=d1 status=completed: takeover.sh d1' <<<"$out" || fail "terminal NEXT missing: $out"
+grep -qE "^REARM key=run-a1 run=a1 status=running: '[^']*/uzi-watcher/scripts/watch-run.sh' 'a1' 'completed,failed,cancelled,awaiting_approval,awaiting_input,paused,awaiting_followup' 60 44\$" <<<"$out" \
+  || fail "rearm line wrong (quoted, stop set with awaiting_followup, MAX=ceil((3600-1000)/60)=44, no plan seq): $out"
+grep -qE "^NEXT key=run-d1 run=d1 status=completed: '[^']*/uzi-lander/scripts/takeover.sh' 'd1' --repo 'test/repo'\$" <<<"$out" || fail "terminal NEXT missing: $out"
+# The printed REARM command runs as printed: it parses back into exactly five arguments.
+cmd="$(sed -n 's/^REARM key=run-a1 run=a1 status=running: //p' <<<"$out")"
+eval "set -- $cmd"; [ "$#" -eq 5 ] && [ "$2" = a1 ] && [ "$5" = 44 ] || fail "REARM command does not parse back: $cmd"
 ! grep -qE 'run=(x1|o1)' <<<"$out" || fail "listed another owner's or repo's claim: $out"
 grep -qF 'RESULT=items COUNT=3' <<<"$out" || fail "count: $out"
+
+# 1b. A plan gate whose lead is re-planning after a revise is not waiting on a person.
+claims '[{key:"run-v1",repo:"test/repo",owner:"me",owner_uuid:"u-me",live:"live"}]'
+runs '[{id:"v1",status:"awaiting_approval",is_revising:true,budget_total_seconds:120,budget_used_seconds:60}]'
+run_it
+grep -qE '^REARM key=run-v1 run=v1 status=awaiting_approval: .* 60 1$' <<<"$out" || fail "revising gate not re-armed: $out"
 
 # 2. A timed park is not a gate (relaunch the poller); an owner-held one is. Missing budget
 #    fields fall back to a positive MAX.
@@ -74,7 +83,7 @@ claims '[{key:"#42",repo:"test/repo",owner:"me",owner_uuid:"u-me",live:"live"}]'
 printf 'GATE key=#42 run=cf1 kind=ci_fix status=awaiting_approval since=t title=x\nRESULT=gates COUNT=1\n' > "$WORK/owned.out"
 echo 1 > "$WORK/owned.rc"
 run_it
-grep -qF 'NEXT key=#42: takeover.sh 42' <<<"$out" || fail "PR NEXT missing: $out"
+grep -qE '^NEXT key=#42: [^ ]*/uzi-lander/scripts/takeover.sh 42 --repo test/repo$' <<<"$out" || fail "PR NEXT missing: $out"
 grep -qF 'GATE key=#42 run=cf1 kind=ci_fix status=awaiting_approval' <<<"$out" || fail "PR gate missing: $out"
 printf 'RESULT=none COUNT=0\n' > "$WORK/owned.out"; echo 0 > "$WORK/owned.rc"
 
@@ -85,7 +94,7 @@ claims '[{key:"run-z1",repo:"test/repo",owner:"me",owner_uuid:"u-old",live:"dead
 runs '[]'
 run_it
 [ "$rc" -eq 1 ] || fail "orphan: rc=$rc out=$out"
-grep -qF "ORPHANED key=run-z1 old_owner_uuid=u-old: confirm it is yours, then claims.sh claim 'run-z1' --repo test/repo" <<<"$out" || fail "orphan line: $out"
+grep -qE '^ORPHANED key=run-z1 old_owner_uuid=u-old: confirm it is yours, then [^ ]*/claims claim run-z1 --repo test/repo$' <<<"$out" || fail "orphan line: $out"
 ! grep -qF -- '--force' <<<"$out" || fail "suggested --force: $out"
 ! grep -qF 'run-z2' <<<"$out" || fail "listed a live same-name session's claim: $out"
 
@@ -101,6 +110,10 @@ touch "$WORK/uzi-down"; run_it; rm -f "$WORK/uzi-down"
 [ "$rc" -eq 3 ] || fail "uzi down: rc=$rc out=$out"
 runs '[{id:"g1"}]'; run_it
 [ "$rc" -eq 3 ] || fail "run without status: rc=$rc out=$out"
+# A response for another run never yields a command for this claim.
+printf '#!/usr/bin/env bash\necho %s\n' "'{\"id\":\"other\",\"status\":\"running\"}'" > "$WORK/bin/uzi"
+runs '[{id:"g1",status:"running"}]'; run_it
+[ "$rc" -eq 3 ] || fail "mismatched run id: rc=$rc out=$out"
 claims '[{key:"#42",repo:"test/repo",owner:"me",owner_uuid:"u-me",live:"live"}]'
 echo 3 > "$WORK/owned.rc"; run_it
 [ "$rc" -eq 3 ] || fail "owned-gates unknown: rc=$rc out=$out"

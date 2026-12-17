@@ -286,6 +286,13 @@ rc=0; out=$(run) || rc=$?
 case "$out" in *"status=paused"*"STOP=paused"*"hold_reason=budget_exhausted"*) ;; *) fail "paused stop line missing: $out";; esac
 case "$out" in *"RESULT=stop:paused") ;; *) fail "paused result missing: $out";; esac
 
+# 14a. rearm.sh's relaunch stop set stops at awaiting_followup (an interactive run parked for
+#      its owner), which watch-run.sh does not stop on by itself.
+reset "$(printf 'running\nawaiting_followup')" ok "" '[]'
+rc=0; out=$(PATH="$WORK/bin:$PATH" bash "$SCRIPT" rid completed,failed,cancelled,awaiting_approval,awaiting_input,paused,awaiting_followup 0 6) || rc=$?
+[ "$rc" -eq 0 ] || fail "awaiting_followup: want exit 0, got $rc: $out"
+case "$out" in *"RESULT=stop:awaiting_followup") ;; *) fail "awaiting_followup result missing: $out";; esac
+
 # 14b. the defaulted stop set stops on paused too
 reset paused ok "" '[]'
 rc=0; out=$(PATH="$WORK/bin:$PATH" WATCH_ATTENTION_POLLS=0 bash "$SCRIPT" rid "" 0 3) || rc=$?

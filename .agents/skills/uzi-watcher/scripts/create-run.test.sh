@@ -26,6 +26,7 @@ case "$MODE" in
     if [ "$n" -le 1 ]; then echo "uzi: issue not found on this repo's board" >&2; exit 4; fi
     echo '{"run":{"id":"r2","status":"queued"}}' ;;
   ok-uuid) echo '{"run":{"id":"0f1e2d3c-aaaa-4bbb-8ccc-123456789abc","status":"queued","repo_path":"o/r"}}' ;;
+  ok-dashes) echo '{"run":{"id":"--------","status":"queued","repo_path":"o/r"}}' ;;
   ok-uuid-nopath) echo '{"run":{"id":"0f1e2d3c-aaaa-4bbb-8ccc-123456789abc","status":"queued"}}' ;;
   conflict) echo "uzi: a run is already in progress for this issue" >&2; exit 5 ;;
   never) echo "uzi: this issue is not marked as uzi's work" >&2; exit 2 ;;
@@ -109,5 +110,11 @@ claim_case ok-uuid 0 CREATE_RUN_CLAIM=0
 claim_case sync-then-ok 0
 [ "$RC" = 0 ] && [ "$CLAIM_N" = 0 ] || fail "bad id claimed: rc=$RC claims=$CLAIM_N"
 grep -qF 'CLAIM_FAILED run-?' "$WORK/err" || fail "bad id not reported: $(cat "$WORK/err")"
+
+# A non-UUID id (eight dashes passed the old check): JSON and exit kept, CLAIM_FAILED, no claim.
+claim_case ok-dashes 0
+[ "$RC" = 0 ] && [ "$CALLS_N" = 1 ] && [ "$CLAIM_N" = 0 ] || fail "malformed id: rc=$RC creates=$CALLS_N claims=$CLAIM_N"
+jq -e '.run.id == "--------"' "$WORK/out" >/dev/null || fail "malformed id lost stdout"
+grep -qF 'CLAIM_FAILED run-?' "$WORK/err" || fail "malformed id not reported: $(cat "$WORK/err")"
 
 echo "create-run.test.sh: ok"

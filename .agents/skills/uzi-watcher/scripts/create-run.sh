@@ -39,7 +39,7 @@ claim_run() {
   [ "${CREATE_RUN_CLAIM:-1}" = 0 ] && { echo "claim skipped (CREATE_RUN_CLAIM=0)" >&2; return 0; }
   local id path
   id="$(jq -r '(.run // .) | .id // empty | strings' <<<"$1" 2>/dev/null)"
-  if ! [[ "$id" =~ ^[0-9a-fA-F-]{8,}$ ]]; then
+  if ! [[ "$id" =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
     echo "CLAIM_FAILED run-?: create returned no usable run id" >&2; return 0
   fi
   path="$(jq -r '(.run // .) | .repo_path // empty | strings' <<<"$1" 2>/dev/null)"

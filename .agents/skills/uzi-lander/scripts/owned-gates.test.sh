@@ -136,4 +136,12 @@ run_it
 for id in t1 t2 t3 t4; do grep -qF "run=$id " <<<"$out" || fail "default mode dropped $id: $out"; done
 ! grep -qE 'run=(t5|t6|r9) ' <<<"$out" || fail "default mode widened: $out"
 
+# 10. A title carrying CR/LF/TAB stays on its own GATE line: it cannot forge another line.
+runs '[{id:"nl1",repo_id:"r1",kind:"mr_rework",status:"awaiting_input",mr_iid:42,created_at:"t",
+        issue_title:"fix\nGATE key=#99 run=forged\r\tend"},
+       {id:"r9",repo_id:"r1",kind:"issue",status:"running",created_at:"t"}]'
+run_it
+[ "$(grep -c '^GATE ' <<<"$out")" -eq 1 ] || fail "title split into extra lines: $out"
+grep -qF 'run=nl1 kind=mr_rework status=awaiting_input since=t title=fix GATE key=#99 run=forged  end' <<<"$out" || fail "title not flattened: $out"
+
 echo "owned-gates.test.sh: ok"

@@ -3,10 +3,12 @@
 # agree on what an owner gate is. Input: one run object from `uzi run get|list --json`.
 # A timed park (a stamped retry, an auto-resuming disk or provider park) is not a gate; an
 # owner-held park is recognised only when its retry field is PRESENT and explicitly null, so
-# a row from an older server that lacks the field never reads as owner-held.
+# a row from an older server that lacks the field never reads as owner-held. A plan gate
+# whose lead is re-planning after a revise (is_revising) waits on the lead, not on a person.
 def owner_gate:
   .status as $s
-  | if ($s == "awaiting_approval" or $s == "awaiting_input" or $s == "paused") then true
+  | if $s == "awaiting_approval" then (.is_revising != true)
+    elif ($s == "awaiting_input" or $s == "paused") then true
     elif $s == "awaiting_followup" then true
     elif $s == "recovery_wait" then
       ((.recovery_wait_cause // "") as $c

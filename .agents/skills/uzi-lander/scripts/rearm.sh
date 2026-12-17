@@ -28,7 +28,9 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLAIMS="${REARM_CLAIMS:-$HERE/claims.sh}"
 OWNED_GATES="${REARM_OWNED_GATES:-$HERE/owned-gates.sh}"
 WATCH_RUN="$(cd "$HERE/../../uzi-watcher/scripts" 2>/dev/null && pwd)/watch-run.sh"
-STOPS=completed,failed,cancelled,awaiting_approval,awaiting_input,paused
+TAKEOVER="$HERE/takeover.sh"
+# The lander step-1 stop set plus awaiting_followup, which watch-run.sh does not stop on by itself.
+STOPS=completed,failed,cancelled,awaiting_approval,awaiting_input,paused,awaiting_followup
 
 [ $# -eq 1 ] && [ -n "$1" ] || { sed -n '2,25p' "$0" >&2; exit 2; }
 repo="$1"
@@ -55,24 +57,26 @@ while IFS= read -r key; do
     run-*)
       id="${key#run-}"
       run="$(uzi run get "$id" --json 2>/dev/null)" || broken "uzi run get $id failed"
-      line="$(jq -r -L "$HERE/lib" --arg k "$key" --arg w "$WATCH_RUN" --arg stops "$STOPS" '
+      line="$(jq -r -L "$HERE/lib" --arg k "$key" --arg id "$id" --arg w "$WATCH_RUN" --arg t "$TAKEOVER" \
+        --arg repo "$repo" --arg stops "$STOPS" '
         include "owner-gate";
-        if (.id | type) != "string" or (.status | type) != "string" then error("run without id/status") else . end
+        if (.id | type) != "string" or (.status | type) != "string" then error("run without id/status")
+        elif .id != $id then error("run id does not match its claim") else . end
         | .status as $s
         | if owner_gate then
             "GATE key=\($k) run=\(.id) status=\($s) since=\(.status_since // "-") cause=\(.recovery_wait_cause // .hold_reason // "-"): act on it now"
           elif ($s == "completed" or $s == "failed" or $s == "cancelled") then
-            "NEXT key=\($k) run=\(.id) status=\($s): takeover.sh \(.id)"
+            "NEXT key=\($k) run=\(.id) status=\($s): " + (@sh "\($t) \(.id) --repo \($repo)")
           else
             (if ((.budget_total_seconds | type) == "number" and (.budget_used_seconds | type) == "number"
                  and .budget_total_seconds > .budget_used_seconds)
              then (((.budget_total_seconds - .budget_used_seconds) / 60) | ceil) else 240 end) as $max
-            | "REARM key=\($k) run=\(.id) status=\($s): \($w) \(.id) \($stops) 60 \($max)"
-          end' <<<"$run" 2>/dev/null)" || broken "uzi run get $id: no id/status"
+            | "REARM key=\($k) run=\(.id) status=\($s): " + (@sh "\($w) \(.id) \($stops) 60 \($max)")
+          end' <<<"$run" 2>/dev/null)" || broken "uzi run get $id: no id/status, or an id that is not $id"
       lines+=("$line") ;;
     '#'*)
       have_pr=true
-      lines+=("NEXT key=$key: takeover.sh ${key#\#}") ;;
+      lines+=("NEXT key=$key: $(printf '%q ' "$TAKEOVER" "${key#\#}" --repo "$repo" | sed 's/ $//')") ;;
   esac
 done <<<"$mine"
 
@@ -86,7 +90,7 @@ fi
 
 while IFS=$'\t' read -r key old; do
   [ -n "$key" ] || continue
-  lines+=("ORPHANED key=$key old_owner_uuid=$old: confirm it is yours, then claims.sh claim '$key' --repo $repo")
+  lines+=("ORPHANED key=$key old_owner_uuid=$old: confirm it is yours, then $(printf '%q ' "$CLAIMS" claim "$key" --repo "$repo" | sed 's/ $//')")
 done <<<"$orphans"
 
 n=${#lines[@]}
