@@ -67,6 +67,54 @@ future terminal-shaped field added to a report must go through the same canonica
 applied identically before the first send and to the journal, so first-send and replay stay
 byte-identical.
 
+**Amendment (#5162, 2026-12-17) — a refused unjournaled terminal stays unresolved.** Past the
+reserve the outcome is still sent unjournaled, but the answer is no longer taken as delivery.
+
+- **Boundary.** The worker classifies the received outcome of one `client.reportState` call,
+  after the client's bounded retries and one-shot strict-decode fallback. A thrown
+  non-transient 4xx (any 4xx but 408 and 429) is a received refusal; an oversized response
+  body is `malformed_ack`. Network loss, timeouts, aborts and 5xx/408/429 after the retries
+  keep the existing transport path, including the fallback `failed`.
+- **Classification.** Only a confirming 200 is applied: `{"run": RunDTO}` whose `run.id` names
+  the requested run (ignoring case), whose `run.status` is a known run status, whose `applied`
+  is `true` or absent, and which carries no stale or refusal marker. A non-200 resolves only as
+  a stale claim, a stale revision source, or a terminal status carrying the requested run's id.
+  Every other answer is unresolved: `messages_pending`, `gap_unrecoverable`, `not_applied`
+  (including `applied:false` and a refusal whose text only says "terminal") or `malformed_ack`.
+  The journaled classifier is unchanged.
+- **The latch.** An unresolved answer latches the flight, logs one fixed warning (never
+  response text) and retains. After the latch the flight sends no further state report, park
+  or hold. The guard runs at the client's real dispatch, so no retry, strict-decode fallback
+  or deferred attempt goes out. The flight retires no finalize record (decided under the outbox
+  run lock), settles no custody, releases no clone, retires no retained successor (its `open`
+  callback rolls the move back) and replays no saved evidence. The shutdown checkpoint still
+  publishes. Recovery uses only the existing mechanisms: the finalize sweeps and a same-run
+  resume.
+- **#2598 is reversed on the reserve path only.** A proven-unapplied fresh completion past the
+  reserve is no longer followed by an ordinary `failed`; it latches. The no-outbox send and the
+  journaled path keep #2598.
+- **Selection authority.** A reserve-exhausted install records a process-local selection for
+  (run, generation) inside the outbox run lock. Any later install for that run and generation
+  defers with no write and no send (`outstanding`). A caller that neither installed nor sent
+  drives no success log or completion settlement. The selection is kept while the holder's
+  outcome is unresolved and released on a resolved answer or on any unclassified throw. Nothing
+  is persisted or replayed: a restart starts with no selections, and the deferred competitor
+  wrote nothing for boot replay to find. If the holder's send fails at the transport layer, the
+  deferred competitor is not re-sent (the first selection wins).
+- **A losing generic failure fails closed.** The permanent-failure hook, tripped by
+  `reportGenericFailure`'s own batcher close, can hold the selection. The losing generic
+  failure then skips both post-send custody settles, keeps the clone and guarded inventory, and
+  returns without waiting on the holder. Settlement follows the holder's outcome through the
+  existing recovery path:
+  - **Refused:** the flight latches and retains; a same-run resume recaptures the clone.
+  - **Transport failure:** the selection is released. A finalize-bound failure keeps its record
+    for the finalize sweeps; otherwise the api's missing-run requeue and same-run recapture
+    apply.
+  - **Applied:** the run is `failed` and the clone stays. A later claim's terminal-orphan
+    reclaim quarantines residue and settles no hold. An applied hook in this race gets no in-run
+    custody settlement, and a non-guarded or pre-clone guarded hold gets none automatically. A
+    guarded record frozen by the pre-send snapshot stays a live-pass candidate.
+
 ### D3 — Terminal reports are write-ahead and fenced on `runs.last_seq`
 
 Journaling only after retries are exhausted loses the outcome to a crash mid-retry and to a
