@@ -86,6 +86,14 @@ runs '[{id:"t1",status:"recovery_wait",recovery_wait_cause:"data_volume_full",re
 run_it
 grep -qE '^REARM key=run-t1 .* 60 240$' <<<"$out" || fail "timed park not re-armed with fallback MAX: $out"
 grep -qF 'GATE key=run-m1 run=m1 status=recovery_wait' <<<"$out" || fail "memory hold not a gate: $out"
+# A codex_idle_stall park is owner-held only with its retry stamp present and null.
+claims '[{key:"run-c1",repo:"test/repo",owner:"me",owner_uuid:"u-me",live:"live"},
+         {key:"run-c2",repo:"test/repo",owner:"me",owner_uuid:"u-me",live:"live"}]'
+runs '[{id:"c1",status:"recovery_wait",recovery_wait_cause:"codex_idle_stall",recovery_retry_not_before:null},
+       {id:"c2",status:"recovery_wait",recovery_wait_cause:"codex_idle_stall",recovery_retry_not_before:"2026-01-01T00:10:00Z"}]'
+run_it
+grep -qF 'GATE key=run-c1 run=c1 status=recovery_wait since=- cause=codex_idle_stall' <<<"$out" || fail "owner-held codex_idle_stall not a gate: $out"
+grep -qE '^REARM key=run-c2 ' <<<"$out" || fail "stamped codex_idle_stall not re-armed: $out"
 
 # 3. A claimed PR: re-snapshot, plus any owner gate on it from owned-gates.sh --owner-only.
 claims '[{key:"#42",repo:"test/repo",owner:"me",owner_uuid:"u-me",live:"live"}]'

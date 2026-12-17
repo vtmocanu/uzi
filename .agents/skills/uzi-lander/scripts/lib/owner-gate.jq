@@ -15,7 +15,7 @@ def owner_gate:
        | ($c == "worker_requeue_exhausted" or $c == "retained_recovery_adoption_failed"
           or $c == "retained_continuation_unwitnessed" or $c == "worker_memory_pressure"
           or $c == "anthropic_spend_limit")
-         or (($c == "retained_recovery_exhausted" or $c == "data_volume_full")
+         or (($c == "retained_recovery_exhausted" or $c == "data_volume_full" or $c == "codex_idle_stall")
              and has("recovery_retry_not_before") and .recovery_retry_not_before == null))
     elif $s == "limit_wait" then
       .rate_limit_type == "provider_gateway_limit" and has("retry_not_before") and .retry_not_before == null
