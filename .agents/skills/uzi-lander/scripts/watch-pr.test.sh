@@ -867,6 +867,27 @@ grep -qF "[comment c900042] author=$qodo_bot" "$WORK/wb.qodo_rerun_unacked" || f
 ack "c900042@$(digest_of c900042)" > /dev/null
 wb qodo_rerun_ready --require-qodo
 [ "$rc" -eq 0 ] || fail "completed in-place Qodo rerun did not clear the gate, rc=$rc: $(cat "$WORK/wb.qodo_rerun_ready")"
+# An edited review folds earlier verdicts, each with its own commit marker,
+# below the current one (#5164). Only the marker outside the fold counts.
+OLD_SHA=1111111111111111111111111111111111111111
+qodo_fold() { # FILTER applied to the folded body of the completed rerun
+  jq --arg old "$OLD_SHA" --arg head "$HEAD" '.[0].updated_at = "2026-12-17T07:31:15Z" |
+    .[0].body += "\n<!-- qodo-previous-reviews:start -->\n<!-- https://github.com/test/repo/commit/" + $old +
+      " -->\n<!-- qodo-previous-reviews:end -->" | '"$1" "$WORK/qodo-with-trigger.json"
+}
+qodo_fold '.' > "$COMMENTS"
+ack "c900042@$(digest_of c900042)" > /dev/null
+wb qodo_folded_ready --require-qodo
+[ "$rc" -eq 0 ] || fail "a rerun with folded earlier verdicts did not clear the gate, rc=$rc: $(cat "$WORK/wb.qodo_folded_ready")"
+# Unbalanced: the fold names only the head, so ignoring the fold would pass.
+qodo_fold '.[0].body |= (sub("<!-- qodo-previous-reviews:end -->"; "") | sub($old; $head))' > "$COMMENTS"
+ack "c900042@$(digest_of c900042)" > /dev/null
+wb qodo_folded_unclosed --require-qodo
+[ "$rc" -eq 6 ] || fail "an unclosed Qodo fold supplied readiness, rc=$rc: $(cat "$WORK/wb.qodo_folded_unclosed")"
+qodo_fold '.[0].body |= (sub("(?m)^<!-- https://github.com/test/repo/commit/" + $head + " -->$"; "") | sub($old; $head))' > "$COMMENTS"
+ack "c900042@$(digest_of c900042)" > /dev/null
+wb qodo_folded_head_inside --require-qodo
+[ "$rc" -eq 6 ] || fail "a head marker only inside the fold supplied readiness, rc=$rc: $(cat "$WORK/wb.qodo_folded_head_inside")"
 printf '[]\n' > "$COMMENTS"
 
 # A CodeQL review thread (github-advanced-security) blocks: #1817 read "0 live" over three.
