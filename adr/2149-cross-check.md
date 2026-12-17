@@ -939,12 +939,12 @@ silently. Decisions:
 - **"Standing rules".** The lead's self-improvement plan prompt carries its own standing-rules block (`buildSelfImprovePlanPrompt` in `agent/src/prompt.ts`), which the plan checker does not receive. By owner decision the checker brief adds no catalog of those rules. The issue's "the chosen candidate plus the standing rules" is realised instead by the rule's clause that other requirement sources and the rest of the brief apply as before. A plan off the list (none chosen, several chosen, or misstating what its chosen candidate requires) gets the ordinary judgement.
 - **Mixed versions.**
   - Issue and code claims never carry the field, so their prompts are identical across worker versions.
-  - A worker released before this change does not recognise the field on a self-improvement claim. It uses the ordinary brief, and its model sees `"lead_kind":"self_improve"` inside the candidate DATA, where the whole-list rule still applies.
+  - A released worker from v0.86.0 (the first stable release with a cross-check runner) up to the last release without this change does not recognise the field on a self-improvement claim (earlier workers run no checker). Such a worker uses the ordinary brief, and its model sees `"lead_kind":"self_improve"` inside the candidate DATA, where the whole-list rule still applies.
   - A new worker on an older API sees no field and uses the ordinary brief.
 
 **Unchanged.** Every other lead kind's plan brief, and the brief for a claim without the field, is byte-identical. Golden sha256 values for both tool strings, recomputed on the pre-change default tip, pin this. Also unchanged: the code-stage brief, the dormant semantic coverage reviewer, verdict parsing, the round cap, the human gate and the lead's prompts.
 
-**Known limits (deferred).** The code-stage brief can still raise unchosen candidates on self-improvement code checks. An unchosen candidate's explicit placement wording may still be read under the [placement-severity paragraph](#amendment-2026-12-15--5160-placement-severity-in-the-plan-checker-brief) (#5160).
+**Known limits (deferred).** The code-stage brief can still raise unchosen candidates on self-improvement code checks. An unchosen candidate's explicit placement wording may still be read under the [placement-severity paragraph](#amendment-2026-12-15--5160-placement-severity-in-the-plan-checker-brief) (#5160). Of an unchosen candidate's constraints, the rule keeps only safety, security and data-integrity constraints binding on code the plan touches; another kind, such as a compatibility requirement stated only by an unchosen candidate, is not itemised. The issue's broader wording, that an unchosen candidate's constraints still bind code the plan touches, is therefore met only for those three kinds; the approved rule text was kept unchanged.
 
 **Evidence.**
 
