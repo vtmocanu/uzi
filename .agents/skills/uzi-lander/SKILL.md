@@ -276,6 +276,11 @@ For a queued sweep issue without a run ID, use the watcher's `watch-issue.sh` at
    review naming the full current head, newer than the newest `/agentic_review`. When Qodo
    last reviewed an older head, post `/agentic_review` once on the final head and re-run;
    never re-trigger a review still in progress. Signals: references/review-signals.md *Qodo*.
+   Keep `--require-qodo` on every later watch of a high-stakes PR: the Greptile fallback,
+   the CodeRabbit quota wait (`cr-rate-limit.sh --trigger-review --require-qodo` hands it to
+   its watcher), and every post-push or rebase recheck. The small-fix rule, the rebase lane
+   and the docs-only re-review call waive a CodeRabbit/Greptile re-review only, never Qodo:
+   any new head of a high-stakes PR gets `/agentic_review` (no published quota).
 
    | exit | meaning | next |
    |---|---|---|
@@ -328,9 +333,13 @@ For a queued sweep issue without a run ID, use the watcher's `watch-issue.sh` at
    commit. This does not waive independent review: use a local reviewer pinned to the head
    and `watch-pr.sh --reviewer none`, and assess any already-live bot findings.
 3. **The selected bot review is absent.** This step applies only when step 2 selected
-   CodeRabbit or Greptile; `--reviewer none` is an intentional local-review or
+   CodeRabbit, Greptile or `--require-qodo`; `--reviewer none` is an intentional local-review or
    CI-sufficient Renovate lane, not a missing review. First run `S/review-quota.sh
    OWNER/REPO`, then batch fixes into one push.
+   - **Qodo missing (exit 6, `reason=qodo_missing`).** Handle it before any primary-reviewer
+     fallback. No `/agentic_review` newer than the head's push → post one and re-run with
+     the same flags. Still absent after that → the buddy reviews the head, and the merge
+     note says Qodo was absent; never drop `--require-qodo` silently.
    - **Rate-limited (exit 5).** Read the live reset first: `S/cr-rate-limit.sh OWNER/REPO PR
      --query` (never the walkthrough's figure). `CR_RESET_MIN` ≤ 20 → normally wait
      for CodeRabbit (below), conserving Greptile quota. Switch earlier only when
@@ -685,8 +694,8 @@ session-peers registry, so a Codex thread with a shim is a peer like any Claude 
   `S/review-quota.sh`: every push to an eligible PR and every `@coderabbitai review` is one
   review from the shared quota.
 - **Order: reserve bot quota for big PRs.** Priority defaults to the PR's file count. A
-  large or trust-boundary PR can justify CodeRabbit/Greptile (Qodo has no shared quota
-  to reserve); a small non-Renovate PR uses
+  large or trust-boundary PR can justify CodeRabbit/Greptile (Qodo has no published
+  quota); a small non-Renovate PR uses
   a local reviewer, while a Renovate-class PR may use CI alone after the agent's explicit
   risk decision. These initial-review lanes consume no bot quota. The sessions decide among themselves
   (SendMessage, one line: what you hold, what you are about to consume, what you propose);
@@ -780,7 +789,7 @@ unattributed process. Tell dependent peers which obligation remains.
   `scripts/lib/net-retry.sh` read-only `gh`/`uzi` transport retry (takeover, land-prep, watch-pr);
   `scripts/ack-comments.sh` acknowledges read comments.
 - `scripts/watch-pr.sh` readiness (CI + CR/Greptile, plus Qodo with `--require-qodo`, on head + rework + rate-limit/skip exits);
-  `scripts/pr-findings.sh` findings from both bots; `scripts/cr-rate-limit.sh` reset +
+  `scripts/pr-findings.sh` findings from both bots plus the Qodo review comment ID; `scripts/cr-rate-limit.sh` reset +
   wait; `scripts/review-quota.sh` who else consumes reviews; `scripts/wait-mrrework.sh`
   defer to uzi's rework.
 - `scripts/land-prep.sh` rebase or merge / renumber / optional gate / lease push (`scripts/changelog-union.sh`
