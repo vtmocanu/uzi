@@ -15,7 +15,7 @@ import {
   type RawWriteSeam,
   type TerminalBlockedReason,
 } from "../src/outbox.js";
-import type { OutgoingMessage } from "../src/protocol.js";
+import type { OutgoingMessage, PolicyHoldRequest } from "../src/protocol.js";
 import { nullLogger, recordingLogger } from "./helpers.js";
 
 // PRD #1391 Run A / M1 — the authenticated message-outbox STORE. Every test uses a
@@ -2190,4 +2190,262 @@ describe("canonicalizeTerminalBody (PRD #1391 Run B / M3, D-A1)", () => {
     assert.deepEqual(out.milestones_completed, ["ok", "also-ok"], "only the over-cap milestone entry is dropped");
     assert.equal(out.status, "failed", "the required status is untouched");
   });
+});
+
+describe("Outbox unjournaled terminal selection and retireFinalize eligibility (issue #5162)", () => {
+  const OPT = { selectUnjournaled: true } as const;
+  const completedBody = (text = "x") => canonicalizeTerminalBody({ status: "completed", branch: "b", report_md: text }, 1 << 20);
+  const failedBody = () => canonicalizeTerminalBody({ status: "failed", failure_reason: "boom" }, 1 << 20);
+  const enospc = () => Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+  const policyBody = (generation: number): PolicyHoldRequest => ({
+    outcome_id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", source_generation: generation, claim_generation: generation,
+    detail: "refused", cause: "refused", continuation_mode: "same_conversation", published: false,
+    correlation_id: "pr-" + "a".repeat(32) + "-1", session_id: "session", tag: "cyberPolicy", phase: "implementation",
+  });
+  const tempOf = (generation: number, ctx: { path: string; kind: string }) =>
+    ctx.kind === "terminal" && path.basename(ctx.path).startsWith(`terminal-${generation}.json.`) && ctx.path.endsWith(".tmp");
+
+  /** A rawWrite seam that parks the install of one terminal generation at its temp write, holding that run's lock. */
+  function lockHolder(generation: number, also?: RawWriteSeam) {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    let reached!: () => void;
+    const paused = new Promise<void>((resolve) => { reached = resolve; });
+    const rawWrite: RawWriteSeam = async (write, ctx) => {
+      if (tempOf(generation, ctx)) { await write(); reached(); await gate; return; }
+      if (also) return also(write, ctx);
+      await write();
+    };
+    return { rawWrite, paused, release };
+  }
+
+  /** Narrow a result to the opted-in `reserve_exhausted` shape and return its token. */
+  function tokenOf(res: Awaited<ReturnType<Outbox["journalTerminal"]>>): symbol {
+    assert.equal(res.journaled, false);
+    assert.equal(res.reason, "reserve_exhausted");
+    assert.ok("selection" in res && typeof res.selection === "symbol", "an opted-in exhausted result carries its selection token");
+    return res.selection;
+  }
+
+  it("retireFinalize evaluates eligible under the run lock, right before the unlink", async () => {
+    const root = await mkRoot();
+    const holder = lockHolder(9);
+    const o = makeOutbox(root, { rawWrite: holder.rawWrite });
+    await o.init();
+    await o.journalFinalize("r1", 1);
+    const installing = o.journalTerminal("r1", 9, "reviewing", 0, completedBody());
+    await holder.paused;
+
+    let eligible = true;
+    let consulted = 0;
+    const retiring = o.retireFinalize("r1", 1, () => { consulted++; return eligible; });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(consulted, 0, "queued behind the lock holder: nothing is evaluated before the lock is owned");
+    eligible = false; // flips while the call waits for the lock
+    holder.release();
+    assert.equal(await retiring, false, "an eligibility that flipped while waiting keeps the record");
+    await installing;
+    assert.equal(consulted, 1);
+    assert.equal(existsSync(path.join(root, "r1", "finalize-1.json")), true, "the finalize file was not unlinked");
+    assert.notEqual(o.finalizeRecordIdentity("r1", 1), undefined, "and it is still pending");
+
+    assert.equal(await o.retireFinalize("r1", 1, () => false), false, "a false eligible keeps the record");
+    assert.equal(existsSync(path.join(root, "r1", "finalize-1.json")), true);
+    assert.equal(await o.retireFinalize("r1", 1, () => true), true, "control: an eligible record is retired");
+    assert.equal(existsSync(path.join(root, "r1", "finalize-1.json")), false);
+    assert.equal(o.finalizeRecordIdentity("r1", 1), undefined);
+  });
+
+  it("retireFinalize without eligible behaves as before, and never consults it for a record that is not pending", async () => {
+    const root = await mkRoot();
+    const o = makeOutbox(root);
+    await o.init();
+    let consulted = 0;
+    assert.equal(await o.retireFinalize("r1", 1, () => { consulted++; return true; }), false, "absent record");
+    assert.equal(consulted, 0, "eligible is not evaluated when there is nothing to retire");
+    await o.journalFinalize("r1", 1);
+    assert.equal(await o.retireFinalize("r1", 1), true);
+    assert.equal(existsSync(path.join(root, "r1", "finalize-1.json")), false);
+  });
+
+  it("the selection is recorded under the run lock: a queued install and a queued policy hold both defer, and nothing is written", async () => {
+    // Baseline: how many generation-1 temp writes the exhausting install makes on its own (the first attempt and
+    // the retry after the reserve release), so a competitor that reached the disk shows up as extra attempts.
+    let baseline = 0;
+    {
+      const alone = makeOutbox(await mkRoot(), { rawWrite: async (write, ctx) => {
+        if (tempOf(1, ctx)) { baseline++; throw enospc(); }
+        await write();
+      } });
+      await alone.init();
+      tokenOf(await alone.journalTerminal("r1", 1, "reviewing", 3, completedBody("A"), "terminal", OPT));
+    }
+    assert.ok(baseline >= 1);
+
+    const root = await mkRoot();
+    let failing = true;
+    const writes: string[] = [];
+    let temps = 0;
+    const holder = lockHolder(9, async (write, ctx) => {
+      writes.push(`${ctx.kind}:${path.basename(ctx.path)}`);
+      if (tempOf(1, ctx)) temps++;
+      if (failing && tempOf(1, ctx)) throw enospc();
+      await write();
+    });
+    const o = makeOutbox(root, { rawWrite: holder.rawWrite });
+    await o.init();
+    const installing = o.journalTerminal("r1", 9, "reviewing", 0, completedBody("holder"));
+    await holder.paused;
+
+    // All four are queued behind the holder, in this order.
+    const a = o.journalTerminal("r1", 1, "reviewing", 3, completedBody("A"), "terminal", OPT);
+    const b = o.journalTerminal("r1", 1, "reviewing", 4, failedBody());
+    const bOpted = o.journalTerminal("r1", 1, "reviewing", 4, failedBody(), "terminal", OPT);
+    const hold = o.journalPolicyHold("r1", policyBody(1));
+    holder.release();
+    assert.deepEqual(await installing, { journaled: true, adopted: false });
+    const token = tokenOf(await a);
+    assert.deepEqual(await b, { journaled: false, reason: "unjournaled_selection" });
+    assert.deepEqual(await bOpted, { journaled: false, reason: "unjournaled_selection" }, "an opted-in competitor defers too");
+    assert.deepEqual(await hold, { journaled: false, reason: "winner_unavailable" }, "a policy hold sees the existing deferral");
+    assert.equal(o.hasUnjournaledSelection("r1", 1), true);
+    assert.equal(temps, baseline, "no competitor reached the disk: only the exhausting install attempted a generation-1 write");
+    assert.deepEqual(await terminalFileNames(path.join(root, "r1")), ["terminal-9.json"]);
+    assert.equal(o.hasPendingTerminal("r1", 1), false);
+    assert.equal(o.depthFor("r1")?.pendingTerminal, 1, "no policy metadata was retained for the deferred hold");
+
+    // The deferral is the selection, not the failure: with the volume healthy again it still holds.
+    failing = false;
+    writes.length = 0;
+    assert.deepEqual(await o.journalTerminal("r1", 1, "reviewing", 4, failedBody()), { journaled: false, reason: "unjournaled_selection" });
+    assert.deepEqual(writes, [], "a deferred install does not touch the disk");
+
+    // A foreign token, and the right token for another run or generation, release nothing.
+    o.releaseUnjournaledSelection("r1", 1, Symbol("foreign"));
+    o.releaseUnjournaledSelection("r1", 2, token);
+    o.releaseUnjournaledSelection("r2", 1, token);
+    assert.equal(o.hasUnjournaledSelection("r1", 1), true);
+    assert.deepEqual(await o.journalTerminal("r1", 1, "reviewing", 4, failedBody()), { journaled: false, reason: "unjournaled_selection" });
+
+    // Another generation of the same run and the same generation of another run are unaffected.
+    assert.deepEqual(await o.journalTerminal("r1", 2, "reviewing", 0, completedBody("gen2")), { journaled: true, adopted: false });
+    assert.deepEqual(await o.journalTerminal("r2", 1, "reviewing", 0, completedBody("r2")), { journaled: true, adopted: false });
+    assert.equal(o.hasUnjournaledSelection("r2", 1), false);
+
+    // The right token releases it, idempotently, and a later install journals.
+    o.releaseUnjournaledSelection("r1", 1, token);
+    o.releaseUnjournaledSelection("r1", 1, token);
+    assert.equal(o.hasUnjournaledSelection("r1", 1), false);
+    assert.deepEqual(await o.journalTerminal("r1", 1, "reviewing", 4, failedBody()), { journaled: true, adopted: false });
+    const raw = JSON.parse(await fs.readFile(path.join(root, "r1", "terminal-1.json"), "utf8")) as { body: { status: string } };
+    assert.equal(raw.body.status, "failed");
+  });
+
+  it("a released token cannot release a later selection for the same run and generation", async () => {
+    const root = await mkRoot();
+    const rawWrite: RawWriteSeam = async (write, ctx) => { if (ctx.kind === "terminal") throw enospc(); await write(); };
+    const o = makeOutbox(root, { rawWrite });
+    await o.init();
+    const first = tokenOf(await o.journalTerminal("r1", 1, "reviewing", 0, completedBody(), "terminal", OPT));
+    o.releaseUnjournaledSelection("r1", 1, first);
+    assert.equal(o.hasUnjournaledSelection("r1", 1), false);
+    const second = tokenOf(await o.journalTerminal("r1", 1, "reviewing", 0, completedBody(), "terminal", OPT));
+    assert.notEqual(second, first);
+    o.releaseUnjournaledSelection("r1", 1, first);
+    assert.equal(o.hasUnjournaledSelection("r1", 1), true, "the stale token changes nothing");
+    o.releaseUnjournaledSelection("r1", 1, second);
+    assert.equal(o.hasUnjournaledSelection("r1", 1), false);
+  });
+
+  it("an existing journal winner is still adopted and records no selection, opted in or not", async () => {
+    const root = await mkRoot();
+    const o = makeOutbox(root);
+    await o.init();
+    assert.deepEqual(await o.journalTerminal("r1", 5, "implementing", 10, completedBody("FIRST")), { journaled: true, adopted: false });
+    assert.deepEqual(await o.journalTerminal("r1", 5, "reviewing", 12, failedBody(), "terminal", OPT), { journaled: true, adopted: true });
+    assert.deepEqual(await o.journalTerminal("r1", 5, "reviewing", 12, failedBody()), { journaled: true, adopted: true });
+    assert.equal(o.hasUnjournaledSelection("r1", 5), false);
+    const raw = JSON.parse(await fs.readFile(path.join(root, "r1", "terminal-5.json"), "utf8")) as { body: { report_md: string } };
+    assert.equal(raw.body.report_md, "FIRST");
+  });
+
+  it("a caller that did not opt in records nothing: the result is the bare refusal and the next install is not deferred", async () => {
+    const root = await mkRoot();
+    let failing = true;
+    const rawWrite: RawWriteSeam = async (write, ctx) => { if (failing && ctx.kind === "terminal") throw enospc(); await write(); };
+    const o = makeOutbox(root, { rawWrite });
+    await o.init();
+    assert.deepEqual(await o.journalTerminal("r1", 1, "reviewing", 0, completedBody()), { journaled: false, reason: "reserve_exhausted" });
+    assert.equal(o.hasUnjournaledSelection("r1", 1), false);
+    assert.deepEqual(await o.journalTerminal("r1", 1, "reviewing", 0, failedBody()), { journaled: false, reason: "reserve_exhausted" },
+      "a second unopted install is attempted again, not deferred");
+    failing = false;
+    assert.deepEqual(await o.journalTerminal("r1", 1, "reviewing", 0, failedBody()), { journaled: true, adopted: false });
+  });
+
+  it("an opted-in policy hold that exhausts the reserve records nothing: only a terminal outcome is selected", async () => {
+    const root = await mkRoot();
+    const rawWrite: RawWriteSeam = async (write, ctx) => { if (ctx.kind === "terminal") throw enospc(); await write(); };
+    const o = makeOutbox(root, { rawWrite });
+    await o.init();
+    const res = await o.journalTerminal("r1", 1, "implementation", 0, policyBody(1) as unknown as Record<string, unknown>, "policy_hold", OPT);
+    assert.deepEqual(res, { journaled: false, reason: "reserve_exhausted" });
+    assert.equal(o.hasUnjournaledSelection("r1", 1), false);
+  });
+
+  // Every `reserve_exhausted` path a terminal install can take returns the token for an opted-in caller, and from that
+  // moment a competing install defers until the token is released.
+  const ROWS: Array<{
+    name: string;
+    run?: string;
+    generation?: number;
+    build?: (root: string) => Outbox | Promise<Outbox>;
+    after?: (o: Outbox, root: string) => Promise<void>;
+    install?: () => Record<string, unknown>;
+  }> = [
+    { name: "an invalid run id", run: "a/b" },
+    { name: "a negative generation", generation: -1 },
+    { name: "a fractional generation", generation: 1.5 },
+    { name: "ENOSPC on the temp write", build: (root) => makeOutbox(root, {
+      rawWrite: async (write, ctx) => { if (tempOf(1, ctx)) throw enospc(); await write(); } }) },
+    { name: "ENOSPC on the run directory mkdir", build: (root) => makeOutbox(root, {
+      rawWrite: async (write, ctx) => { if (ctx.kind === "terminal" && ctx.path === path.join(root, "r1")) throw enospc(); await write(); } }) },
+    { name: "a record over the terminal read cap", install: () => completedBody("y".repeat(OUTBOX_RANGE_RESERVE_BYTES + 4096)),
+      build: (root) => new Outbox({ root, log: nullLogger(), runMaxBytes: DEFAULTS.runMaxBytes, maxBytes: DEFAULTS.maxBytes,
+        retentionMs: DEFAULTS.retentionMs, terminalMaxBytes: 1 }) },
+    { name: "a run directory that became a symlink under a tracked first writer", after: async (o, root) => {
+      assert.deepEqual(await o.journalTerminal("r1", 1, "reviewing", 0, completedBody("first")), { journaled: true, adopted: false });
+      await fs.rename(path.join(root, "r1"), path.join(root, "elsewhere"));
+      await fs.symlink(path.join(root, "elsewhere"), path.join(root, "r1"));
+    } },
+    { name: "a disabled store", build: async (root) => {
+      await fs.writeFile(root, "not a directory");
+      return makeOutbox(root);
+    } },
+    { name: "a first writer whose file fails its MAC", after: async (o, root) => {
+      assert.deepEqual(await o.journalTerminal("r1", 1, "reviewing", 0, completedBody("first")), { journaled: true, adopted: false });
+      await tamperMac(path.join(root, "r1", "terminal-1.json"));
+    } },
+    { name: "a first writer whose file is malformed", after: async (o, root) => {
+      assert.deepEqual(await o.journalTerminal("r1", 1, "reviewing", 0, completedBody("first")), { journaled: true, adopted: false });
+      await fs.writeFile(path.join(root, "r1", "terminal-1.json"), "not json");
+    } },
+  ];
+  for (const row of ROWS) {
+    it(`reserve_exhausted from ${row.name} returns the token and defers a competitor until it is released`, async () => {
+      const root = await mkRoot();
+      const o = await (row.build ?? makeOutbox)(root);
+      await o.init();
+      await row.after?.(o, root);
+      const run = row.run ?? "r1";
+      const generation = row.generation ?? 1;
+      const token = tokenOf(await o.journalTerminal(run, generation, "reviewing", 0, row.install?.() ?? completedBody("mine"), "terminal", OPT));
+      assert.equal(o.hasUnjournaledSelection(run, generation), true);
+      assert.deepEqual(await o.journalTerminal(run, generation, "reviewing", 0, failedBody()), { journaled: false, reason: "unjournaled_selection" });
+      o.releaseUnjournaledSelection(run, generation, token);
+      assert.equal(o.hasUnjournaledSelection(run, generation), false);
+      const again = await o.journalTerminal(run, generation, "reviewing", 0, failedBody());
+      assert.ok(again.journaled || again.reason !== "unjournaled_selection", "released: the next install is attempted, not deferred");
+    });
+  }
 });

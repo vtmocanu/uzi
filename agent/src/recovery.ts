@@ -299,7 +299,7 @@ function healthyInventoryStatus(status: RecoveryCaptureStatusResponse, record: R
 const CLOSURE_FEATURE = "recovery_prerequisite_closure_v1";
 const HELD_V1_FEATURE = "recovery_held_publication_v1";
 const HELD_V2_FEATURE = "recovery_held_publication_v2";
-const KNOWN_RUN_STATUSES: ReadonlySet<string> = new Set(["queued", "claimed", "running", "awaiting_approval", "awaiting_input",
+export const KNOWN_RUN_STATUSES: ReadonlySet<string> = new Set(["queued", "claimed", "running", "awaiting_approval", "awaiting_input",
   "awaiting_followup", "limit_wait", "pool_wait", "paused", "recovery_wait", "completed", "failed", "cancelled"]);
 
 /**
