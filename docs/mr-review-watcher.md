@@ -35,7 +35,8 @@ it queues a new `mr_rework` run, auto-approved so it starts working right away:
   "no actionable comments" write-ups CodeRabbit and friends post at the top of a
   PR) does not count, and neither does a comment consisting solely of a review-bot
   control command: CodeRabbit's (`@coderabbitai review`, `@coderabbitai rate limit`,
-  and similar) or Greptile's (`@greptileai review`, `@greptile review`); add any
+  and similar), Greptile's (`@greptileai review`, `@greptile review`) or Qodo's
+  (`/agentic_review`); add any
   other words and it counts again. A summary or walkthrough note never counts,
   even from a trusted bot. A human's top-level note with actual feedback
   and any inline finding do count, and
