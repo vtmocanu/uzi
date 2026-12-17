@@ -19,7 +19,7 @@ A changed head or an approval-required pull-request workflow run on the head tri
 immediately, regardless of the discussion cutoff. Re-arm
 readiness after reviewing updates; exit 13 never approves CI or authorizes a merge.
 
-Everything here is measured on this repo (PRs #1421, #1426, #1428, 2026-09-16/17, plus
+Everything here is measured on this repo (PRs #1421, #1426, #1428, 2026-09-16/17, #5165 for Qodo, plus
 the earlier CodeRabbit measurements cited in `coderabbit-triage.md`). `scripts/watch-pr.sh`,
 `scripts/pr-findings.sh`, `scripts/takeover.sh` and `scripts/cr-rate-limit.sh` implement
 these; read this when you must hand-roll a check or extend a script.
@@ -61,6 +61,22 @@ started that way is not seen until its check-run exists.
 | Inline comments | `pulls/N/comments` | Findings carry a `<img alt="P1">` / `P2` badge. Scope them to the latest current-head review id; when the current-head check reports `M > 0`, wait until M scoped comments are readable. An explicit `0 comments added` makes older still-anchored comments non-live. A push re-anchors every older comment onto the new head. When the head carries NO Greptile evidence (no check-run in any state, no review object), scope them to the newest EARLIER verdict within the last 20 PR commits (`scripts/lib/greptile-verdict.sh`; clean → none live, else that review id only; none found → all anchored stay live). A Greptile run still queued or in progress on a newer commit than that verdict defers instead, and so does a `@greptileai review` comment newer than it (the check-run takes ~12 s to appear) for up to 10 min. A head listing that could not be READ is not "no evidence": it keeps every anchored comment live. A comment in a resolved review thread is never live (`drop_resolved_comments`, `scripts/lib/review-threads.sh`), as for CodeRabbit; the completeness tally still counts it. Liveness only, never the head-reviewed gate. Premise: each pass reviews the whole PR diff, not the delta (both passes on one PR reported the PR's full changed-file count). |
 | PR body edits | GraphQL `pullRequest.userContentEdits{editedAt editor{login} diff}` | Greptile rewrites the description between `<!-- greptile_comment -->` markers (`Confidence Score`, a summary, `<sub>Reviews (K) · Last reviewed commit: [...](…/commit/<full-sha>)</sub>`). Not on every PR. The live `pulls/N` `.body` is user-editable: never a verdict. The edit history is authenticated: `editor.login` `greptile-apps`, and `diff` has been observed to hold the full body snapshot (documented only as a change summary, so anything else reads as no marker). With no completed review run on the head, `greptile_paired_verdict` (`scripts/lib/greptile-verdict.sh`) takes the newest Greptile edit by `editedAt` (else a head review object's `submitted_at`) naming the head (full 40 hex, inside the block), binds the ONE completed `Greptile Review` run on a PR commit finishing within 120 s after it (measured +3 to +6 s) and not before the head's committer date, and requires that run to have started after the newest non-Bot `@greptile(ai) review` comment. A newer trigger = pending; no trigger, no Greptile edit or no run = not reviewed; two runs in the window, a further edit page, or an unreadable response = unknown. It overrides a stale `in_progress` duplicate on the head. The bound run's M is the tally. |
 | Issue comments | `issues/N/comments` | Findings on lines the diff does not cover: ONE `greptile-apps[bot]` comment marked `<!-- greptile_outside_diff -->`, one `- ` bullet per finding (`<img alt="P1">`, `**title**`, `` `path:line` ``, a `/blob/<sha>/` link), edited in place; a bullet leaves once its file changes. M counts these bullets, so a pass whose findings are ALL outside the diff posts no review object. Scripts read it via `greptile_outside_diff` (`scripts/lib/greptile-verdict.sh`): every bullet is live (cleared by an explicit `0 comments added`), and bullets linking the head are subtracted from M before scoping inline comments (PR #1671, 2026-09-25). |
+
+## Qodo (OSS app; auto on open/reopen/ready-for-review, manual `/agentic_review`)
+
+App `qodo-free-for-open-source-projects[bot]` (Qodo's OSS plan; no published quota).
+Auto-review does not re-run on later pushes, so a high-stakes PR's final head usually needs
+a `/agentic_review` comment. The bot answers the trigger with an `eyes` reaction, then posts
+(measured PR #5165, 2026-12-17: 80 files, ~6 min).
+
+| Surface | Endpoint | What it tells you |
+|---|---|---|
+| Issue comment | `issues/N/comments`, login exact | The whole review: `<h3>Code Review by Qodo</h3>`, findings in `<details>` with a severity badge and a category (`📎 Requirement gap`). No review object, no inline comments, no check-run observed. |
+| Commit marker | inside that comment | `<!-- qodo-self-review-slot -->` plus `<!-- https://github.com/O/R/commit/<full-40-hex> -->` names the reviewed commit. Match the full head; only the bot can write its own comment. Whether a re-review edits this comment or posts a new one is not yet measured: until it is, `watch-pr.sh --require-qodo` is the authority, not a hand-rolled read. |
+| Reaction | `issues/comments/<trigger id>/reactions` | `eyes` = request accepted; not completion. |
+
+The comment is an every-author comment (below): it blocks until acknowledged on every PR,
+`--require-qodo` or not.
 
 ## Every author (any login, not only the two bots)
 
