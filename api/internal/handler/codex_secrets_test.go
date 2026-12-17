@@ -927,3 +927,148 @@ func TestCodexWritesAreCookieOnly(t *testing.T) {
 		}
 	}
 }
+
+// anthropicRouteSnapshot is everything the fake records that a write through the
+// Anthropic id routes could change: every row's fields (timestamps included) plus the
+// credential states and the write counters.
+type anthropicRouteSnapshot struct {
+	rows       map[uuid.UUID]codexSecretRow
+	states     map[uuid.UUID]string
+	sealed     int
+	bumpCalls  int
+	clearCalls int
+}
+
+func snapshotAnthropicRoute(db *fakeCodexDB) anthropicRouteSnapshot {
+	s := anthropicRouteSnapshot{
+		rows:       map[uuid.UUID]codexSecretRow{},
+		states:     map[uuid.UUID]string{},
+		sealed:     len(db.sealedArgs),
+		bumpCalls:  db.bumpCalls,
+		clearCalls: db.clearCalls,
+	}
+	for id, row := range db.secrets {
+		s.rows[id] = *row
+	}
+	for id, st := range db.states {
+		s.states[id] = st
+	}
+	return s
+}
+
+// TestAnthropicIDRoutesRefuseOtherKinds: the id-keyed Anthropic PATCH and DELETE are
+// kind-scoped like every sibling route. A codex_auth or openai_api_key id addressed
+// through them is a 404 with no write: no cross-kind rotate (which would seal the value
+// under the anthropic_token AAD and leave the alias undecryptable with its codex state
+// untouched), no rename, no default change, and no delete of the Codex default guarded
+// by the Anthropic slot's count.
+func TestAnthropicIDRoutesRefuseOtherKinds(t *testing.T) {
+	// A fixed stamp no fake write produces (rotate stamps 2021/2022, others time.Now),
+	// so any modelled row write shows up in the snapshot whatever the clock resolution.
+	sentinel := pgtype.Timestamptz{Time: time.Date(2001, 1, 1, 0, 0, 0, 0, time.UTC), Valid: true}
+	rotated := "rotated-" + "synthetic-value"
+
+	type tc struct {
+		name   string
+		delete bool
+		body   string
+		// target selects which seeded row is addressed.
+		target   string // "default" | "sibling"
+		disabled bool   // disable the target first
+	}
+	cases := []tc{
+		{name: "rotate", body: `{"token":"` + rotated + `"}`, target: "sibling"},
+		{name: "rename", body: `{"label":"renamed"}`, target: "sibling"},
+		{name: "delete_default", delete: true, target: "default"},
+		{name: "promote_enabled", body: `{"default":true}`, target: "sibling"},
+		{name: "promote_disabled", body: `{"default":true}`, target: "sibling", disabled: true},
+	}
+	for _, kind := range []string{store.KindCodexAuth, store.KindOpenAIAPIKey} {
+		for _, c := range cases {
+			t.Run(kind+"/"+c.name, func(t *testing.T) {
+				db := newFakeCodexDB()
+				defaultID := db.seed(kind, "default", true)
+				// An enabled sibling in the same (shared Codex) default slot, and no
+				// anthropic token: the Anthropic delete guard would count zero.
+				siblingID := db.seed(kind, "sibling", false)
+				for _, row := range db.secrets {
+					row.created, row.updated = sentinel, sentinel
+				}
+				target := siblingID
+				if c.target == "default" {
+					target = defaultID
+				}
+				if c.disabled {
+					db.secrets[target].disabledAt = sentinel
+				}
+				before := snapshotAnthropicRoute(db)
+
+				h := newCodexHandler(t, db)
+				rec := httptest.NewRecorder()
+				path := "/api/me/secrets/anthropic_token/" + target.String()
+				if c.delete {
+					h.DeleteAnthropicTokenByID(rec, codexReq(t, http.MethodDelete, path, "", uuid.New(), target.String()))
+				} else {
+					h.PatchAnthropicToken(rec, codexReq(t, http.MethodPatch, path, c.body, uuid.New(), target.String()))
+				}
+
+				if rec.Code != http.StatusNotFound {
+					t.Fatalf("status = %d, want 404 for a %s id on the Anthropic route; body=%s", rec.Code, kind, rec.Body.String())
+				}
+				after := snapshotAnthropicRoute(db)
+				if len(after.rows) != len(before.rows) {
+					t.Fatalf("row count = %d, want %d (a row was deleted or added)", len(after.rows), len(before.rows))
+				}
+				for id, want := range before.rows {
+					got, ok := after.rows[id]
+					if !ok {
+						t.Fatalf("row %s was deleted", id)
+					}
+					if got != want {
+						t.Fatalf("row %s changed: got %+v, want %+v", id, got, want)
+					}
+				}
+				if len(after.states) != len(before.states) {
+					t.Fatalf("state count = %d, want %d", len(after.states), len(before.states))
+				}
+				for id, want := range before.states {
+					if got := after.states[id]; got != want {
+						t.Fatalf("state %s = %q, want %q", id, got, want)
+					}
+				}
+				if after.sealed != before.sealed {
+					t.Fatalf("a rotate reached the store (%d ciphertexts written)", after.sealed-before.sealed)
+				}
+				if after.bumpCalls != before.bumpCalls || after.clearCalls != before.clearCalls {
+					t.Fatalf("bump/clear calls = %d/%d, want %d/%d", after.bumpCalls, after.clearCalls, before.bumpCalls, before.clearCalls)
+				}
+				if db.unexpectedQuery != "" {
+					t.Fatalf("unexpected query issued: %s", db.unexpectedQuery)
+				}
+			})
+		}
+	}
+
+	// Positive control: the routes still serve their own kind.
+	t.Run("anthropic_token/rename_and_delete", func(t *testing.T) {
+		db := newFakeCodexDB()
+		db.seed(store.KindAnthropicToken, "default", true)
+		spare := db.seed(store.KindAnthropicToken, "spare", false)
+		h := newCodexHandler(t, db)
+		path := "/api/me/secrets/anthropic_token/" + spare.String()
+
+		rec := httptest.NewRecorder()
+		h.PatchAnthropicToken(rec, codexReq(t, http.MethodPatch, path, `{"label":"renamed"}`, uuid.New(), spare.String()))
+		if rec.Code != http.StatusOK || db.secrets[spare].label != "renamed" {
+			t.Fatalf("rename = %d (label %q), want 200 and renamed; body=%s", rec.Code, db.secrets[spare].label, rec.Body.String())
+		}
+		rec = httptest.NewRecorder()
+		h.DeleteAnthropicTokenByID(rec, codexReq(t, http.MethodDelete, path, "", uuid.New(), spare.String()))
+		if rec.Code != http.StatusNoContent {
+			t.Fatalf("delete = %d, want 204; body=%s", rec.Code, rec.Body.String())
+		}
+		if _, ok := db.secrets[spare]; ok {
+			t.Fatal("the anthropic token was not deleted")
+		}
+	})
+}
