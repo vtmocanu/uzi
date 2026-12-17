@@ -35,6 +35,11 @@ func TestIsActionableReviewComment(t *testing.T) {
 		{"human Greptile command plus prose", ReviewCommentSnapshot{ReviewState: forge.ReviewCommentSummary, AuthorUsername: "maintainer", Body: "@greptileai review, also rename X"}, true},
 		{"bare Greptile mention stays actionable", ReviewCommentSnapshot{ReviewState: forge.ReviewCommentSummary, AuthorUsername: "maintainer", Body: "@greptileai"}, true},
 		{"inline Greptile command stays actionable", ReviewCommentSnapshot{ReviewState: forge.ReviewCommentInline, AuthorUsername: "maintainer", Body: "@greptileai review"}, true},
+		{"human Qodo review command", ReviewCommentSnapshot{ReviewState: forge.ReviewCommentSummary, AuthorUsername: "maintainer", Body: "/agentic_review"}, false},
+		{"human Qodo review command normalizes case and whitespace", ReviewCommentSnapshot{ReviewState: forge.ReviewCommentSummary, AuthorUsername: "maintainer", Body: " \n /Agentic_Review \t "}, false},
+		{"human Qodo command plus prose", ReviewCommentSnapshot{ReviewState: forge.ReviewCommentSummary, AuthorUsername: "maintainer", Body: "/agentic_review and check the lock order"}, true},
+		{"Qodo command mid-sentence stays actionable", ReviewCommentSnapshot{ReviewState: forge.ReviewCommentSummary, AuthorUsername: "maintainer", Body: "please run /agentic_review"}, true},
+		{"inline Qodo command stays actionable", ReviewCommentSnapshot{ReviewState: forge.ReviewCommentInline, AuthorUsername: "maintainer", Body: "/agentic_review"}, true},
 		{"human top-level note", ReviewCommentSnapshot{ReviewState: forge.ReviewCommentSummary, AuthorUsername: "maintainer", Body: "please also rename X"}, true},
 		{"unknown review state defaults to actionable", ReviewCommentSnapshot{ReviewState: "", AuthorUsername: "coderabbitai[bot]", Body: summaryMarker}, true},
 	}
