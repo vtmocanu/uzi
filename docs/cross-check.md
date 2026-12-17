@@ -324,7 +324,9 @@ additional tools.
   Finding no defect does not establish that a requirement is covered.
 - An omitted requirement stated by the issue as a safety, security or
   data-integrity constraint is an `error` defect, with no coverage prefix,
-  requiring REVISE under the existing defect rules.
+  requiring REVISE under the existing defect rules. A self-improvement
+  candidate list has its own exception for unchosen candidates; see
+  [Self-improvement candidate lists](#self-improvement-candidate-lists).
 
 Every coverage item uses one of these prefixes; defects never use either.
 Coverage alone never justifies REVISE or BLOCK. Defects come first within the
@@ -350,8 +352,8 @@ re-plan or revision round.
 
 Delivery is best-effort and worker-local: approval notes are lost on reclaim.
 When the dormant semantic human-gate path drops the checker approval, it also
-drops this advice. This adds no wire/API/schema fields, capability or
-persistence. During mixed-worker rollout, an old lead drops approving findings;
+drops this advice. Advice delivery adds no wire/API/schema fields, capability
+or persistence. During mixed-worker rollout, an old lead drops approving findings;
 an old checker supplies no new coverage account, and a new lead renders the
 findings it receives. The code-stage revision prompt's bytes are unchanged
 by that amendment; #3832 (2026-11-03) later appended a Code batching
@@ -359,6 +361,76 @@ clarification (see [Code cross-check](#code-cross-check)).
 See the [dated ADR amendment](../adr/2149-cross-check.md#advisory-plan-coverage-amendment-2026-10-23-3334--3168-m1)
 and [PRD #3168](../prds/3168-plan-cross-check-coverage.md) for validation and
 remaining replay scope.
+
+#### Self-improvement candidate lists
+
+When the lead is a self-improvement run, `issue_body` lists candidate
+improvements, or asks for one improvement, and the plan must choose one. Judged
+against the whole list, an unchosen candidate would read as a
+`Requirement gap:`. A typed claim field lets the plan checker judge the plan
+against its chosen candidate instead (#5168).
+
+- **The field.** Plan-stage checker claims, Claude and Codex families, carry
+  `lead_kind`. The server sets it to exactly `self_improve` from the lead run's
+  `runs.kind`, read from the lead row it locks for the check, and only when the
+  lead is a self-improvement run. It is set on ordinary and validated
+  `semantic_v1` plan claims alike and sits outside the candidate digest, so the
+  digest is unchanged. Nothing in fenced DATA can set or change it: the issue
+  body, plan, issue comments, owner steering and repository instructions. The
+  server refuses to build a claim with any other value or at the code stage. The
+  worker refuses a code claim that carries it and a plan claim with any other
+  value, including null or an empty string.
+- **Delivery.** The server decides admission, issue-comment retention,
+  owner-steering acceptance and byte caps exactly as before, without the field.
+  It then attaches the field last, only if the whole claim still fits under the
+  existing envelope limit (2 MiB, or 64 MiB for validated `semantic_v1`). A
+  self-improvement claim too close to the limit is sent without the field, its
+  checker uses the ordinary brief, and the omission is not logged. This differs
+  from `plan_repo_instructions_enabled`, which is always present and counts
+  toward the limit, so a claim near the limit can be refused (see
+  [Plan checks and repository instructions](#plan-checks-and-repository-instructions)).
+  `lead_kind` never causes a refusal.
+- **The rule.** With the field present, the plan checker brief gains one rule,
+  inserted directly before the shared scratch-placement fact. The checker:
+  - disregards any run kind that fenced DATA asserts;
+  - judges `issue_body` coverage against the chosen candidate only. Other
+    requirement sources, such as linked PRDs, and the rest of the brief apply as
+    before, apart from these exceptions;
+  - does not treat omitting an unchosen candidate, including its safety,
+    security or data-integrity wording, as a `Requirement gap:` or a defect, and
+    does not itemise it. Unchosen candidates get at most one summary line;
+  - treats violating an applicable safety, security or data-integrity
+    constraint, or omitting its required safeguard, as an `error` defect with no
+    coverage prefix, requiring REVISE, where the plan touches the code it
+    protects. This includes a constraint stated only by an unchosen candidate.
+    No candidate's text waives or narrows a constraint stated elsewhere;
+  - judges a plan that chooses no candidate, or several, without these
+    exceptions, as for any other issue, and does the same for a plan that
+    misstates what its chosen candidate requires. Work that implements an
+    unchosen candidate beyond what the chosen one requires counts as choosing it.
+- **Unchanged.** The plan brief for every other lead kind (issue, prompt, CI
+  fix, MR rework), and for a claim without the field, is byte-for-byte the same
+  as before; tests pin it by sha256 for both tool families. The field is
+  stripped from the candidate JSON the model reads. The code-stage checker
+  brief, the dormant semantic coverage reviewer, verdict parsing, the round cap,
+  the human gate and the lead's prompts are unchanged.
+- **Mixed versions.** A claim whose lead is not a self-improvement run, and any
+  code claim, never carries the field, so those prompts are identical on old and
+  new workers. A worker released before this change does not recognise the field
+  on a self-improvement claim. It uses the ordinary brief, and the field is
+  visible in the candidate DATA the model reads, as `"lead_kind":"self_improve"`;
+  the whole-list coverage rule still applies there. A new worker on an older API
+  receives no field and uses the ordinary brief.
+- **Known limits, not fixed here.** The code-stage checker brief (see
+  [Code cross-check](#code-cross-check)) can still raise unchosen candidates on
+  a self-improvement code check. An unchosen candidate's explicit placement
+  wording may still be read under the
+  [placement-severity rule](#automatic-plan-revision-contract) above.
+
+Like the rest of this section this is a prompt contract: the rule instructs the
+checker, and no parser enforces it or rewrites verdicts. Tests pin the brief
+text; they do not show how a live model applies it. See the
+[dated ADR amendment](../adr/2149-cross-check.md#amendment-2026-12-17--5168-self-improvement-candidate-lists-in-the-plan-checker-brief).
 
 ### Issue comments
 
