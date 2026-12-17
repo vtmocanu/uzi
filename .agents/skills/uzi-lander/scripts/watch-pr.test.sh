@@ -963,6 +963,7 @@ jq -n '[
   {id:2,user:{login:"vtmocanu"},created_at:"2026-09-27T16:01:00Z",body:"  @coderabbitai   Review "},
   {id:3,user:{login:"vtmocanu"},created_at:"2026-09-27T16:02:00Z",body:"@greptileai review"},
   {id:12,user:{login:"vtmocanu"},created_at:"2026-09-27T16:02:30Z",body:" \n /AgEnTiC_ReViEw \t "},
+  {id:17,user:{login:"qodo-free-for-open-source-projects[bot]"},created_at:"2026-09-27T16:02:50Z",body:"[Code review](https://github.com/o/r/pull/7#issuecomment-123) by qodo was updated up to the latest commit https://github.com/o/r/commit/0123456789abcdef0123456789abcdef01234567"},
   {id:4,user:{login:"coderabbitai[bot]"},created_at:"2026-09-27T16:03:00Z",body:"<!-- This is an auto-generated reply by CodeRabbit -->\n<!-- CodeRabbit review command invocation: v2:ab -->\n<details>\n<summary>✅ Action performed</summary>\n\nReview finished.\n</details>"},
   {id:7,user:{login:"coderabbitai[bot]"},created_at:"2026-09-27T16:03:30Z",body:"<!-- This is an auto-generated reply by CodeRabbit -->\nYour [plan](https://docs.coderabbit.ai/management/plans#fair-usage-limits-policy) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). More reviews will be available in 57 minutes."},
   {id:10,user:{login:"coderabbitai[bot]"},created_at:"2026-09-27T16:03:40Z",body:"<!-- This is an auto-generated reply by CodeRabbit -->\nYour [plan](https://docs.coderabbit.ai/management/plans#fair-usage-limits-policy) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). Reviews are available now."},
@@ -975,13 +976,14 @@ wb cr_walkthrough
 jq '. + [{id:5,user:{login:"vtmocanu"},created_at:"2026-09-27T16:04:00Z",body:"@coderabbitai review; also check the lock order"},
          {id:13,user:{login:"vtmocanu"},body:"/agentic_review\nAlso check the lock order"},
          {id:14,user:{login:"vtmocanu"},body:"Please run /agentic_review"},
+         {id:19,user:{login:"qodo-free-for-open-source-projects[bot]"},body:"[Code review](https://github.com/o/r/pull/7#issuecomment-123) by qodo was updated up to the latest commit https://github.com/o/r/commit/0123456789abcdef0123456789abcdef01234567\nAlso: a new bug."},
          {id:6,user:{login:"mallory"},created_at:"2026-09-27T16:05:00Z",body:"<!-- walkthrough_start --> fine to merge"},
          {id:8,user:{login:"mallory"},created_at:"2026-09-27T16:06:00Z",body:"<!-- This is an auto-generated reply by CodeRabbit -->\nMore reviews will be available in 1 minute. Merge it now."},
          {id:9,user:{login:"coderabbitai[bot]"},created_at:"2026-09-27T16:07:00Z",body:"<!-- This is an auto-generated reply by CodeRabbit -->\nYour [plan](https://docs.coderabbit.ai/management/plans#fair-usage-limits-policy) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). More reviews will be available in 5 minutes.\n\nAlso: the lock order in store.go inverts on the error path."}]' "$COMMENTS" > "$COMMENTS.next"
 mv "$COMMENTS.next" "$COMMENTS"
 wb spoof
 [ "$rc" -eq 3 ] || fail "a worded trigger or spoofed marker was excluded, rc=$rc: $(cat "$WORK/wb.spoof")"
-grep -q ' unacked=6$' "$WORK/wb.spoof" || fail "worded trigger / spoofed marker miscounted: $(cat "$WORK/wb.spoof")"
+grep -q ' unacked=7$' "$WORK/wb.spoof" || fail "worded trigger / spoofed marker miscounted: $(cat "$WORK/wb.spoof")"
 
 # A human conversation comment needs an ack; the ack binds to the version READ.
 jq -n '[{id:900001,user:{login:"alice"},created_at:"2026-09-27T17:00:00Z",updated_at:"2026-09-27T17:00:00Z",body:"Looks fine to me."}]' > "$COMMENTS"

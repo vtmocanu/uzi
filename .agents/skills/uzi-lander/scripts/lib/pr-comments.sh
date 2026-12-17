@@ -68,7 +68,11 @@ def status_only:
         or ($b | test("^\\s*(<!-- coderabbit-ai-generated:v[0-9]+ -->\\s*)?<!-- This is an auto-generated reply by CodeRabbit -->\\s*Your \\[plan\\]\\([^)\\s]*\\) includes PR reviews subject to \\[rate limits\\]\\([^)\\s]*\\)\\. (More reviews will be available in [0-9]+ minutes?|Reviews are available now)\\.\\s*$"))))
     or ($u == "greptile-apps[bot]" and (
         ($b | contains("<!-- greptile_comment -->"))
-        or ($b | contains("<!-- greptile_outside_diff -->"))));
+        or ($b | contains("<!-- greptile_outside_diff -->"))))
+    # Qodo OSS rerun notice (measured on #5169), whole body only. Its PR summary can carry
+    # recommendations and its review carries findings: both stay must-ack.
+    or ($u == "qodo-free-for-open-source-projects[bot]" and (
+        ($b | test("^\\s*\\[Code review\\]\\(https://github\\.com/[^/\\s]+/[^/\\s]+/pull/[0-9]+#issuecomment-[0-9]+\\) by qodo was updated up to the latest commit https://github\\.com/[^/\\s]+/[^/\\s]+/commit/[0-9a-f]{40}\\s*$"))));
 def must_ack($issue; $reviews):
   [ ($issue[] | select(((.body // "") | test("\\S")) and (status_only | not) and ((.body | bare_command) | not))
       | {kind: "comment", key: "c\(.id)", id: "c\(.id)", author: (.user.login // "ghost"), at: "-",
