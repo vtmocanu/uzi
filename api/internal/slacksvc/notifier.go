@@ -201,6 +201,11 @@ type Notifier struct {
 	// event edits nothing. Owned by the serial drain like rootRenders; entries are dropped on a
 	// terminal event, so it tracks only live runs. A miss (restart) re-renders the card's current state once.
 	qcards map[uuid.UUID]qcardMemo
+	// siGates is the per-process dedupe of self_improve gate DMs (selfimprove_gate.go): the gate
+	// revision of the last DM delivered for each run. Owned by the serial drain goroutine (the Run
+	// loop) like qcards, so it takes no lock; entries are dropped on a terminal event. A restart
+	// forgets it and can send a gate's DM again.
+	siGates map[uuid.UUID]int64
 	// chatConvos holds per-chat-run turn-coalescing state, OWNED BY the drain goroutine
 	// (single-threaded, no lock). A present-but-nil value is the "known non-chat / no
 	// anchor — skip" marker, set once so later frames for that run drop in O(1).
@@ -435,6 +440,7 @@ func NewNotifier(s NotifierStore, poster Poster, baseURL func(context.Context) (
 		msgCh:               make(chan chatMsgEvent, notifierMsgQueue),
 		qcardCh:             make(chan QuestionCardRequest, notifierQueue),
 		chatConvos:          make(map[uuid.UUID]*chatConvo),
+		siGates:             make(map[uuid.UUID]int64),
 	}
 	if cs, ok := s.(CardStore); ok {
 		n.cardStore = cs

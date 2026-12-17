@@ -45,6 +45,7 @@ func (n *Notifier) handle(ctx context.Context, ev stateEvent) {
 		defer n.evictChatConvo(ev.runID)
 		defer n.forgetRoot(ev.runID)
 		defer func() { delete(n.qcards, ev.runID) }()
+		defer delete(n.siGates, ev.runID)
 	}
 	if ev.reconcile {
 		n.handleReconcile(ctx, ev.runID)
@@ -70,8 +71,18 @@ func (n *Notifier) handle(ctx context.Context, ev stateEvent) {
 	// user-facing run events — suppress them from the run-state DM path. A judge run is
 	// repo-less and already yields ErrNoRows above; a self_improve run is repo-ful, so
 	// it needs this explicit skip. The judge "review ready" / self-improve "MR opened"
-	// notifications are a SEPARATE notifier event, not this run-state rendering.
-	if rc.Kind == runkind.Judge || rc.Kind == runkind.SelfImprove {
+	// notifications are a SEPARATE notifier event, not this run-state rendering. The one exception
+	// is a self_improve run parked at its plan approval gate, a real human gate that would
+	// otherwise be invisible: it gets a standalone DM with no card or anchor
+	// (selfimprove_gate.go). Every other self_improve transition, and every judge one, is still
+	// dropped.
+	if rc.Kind == runkind.SelfImprove {
+		if ev.status == "awaiting_approval" && rc.Status == "awaiting_approval" {
+			n.handleSelfImproveGate(ctx, rc)
+		}
+		return
+	}
+	if rc.Kind == runkind.Judge {
 		return
 	}
 	if !n.deliverable(ctx, rc.UserID) {
