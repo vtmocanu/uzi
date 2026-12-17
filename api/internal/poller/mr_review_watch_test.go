@@ -853,6 +853,46 @@ func TestMRReworkAtCapHaltsOnceThenSilent(t *testing.T) {
 	}
 }
 
+// Issue #5175: the current-head check runs BEFORE the cap halt, so a capped MR whose only new
+// triggers name a superseded head neither halts nor notifies. The control subtest proves the
+// same ledger halts for a current-head trigger, so the stale case is not vacuous.
+func TestMRReworkAtCapStaleOnlyTriggersNeitherHaltNorNotify(t *testing.T) {
+	newCapped := func() (*mrwStore, *mrwRuns, *mrwNotifier, *MRReviewWatch) {
+		st := &mrwStore{
+			candidates: []store.ListMRReworkCandidatesRow{mrwCand("success")},
+			ledgers:    map[string]store.GetMRReworkLedgerRow{mrwRef: mrwRow(mrwRef, 5, 120)},
+		}
+		runs := &mrwRuns{}
+		notifier := &mrwNotifier{}
+		return st, runs, notifier, newMRW(st, runs, notifier, mrwSettings{enabled: true, capVal: 5})
+	}
+
+	t.Run("stale-only triggers stay silent", func(t *testing.T) {
+		st, runs, notifier, d := newCapped()
+		f := landedForge(mrwComment(200, landed(), "oldsha00"))
+
+		d.detect(context.Background(), mrwRepoRow(), f, f)
+
+		if len(runs.calls) != 0 || len(st.upserts) != 0 || len(notifier.calls) != 0 ||
+			len(st.haltSets) != 0 || len(f.notes) != 0 {
+			t.Fatalf("stale-only triggers at the cap must stay silent: runs=%d upserts=%d notifs=%d halts=%d notes=%d",
+				len(runs.calls), len(st.upserts), len(notifier.calls), len(st.haltSets), len(f.notes))
+		}
+	})
+
+	t.Run("control: a current-head trigger halts", func(t *testing.T) {
+		st, runs, notifier, d := newCapped()
+		f := landedForge(mrwComment(200, landed(), mrwHeadSHA))
+
+		d.detect(context.Background(), mrwRepoRow(), f, f)
+
+		if len(runs.calls) != 0 || len(st.haltSets) != 1 || len(notifier.calls) != 1 || len(f.notes) != 1 {
+			t.Fatalf("a current-head trigger at the cap must halt once: runs=%d halts=%d notifs=%d notes=%d",
+				len(runs.calls), len(st.haltSets), len(notifier.calls), len(f.notes))
+		}
+	})
+}
+
 func TestMRReworkHaltedAndNotifiedSkipsListingAndLookups(t *testing.T) {
 	// At the cap with the halt already notified, no path can start a run, so the tick must not
 	// spend a comment listing or author lookups on the MR (#2347 review). A new comment from an
