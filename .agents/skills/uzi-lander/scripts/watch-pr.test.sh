@@ -819,8 +819,10 @@ wb qodo_grace --require-qodo --reviewer-grace 10
 qodo_comment() {
   jq -n --arg login "$1" --arg sha "$2" '[{id:900042,node_id:"qodo-node",user:{login:$login,type:"Bot"},
     created_at:"2026-12-17T07:27:56Z",updated_at:"2026-12-17T07:27:56Z",
-    body:("<h3>Code Review by Qodo</h3>\n<!-- qodo-self-review-slot -->\n\n<!-- https://github.com/test/repo/commit/" + $sha + " -->")}]'
+    body:("<h3>Code Review by Qodo</h3>\n\n<!-- https://github.com/test/repo/commit/" + $sha + " -->")}]'
 }
+# Auto-reviews on #5174 and #5177 carried no qodo-self-review-slot marker; the
+# pr-findings fixture keeps the marked shape, so both are covered.
 qodo_bot='qodo-free-for-open-source-projects[bot]'
 qodo_comment "${qodo_bot}-lookalike" "$HEAD" > "$COMMENTS"
 wb qodo_spoof --require-qodo
