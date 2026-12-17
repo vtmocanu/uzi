@@ -147,8 +147,16 @@ func TestMRReworkAutoRefusesStaleOnlyTriggersAfterACompetingCycleLiveDB(t *testi
 		l.exec(t, "UPDATE runs SET status='completed' WHERE kind='mr_rework' AND repo_id=$1", l.repo)
 	}
 
-	l.detect(5, f)
+	// Wrap the real starter so the test proves the watcher reached the create and the locked
+	// recheck refused it, rather than an earlier gate returning before any create attempt.
+	runs := &startCounter{inner: l.svc}
+	row := mrwRepoRow()
+	row.ID = l.repo
+	NewMRReviewWatch(l.q, runs, poolQueue{l.pool}, nil, mrwSettings{enabled: true, capVal: 5}, 5, 0).detect(l.ctx, row, f, f)
 
+	if runs.attempts != 1 || runs.starts != 0 {
+		t.Fatalf("create attempts=%d starts=%d, want 1 attempt refused under the lock", runs.attempts, runs.starts)
+	}
 	if n := l.reworkRuns(t); n != 1 {
 		t.Fatalf("mr_rework runs = %d, want 1 (the manual one): the watcher must not rework a stale-only trigger", n)
 	}
@@ -156,8 +164,9 @@ func TestMRReworkAutoRefusesStaleOnlyTriggersAfterACompetingCycleLiveDB(t *testi
 	if got.AttemptCount != 1 {
 		t.Fatalf("attempt_count = %d, want the seeded 1", got.AttemptCount)
 	}
-	if m := mrwMarks(t, got); m[forge.CommentNSReviewComment] >= 190 || m[forge.CommentNSIssueComment] != 300 {
-		t.Fatalf("marks = %v, want review_comment below 190 and issue_comment 300", m)
+	m := mrwMarks(t, got)
+	if rc, ok := m[forge.CommentNSReviewComment]; !ok || rc != 150 || m[forge.CommentNSIssueComment] != 300 {
+		t.Fatalf("marks = %v, want review_comment exactly the seeded 150 and issue_comment 300", m)
 	}
 }
 

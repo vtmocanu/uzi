@@ -99,8 +99,9 @@ so an outsider posting late doesn't hold a rework back or make a review look
 unsettled. The current-head check looks at the new eligible actionable
 comments instead: it holds only when every one of them names a superseded
 head, a trigger with no head commit (a top-level note) keeps the debounce
-alone, and a newer non-actionable note (a bot summary or a command) or an
-already-consumed comment never changes the outcome.
+alone, and a non-actionable note (a bot summary or a bare bot command) or an
+already-consumed comment is never a trigger, so it never decides the head
+check (as the newest eligible comment it can still restart the debounce).
 
 ### Trusted bots: allowlisting is not obedience
 

@@ -391,8 +391,8 @@ func readReworkLedger(ctx context.Context, q Store, repoID uuid.UUID, ref string
 
 // recheckReworkLedger is the in-transaction re-validation of a create decision (issue #2347).
 // It must run under the run-branch lock so a competing create has committed or is waiting, on
-// the row readReworkLedger returned. Deltas stay with the pre-listing plan; only freshness and
-// the cap are judged on that row.
+// the row readReworkLedger returned. Deltas stay with the pre-listing plan; only freshness, the
+// cap and, on the automatic path (requireHead, issue #5175), the head rule are judged on that row.
 func recheckReworkLedger(cur store.GetMRReworkLedgerRow, rc *reworkRecheck) error {
 	state, err := LedgerStateFromRow(cur)
 	if err != nil {
@@ -539,7 +539,9 @@ func (s *Service) StartMRReworkForRun(ctx context.Context, userID, runID uuid.UU
 	// the DELTAS come from that pre-listing row, while freshness is re-validated against the
 	// current row under the create lock), computed EXACTLY as the detector does
 	// (ReviewSnapshotResult.Plan): only an eligible actionable comment counts, and
-	// plan.HasNew is the "there is something the automatic watcher would fire on" test.
+	// plan.HasNew is the "there is something new and actionable" test. The automatic watcher
+	// additionally applies the head rule (HasNewOnHeadAssessed, issue #5175); the on-demand path
+	// deliberately does not.
 	var snapshot *ReviewCommentsSnapshot
 	var plan ReviewPlan
 	if res != nil {
