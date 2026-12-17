@@ -36,14 +36,18 @@ case "$*" in
       '{status:"running",hold_reason:(if $hr=="" then null else $hr end),recovery_wait_cause:(if $c=="" then null else $c end),recovery_retry_not_before:(if $rn=="" then null elif $rn=="EMPTY" then "" elif $rn=="FALSE" then false else $rn end),disk_park_count:(if $dp=="" then null else ($dp|tonumber) end),health:$h,health_reason:(if $h=="stalled" then "no progress 20m" else null end),health_since:(if $h=="ok" then null else ($since|if .=="" then null else . end) end),worker_id:(if $w=="" then null else $w end)} | .rate_limit_type=(if $rl=="" then null else $rl end) | .retry_not_before=(if $nb=="" then null else $nb end) | (if $rn=="OMIT" then del(.recovery_retry_not_before) else . end) | if $mh=="OMIT" then . else .memory_hold=($mh|fromjson) end'
     mv "$WORK/poll.next" "$WORK/poll" ;;
   "worker list --json") cat "$WORK/workers" ;;
-  "run logs "*" --json") [ -f "$WORK/logs" ] || exit 1; cat "$WORK/logs" ;;
+  "run logs "*" --json") if [ -f "$WORK/planlog" ]; then # one line per logs read, last repeats
+      n=$(cat "$WORK/planlog.n" 2>/dev/null || echo 0); echo $((n + 1)) > "$WORK/planlog.n"
+      line=$(sed -n "$((n + 1))p" "$WORK/planlog"); [ -n "$line" ] || line=$(tail -n1 "$WORK/planlog")
+      printf '%s\n' "$line"; exit 0; fi
+    [ -f "$WORK/logs" ] || exit 1; cat "$WORK/logs" ;;
   *) echo "unexpected uzi call: $*" >&2; exit 1 ;;
 esac
 STUB
 chmod +x "$WORK/bin/uzi"
 
 # scenario NAME STATUSES HEALTHS WORKER_ID WORKERS_JSON
-reset() { rm -f "$WORK/rlt" "$WORK/nb" "$WORK/since" "$WORK/cause" "$WORK/retry" "$WORK/hold" "$WORK/logs" "$WORK/memory"; : > "$WORK/parks"; printf '%s\n' "$1" > "$WORK/status"; printf '%s\n' "$2" > "$WORK/health"; printf '%s' "$3" > "$WORK/worker_id"; printf '%s\n' "$4" > "$WORK/workers"; rm -f "$WORK/poll" "$WORK/poll.next"; echo 0 > "$WORK/poll"; }
+reset() { rm -f "$WORK/planlog" "$WORK/planlog.n" "$WORK/rlt" "$WORK/nb" "$WORK/since" "$WORK/cause" "$WORK/retry" "$WORK/hold" "$WORK/logs" "$WORK/memory"; : > "$WORK/parks"; printf '%s\n' "$1" > "$WORK/status"; printf '%s\n' "$2" > "$WORK/health"; printf '%s' "$3" > "$WORK/worker_id"; printf '%s\n' "$4" > "$WORK/workers"; rm -f "$WORK/poll" "$WORK/poll.next"; echo 0 > "$WORK/poll"; }
 run() { PATH="$WORK/bin:$PATH" bash "$SCRIPT" rid completed,failed,cancelled 0 "${1:-6}" 2>/dev/null; }
 fresh=$(date -u +%Y-%m-%dT%H:%M:%S.123456Z)
 old=$(date -u -d '-1 hour' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-1H +%Y-%m-%dT%H:%M:%SZ)
@@ -292,6 +296,15 @@ reset "$(printf 'running\nawaiting_followup')" ok "" '[]'
 rc=0; out=$(PATH="$WORK/bin:$PATH" bash "$SCRIPT" rid completed,failed,cancelled,awaiting_approval,awaiting_input,paused,awaiting_followup 0 6) || rc=$?
 [ "$rc" -eq 0 ] || fail "awaiting_followup: want exit 0, got $rc: $out"
 case "$out" in *"RESULT=stop:awaiting_followup") ;; *) fail "awaiting_followup result missing: $out";; esac
+
+# 14c. rearm.sh's re-plan relaunch (min-plan-seq = the newest plan when the lead began
+#      re-planning) stays through the old gate and stops only once the revised plan exists.
+reset awaiting_approval ok "" '[]'
+printf '%s\n' '{"seq":5,"kind":"plan"}' '{"seq":5,"kind":"plan"}' '{"seq":5,"kind":"plan"}' '{"seq":9,"kind":"plan"}' > "$WORK/planlog"
+rc=0; out=$(PATH="$WORK/bin:$PATH" bash "$SCRIPT" rid completed,failed,cancelled,awaiting_approval,awaiting_input,paused,awaiting_followup 0 10 5) || rc=$?
+[ "$rc" -eq 0 ] || fail "re-plan watch: want exit 0, got $rc: $out"
+case "$out" in *"STOP=awaiting_approval (revised plan seq=9 > 5)"*"RESULT=stop:awaiting_approval") ;; *) fail "re-plan watch stopped on the old gate: $out";; esac
+[ "$(cat "$WORK/planlog.n")" -eq 4 ] || fail "re-plan watch did not poll through the old gate: reads=$(cat "$WORK/planlog.n") $out"
 
 # 14b. the defaulted stop set stops on paused too
 reset paused ok "" '[]'

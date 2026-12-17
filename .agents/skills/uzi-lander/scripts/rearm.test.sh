@@ -16,6 +16,7 @@ cat > "$WORK/bin/uzi" <<'STUB'
 case "$*" in
   "run get "*" --json") [ -f "$WORK/uzi-down" ] && exit 1
     jq -e --arg id "$3" '.[] | select(.id == $id)' "$WORK/runs.json" || exit 4 ;;
+  "run logs "*" --json") [ -f "$WORK/logs-$3" ] || exit 1; cat "$WORK/logs-$3" ;;
   *) echo "unexpected uzi call: $*" >&2; exit 99 ;;
 esac
 STUB
@@ -66,7 +67,11 @@ grep -qF 'RESULT=items COUNT=3' <<<"$out" || fail "count: $out"
 claims '[{key:"run-v1",repo:"test/repo",owner:"me",owner_uuid:"u-me",live:"live"}]'
 runs '[{id:"v1",status:"awaiting_approval",is_revising:true,budget_total_seconds:120,budget_used_seconds:60}]'
 run_it
-grep -qE '^REARM key=run-v1 run=v1 status=awaiting_approval: .* 60 1$' <<<"$out" || fail "revising gate not re-armed: $out"
+printf '%s\n' '{"seq":3,"kind":"plan"}' '{"seq":7,"kind":"plan_feedback"}' '{"seq":5,"kind":"plan"}' > "$WORK/logs-v1"
+run_it
+grep -qE "^REARM key=run-v1 run=v1 status=awaiting_approval: .* 60 1 '5'\$" <<<"$out" || fail "revising gate not re-armed with its plan watermark: $out"
+rm -f "$WORK/logs-v1"; run_it
+[ "$rc" -eq 3 ] || fail "revising gate with unreadable logs must fail closed: rc=$rc out=$out"
 
 # 2. A timed park is not a gate (relaunch the poller); an owner-held one is. Missing budget
 #    fields fall back to a positive MAX.
@@ -83,7 +88,10 @@ claims '[{key:"#42",repo:"test/repo",owner:"me",owner_uuid:"u-me",live:"live"}]'
 printf 'GATE key=#42 run=cf1 kind=ci_fix status=awaiting_approval since=t title=x\nRESULT=gates COUNT=1\n' > "$WORK/owned.out"
 echo 1 > "$WORK/owned.rc"
 run_it
-grep -qE '^NEXT key=#42: [^ ]*/uzi-lander/scripts/takeover.sh 42 --repo test/repo$' <<<"$out" || fail "PR NEXT missing: $out"
+cmd="$(sed -n 's/^NEXT key=#42: //p' <<<"$out")"
+eval "set -- $cmd"
+[ "$#" -eq 4 ] && [ "$1" = "$HERE/takeover.sh" ] && [ "$2" = 42 ] && [ "$3" = --repo ] && [ "$4" = test/repo ] \
+  || fail "PR NEXT does not parse back: $cmd"
 grep -qF 'GATE key=#42 run=cf1 kind=ci_fix status=awaiting_approval' <<<"$out" || fail "PR gate missing: $out"
 printf 'RESULT=none COUNT=0\n' > "$WORK/owned.out"; echo 0 > "$WORK/owned.rc"
 
@@ -94,7 +102,10 @@ claims '[{key:"run-z1",repo:"test/repo",owner:"me",owner_uuid:"u-old",live:"dead
 runs '[]'
 run_it
 [ "$rc" -eq 1 ] || fail "orphan: rc=$rc out=$out"
-grep -qE '^ORPHANED key=run-z1 old_owner_uuid=u-old: confirm it is yours, then [^ ]*/claims claim run-z1 --repo test/repo$' <<<"$out" || fail "orphan line: $out"
+cmd="$(sed -n 's/^ORPHANED key=run-z1 old_owner_uuid=u-old: confirm it is yours, then //p' <<<"$out")"
+eval "set -- $cmd"
+[ "$#" -eq 5 ] && [ "$1" = "$REARM_CLAIMS" ] && [ "$2" = claim ] && [ "$3" = run-z1 ] && [ "$4" = --repo ] && [ "$5" = test/repo ] \
+  || fail "orphan line does not parse back: $cmd"
 ! grep -qF -- '--force' <<<"$out" || fail "suggested --force: $out"
 ! grep -qF 'run-z2' <<<"$out" || fail "listed a live same-name session's claim: $out"
 

@@ -13,7 +13,8 @@
 #   GATE     a claimed run, or a run on a claimed PR (owned-gates.sh --owner-only), waiting
 #            for a person per lib/owner-gate.jq: act on it now
 #   REARM    a claimed run still working: the watch-run.sh line to relaunch. No plan
-#            watermark is passed: the run is not at a gate, so any later gate is a new one
+#            watermark is passed (any later gate is a new one), except for a plan gate whose
+#            lead is re-planning (is_revising): its newest plan seq, so only the revised plan stops it
 #   NEXT     a claimed run that ended, or a claimed PR: re-snapshot with takeover.sh
 #   ORPHANED a claim under this session's name whose owner uuid the registry reports dead
 #            (a restart that changed identity): confirm, then claim it again (no --force;
@@ -57,8 +58,16 @@ while IFS= read -r key; do
     run-*)
       id="${key#run-}"
       run="$(uzi run get "$id" --json 2>/dev/null)" || broken "uzi run get $id failed"
+      # A plan gate whose lead is re-planning: watch for the REVISED plan (min-plan-seq = the
+      # newest plan now), or the poller would stop at once on the old gate.
+      seq=''
+      if jq -e '.status == "awaiting_approval" and .is_revising == true' >/dev/null 2>&1 <<<"$run"; then
+        logs="$(uzi run logs "$id" --json 2>/dev/null)" || broken "uzi run logs $id failed"
+        seq="$(jq -rs '[.[] | select(.kind == "plan") | .seq | numbers] | max // 0' <<<"$logs" 2>/dev/null)" \
+          || broken "uzi run logs $id: not JSON"
+      fi
       line="$(jq -r -L "$HERE/lib" --arg k "$key" --arg id "$id" --arg w "$WATCH_RUN" --arg t "$TAKEOVER" \
-        --arg repo "$repo" --arg stops "$STOPS" '
+        --arg repo "$repo" --arg stops "$STOPS" --arg seq "$seq" '
         include "owner-gate";
         if (.id | type) != "string" or (.status | type) != "string" then error("run without id/status")
         elif .id != $id then error("run id does not match its claim") else . end
@@ -72,6 +81,7 @@ while IFS= read -r key; do
                  and .budget_total_seconds > .budget_used_seconds)
              then (((.budget_total_seconds - .budget_used_seconds) / 60) | ceil) else 240 end) as $max
             | "REARM key=\($k) run=\(.id) status=\($s): " + (@sh "\($w) \(.id) \($stops) 60 \($max)")
+              + (if $seq == "" then "" else " " + ($seq | @sh) end)
           end' <<<"$run" 2>/dev/null)" || broken "uzi run get $id: no id/status, or an id that is not $id"
       lines+=("$line") ;;
     '#'*)
