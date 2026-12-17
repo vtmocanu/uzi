@@ -36,14 +36,18 @@ case "$*" in
       '{status:"running",hold_reason:(if $hr=="" then null else $hr end),recovery_wait_cause:(if $c=="" then null else $c end),recovery_retry_not_before:(if $rn=="" then null elif $rn=="EMPTY" then "" elif $rn=="FALSE" then false else $rn end),disk_park_count:(if $dp=="" then null else ($dp|tonumber) end),health:$h,health_reason:(if $h=="stalled" then "no progress 20m" else null end),health_since:(if $h=="ok" then null else ($since|if .=="" then null else . end) end),worker_id:(if $w=="" then null else $w end)} | .rate_limit_type=(if $rl=="" then null else $rl end) | .retry_not_before=(if $nb=="" then null else $nb end) | (if $rn=="OMIT" then del(.recovery_retry_not_before) else . end) | if $mh=="OMIT" then . else .memory_hold=($mh|fromjson) end'
     mv "$WORK/poll.next" "$WORK/poll" ;;
   "worker list --json") cat "$WORK/workers" ;;
-  "run logs "*" --json") [ -f "$WORK/logs" ] || exit 1; cat "$WORK/logs" ;;
+  "run logs "*" --json") if [ -f "$WORK/planlog" ]; then # one line per logs read, last repeats
+      n=$(cat "$WORK/planlog.n" 2>/dev/null || echo 0); echo $((n + 1)) > "$WORK/planlog.n"
+      line=$(sed -n "$((n + 1))p" "$WORK/planlog"); [ -n "$line" ] || line=$(tail -n1 "$WORK/planlog")
+      printf '%s\n' "$line"; exit 0; fi
+    [ -f "$WORK/logs" ] || exit 1; cat "$WORK/logs" ;;
   *) echo "unexpected uzi call: $*" >&2; exit 1 ;;
 esac
 STUB
 chmod +x "$WORK/bin/uzi"
 
 # scenario NAME STATUSES HEALTHS WORKER_ID WORKERS_JSON
-reset() { rm -f "$WORK/rlt" "$WORK/nb" "$WORK/since" "$WORK/cause" "$WORK/retry" "$WORK/hold" "$WORK/logs" "$WORK/memory"; : > "$WORK/parks"; printf '%s\n' "$1" > "$WORK/status"; printf '%s\n' "$2" > "$WORK/health"; printf '%s' "$3" > "$WORK/worker_id"; printf '%s\n' "$4" > "$WORK/workers"; rm -f "$WORK/poll" "$WORK/poll.next"; echo 0 > "$WORK/poll"; }
+reset() { rm -f "$WORK/planlog" "$WORK/planlog.n" "$WORK/rlt" "$WORK/nb" "$WORK/since" "$WORK/cause" "$WORK/retry" "$WORK/hold" "$WORK/logs" "$WORK/memory"; : > "$WORK/parks"; printf '%s\n' "$1" > "$WORK/status"; printf '%s\n' "$2" > "$WORK/health"; printf '%s' "$3" > "$WORK/worker_id"; printf '%s\n' "$4" > "$WORK/workers"; rm -f "$WORK/poll" "$WORK/poll.next"; echo 0 > "$WORK/poll"; }
 run() { PATH="$WORK/bin:$PATH" bash "$SCRIPT" rid completed,failed,cancelled 0 "${1:-6}" 2>/dev/null; }
 fresh=$(date -u +%Y-%m-%dT%H:%M:%S.123456Z)
 old=$(date -u -d '-1 hour' +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -v-1H +%Y-%m-%dT%H:%M:%SZ)
@@ -180,6 +184,20 @@ rc=0; out=$(WATCH_ATTENTION_POLLS=0 run) || rc=$?
 [ "$rc" -eq 3 ] || fail "timed retained park should expire: $rc: $out"
 case "$out" in *STOP=*) fail "timed retained park stopped: $out";; esac
 
+# 12e2. a running run that later parks owner-held on codex_idle_stall (NULL stamp) stops there;
+#       a stamped codex_idle_stall park is a scheduled retry and keeps polling.
+reset "$(printf 'running\nrunning\nrecovery_wait')" ok "" '[]'
+echo codex_idle_stall > "$WORK/cause"
+rc=0; out=$(run) || rc=$?
+[ "$rc" -eq 0 ] || fail "held codex_idle_stall: want exit 0, got $rc: $out"
+case "$out" in *"status=running"*"STOP=recovery_wait:codex_idle_stall"*"owner decision"*"RESULT=stop:recovery_wait") ;; *) fail "held codex_idle_stall stop missing: $out";; esac
+reset "$(printf 'running\nrecovery_wait')" ok "" '[]'
+echo codex_idle_stall > "$WORK/cause"
+echo 2026-10-27T03:00:00Z > "$WORK/retry"
+rc=0; out=$(run) || rc=$?
+[ "$rc" -eq 3 ] || fail "timed codex_idle_stall park should expire: $rc: $out"
+case "$out" in *STOP=*) fail "timed codex_idle_stall park stopped: $out";; esac
+
 # 12f. only an explicit null stamp is a hold: an omitted, empty or false stamp keeps polling
 for v in OMIT EMPTY FALSE; do
   reset recovery_wait ok "" '[]'
@@ -285,6 +303,30 @@ rc=0; out=$(run) || rc=$?
 [ "$rc" -eq 0 ] || fail "paused: want exit 0, got $rc: $out"
 case "$out" in *"status=paused"*"STOP=paused"*"hold_reason=budget_exhausted"*) ;; *) fail "paused stop line missing: $out";; esac
 case "$out" in *"RESULT=stop:paused") ;; *) fail "paused result missing: $out";; esac
+
+# 14a. rearm.sh's relaunch stop set stops at awaiting_followup (an interactive run parked for
+#      its owner), which watch-run.sh does not stop on by itself.
+reset "$(printf 'running\nawaiting_followup')" ok "" '[]'
+rc=0; out=$(PATH="$WORK/bin:$PATH" bash "$SCRIPT" rid completed,failed,cancelled,awaiting_approval,awaiting_input,paused,awaiting_followup 0 6) || rc=$?
+[ "$rc" -eq 0 ] || fail "awaiting_followup: want exit 0, got $rc: $out"
+case "$out" in *"RESULT=stop:awaiting_followup") ;; *) fail "awaiting_followup result missing: $out";; esac
+
+# 14c. rearm.sh's re-plan relaunch (min-plan-seq = the newest plan when the lead began
+#      re-planning) stays through the old gate and stops only once the revised plan exists.
+reset awaiting_approval ok "" '[]'
+printf '%s\n' '{"seq":5,"kind":"plan"}' '{"seq":5,"kind":"plan"}' '{"seq":5,"kind":"plan"}' '{"seq":9,"kind":"plan"}' > "$WORK/planlog"
+rc=0; out=$(PATH="$WORK/bin:$PATH" bash "$SCRIPT" rid completed,failed,cancelled,awaiting_approval,awaiting_input,paused,awaiting_followup 0 10 5) || rc=$?
+[ "$rc" -eq 0 ] || fail "re-plan watch: want exit 0, got $rc: $out"
+case "$out" in *"STOP=awaiting_approval (revised plan seq=9 > 5)"*"RESULT=stop:awaiting_approval") ;; *) fail "re-plan watch stopped on the old gate: $out";; esac
+[ "$(cat "$WORK/planlog.n")" -eq 4 ] || fail "re-plan watch did not poll through the old gate: reads=$(cat "$WORK/planlog.n") $out"
+
+# 14d. the race: the revised plan (9) already exists when the watcher starts with rearm.sh's
+#      plan_revising watermark (6): it stops at once on plan 9, never ignoring it.
+reset awaiting_approval ok "" '[]'
+printf '%s\n' '{"seq":5,"kind":"plan"}' '{"seq":6,"kind":"plan_revising"}' '{"seq":9,"kind":"plan"}' > "$WORK/logs"
+rc=0; out=$(PATH="$WORK/bin:$PATH" bash "$SCRIPT" rid completed,failed,cancelled,awaiting_approval,awaiting_input,paused,awaiting_followup 0 3 6) || rc=$?
+[ "$rc" -eq 0 ] || fail "race watch: want exit 0, got $rc: $out"
+case "$out" in *"STOP=awaiting_approval (revised plan seq=9 > 6)"*) ;; *) fail "race watch missed plan 9: $out";; esac
 
 # 14b. the defaulted stop set stops on paused too
 reset paused ok "" '[]'

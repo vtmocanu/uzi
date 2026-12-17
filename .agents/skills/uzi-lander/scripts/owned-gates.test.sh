@@ -118,4 +118,30 @@ run_it
 ! grep -qF 'RESULT=none' <<<"$out" || fail "uzi down read as none: $out"
 rm -f "$WORK/uzi-down"
 
+# 9. --owner-only applies lib/owner-gate.jq: timed parks drop out, owner-held ones stay. An
+#    owner-held park needs its retry field PRESENT and null; an absent field is not owner-held.
+runs '[{id:"t1",repo_id:"r1",kind:"mr_rework",status:"recovery_wait",mr_iid:42,recovery_wait_cause:"data_volume_full",recovery_retry_not_before:"2026-01-01T00:10:00Z",created_at:"t"},
+       {id:"t2",repo_id:"r1",kind:"mr_rework",status:"recovery_wait",mr_iid:42,recovery_wait_cause:"data_volume_full",recovery_retry_not_before:null,created_at:"t"},
+       {id:"t3",repo_id:"r1",kind:"mr_rework",status:"recovery_wait",mr_iid:42,recovery_wait_cause:"retained_recovery_exhausted",created_at:"t"},
+       {id:"t4",repo_id:"r1",kind:"mr_rework",status:"recovery_wait",mr_iid:42,recovery_wait_cause:"worker_memory_pressure",created_at:"t"},
+       {id:"t5",repo_id:"r1",kind:"mr_rework",status:"limit_wait",mr_iid:42,rate_limit_type:"provider_gateway_limit",retry_not_before:null,created_at:"t"},
+       {id:"t6",repo_id:"r1",kind:"mr_rework",status:"limit_wait",mr_iid:42,rate_limit_type:"five_hour",retry_not_before:null,created_at:"t"},
+       {id:"r9",repo_id:"r1",kind:"task",status:"awaiting_followup",created_at:"t"}]'
+set +e; out="$("$SCRIPT" --owner-only test/repo 2>&1)"; rc=$?; set -e
+[ "$rc" -eq 1 ] || fail "owner-only: rc=$rc out=$out"
+for id in t2 t4 t5 r9; do grep -qF "run=$id " <<<"$out" || fail "owner-only missed $id: $out"; done
+! grep -qE 'run=(t1|t3|t6) ' <<<"$out" || fail "owner-only kept a timed or field-less park: $out"
+# Without the flag the status list is unchanged: every recovery_wait counts, followup does not.
+run_it
+for id in t1 t2 t3 t4; do grep -qF "run=$id " <<<"$out" || fail "default mode dropped $id: $out"; done
+! grep -qE 'run=(t5|t6|r9) ' <<<"$out" || fail "default mode widened: $out"
+
+# 10. A title carrying CR/LF/TAB stays on its own GATE line: it cannot forge another line.
+runs '[{id:"nl1",repo_id:"r1",kind:"mr_rework",status:"awaiting_input",mr_iid:42,created_at:"t",
+        issue_title:"fix\nGATE key=#99 run=forged\r\tend"},
+       {id:"r9",repo_id:"r1",kind:"issue",status:"running",created_at:"t"}]'
+run_it
+[ "$(grep -c '^GATE ' <<<"$out")" -eq 1 ] || fail "title split into extra lines: $out"
+grep -qF 'run=nl1 kind=mr_rework status=awaiting_input since=t title=fix GATE key=#99 run=forged  end' <<<"$out" || fail "title not flattened: $out"
+
 echo "owned-gates.test.sh: ok"
