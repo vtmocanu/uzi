@@ -69,8 +69,10 @@ func (n *Notifier) postSelfImproveGate(ctx context.Context, rc store.GetSlackRun
 // The row lookup keeps an event outside a window from racing the scheduler. A live (unconsumed) row
 // belongs to attemptDecision, whose retry backoff and pacing it must not bypass, so the event does
 // nothing. A consumed row (a delivered DM, or a retired one) lets a new event decide afresh. A
-// lookup error holds: nothing is sent and nothing deferred, and the next event or the retry pass
-// tries again. This is an accepted boundary, not a delivery guarantee.
+// lookup error holds: nothing is sent and nothing deferred. If a pending row does exist, the retry
+// pass still delivers it; if there is none (the usual case outside quiet hours) the DM waits for
+// another state event for this gate, and may never be sent. This is an accepted boundary, not a
+// delivery guarantee.
 func (n *Notifier) handleSelfImproveGate(ctx context.Context, rc store.GetSlackRunContextRow) {
 	if !n.deliverable(ctx, rc.UserID) {
 		return

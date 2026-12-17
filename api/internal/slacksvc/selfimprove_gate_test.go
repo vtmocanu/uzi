@@ -347,6 +347,12 @@ func TestSelfImproveGateSettleFailureDoesNotResend(t *testing.T) {
 	if e.fs.callCount("RecordSlackDeferredFailure") != 0 {
 		t.Fatal("a delivered DM is not a failure")
 	}
+	// The same flush's summary still lists the unsettled gate, as waiting (no failure was recorded).
+	lines := e.lines()
+	e.wantLine(lines, 0, "Plan ready", "waiting")
+	if strings.Contains(lines[0], "posting failed") {
+		t.Fatalf("a delivered DM is not listed as a failed post: %q", lines[0])
+	}
 
 	delete(e.fs.errs, "MarkSlackDecisionStale")
 	e.clock.advance(2 * time.Minute)
