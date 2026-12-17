@@ -545,7 +545,20 @@ with the bot, so the sender is already `uzi`. Glyph legend:
   run's *own* state changes (queued, running, completed) are never DM'd on
   their own — only the review-ready / cycle-skipped messages above, so you
   don't get noise like "judge run completed" for a run you never see on the
-  board.
+  board. The one exception is a self-improvement run that stops at a human
+  plan gate (for example when the plan cross-check runs out of automatic
+  revision rounds): you get one DM, ⏸️ *Self-improvement run waiting for plan
+  approval*, with a link to the run. There is no card and no in-Slack
+  approval; the plan and the checker's text stay on the run page, where you
+  approve or revise. The DM follows the rules of a plan decision: the
+  automation preference does not apply, and [quiet hours](#quiet-hours) hold
+  it only if you let decisions wait. A DM held by quiet hours is sent by
+  uzi's scheduled retry after the window, and a repeated state change for
+  the same gate does not send a second copy in the meantime. While it is
+  still waiting it can appear in the *While you were away* summary; rarely
+  (when uzi fails to record a delivered DM) a delivered gate can still be
+  listed there. Delivery is best-effort: after an api restart, or when
+  Slack's reply to the post is lost, the same gate can be DM'd again.
 - **Cross-check runs**: a plan or code cross-check run gets no DM of its
   own, neither for its state changes nor for a health flag. A plan
   cross-check's reason can appear on the parent run's plan-gate message;
