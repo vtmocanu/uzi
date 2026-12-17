@@ -184,6 +184,20 @@ rc=0; out=$(WATCH_ATTENTION_POLLS=0 run) || rc=$?
 [ "$rc" -eq 3 ] || fail "timed retained park should expire: $rc: $out"
 case "$out" in *STOP=*) fail "timed retained park stopped: $out";; esac
 
+# 12e2. a running run that later parks owner-held on codex_idle_stall (NULL stamp) stops there;
+#       a stamped codex_idle_stall park is a scheduled retry and keeps polling.
+reset "$(printf 'running\nrunning\nrecovery_wait')" ok "" '[]'
+echo codex_idle_stall > "$WORK/cause"
+rc=0; out=$(run) || rc=$?
+[ "$rc" -eq 0 ] || fail "held codex_idle_stall: want exit 0, got $rc: $out"
+case "$out" in *"status=running"*"STOP=recovery_wait:codex_idle_stall"*"owner decision"*"RESULT=stop:recovery_wait") ;; *) fail "held codex_idle_stall stop missing: $out";; esac
+reset "$(printf 'running\nrecovery_wait')" ok "" '[]'
+echo codex_idle_stall > "$WORK/cause"
+echo 2026-10-27T03:00:00Z > "$WORK/retry"
+rc=0; out=$(run) || rc=$?
+[ "$rc" -eq 3 ] || fail "timed codex_idle_stall park should expire: $rc: $out"
+case "$out" in *STOP=*) fail "timed codex_idle_stall park stopped: $out";; esac
+
 # 12f. only an explicit null stamp is a hold: an omitted, empty or false stamp keeps polling
 for v in OMIT EMPTY FALSE; do
   reset recovery_wait ok "" '[]'
