@@ -2430,6 +2430,13 @@ describe("Outbox unjournaled terminal selection and retireFinalize eligibility (
       assert.deepEqual(await o.journalTerminal("r1", 1, "reviewing", 0, completedBody("first")), { journaled: true, adopted: false });
       await fs.writeFile(path.join(root, "r1", "terminal-1.json"), "not json");
     } },
+    // The generation is absent at the opening arbitration read, so only the no-replace install can find the winner: a
+    // first writer's file lands after this install's temp write, the link adopts it, and that file cannot be read back.
+    { name: "an adopted first writer whose file is unreadable after the install", build: (root) => makeOutbox(root, {
+      rawWrite: async (write, ctx) => {
+        await write();
+        if (tempOf(1, ctx)) await fs.writeFile(path.join(root, "r1", "terminal-1.json"), "not json");
+      } }) },
   ];
   for (const row of ROWS) {
     it(`reserve_exhausted from ${row.name} returns the token and defers a competitor until it is released`, async () => {

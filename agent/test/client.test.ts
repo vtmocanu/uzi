@@ -1968,6 +1968,79 @@ describe("issue #5162: the /state dispatch guard", () => {
     assert.equal(h.lines.filter(l => l.msg === "state report failed, retrying").length, 1, "no retry log follows the guard throw");
   });
 
+  // An earlier attempt of the same call may have reached the api, so several branches rewrap a LATER definite
+  // refusal as "outcome uncertain". The latch is not an api answer: it must surface as the typed error, and the
+  // only wire is what was sent before it. Each control drops the guard to show the rewrap is real for that branch.
+  const asBody = (body: Record<string, unknown>) => body as unknown as PlanCrossCheckStateRequest;
+  const down = () => Response.json({ error: "down" }, { status: 503 });
+  const strict = () => Response.json({ error: "invalid request body" }, { status: 400 });
+  const advisory = { jvm: { triggers: [{ path: "pom.xml", reason: "jvm_manifest" }], truncated: false } };
+  const withAdvisory = [...GUARD_FEATURES, "capability_inference_evidence_v1"];
+
+  const AFTER_TRANSIENT_ANSWERS: Array<{ name: string; body: Record<string, unknown>; uncertain: RegExp }> = [
+    { name: "spend limit park", body: { status: "recovery_wait", recovery_cause: "anthropic_spend_limit", claim_generation: 3 },
+      uncertain: /^spend-limit park outcome uncertain$/ },
+    { name: "plan approval expiry", body: { status: "plan_approval_expired", claim_generation: 3, plan_approval_expiry: { gate_revision: 4 }, messages_through_seq: 0 },
+      uncertain: /^plan approval expiry outcome uncertain$/ },
+  ];
+  for (const branch of AFTER_TRANSIENT_ANSWERS) {
+    it(`${branch.name}: a latch during the second retry sleep after two transient answers surfaces the typed error, not "outcome uncertain"`, async () => {
+      const error = new TerminalReportUnresolvedError("not_applied");
+      let latched = false;
+      let sleeping = 0;
+      const h = await guardHarness({ answer: down, onSleep: () => { if (++sleeping === 2) latched = true; } });
+      const outcome = await settleResult(h.client.reportState(GUARD_RUN, asBody(branch.body), undefined, { dispatchGuard: () => { if (latched) throw error; } }));
+      assert.ok("error" in outcome && outcome.error instanceof TerminalReportUnresolvedError && outcome.error === error, "the typed error, unchanged");
+      assert.equal(h.calls.length, 2, "no wire after the latch");
+      assert.deepEqual(h.sleeps, [1, 1]);
+    });
+
+    it(`${branch.name}: control: without a guard the same transient answers still end as "outcome uncertain" after the whole schedule`, async () => {
+      const h = await guardHarness({ answer: down });
+      const outcome = await settleResult(h.client.reportState(GUARD_RUN, asBody(branch.body)));
+      assert.ok("error" in outcome && outcome.error instanceof Error && !(outcome.error instanceof TerminalReportUnresolvedError) &&
+        branch.uncertain.test(outcome.error.message), "error" in outcome ? String(outcome.error) : "resolved");
+      assert.ok("error" in outcome && (outcome.error as Error).cause instanceof RequestError);
+      assert.equal(h.calls.length, 4);
+    });
+  }
+
+  // One transient answer, then a strict-decode refusal (ambiguity plus a definite refusal), then the resend that
+  // the refusal selects is stopped by a latch that landed when the refusal was answered.
+  const REFUSED_THEN_RESEND: Array<{ name: string; body: Record<string, unknown>; uncertain: RegExp }> = [
+    { name: "retained recovery park", body: { status: "recovery_wait", recovery_cause: "retained_recovery_exhausted", claim_generation: 3, recovery_detail_reason: "proof_unavailable" },
+      uncertain: /^retained recovery park outcome uncertain$/ },
+    { name: "Codex idle park", body: { status: "recovery_wait", recovery_cause: "codex_idle_stall", claim_generation: 3, provider_progress_turns: 1, capability_inference_evidence: advisory },
+      uncertain: /^Codex idle park outcome uncertain$/ },
+    { name: "publication park", body: { status: "recovery_wait", recovery_cause: "forge_unreachable", recovery_phase: "publication", publication_surface: "git",
+      publication_step: "push", claim_generation: 3, capability_inference_evidence: advisory },
+      uncertain: /^publication park outcome uncertain$/ },
+  ];
+  for (const branch of REFUSED_THEN_RESEND) {
+    it(`${branch.name}: a latch landing with the strict-decode refusal that follows a transient answer surfaces the typed error, not "outcome uncertain"`, async () => {
+      const error = new TerminalReportUnresolvedError("not_applied");
+      let latched = false;
+      const h = await guardHarness({ features: withAdvisory, answer: (n) => {
+        if (n === 1) return down();
+        latched = true;
+        return strict();
+      } });
+      const outcome = await settleResult(h.client.reportState(GUARD_RUN, asBody(branch.body), undefined, { dispatchGuard: () => { if (latched) throw error; } }));
+      assert.ok("error" in outcome && outcome.error instanceof TerminalReportUnresolvedError && outcome.error === error, "the typed error, unchanged");
+      assert.equal(h.calls.length, 2, "the resend the refusal selects never reaches the transport");
+      assert.deepEqual(h.sleeps, [1]);
+    });
+
+    it(`${branch.name}: control: without a guard the same answers still end as "outcome uncertain" after the resend`, async () => {
+      const h = await guardHarness({ features: withAdvisory, answer: (n) => n === 1 ? down() : strict() });
+      const outcome = await settleResult(h.client.reportState(GUARD_RUN, asBody(branch.body)));
+      assert.ok("error" in outcome && outcome.error instanceof Error && !(outcome.error instanceof TerminalReportUnresolvedError) &&
+        branch.uncertain.test(outcome.error.message), "error" in outcome ? String(outcome.error) : "resolved");
+      assert.ok("error" in outcome && (outcome.error as Error).cause instanceof RequestError);
+      assert.equal(h.calls.length, 3, "the resend is real, so the guarded run's two calls are not vacuous");
+    });
+  }
+
   it("a guard that already refuses is consulted before the rpcAttempts charge; one that flips later pays the charged unit and still sends nothing", async (t) => {
     const charged: string[] = [];
     const original = MaintenanceResources.consumeIfActive.bind(MaintenanceResources);

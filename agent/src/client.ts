@@ -3525,6 +3525,7 @@ export class WorkerClient {
       } catch (error) {
         if (!evidence.ambiguous && evidence.refusals > 0 && error instanceof StateDecodeRefusalError)
           throw new StateReportUnappliedError(runId, error);
+        if (error instanceof TerminalReportUnresolvedError) throw error;
         if (evidence.refusedAfterAmbiguity) throw new Error("Codex idle park outcome uncertain", { cause: error });
         throw error;
       }
@@ -3558,6 +3559,7 @@ export class WorkerClient {
       try {
         return await this.reportStateOnce(runId, path, Object.freeze({ ...body }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence, undefined, undefined, guard);
       } catch (error) {
+        if (error instanceof TerminalReportUnresolvedError) throw error;
         if (evidence.refusedAfterAmbiguity) throw new Error("publication park outcome uncertain", { cause: error });
         // Issue #4838: the api answers 503 publication_hold_unavailable only when it could not park transactionally and
         // wrote nothing, so the hold arm retains at once instead of reconciling through ownership reads.
@@ -3597,6 +3599,7 @@ export class WorkerClient {
           return await this.reportStateOnce(runId, path, Object.freeze({ ...withoutRetainedEvidence(first) }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence, undefined, undefined, guard);
         }
       } catch (error) {
+        if (error instanceof TerminalReportUnresolvedError) throw error;
         // A later validation refusal says nothing about an earlier possibly applied send.
         if (evidence.refusedAfterAmbiguity) throw new Error("retained recovery park outcome uncertain", { cause: error });
         throw error;
@@ -3614,6 +3617,7 @@ export class WorkerClient {
       try {
         return await this.reportStateOnce(runId, path, Object.freeze({ ...body }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence, undefined, undefined, guard);
       } catch (error) {
+        if (error instanceof TerminalReportUnresolvedError) throw error;
         if (evidence.refusedAfterAmbiguity || evidence.definiteAfterAmbiguity)
           throw new Error("spend-limit park outcome uncertain", { cause: error });
         // Only an unsupported-protocol signal closes the gate: an unknown or server-only
@@ -3699,6 +3703,7 @@ export class WorkerClient {
       try {
         return await this.reportStateOnce(runId, path, outbound, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence, undefined, undefined, guard);
       } catch (error) {
+        if (error instanceof TerminalReportUnresolvedError) throw error;
         if (evidence.refusedAfterAmbiguity || evidence.definiteAfterAmbiguity)
           throw new Error("plan approval expiry outcome uncertain", { cause: error });
         throw error;
