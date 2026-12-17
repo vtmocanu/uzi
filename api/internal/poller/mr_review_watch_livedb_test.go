@@ -46,9 +46,9 @@ func (c *startCounter) BootstrapReviewLedger(ctx context.Context, repoID uuid.UU
 	return c.inner.BootstrapReviewLedger(ctx, repoID, ref, pre, comments)
 }
 
-func (c *startCounter) CreateAutoMRReworkRunAndAdvance(ctx context.Context, userID, repoID uuid.UUID, ref string, mrIID int64, sourceRunID uuid.UUID, title, description string, res *workersvc.ReviewSnapshotResult, capLimit int) (store.Run, error) {
+func (c *startCounter) CreateAutoMRReworkRunAndAdvance(ctx context.Context, userID, repoID uuid.UUID, ref string, mrIID int64, sourceRunID uuid.UUID, title, description string, res *workersvc.ReviewSnapshotResult, headSHA string, capLimit int) (store.Run, error) {
 	c.attempts++
-	run, err := c.inner.CreateAutoMRReworkRunAndAdvance(ctx, userID, repoID, ref, mrIID, sourceRunID, title, description, res, capLimit)
+	run, err := c.inner.CreateAutoMRReworkRunAndAdvance(ctx, userID, repoID, ref, mrIID, sourceRunID, title, description, res, headSHA, capLimit)
 	if err == nil {
 		c.starts++
 	}

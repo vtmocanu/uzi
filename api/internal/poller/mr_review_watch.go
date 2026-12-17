@@ -36,7 +36,9 @@ type mrReviewWatchStore interface {
 
 // MRReworkRunStarter creates an automatic mr_rework run through workersvc's shared
 // create path (PRD #700 M3), together with the cycle's ledger advance in one transaction
-// (issue #2347), after re-validating freshness and the cap under the branch lock.
+// (issue #2347), after re-validating freshness, the head rule (issue #5175: some new triggering
+// comment must name headSHA, the MR's current head, or carry no head SHA) and the cap under the
+// branch lock.
 // *workersvc.Service satisfies it. Keeping run creation on the workersvc side is what makes
 // the run go through the SAME guards — the one-active-mr_rework-per-MR index and the
 // create-time cross-kind branch guard — so the detector receives ErrActiveMRReworkExists /
@@ -48,7 +50,7 @@ type mrReviewWatchStore interface {
 // complete listing (ADR-1199).
 type MRReworkRunStarter interface {
 	BootstrapReviewLedger(ctx context.Context, repoID uuid.UUID, ref string, pre store.GetMRReworkLedgerRow, comments []forge.MRComment) (workersvc.ReviewLedgerState, error)
-	CreateAutoMRReworkRunAndAdvance(ctx context.Context, userID, repoID uuid.UUID, ref string, mrIID int64, sourceRunID uuid.UUID, title, description string, res *workersvc.ReviewSnapshotResult, capLimit int) (store.Run, error)
+	CreateAutoMRReworkRunAndAdvance(ctx context.Context, userID, repoID uuid.UUID, ref string, mrIID int64, sourceRunID uuid.UUID, title, description string, res *workersvc.ReviewSnapshotResult, headSHA string, capLimit int) (store.Run, error)
 }
 
 // MRReviewNotifier records the halt notification and sends its Slack DM to the MR
@@ -196,8 +198,11 @@ func (d *MRReviewWatch) detect(ctx context.Context, r store.ListEnabledReposWith
 
 // detectOne runs the loop-guard state machine for one candidate MR (PRD #700 M3). The
 // gates fire in order, each a distinct NEGATIVE case: green head pipeline → an ELIGIBLE new
-// actionable comment (issue #2347) → review landed (debounce + current HeadSHA) → under the
-// capLimit → branch free (checked at create time inside CreateAutoMRReworkRunAndAdvance). Any gate
+// actionable comment (issue #2347) → review landed (quiet-period debounce on the newest eligible
+// comment) → a new triggering comment past its mark → a new trigger that is not stale (issue
+// #5175: held only when every new triggering comment names a superseded head; one with no head
+// SHA keeps the debounce-only fallback) → under the capLimit → branch free (checked at create
+// time inside CreateAutoMRReworkRunAndAdvance). Any gate
 // that fails is a silent no-op (no ledger write, no comment) except the capLimit halt,
 // which comments once.
 func (d *MRReviewWatch) detectOne(ctx context.Context, r store.ListEnabledReposWithConnectionsRow, ch forge.CodeHost, tr forge.IssueTracker, cand store.ListMRReworkCandidatesRow, capLimit int, trusted []settings.TrustedBot) {
@@ -363,16 +368,12 @@ func (d *MRReviewWatch) detectOne(ctx context.Context, r store.ListEnabledReposW
 		}
 	}
 
-	// GATE 2 — REVIEW LANDED (Decision 6). Two sub-gates: a quiet-period debounce (the
-	// review must have settled — the newest comment is older than quietPeriod) AND a
-	// staleness check (the comment was written against the CURRENT head SHA). Where the
-	// driver cannot supply a per-comment head SHA (a top-level note, HeadSHA==""), fall
-	// back to the debounce alone — do not assert a gate the driver cannot back.
+	// GATE 2 — REVIEW LANDED (Decision 6): a quiet-period debounce on the NEWEST eligible
+	// comment (the review must have settled). The head check is not made on that comment: a
+	// newer SHA-less note would skip it and let findings written against a superseded head fire
+	// (issue #5175). It runs below, on the new triggering comments (HasNewOnHeadAssessed).
 	if d.now().Sub(newest.CreatedAt) < d.quietPeriod {
 		return // review still in flight (not debounced)
-	}
-	if newest.HeadSHA != "" && newest.HeadSHA != headSHA {
-		return // comment written against a superseded head SHA
 	}
 
 	// GATE 3 — NEW ACTIONABLE COMMENT PAST ITS NAMESPACE'S MARK (Decision 2 / SC3, issue #1142,
@@ -388,6 +389,14 @@ func (d *MRReviewWatch) detectOne(ctx context.Context, r store.ListEnabledReposW
 	// summary-only tick does not advance any mark, so a later actionable comment with a lower
 	// id still fires.
 	if !plan.HasNew {
+		return
+	}
+	// HEAD RULE (issue #5175). Hold when every new eligible actionable (triggering) comment
+	// carries a head SHA naming a superseded head. A trigger with no head SHA (a top-level
+	// note) keeps the debounce-only fallback (Decision 6); comments already consumed and
+	// non-actionable notes never affect the decision. Placed before the cap halt so a stale-only
+	// MR neither halts nor notifies.
+	if !res.HasNewOnHeadAssessed(headSHA) {
 		return
 	}
 
@@ -439,7 +448,7 @@ func (d *MRReviewWatch) detectOne(ctx context.Context, r store.ListEnabledReposW
 	title := fmt.Sprintf("Rework MR review: %s (!%d)", ref, mrIID)
 	description := fmt.Sprintf("Address the new review comments on merge request !%d for `%s`, folding the fixes onto the existing branch.", mrIID, ref)
 
-	_, err = d.runs.CreateAutoMRReworkRunAndAdvance(ctx, cand.UserID, r.ID, ref, mrIID, cand.SourceRunID, title, description, res, capLimit)
+	_, err = d.runs.CreateAutoMRReworkRunAndAdvance(ctx, cand.UserID, r.ID, ref, mrIID, cand.SourceRunID, title, description, res, headSHA, capLimit)
 	switch {
 	case err == nil:
 	case errors.Is(err, workersvc.ErrBranchInUse), errors.Is(err, workersvc.ErrActiveMRReworkExists),

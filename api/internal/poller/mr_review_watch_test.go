@@ -380,7 +380,7 @@ func (r *mrwRuns) BootstrapReviewLedger(_ context.Context, _ uuid.UUID, _ string
 	return workersvc.ReviewLedgerState{}, errors.New("mrwRuns: legacy ledger row without a scripted bootstrap result")
 }
 
-func (r *mrwRuns) CreateAutoMRReworkRunAndAdvance(_ context.Context, userID, repoID uuid.UUID, ref string, mrIID int64, sourceRunID uuid.UUID, title, desc string, res *workersvc.ReviewSnapshotResult, capLimit int) (store.Run, error) {
+func (r *mrwRuns) CreateAutoMRReworkRunAndAdvance(_ context.Context, userID, repoID uuid.UUID, ref string, mrIID int64, sourceRunID uuid.UUID, title, desc string, res *workersvc.ReviewSnapshotResult, headSHA string, capLimit int) (store.Run, error) {
 	plan := res.PlanAssessed()
 	r.calls = append(r.calls, mrwRunCall{userID, repoID, sourceRunID, ref, mrIID, title, desc, res.Snapshot, capLimit, plan})
 	if r.ops != nil {
@@ -403,6 +403,9 @@ func (r *mrwRuns) CreateAutoMRReworkRunAndAdvance(_ context.Context, userID, rep
 			return store.Run{}, err
 		}
 		if !res.HasNewAgainst(state) {
+			return store.Run{}, workersvc.ErrReworkNothingNew
+		}
+		if !res.HasNewOnHeadAgainst(state, headSHA) {
 			return store.Run{}, workersvc.ErrReworkNothingNew
 		}
 		marks, _ := json.Marshal(plan.MaxActionable)
@@ -652,6 +655,57 @@ func TestMRReworkStaleHeadSHANoFire(t *testing.T) {
 
 	if len(runs.calls) != 0 {
 		t.Fatalf("a comment on a stale head SHA must not fire, got %d runs", len(runs.calls))
+	}
+}
+
+// Issue #5175: the head check follows the NEW triggering comments, not the newest comment. A
+// newer SHA-less, non-actionable top-level note (a bare CodeRabbit command) must not let inline
+// findings written against a superseded head fire.
+func TestMRReworkStaleOnlyTriggersHeldBehindNewerSHALessNote(t *testing.T) {
+	st := &mrwStore{candidates: []store.ListMRReworkCandidatesRow{mrwCand("success")}}
+	runs := &mrwRuns{}
+	f := landedForge(
+		mrwComment(120, landed(), "oldsha00"),
+		mrwSummaryComment(130, landed().Add(time.Minute), "maintainer", "@coderabbitai review"),
+	)
+
+	newMRW(st, runs, nil, mrwSettings{enabled: true, capVal: 5}).detect(context.Background(), mrwRepoRow(), f, f)
+
+	if len(runs.calls) != 0 || len(st.upserts) != 0 {
+		t.Fatalf("stale-only triggers behind a newer SHA-less note must not fire: runs=%d upserts=%d", len(runs.calls), len(st.upserts))
+	}
+}
+
+// Issue #5175: a new SHA-less trigger fires even when the newest comment is an already
+// consumed one naming an older head.
+func TestMRReworkNewSHALessTriggerFiresDespiteNewerConsumedStaleComment(t *testing.T) {
+	st := &mrwStore{
+		candidates: []store.ListMRReworkCandidatesRow{mrwCand("success")},
+		ledgers:    map[string]store.GetMRReworkLedgerRow{mrwRef: mrwRow(mrwRef, 1, 120)},
+	}
+	runs := &mrwRuns{}
+	f := landedForge(
+		mrwSummaryComment(130, landed(), "maintainer", "please also rename X"),
+		mrwComment(120, landed().Add(time.Minute), "oldsha00"),
+	)
+
+	newMRW(st, runs, nil, mrwSettings{enabled: true, capVal: 5}).detect(context.Background(), mrwRepoRow(), f, f)
+
+	if len(runs.calls) != 1 {
+		t.Fatalf("a new SHA-less trigger must fire despite a newer consumed stale comment, got %d runs", len(runs.calls))
+	}
+}
+
+// Issue #5175: with no head SHA anywhere the debounce-only fallback applies and the rework fires.
+func TestMRReworkAllSHALessTriggersFire(t *testing.T) {
+	st := &mrwStore{candidates: []store.ListMRReworkCandidatesRow{mrwCand("success")}}
+	runs := &mrwRuns{}
+	f := landedForge(mrwComment(120, landed(), ""), mrwSummaryComment(130, landed().Add(time.Minute), "maintainer", "please also rename X"))
+
+	newMRW(st, runs, nil, mrwSettings{enabled: true, capVal: 5}).detect(context.Background(), mrwRepoRow(), f, f)
+
+	if len(runs.calls) != 1 {
+		t.Fatalf("SHA-less triggers must fire, got %d runs", len(runs.calls))
 	}
 }
 

@@ -249,7 +249,7 @@ func TestTerminalConsumerGateBusyRollsBackLedgerLiveDB(t *testing.T) {
 
 	release := holdGateExclusive(env.ctx, t, env.pool, repoID)
 	start := time.Now()
-	_, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 448840, source, "Rework", "d", res, 5)
+	_, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 448840, source, "Rework", "d", res, "head", 5)
 	if !errors.Is(err, ErrTerminalConsumerGateBusy) {
 		t.Fatalf("create behind an exclusive holder = %v, want ErrTerminalConsumerGateBusy", err)
 	}
@@ -264,7 +264,7 @@ func TestTerminalConsumerGateBusyRollsBackLedgerLiveDB(t *testing.T) {
 	}
 
 	release()
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 448840, source, "Rework", "d", res, 5); err != nil {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 448840, source, "Rework", "d", res, "head", 5); err != nil {
 		t.Fatalf("create after the holder ended: %v", err)
 	}
 	if led, lerr := env.q.GetMRReworkLedger(env.ctx, store.GetMRReworkLedgerParams{RepoID: repoID, Ref: branch}); lerr != nil || led.AttemptCount != 1 {
@@ -303,7 +303,7 @@ func TestTerminalConsumerGateRollbackAfterWritesLiveDB(t *testing.T) {
 		}
 		cancel()
 	}
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(ctx, userID, repoID, branch, 448850, source, "Rework", "d", res, 5); err == nil {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(ctx, userID, repoID, branch, 448850, source, "Rework", "d", res, "head", 5); err == nil {
 		t.Fatal("create whose commit ran on an ended context succeeded")
 	}
 	if hookRun.ID == uuid.Nil {
@@ -336,7 +336,7 @@ func TestTerminalConsumerGateRollbackAfterWritesLiveDB(t *testing.T) {
 	}
 
 	svc.createBeforeCommitHook = nil
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 448850, source, "Rework", "d", res, 5); err != nil {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 448850, source, "Rework", "d", res, "head", 5); err != nil {
 		t.Fatalf("retried create: %v", err)
 	}
 	if led, lerr := env.q.GetMRReworkLedger(env.ctx, store.GetMRReworkLedgerParams{RepoID: repoID, Ref: branch}); lerr != nil || led.AttemptCount != 1 {

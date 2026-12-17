@@ -25,8 +25,11 @@ it queues a new `mr_rework` run, auto-approved so it starts working right away:
 
 - the MR's head pipeline is **green**,
 - the review has **settled** (the newest *eligible* comment is a few minutes
-  old and was written against the current head commit, not a superseded one;
-  withheld comments don't move the debounce or the head check),
+  old; withheld comments don't move the debounce), and the new triggering
+  comments are not all stale: the head check looks at the new eligible
+  actionable comments, not the newest one, and holds only when every one of
+  them was written against a superseded head. A trigger with no head commit
+  (a top-level note) falls back to the debounce alone,
 - there's at least one **eligible, actionable** review comment uzi hasn't
   already acted on. Eligible means its author has access to the repository, or
   is a [trusted review bot](#trusted-review-bots) (see [The trust
@@ -91,9 +94,13 @@ withheld as not eligible and how many as permission unknown, and the prompt
 shows the agent a fixed note with those two counts (outside the fenced
 comment block, so no comment can forge it). The agent is told not to guess
 what the withheld comments said. The caps (200 comments, 32 KiB) apply to
-eligible comments only, and the debounce and current-head checks look at the
-newest *eligible* comment, so an outsider posting late doesn't hold a rework
-back or make a review look unsettled.
+eligible comments only. The debounce looks at the newest *eligible* comment,
+so an outsider posting late doesn't hold a rework back or make a review look
+unsettled. The current-head check looks at the new eligible actionable
+comments instead: it holds only when every one of them names a superseded
+head, a trigger with no head commit (a top-level note) keeps the debounce
+alone, and a newer note or an already-consumed comment never changes the
+outcome.
 
 ### Trusted bots: allowlisting is not obedience
 
