@@ -19,6 +19,10 @@ func reviewResultOf(snap *ReviewCommentsSnapshot) *ReviewSnapshotResult {
 		res.inSnapshot[k] = true
 		if IsActionableReviewComment(c) {
 			res.eligibleActionable = append(res.eligibleActionable, k)
+			if res.headSHA == nil {
+				res.headSHA = map[CommentKey]string{}
+			}
+			res.headSHA[k] = c.HeadSHA
 		}
 	}
 	return res

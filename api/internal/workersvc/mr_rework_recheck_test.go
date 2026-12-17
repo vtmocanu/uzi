@@ -81,7 +81,7 @@ func TestStartMRReworkForRunNoLedgerRowIsAZeroRow(t *testing.T) {
 func TestCreateAutoMRReworkRunAndAdvanceRequiresResult(t *testing.T) {
 	fs := &fakeStore{repoRow: aValidRepoRow(), runByIDPlain: reworkableSourceRun(uuid.New(), uuid.New(), uuid.New())}
 	svc := New(fs, newBox(t), testParams())
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(context.Background(), uuid.New(), uuid.New(), "agent/issue-7", 55, uuid.New(), "t", "d", nil, 5); err == nil {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(context.Background(), uuid.New(), uuid.New(), "agent/issue-7", 55, uuid.New(), "t", "d", nil, "head", 5); err == nil {
 		t.Fatal("a nil result must be refused")
 	}
 }
@@ -94,7 +94,7 @@ func TestCreateAutoMRReworkRunAndAdvanceRecheckAndAdvance(t *testing.T) {
 		fs.runByIDPlain = reworkableSourceRun(runID, user, repo)
 		fs.repoRow = aValidRepoRow()
 		svc := New(fs, newBox(t), testParams())
-		_, err := svc.CreateAutoMRReworkRunAndAdvance(context.Background(), user, repo, "agent/issue-7", 55, runID, "t", "d", res, cap)
+		_, err := svc.CreateAutoMRReworkRunAndAdvance(context.Background(), user, repo, "agent/issue-7", 55, runID, "t", "d", res, "head", cap)
 		return err
 	}
 	res := reviewResultOf(sampleReviewSnapshot())
@@ -145,5 +145,52 @@ func TestRecheckReworkLedgerUndecodableRowIsNotRetryable(t *testing.T) {
 				t.Fatalf("err = %v, want it to wrap the decode failure", err)
 			}
 		})
+	}
+}
+
+// Issue #5175: the automatic create applies the head rule under the lock, against the current
+// ledger row. The review_comment is new but names a superseded head; the issue_comment note
+// carries no head SHA. Once the note is consumed, nothing new qualifies on the current head.
+func TestCreateAutoMRReworkRunAndAdvanceHeadRule(t *testing.T) {
+	user, repo, runID := uuid.New(), uuid.New(), uuid.New()
+	inlineOld := rcNS(nsReview, 120, eligibleAuthor, "please rename X")
+	inlineOld.HeadSHA = "oldsha"
+	note := rcNS(nsIssue, 300, eligibleAuthor, "please also rename Y")
+	build := func(t *testing.T) *ReviewSnapshotResult {
+		return assessedResultState(t, stateOf(map[string]int64{}), inlineOld, note)
+	}
+	call := func(fs *fakeStore, res *ReviewSnapshotResult) error {
+		fs.runByIDPlain = reworkableSourceRun(runID, user, repo)
+		fs.repoRow = aValidRepoRow()
+		svc := New(fs, newBox(t), testParams())
+		_, err := svc.CreateAutoMRReworkRunAndAdvance(context.Background(), user, repo, "agent/issue-7", 55, runID, "t", "d", res, "newhead", 5)
+		return err
+	}
+
+	// Case 1: the SHA-less note is already consumed; only the stale inline finding is new.
+	fs := &fakeStore{mrReworkLedger: store.GetMRReworkLedgerRow{CommentMarks: []byte(`{"issue_comment":300}`)}, mrReworkRunResult: store.Run{ID: uuid.New()}}
+	if err := call(fs, build(t)); !errors.Is(err, ErrReworkNothingNew) {
+		t.Fatalf("stale-only: err = %v, want ErrReworkNothingNew", err)
+	}
+	if fs.mrReworkRunParams != nil || len(fs.ledgerUpserts) != 0 {
+		t.Fatal("a head-refused create must write nothing")
+	}
+
+	// Case 2: an empty ledger leaves the SHA-less note new, so the create proceeds.
+	fs = &fakeStore{mrReworkLedger: store.GetMRReworkLedgerRow{}, mrReworkRunResult: store.Run{ID: uuid.New()}}
+	if err := call(fs, build(t)); err != nil {
+		t.Fatalf("SHA-less new trigger: %v", err)
+	}
+	if fs.mrReworkRunParams == nil || len(fs.ledgerUpserts) != 1 {
+		t.Fatalf("run=%v upserts=%+v, want the run and one advance", fs.mrReworkRunParams, fs.ledgerUpserts)
+	}
+
+	// Case 3: the on-demand bare trigger is not subject to the head rule.
+	svc, fs3, user3, runID3 := recheckStartEnv(t, store.GetMRReworkLedgerRow{Ref: "agent/issue-7", CommentMarks: []byte(`{"issue_comment":300}`)}, nil)
+	if _, err := svc.StartMRReworkForRun(context.Background(), user3, runID3, "", build(t)); err != nil {
+		t.Fatalf("on-demand trigger: %v", err)
+	}
+	if fs3.mrReworkAndAdvanceParams == nil {
+		t.Fatal("on-demand create not made")
 	}
 }

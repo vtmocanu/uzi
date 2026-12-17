@@ -380,7 +380,7 @@ func TestCreateOnLegacyRowRefusesWithoutWriting(t *testing.T) {
 	fs := &fakeStore{mrReworkLedger: legacy, mrReworkRunResult: store.Run{ID: uuid.New()}, runByIDPlain: reworkableSourceRun(runID, user, repo), repoRow: aValidRepoRow()}
 	svc := New(fs, newBox(t), testParams())
 	res := reviewResultOf(sampleReviewSnapshot())
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(context.Background(), user, repo, "agent/issue-7", 55, runID, "t", "d", res, 5); !errors.Is(err, ErrReworkLedgerChanged) {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(context.Background(), user, repo, "agent/issue-7", 55, runID, "t", "d", res, "head", 5); !errors.Is(err, ErrReworkLedgerChanged) {
 		t.Fatalf("auto on a legacy row = %v, want ErrReworkLedgerChanged", err)
 	}
 	if _, err := svc.CreateManualMRReworkRun(context.Background(), user, repo, "agent/issue-7", 55, runID, "t", "d", nil, ReviewPlan{}, nil); !errors.Is(err, ErrReworkLedgerChanged) {
@@ -401,7 +401,7 @@ func TestAutoAdvanceZeroRowUpsertIsLedgerChanged(t *testing.T) {
 	user, repo, runID := uuid.New(), uuid.New(), uuid.New()
 	fs := &fakeStore{ledgerUpsertZeroRows: true, mrReworkRunResult: store.Run{ID: uuid.New()}, runByIDPlain: reworkableSourceRun(runID, user, repo), repoRow: aValidRepoRow()}
 	svc := New(fs, newBox(t), testParams())
-	_, err := svc.CreateAutoMRReworkRunAndAdvance(context.Background(), user, repo, "agent/issue-7", 55, runID, "t", "d", reviewResultOf(sampleReviewSnapshot()), 5)
+	_, err := svc.CreateAutoMRReworkRunAndAdvance(context.Background(), user, repo, "agent/issue-7", 55, runID, "t", "d", reviewResultOf(sampleReviewSnapshot()), "head", 5)
 	if !errors.Is(err, ErrReworkLedgerChanged) {
 		t.Fatalf("err = %v, want ErrReworkLedgerChanged", err)
 	}
