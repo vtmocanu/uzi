@@ -387,7 +387,10 @@ against its chosen candidate instead (#5168).
   kept comments still fits under the existing envelope limit (2 MiB, or 64 MiB
   for validated `semantic_v1`). A
   self-improvement claim too close to the limit is sent without the field, its
-  checker uses the ordinary brief, and the omission is not logged. This differs
+  checker uses the ordinary brief. The server logs one warning per claim
+  response when this happens, `cross-check claim encoded without lead_kind`,
+  with the lead and checker run ids, the stage and the reason
+  `claim_size_limit`, and none of the claim's text. This differs
   from `plan_repo_instructions_enabled`, which is always present and counts
   toward the limit, so a claim near the limit can be refused (see
   [Plan checks and repository instructions](#plan-checks-and-repository-instructions)).

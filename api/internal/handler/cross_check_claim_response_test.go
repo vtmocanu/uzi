@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -249,5 +251,98 @@ func TestCodeCheckerClaimResponseRefusesLeadKind(t *testing.T) {
 	writeWorkerRunClaim(rec, p)
 	if rec.Code != http.StatusInternalServerError || rec.Header().Get("X-Uzi-Claim-Kind") != "" || strings.Contains(rec.Body.String(), "lead_kind") {
 		t.Fatalf("code claim with lead_kind delivered: status=%d", rec.Code)
+	}
+}
+
+// installClaimLogCapture swaps the process-global slog default for a recorder and restores it on
+// cleanup, so each call can be captured alone. Callers must not run in parallel.
+func installClaimLogCapture(t *testing.T) *captureHandler {
+	t.Helper()
+	c := &captureHandler{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(c))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return c
+}
+
+// A self_improve plan claim whose lead_kind does not fit is delivered without it and logs exactly
+// one warn event naming the runs, stage and a fixed reason, and none of the claim's text (#5184).
+func TestPlanCheckerClaimResponseLogsLeadKindSizeOmission(t *testing.T) {
+	const planMarker, issueMarker = "PLAN-MARKER-5184-q7", "ISSUE-MARKER-5184-z3"
+	p := checkerResponseFixture(t)
+	p.CrossCheck.PlanMd = planMarker
+	digest, err := p.CrossCheck.PlanCrossCheckCandidate.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.CrossCheck.CandidateDigest = hex.EncodeToString(digest)
+	p.IssueDescription = issueMarker
+	branch := ""
+	p.Branch = &branch
+	base, err := workersvc.MarshalCrossCheckClaim(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch = strings.Repeat("x", (2<<20)-len(base))
+	p.CrossCheck.LeadKind = "self_improve"
+
+	capture := installClaimLogCapture(t)
+	rec := httptest.NewRecorder()
+	writeWorkerRunClaim(rec, p)
+	capture.mu.Lock()
+	recs := append([]slog.Record(nil), capture.recs...)
+	capture.mu.Unlock()
+
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "lead_kind") {
+		t.Fatalf("oversize self_improve claim: status=%d, lead_kind present=%v", rec.Code, strings.Contains(rec.Body.String(), "lead_kind"))
+	}
+	if !strings.Contains(rec.Body.String(), planMarker) || !strings.Contains(rec.Body.String(), issueMarker) {
+		t.Fatal("fixture markers missing from the claim body")
+	}
+	if len(recs) != 1 {
+		t.Fatalf("want exactly one log record for the omission, got %d", len(recs))
+	}
+	r := recs[0]
+	if r.Level != slog.LevelWarn || r.Message != "cross-check claim encoded without lead_kind" {
+		t.Fatalf("record level=%v msg=%q", r.Level, r.Message)
+	}
+	want := map[string]any{"lead_run_id": p.CrossCheck.LeadRunID, "checker_run_id": p.RunID,
+		"stage": "plan", "reason": "claim_size_limit"}
+	got := recordAttrs(r)
+	if len(got) != len(want) {
+		t.Fatalf("attrs %v, want exactly %v", got, want)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("attr %s=%v, want %v", k, got[k], v)
+		}
+	}
+	for k, v := range got {
+		if s := fmt.Sprint(v); strings.Contains(s, planMarker) || strings.Contains(s, issueMarker) || strings.Contains(s, "xxxx") {
+			t.Fatalf("attr %s carries claim text", k)
+		}
+	}
+}
+
+// A self_improve claim whose lead_kind fits, and an ordinary plan claim, log nothing at any level.
+func TestPlanCheckerClaimResponseLeadKindFitLogsNothing(t *testing.T) {
+	small := checkerResponseFixture(t)
+	small.CrossCheck.LeadKind = "self_improve"
+	ordinary := checkerResponseFixture(t)
+	for name, p := range map[string]*workersvc.ClaimPayload{"fits": small, "absent": ordinary} {
+		capture := installClaimLogCapture(t)
+		rec := httptest.NewRecorder()
+		writeWorkerRunClaim(rec, p)
+		capture.mu.Lock()
+		n := len(capture.recs)
+		capture.mu.Unlock()
+		if rec.Code != http.StatusOK || n != 0 {
+			t.Fatalf("%s: status=%d records=%d", name, rec.Code, n)
+		}
+	}
+	rec := httptest.NewRecorder()
+	writeWorkerRunClaim(rec, small)
+	if !strings.Contains(rec.Body.String(), `"lead_kind":"self_improve"`) {
+		t.Fatal("fitting lead_kind not delivered")
 	}
 }
