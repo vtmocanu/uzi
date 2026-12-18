@@ -46,7 +46,7 @@ import { PhaseSwitchUnverifiedError, type PhaseSettings, type PhaseSwitchCause }
 import type { BaseAttestationHoldOutcome, PhaseSwitchHoldOutcome, MemoryIncarnation, MemoryParkReference, WorkerMemoryPressureResult } from "./protocol.js";
 import { BASE_ATTESTATION_HOLD_REASON, PHASE_SWITCH_HOLD_REASON, CAPABILITY_INFERENCE_EVIDENCE_FEATURE, CHECKPOINT_PUBLICATION_WITHHELD_FEATURE, PLAN_AGENT_SOURCE_FEATURE, REPO_AGENT_SOURCE_FEATURE, REPO_AGENT_SOURCE_HOLD_REASON } from "./protocol.js";
 import { PublicationContextLatch, publicationContextReason } from "./publication-context.js";
-import { RetainedHandoffSendError, RequestError, ReportPreconditionError, SpendLimitParkUnsupportedError, StateReportUnappliedError, isRunOwnershipLost, isTransient, isTransientStatus, HELD_PUBLICATION_FEATURE, CHECKPOINT_PUBLISH_TIMEOUT_MS, CREDENTIAL_SWITCH_HOLD_FEATURE, CLARIFICATION_REVISION_SETTLEMENT_FEATURE, FOLLOWUP_FINALIZE_ADMISSION_FEATURE, PLAN_APPROVAL_EXPIRY_FEATURE, isFollowupFinalizeUnsupported } from "./client.js";
+import { RetainedHandoffSendError, RequestError, ReportPreconditionError, SpendLimitParkUnsupportedError, StateReportUnappliedError, isRunOwnershipLost, isTransient, isTransientStatus, HELD_PUBLICATION_FEATURE, CHECKPOINT_PUBLISH_TIMEOUT_MS, CREDENTIAL_SWITCH_HOLD_FEATURE, CLARIFICATION_REVISION_SETTLEMENT_FEATURE, FOLLOWUP_FINALIZE_ADMISSION_FEATURE, PLAN_APPROVAL_EXPIRY_FEATURE, isFollowupFinalizeUnsupported, UnjournaledSelectionVeto, withReleaseDispatchGuard } from "./client.js";
 import type { ClarificationSettlement, PlanCrossCheckReconciliation } from "./protocol.js";
 import { RecoveryClosureLimitError, recoveryClosureLimitDetail, formatRecoveryDecodedLimit } from "./recovery-closure.js";
 import { MaintenanceBudget, RetainedSwitchSettlement } from "./maintenance-budget.js";
@@ -8780,7 +8780,7 @@ export class RunRunner {
       // Issue #5162: a withheld terminal keeps the clone, so the terminal_retire quiesce above is skipped
       // (preserveRecoveryClone). Its run-owned processes and Docker residue still end with the flight: reap them
       // before the attempt leaves the live ledger. No custody action and no clone mutation.
-      if (!flight.policyHold && !this.cancellationExpired(flight) && flight.worktreePath && this.terminalCustodyWithheld(flight)) {
+      if (!flight.policyHold && !this.cancellationExpired(flight) && this.terminalCustodyWithheld(flight)) {
         try {
           await this.quiesceRun(flight, executor, { mode: "own", site: "terminal_withheld", forceProcessScan: true });
         } catch (e) {
@@ -26735,7 +26735,17 @@ export class RunRunner {
         this.assertHeldFreeCapture(flight, held);
         if (residueQuarantine() !== undefined) return "retained" as const;
         if (withheld()) return "retained" as const;
-        const ack = await this.client.releaseRecoveryCustody(flight.runId, gen);
+        // The dispatch guard re-reads the latch at the transport boundary: under the cancellation budget the real send
+        // can be deferred past the check above, and a concurrent terminal ACK may have withheld custody meanwhile.
+        let ack: Awaited<ReturnType<WorkerClient["releaseRecoveryCustody"]>>;
+        try {
+          ack = await withReleaseDispatchGuard(
+            () => { if (withheld()) throw new UnjournaledSelectionVeto(); },
+            () => this.client.releaseRecoveryCustody(flight.runId, gen));
+        } catch (e) {
+          if (e instanceof UnjournaledSelectionVeto) return "retained" as const;
+          throw e;
+        }
         MaintenanceBudget.current()?.check();
         this.assertHeldFreeCapture(flight, held);
         if (residueQuarantine() !== undefined || withheld()) return "retained" as const;
@@ -26747,7 +26757,13 @@ export class RunRunner {
         this.assertHeldFreeCapture(flight, held);
         if (residueQuarantine() !== undefined || withheld()) return "retained" as const;
         // The flight is cancelled here by definition; wait for A on the independent cancellation budget.
-        await this.inAuthority(() => this.git.deleteRecoveryPin(flight.barePath!, flight.runId, gen), this.cleanupAuthorityWait());
+        // The wait for A can outlast a concurrent terminal ACK: re-read the latch once the lock is held, before the delete.
+        const pinned = await this.inAuthority(async () => {
+          if (withheld()) return false;
+          await this.git.deleteRecoveryPin(flight.barePath!, flight.runId, gen);
+          return true;
+        }, this.cleanupAuthorityWait());
+        if (!pinned) return "retained" as const;
         MaintenanceBudget.current()?.check();
         this.assertHeldFreeCapture(flight, held);
         if (residueQuarantine() !== undefined) return "retained" as const;

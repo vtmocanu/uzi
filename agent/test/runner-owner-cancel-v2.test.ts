@@ -3,7 +3,7 @@ import { codexRig } from "./runner-codex-sinks-fixture.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { RequestError } from "../src/client.js";
+import { RequestError, currentReleaseDispatchGuard } from "../src/client.js";
 import type { Executor } from "../src/executor.js";
 import { MaintenanceBudget } from "../src/maintenance-budget.js";
 import { RunRunner } from "../src/runner.js";
@@ -263,16 +263,19 @@ describe("owner cancel withholds custody for a custody-ineligible unjournaled te
   interface Internals {
     disposeCredentialFreeOwnerCancel(claim: unknown, flight: unknown): Promise<"released" | "retained">;
     freeCaptureFlights: WeakMap<object, unknown>;
+    authority: unknown;
     runFreeCapture: unknown;
     quiesceRun: unknown;
     transferRestorePointToTrustedBare: unknown;
     settleGuardedInventory: unknown;
   }
-  interface Counts { transfer: number; settle: number; release: number; forget: number; pin: number; scans: Site[] }
+  interface Counts { transfer: number; settle: number; release: number; forget: number; pin: number; scans: Site[]; posts: number }
 
-  function rig(guarded: boolean, hooks: { onQuiesce?: (site: Site) => void; onTransfer?: () => void; onRelease?: () => void; onForget?: () => void } = {}) {
+  function rig(guarded: boolean, hooks: { onQuiesce?: (site: Site) => void; onTransfer?: () => void; onRelease?: () => void; onForget?: () => void;
+    /** Runs between the release call's entry guard and its real dispatch, as the budget's deferred raceIO step does. */
+    betweenEntryAndDispatch?: () => void; onAuthorityWait?: () => void } = {}) {
     const budget = new MaintenanceBudget(60_000);
-    const counts: Counts = { transfer: 0, settle: 0, release: 0, forget: 0, pin: 0, scans: [] };
+    const counts: Counts = { transfer: 0, settle: 0, release: 0, forget: 0, pin: 0, scans: [], posts: 0 };
     const flight = {
       iterationParkState: "none" as const, runId: RUN, claimGeneration: GEN,
       executor: { withCredentialFreeCapture: () => undefined } as unknown as Executor,
@@ -287,7 +290,15 @@ describe("owner cancel withholds custody for a custody-ineligible unjournaled te
       hasHeldPublicationV2: () => guarded,
       attachCustodyAuthority: () => undefined,
       releaseRecoveryCustody: async () => {
-        counts.release++; hooks.onRelease?.();
+        counts.release++;
+        // Mirrors the client's maintenanceFetch: the scoped guard runs at entry and again at the deferred dispatch.
+        const guard = currentReleaseDispatchGuard();
+        guard?.();
+        await Promise.resolve();
+        hooks.betweenEntryAndDispatch?.();
+        guard?.();
+        counts.posts++;
+        hooks.onRelease?.();
         return { run_id: RUN, generation: GEN, released: true, holds_released: 1, retained: false };
       },
     };
@@ -302,6 +313,9 @@ describe("owner cancel withholds custody for a custody-ineligible unjournaled te
     const run = new RunRunner(stubClient as unknown as WorkerClient, stubGit as unknown as GitCache,
       () => ({ executor: {} as Executor }), nullLogger(), 20, undefined, { recovery: recovery as never });
     const r = run as unknown as Internals;
+    if (hooks.onAuthorityWait) {
+      r.authority = { withTransaction: async (fn: () => Promise<unknown>) => { await Promise.resolve(); hooks.onAuthorityWait!(); return fn(); } };
+    }
     r.runFreeCapture = async (_c: unknown, f: unknown, _d: number, signal: AbortSignal | undefined,
       action: (held: unknown) => Promise<unknown>) => {
       const held = { context: undefined, signal, deadlineAt: Infinity };
@@ -413,6 +427,41 @@ describe("owner cancel withholds custody for a custody-ineligible unjournaled te
       assert.equal(await x.run.disposeCredentialFreeOwnerCancel(x.claim, x.flight), "retained");
       assert.deepEqual(custody(x.counts), { settle: 0, release: 1, forget: 1, pin: 0 });
       assert.equal(x.flight.preserveRecoveryClone, true);
+    } finally { x.budget.dispose(); }
+  });
+
+  it("recovery_release_exact_echo: the flag set between the release entry guard and its dispatch sends no POST and ends retained", async () => {
+    const x = rig(false, { betweenEntryAndDispatch: () => { x.flight.unjournaledCustodyIneligible = true; } });
+    try {
+      assert.equal(await x.run.disposeCredentialFreeOwnerCancel(x.claim, x.flight), "retained");
+      assert.equal(x.counts.posts, 0, "no release POST left the worker");
+      assert.deepEqual(custody(x.counts), { settle: 0, release: 1, forget: 0, pin: 0 });
+      assert.equal(x.flight.preserveRecoveryClone, true);
+    } finally { x.budget.dispose(); }
+  });
+
+  it("recovery_release_exact_echo (control): without the flag the same release dispatches once", async () => {
+    const x = rig(false, { betweenEntryAndDispatch: () => undefined });
+    try {
+      assert.equal(await x.run.disposeCredentialFreeOwnerCancel(x.claim, x.flight), "released");
+      assert.equal(x.counts.posts, 1);
+    } finally { x.budget.dispose(); }
+  });
+
+  it("recovery_release_exact_echo: the flag set while the authority wait is pending deletes no pin", async () => {
+    const x = rig(false, { onAuthorityWait: () => { x.flight.unjournaledCustodyIneligible = true; } });
+    try {
+      assert.equal(await x.run.disposeCredentialFreeOwnerCancel(x.claim, x.flight), "retained");
+      assert.equal(x.counts.pin, 0, "deleteRecoveryPin never ran");
+      assert.equal(x.flight.preserveRecoveryClone, true);
+    } finally { x.budget.dispose(); }
+  });
+
+  it("recovery_release_exact_echo (control): without the flag the authority wait still ends in the pin delete", async () => {
+    const x = rig(false, { onAuthorityWait: () => undefined });
+    try {
+      assert.equal(await x.run.disposeCredentialFreeOwnerCancel(x.claim, x.flight), "released");
+      assert.equal(x.counts.pin, 1);
     } finally { x.budget.dispose(); }
   });
 });

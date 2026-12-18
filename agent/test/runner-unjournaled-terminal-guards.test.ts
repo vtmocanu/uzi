@@ -1541,3 +1541,38 @@ describe("19i (gate state): the checked and semantic gate reports thread the dis
     }
   }
 });
+
+describe("terminal_withheld: a withheld flight with no clone still gets its attributed process reap (issue #5162)", () => {
+  async function sitesFor(withheld: boolean): Promise<string[]> {
+    let flightOf!: () => LiveFlight;
+    const s = await scene({
+      executor: {
+        run: async ctx => {
+          const f = flightOf() as unknown as Omit<LiveFlight, "worktreePath"> & { worktreePath?: string };
+          // A flight that never seeded a clone (or whose clone path is gone) but is withheld.
+          if (withheld) f.terminalUnresolved = latch();
+          f.worktreePath = undefined;
+          return new StubExecutor(nullLogger()).run(ctx);
+        },
+      },
+    });
+    flightOf = trackFlight(s.run);
+    const sites: string[] = [];
+    const m = methods(s.run);
+    const quiesce = m["quiesceRun"]!.bind(s.run);
+    mock.method(m, "quiesceRun", async (...a: unknown[]) => {
+      sites.push((a[2] as { site: string }).site);
+      return quiesce(...a);
+    });
+    await s.run.execute(s.claim);
+    return sites;
+  }
+
+  it("a withheld flight without a worktreePath runs the terminal_withheld quiesce", async () => {
+    assert.ok((await sitesFor(true)).includes("terminal_withheld"));
+  });
+
+  it("(control) an unwithheld flight without a worktreePath runs no terminal_withheld quiesce", async () => {
+    assert.equal((await sitesFor(false)).includes("terminal_withheld"), false);
+  });
+});

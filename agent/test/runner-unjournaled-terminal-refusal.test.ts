@@ -15,6 +15,8 @@ import { DataVolumeGuard } from "../src/disk-full.js";
 import type { DiskGovernor } from "../src/cache-cap.js";
 import { FakeRecoveryClient, FakeRecoveryGit, makeRecoveryCoordinator } from "./codex-reap-fixture.js";
 import { RequestError } from "../src/client.js";
+import { quiesceRunAttempt, type QuiesceRunOutcome, type QuiesceRunRequest } from "../src/run-quiescence.js";
+import { SettlementJournal, type RecoverySettleClient, type SettlementRecord } from "../src/recovery-settlement.js";
 import { resolvePendingTerminal } from "../src/terminal-resolve.js";
 import { codexRig, commitInTree, FakeCodexExecutor, installRecoveryRootCleanup } from "./runner-codex-sinks-fixture.js";
 import { FULL, QUIESCENT, ROOMY, parks } from "./runner-terminal-disk-deferral-fixture.js";
@@ -137,6 +139,8 @@ interface RigOptions {
    *  `pendingGenerationReport` predicate. */
   recovery?: "fake" | "own";
   runner?: Partial<RunnerOptions>;
+  /** The worker join token: with `recovery: "own"` it keys the runner's coordinator, which is then enabled. */
+  joinToken?: string;
   /** The per-run HOME the executor factory reports (the terminal-disk deferral needs one). */
   home?: string;
   log?: ReturnType<typeof recordingLogger>;
@@ -155,7 +159,7 @@ async function buildRig(opts: RigOptions = {}): Promise<Rig> {
   // the guards must refuse is observable: an applied report retires the finalize record, a refused one must not.
   api.setOwnershipStatus(claim.run_id, "completed", opts.generation ?? GEN, false);
   const executor = opts.executor ?? new StubExecutor(nullLogger());
-  const run = runnerWith(() => ({ executor, ...(opts.home ? { homeDir: opts.home } : {}) }), gitlab, undefined, logger, {
+  const run = runnerWith(() => ({ executor, ...(opts.home ? { homeDir: opts.home } : {}) }), gitlab, opts.joinToken, logger, {
     outbox, outboxTerminalMaxBytes: 1 << 20, gapFillMax: 100, ...(injected ? { recovery: injected.coord } : {}), ...opts.runner,
   });
   const calls = { settleAfterCompletion: 0, settleRun: 0, settleRecoveryGeneration: 0, settleUnadoptedGuardedClaim: 0,
@@ -1406,12 +1410,63 @@ interface Withheld {
   observed: { settlementObserver: number };
   /** Every readiness the run reported for its evidence (the executeClaim settle callback). */
   readiness: boolean[];
+  /** Markers the run registered in, and removed from, the live-attempt registry. */
+  attempts: { added: string[]; removed: string[] };
+  /** Calls into the transfer of the clone's restore point to the trusted bare (an owner-cancel custody mutation). */
+  transfers: number;
+  /** The registry itself, to read what it still holds after the run. */
+  liveRegistry: { others(marker: string | undefined): unknown[] };
+}
+
+/** The runner options that wire a fake Docker daemon: the quiesce seam runs the real process proof and answers the
+ *  Docker half as a completed (unconfirmed-clean) teardown, recording each site that asked for one. */
+function dockerWiring(): { runner: Partial<RunnerOptions>; teardowns: string[] } {
+  const teardowns: string[] = [];
+  const quiesceRun = async (req: QuiesceRunRequest): Promise<QuiesceRunOutcome> => {
+    const out = await quiesceRunAttempt({ ...req, dockerHost: undefined });
+    if (req.dockerHost === undefined) return out;
+    teardowns.push(req.site ?? "");
+    return { ...out, docker: { state: "docker_unconfirmed", removed: [], detail: "fake 5162 teardown" } };
+  };
+  return { runner: { dockerHost: "unix:///fake-5162-docker.sock", quiesceRun }, teardowns };
+}
+
+const PUSHED_HOLD = "aaaaaaaa-0000-4000-8000-000000005162";
+
+/** A settlement journal and counting settle client for the runner, and the `pushed` predecessor record seeded through it
+ *  once the run id exists. A completion ACK observed on the journal would promote the record to `pending_settle`. */
+function settlementWiring(): {
+  runner: Partial<RunnerOptions>; settleCalls: string[];
+  seed: (r: Rig) => Promise<SettlementRecord>; read: (r: Rig) => Promise<SettlementRecord[]>;
+} {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "runner-unjournaled-settlement-"));
+  tmpRoots.push(root);
+  const journal = new SettlementJournal({ root, workerToken: "settlement-worker-join-token-0123456789", log: nullLogger() });
+  const settleCalls: string[] = [];
+  const settleClient: RecoverySettleClient = {
+    settleRecoveryHold: async (_runId, holdId) => { settleCalls.push(holdId); throw new Error("a withheld terminal must not settle a hold"); },
+  };
+  return {
+    runner: { settlement: journal, settleClient }, settleCalls,
+    seed: async r => {
+      const rec: SettlementRecord = {
+        version: 1, runId: r.claim.run_id, holdId: PUSHED_HOLD, predecessorGeneration: GEN - 1, successorGeneration: GEN,
+        sourceSha: "1".repeat(40), sourceCaptureId: "cap-5162", adoptedSha: "2".repeat(40), seededFrom: "tracking",
+        branch: "agent/issue-7", barePath: "/nonexistent", createdAt: 1, state: "pushed", pushedSha: "3".repeat(40),
+        disposition: "publication", attempts: 0,
+      };
+      assert.equal(await journal.put(rec), true, "the pushed record was persisted");
+      return rec;
+    },
+    read: r => journal.listRun(r.claim.run_id),
+  };
 }
 
 /** Spies below every custody consumer and on the quiesce seam (calling through), without changing any behaviour. */
 function withholdSpies(r: Rig): Withheld {
   const out: Withheld = {
-    quiesces: [], order: [], observed: { settlementObserver: 0 }, readiness: [],
+    quiesces: [], order: [], observed: { settlementObserver: 0 }, readiness: [], attempts: { added: [], removed: [] }, transfers: 0,
+    liveRegistry: (r.run as unknown as { liveAttempts: Withheld["liveRegistry"] }).liveAttempts,
     custody: { settleGuardedInventory: 0, retireRunnerClone: 0, forgetGeneration: 0, deleteRecoveryPin: 0, release: 0 },
   };
   const m = methods(r.run);
@@ -1430,9 +1485,13 @@ function withholdSpies(r: Rig): Withheld {
     a[3] = (ready: boolean) => { out.readiness.push(ready); settled?.(ready); };
     return execute(...a);
   });
-  const live = (r.run as unknown as { liveAttempts: { remove: AnyFn } }).liveAttempts;
+  const live = (r.run as unknown as { liveAttempts: { add: AnyFn; remove: AnyFn } }).liveAttempts;
+  const add = live.add.bind(live);
+  mock.method(live, "add", (...a: unknown[]) => { out.attempts.added.push((a[0] as { marker: string }).marker); return add(...a); });
   const remove = live.remove.bind(live);
-  mock.method(live, "remove", (...a: unknown[]) => { out.order.push("attempt-removed"); return remove(...a); });
+  mock.method(live, "remove", (...a: unknown[]) => { out.order.push("attempt-removed"); out.attempts.removed.push(a[0] as string); return remove(...a); });
+  const transfer = m["transferRestorePointToTrustedBare"]!.bind(r.run);
+  mock.method(m, "transferRestorePointToTrustedBare", (...a: unknown[]) => { out.transfers++; return transfer(...a); });
   const settleInventory = m["settleGuardedInventory"]!.bind(r.run);
   mock.method(m, "settleGuardedInventory", (...a: unknown[]) => { out.custody.settleGuardedInventory++; return settleInventory(...a); });
   const retire = git.retireRunnerClone.bind(git);
@@ -1449,13 +1508,13 @@ function withholdSpies(r: Rig): Withheld {
 }
 
 /** The shared expectations of a flight whose terminal was answered without confirming custody. */
-function assertCustodyWithheld(r: Rig, w: Withheld): void {
+function assertCustodyWithheld(r: Rig, w: Withheld, clone: string = worktreeDirFor(7)): void {
   const flight = r.flight();
   assert.equal(flight.terminalUnresolved, undefined, "resolved: the latch stays clear");
   assert.equal(flight.unjournaledCustodyIneligible, true, "the answer is custody-ineligible");
   assert.equal(flight.preserveRecoveryClone, true, "the clone is preserved");
   assert.equal(flight.keepGuardedInventoryOpen, true, "the guarded inventory stays open");
-  assert.equal(fs.existsSync(worktreeDirFor(7)), true, "the worktree is present");
+  assert.equal(fs.existsSync(clone), true, "the worktree is present");
   assert.equal(r.calls.settleAfterCompletion, 0, "no post-completion settlement");
   assert.equal(r.calls.settleRecoveryGeneration, 0, "no generation settlement");
   assert.equal(r.calls.release, 0, "no recovery release");
@@ -1468,9 +1527,59 @@ function assertCustodyWithheld(r: Rig, w: Withheld): void {
 
 const NO_CUSTODY_ANSWER = (r: Rig): { status: number; body: string } => raw(200, { run: { id: r.claim.run_id, status: "completed" } });
 
+/**
+ * The permanent-failure hook's own unjournaled `failed`, held at the wire while the competing generic failure meets the
+ * selection, on a Codex-bound code run with a deferred held record installed (`heldDeferredCapture`) and an owner
+ * cancellation delivered before the answer. The held-publication v2 capability is negotiated, so an applied terminal answer
+ * reaches `settleHeldDeferred` through the owner-cancel disposition; the precondition is asserted, not assumed.
+ */
+async function hookWithDeferredHeldRecord(answerOf: (r: Rig) => { status: number; body: string }):
+  Promise<{ r: Rig; w: Withheld; heldDeferred: ReturnType<typeof mock.method> }> {
+  const features = ["recovery_inventory_v1", "recovery_held_publication_v1", "recovery_held_publication_v2"];
+  api.setRegisterProtocolFeatures(features);
+  await client.register("m2b", undefined, undefined, undefined, ["recovery_held_publication_v2"]);
+  const r = await unconfirmedRig({ recovery: "own", joinToken: "m2b-worker-join-token-0123456789" });
+  r.claim.secrets.codex = { auth_mode: "api_key", access_token: "fixture-key", capability: "fixture-capability" };
+  const runId = r.claim.run_id;
+  const m = methods(r.run);
+  // The same finalize-bound generic failure that trips the hook as in 17h; the reap seam answers true so only the
+  // custody gate, not an unconfirmed reap, can be what stops the settle.
+  mock.method(m, "reapRecoveryProviderForSettle", async () => true);
+  mock.method(m, "phasePublish", async () => { throw new Error("finalize boom"); });
+  const emit = m["emitWorkerDiagnostic"]!.bind(r.run);
+  mock.method(m, "emitWorkerDiagnostic", (...a: unknown[]) => {
+    const out = emit(...a);
+    if (a[1] === "error") api.failMessagesNext(1, 403);
+    return out;
+  });
+  const heldDeferred = mock.method(m, "settleHeldDeferred");
+  const w = withholdSpies(r);
+  let genericSettled = false;
+  const generic = m["reportGenericFailure"]!.bind(r.run);
+  mock.method(m, "reportGenericFailure", async (...a: unknown[]) => {
+    try { return await generic(...a); } finally { genericSettled = true; }
+  });
+  const failedHeld = api.holdStateAnswer(runId, failedAnswer);
+  const done = r.run.execute(r.claim);
+  try {
+    await failedHeld.entered;
+    await until(() => genericSettled, "the competing generic failure to meet the held selection");
+    assert.equal(r.wires("failed").length, 1, "the competing failed sent nothing while the hook's is held");
+    const flight = r.flight();
+    (flight as unknown as { heldDeferredCapture?: string }).heldDeferredCapture = "cap-5162-deferred";
+    m["observeCancellation"]!(flight);
+    assert.equal(flight.steering.isCancelled(), true, "the owner cancellation was delivered");
+    assert.equal(m["isCredentialFreeOwnerCancel"]!(r.claim, flight), true, "the owner-cancel disposition is reachable for this flight");
+  } finally { failedHeld.release(answerOf(r)); }
+  await done;
+  return { r, w, heldDeferred };
+}
+
 describe("a resolved but custody-ineligible unjournaled terminal withholds custody (issue #5162, m2)", () => {
   it("m2a: a reserve-exhausted failed answered 200 completed keeps the clone and inventory, settles nothing and observes no settlement", async () => {
-    const r = await unconfirmedRig({ executor: { run: async () => { throw new Error("agent boom"); } } });
+    const sw = settlementWiring();
+    const r = await unconfirmedRig({ executor: { run: async () => { throw new Error("agent boom"); } }, runner: sw.runner });
+    const seeded = await sw.seed(r);
     const w = withholdSpies(r);
     answerSequence(r.claim.run_id, failedAnswer, [NO_CUSTODY_ANSWER(r)]);
     await r.run.execute(r.claim);
@@ -1478,54 +1587,42 @@ describe("a resolved but custody-ineligible unjournaled terminal withholds custo
     assertCustodyWithheld(r, w);
     assert.equal(w.observed.settlementObserver, 0, "the settlement journal never observes the unconfirmed terminal");
     assert.equal(r.warnings().length, 0, "resolved: no unresolved warning");
+    // Base promotes a `pushed` record on any ACK naming `completed`; an unconfirmed answer must leave it untouched.
+    assert.deepEqual(await sw.read(r), [seeded], "the seeded pushed record is byte-for-byte unchanged (still `pushed`)");
+    assert.deepEqual(sw.settleCalls, [], "no settle was sent for the predecessor hold");
   });
 
   it("m2a (control): a failed answered 200 failed (custody-eligible) still settles generation custody", async () => {
-    const r = await unconfirmedRig({ executor: { run: async () => { throw new Error("agent boom"); } } });
+    const sw = settlementWiring();
+    const r = await unconfirmedRig({ executor: { run: async () => { throw new Error("agent boom"); } }, runner: sw.runner });
+    const seeded = await sw.seed(r);
     const w = withholdSpies(r);
     answerSequence(r.claim.run_id, failedAnswer, [raw(200, { run: { id: r.claim.run_id, status: "failed" } })]);
     await r.run.execute(r.claim);
+    const [after] = await sw.read(r);
+    assert.equal(after?.state, "terminal", "the same seeded record is moved by an applied failed (it is observable by the journal)");
+    assert.notDeepEqual(after, seeded);
     assert.equal(r.flight().unjournaledCustodyIneligible, undefined, "a 200 failed answer to a submitted failed is applied, hence custody-eligible");
     assert.equal(r.calls.settleRecoveryGeneration, 1, "generation custody settles");
     assert.ok(w.observed.settlementObserver >= 1, "the settlement journal observes it");
   });
 
   it("m2b: the permanent-failure hook's own unjournaled failed answered 200 completed settles nothing", async () => {
-    const r = await unconfirmedRig({ recovery: "own" });
-    const runId = r.claim.run_id;
-    const m = methods(r.run);
-    // The same finalize-bound generic failure that trips the hook as in 17h; the reap seam answers true so only the
-    // custody gate, not an unconfirmed reap, can be what stops the settle.
-    mock.method(m, "reapRecoveryProviderForSettle", async () => true);
-    mock.method(m, "phasePublish", async () => { throw new Error("finalize boom"); });
-    const emit = m["emitWorkerDiagnostic"]!.bind(r.run);
-    mock.method(m, "emitWorkerDiagnostic", (...a: unknown[]) => {
-      const out = emit(...a);
-      if (a[1] === "error") api.failMessagesNext(1, 403);
-      return out;
-    });
-    const heldDeferred = mock.method(m, "settleHeldDeferred");
-    const w = withholdSpies(r);
-    let genericSettled = false;
-    const generic = m["reportGenericFailure"]!.bind(r.run);
-    mock.method(m, "reportGenericFailure", async (...a: unknown[]) => {
-      try { return await generic(...a); } finally { genericSettled = true; }
-    });
-    const failedHeld = api.holdStateAnswer(runId, failedAnswer);
-    const done = r.run.execute(r.claim);
-    try {
-      await failedHeld.entered;
-      await until(() => genericSettled, "the competing generic failure to meet the held selection");
-      assert.equal(r.wires("failed").length, 1, "the competing failed sent nothing while the hook's is held");
-    } finally { failedHeld.release(NO_CUSTODY_ANSWER(r)); }
-    await done;
+    const { r, w, heldDeferred } = await hookWithDeferredHeldRecord(NO_CUSTODY_ANSWER);
     assert.equal(r.wires("failed").length, 1, "one failed, the hook's");
     assert.equal(r.wires("completed").length, 0);
     assertCustodyWithheld(r, w);
-    assert.equal(heldDeferred.mock.callCount(), 0, "no held-deferred settlement");
+    assert.equal(heldDeferred.mock.callCount(), 0, "no held-deferred settlement, though a deferred record is installed and an owner cancel is observed");
+    assert.equal(w.transfers, 0, "no owner-cancel transfer of the restore point to the trusted bare");
     assert.equal(w.observed.settlementObserver, 0);
     assert.equal(r.calls.settleRun, 0);
     assert.equal(r.calls.settleUnadoptedGuardedClaim, 0, "no unadopted-claim settlement");
+  });
+
+  it("m2b (control): the same deferred record and owner cancel, with the hook's failed answered 200 failed, reaches settleHeldDeferred", async () => {
+    const { r, heldDeferred } = await hookWithDeferredHeldRecord(rig => raw(200, { run: { id: rig.claim.run_id, status: "failed" } }));
+    assert.equal(r.flight().unjournaledCustodyIneligible, undefined, "an applied failed is custody-eligible");
+    assert.ok(heldDeferred.mock.callCount() >= 1, "the fixture is capable of reaching settleHeldDeferred once the answer is applied");
   });
 
   it("m2c: a deferred completion answered with a thrown stale claim settles nothing and prepares no completion fallback", async () => {
@@ -1575,32 +1672,47 @@ describe("a resolved but custody-ineligible unjournaled terminal withholds custo
 
   // The real unwind: `execute(claim)` resolves, the withheld flight still reaps its run-owned processes and Docker residue
   // (the terminal_retire quiesce is skipped with the clone), leaves the live-attempt ledger afterwards, and mutates no custody.
-  const assertUnwound = (r: Rig, w: Withheld, answeredFailed: boolean): void => {
-    assertCustodyWithheld(r, w);
+  const assertUnwound = (r: Rig, w: Withheld, teardowns: string[], answeredFailed: boolean): void => {
     const q = w.quiesces.filter(x => x.site === "terminal_withheld" || x.site === "owner_cancel");
     assert.ok(q.length >= 1, `the cleanup quiesce ran; sites ${JSON.stringify(w.order)}`);
+    // A Docker-wired runner seeds per-attempt clone paths, so the retained clone is the one the quiesce was invoked on.
+    const clone = q[0]!.clone;
+    assert.ok(clone !== undefined && path.dirname(clone) === path.dirname(worktreeDirFor(7)), `the quiesce was invoked on a retained clone of this repo; ${clone}`);
+    assertCustodyWithheld(r, w, clone);
     assert.equal(q[0]!.forceProcessScan, true, "the quiesce forces the process scan");
-    assert.equal(q[0]!.clone, worktreeDirFor(7), "the quiesce was invoked on the retained clone");
+    assert.notEqual(q[0]!.docker, undefined, "the quiesce recorded a Docker outcome");
+    assert.notEqual(q[0]!.docker, "not_wired", "the Docker teardown was wired and ran, not skipped as not_wired");
+    assert.ok(teardowns.includes(q[0]!.site), `the Docker teardown ran at the cleanup quiesce; teardowns ${JSON.stringify(teardowns)}`);
     assert.equal(w.quiesces.some(x => x.site === "terminal_retire"), false, "no terminal_retire quiesce for a withheld flight");
-    const flight = r.flight() as unknown as { attempt?: unknown };
-    if (flight.attempt !== undefined)
-      assert.ok(w.order.indexOf("terminal_withheld") < w.order.indexOf("attempt-removed"), `the attempt left the ledger after the quiesce; ${JSON.stringify(w.order)}`);
+    // The attempt was registered (unconditionally) and is gone from the live-attempt ledger after the quiesce.
+    assert.ok(w.attempts.added.length >= 1, "the run registered a live attempt");
+    assert.deepEqual([...w.attempts.removed].sort(), [...w.attempts.added].sort(), "every registered attempt marker was removed");
+    assert.deepEqual(w.liveRegistry.others(undefined), [], "liveAttempts no longer holds the attempt");
+    const removedAt = w.order.indexOf("attempt-removed");
+    assert.ok(removedAt >= 0, `the attempt left the ledger; ${JSON.stringify(w.order)}`);
+    assert.ok(w.order.indexOf(q[0]!.site) < removedAt, `the attempt left the ledger after the quiesce; ${JSON.stringify(w.order)}`);
+    assert.equal(w.transfers, 0, "no restore-point transfer to the trusted bare");
     assert.equal(r.wires(answeredFailed ? "failed" : "completed").length, 1, "no second terminal report wire");
     assert.equal(r.wires(answeredFailed ? "completed" : "failed").length, 0, "no competing terminal report");
+    // The evidence readiness callback fired and reported false, never true.
+    assert.ok(w.readiness.length >= 1, "the readiness callback was invoked");
     assert.deepEqual(w.readiness.filter(ready => ready), [], "the evidence is never reported ready");
+    assert.equal(w.readiness.at(-1), false, "the final readiness is false");
   };
 
   it("m2g1: an owner cancel overlapping an unjournaled completed answered cancelled unwinds with a cleanup quiesce and no custody action", async () => {
-    const r = await unconfirmedRig();
+    const docker = dockerWiring();
+    const r = await unconfirmedRig({ runner: docker.runner });
     const w = withholdSpies(r);
     api.failStateWhen(r.claim.run_id, completedAnswer, { httpStatus: 409, runStatus: "cancelled" });
     await r.run.execute(r.claim);
     assert.equal(r.flight().steering.isCancelled(), true, "the cancelled answer was observed as the owner cancel");
-    assertUnwound(r, w, false);
+    assertUnwound(r, w, docker.teardowns, false);
   });
 
   it("m2g2: a failed answered 200 completed, then an owner cancel, unwinds with a cleanup quiesce and no custody action", async () => {
-    const r = await unconfirmedRig({ executor: { run: async () => { throw new Error("agent boom"); } } });
+    const docker = dockerWiring();
+    const r = await unconfirmedRig({ executor: { run: async () => { throw new Error("agent boom"); } }, runner: docker.runner });
     const w = withholdSpies(r);
     const failedHeld = api.holdStateAnswer(r.claim.run_id, failedAnswer);
     const done = r.run.execute(r.claim);
@@ -1609,7 +1721,7 @@ describe("a resolved but custody-ineligible unjournaled terminal withholds custo
     failedHeld.release(NO_CUSTODY_ANSWER(r));
     await done;
     assert.equal(r.flight().steering.isCancelled(), true, "the owner cancel overlapped the answer");
-    assertUnwound(r, w, true);
+    assertUnwound(r, w, docker.teardowns, true);
   });
 
   it("m2g (control): an applied completed unwinds through the ordinary terminal_retire quiesce and no terminal_withheld one", async () => {
