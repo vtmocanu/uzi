@@ -4195,17 +4195,16 @@ export class WorkerClient {
           try {
             fields = await readRunAck(res, maxAckBytes);
           } catch (readErr) {
-            // Issue #5162: an answer was received but cannot be read, so the api may have applied this terminal.
-            // Inside the unjournaled terminal scope it is classified, never retried. A byte overflow is already
-            // classified (malformed_ack) and a caller abort is not a server answer: neither becomes the unreadable
-            // error. The overflow error is rethrown as is. For a budget abort the error that finally escapes
-            // reportState is the outer catch's budget-check error, not this read error. Accepted boundary: a budget
-            // expiry mid-body releases the selection. The runner sends completed/failed under a MaintenanceBudget only
-            // once an owner cancel was observed, and the api's already-terminal 409 stays authoritative. The request's
-            // own HTTP timeout is not part of `signal`, so a timeout mid-body is classified like any failed body read.
+            // Issue #5162: fetchRaw returned a 200/409, so the api answered and may have applied this terminal.
+            // Inside the matching unjournaled terminal scope, any failure reading that body (stream error, HTTP
+            // timeout, caller abort, budget expiry) is classified as an unreadable answer and never retried: a
+            // fallback `failed` would compete with a send the api already received. A byte overflow keeps its own
+            // class (malformed_ack) and is rethrown as is. Failures before fetchRaw returns the response never reach
+            // this catch and keep the transport path. The outer catch rethrows the unreadable error first, before
+            // its budget check and abort rethrow, so neither can replace the classification.
             const scope = currentUnjournaledTerminalAckScope();
             if (scope === undefined || scope.runId !== runId || scope.status !== body.status ||
-                isResponseBodyOverflow(readErr) || signal?.aborted) throw readErr;
+                isResponseBodyOverflow(readErr)) throw readErr;
             throw new TerminalAckUnreadableError();
           }
           if (fields.staleClaim === true ||

@@ -73,17 +73,15 @@ reserve the outcome is still sent unjournaled, but the answer is no longer taken
 - **Boundary.** The worker classifies the received outcome of one `client.reportState` call,
   after the client's bounded retries and one-shot strict-decode fallback. A thrown
   non-transient 4xx (any 4xx but 408 and 429) is a received refusal; an oversized response
-  body is `malformed_ack`. On the reserve-exhausted send only, a 200/409 whose body read fails
-  after the headers is also `malformed_ack`: unresolved and latched. A scope keyed by (run,
-  submitted status), entered by `sendUnjournaledTerminal`, lets the client raise
-  `TerminalAckUnreadableError` around the body read, before its retry loop and
-  maintenance-budget check, so the terminal is never re-POSTed. A caller abort or a
-  maintenance-budget expiry mid-body is not a server answer: it keeps the transport path, an
-  unclassified throw that releases the selection (the runner sends completed/failed under a
-  maintenance budget only once an owner cancel was observed, and the api's already-terminal 409
-  stays authoritative). The request's own HTTP timeout firing mid-body is a failed body read like
-  any other. The journaled path and every other report are unchanged: an interrupted body there
-  is still retried. Network loss, timeouts and aborts before an answer's headers, and
+  body is `malformed_ack`. On the reserve-exhausted send only, once `fetchRaw` has returned a
+  200/409 `Response`, any failure reading its body (stream error, HTTP timeout, caller abort or
+  maintenance-budget expiry included) is `malformed_ack`: unresolved, selection held. The send
+  was received, so a fallback `failed` would compete with it. A scope keyed by (run, submitted
+  status), entered by `sendUnjournaledTerminal`, lets the client raise
+  `TerminalAckUnreadableError` around the body read, before its retry loop, maintenance-budget
+  check and abort rethrow, so the terminal is never re-POSTed. The journaled path and every
+  other report are unchanged: an interrupted body there is still retried. Failures before
+  `fetchRaw` returns the response (network loss, timeouts and aborts before the headers), and
   5xx/408/429 after the retries, keep the existing transport path, including the fallback
   `failed`.
 - **Classification.** Only a confirming 200 is applied: `{"run": RunDTO}` whose `run.id` names

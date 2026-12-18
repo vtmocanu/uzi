@@ -53,8 +53,8 @@ interface Wire { path: string; body: Record<string, unknown> | null }
 type Line = { level: string; msg: string; [key: string]: unknown };
 
 function apiHarness(
-  answer: (call: number, path: string) => Response | Promise<Response>,
-  opts: { features?: string[]; retrySchedule?: number[] } = {},
+  answer: (call: number, path: string, signal?: AbortSignal | null) => Response | Promise<Response>,
+  opts: { features?: string[]; retrySchedule?: number[]; httpTimeoutMs?: number } = {},
 ) {
   const wires: Wire[] = [];
   const { logger, lines } = recordingLogger();
@@ -62,8 +62,9 @@ function apiHarness(
     fetch: (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const apiPath = new URL(String(input)).pathname;
       wires.push({ path: apiPath, body: init?.body === undefined ? null : JSON.parse(String(init.body)) as Record<string, unknown> });
-      return answer(wires.length, apiPath);
+      return answer(wires.length, apiPath, init?.signal);
     }) as typeof fetch,
+    ...(opts.httpTimeoutMs !== undefined ? { httpTimeoutMs: opts.httpTimeoutMs } : {}),
     sleep: async () => {},
     terminalRetrySchedule: opts.retrySchedule ?? [],
   });
@@ -538,20 +539,67 @@ describe("issue #5162: an answered but unreadable terminal acknowledgement", () 
     }
   });
 
-  it("a caller abort mid-body is not a server answer: the original error propagates, the selection is released", async () => {
+  it("a caller abort mid-body is classified: the send was received, so unresolved malformed_ack, the selection held, a competing failed outstanding", async () => {
     const outbox = await disabledOutbox();
     const controller = new AbortController();
-    const readError = new Error("aborted mid-body");
-    const h = apiHarness(() => new Response(new ReadableStream({ pull(c) { controller.abort(); c.error(readError); } }, { highWaterMark: 0 }), { status: 200 }),
+    const h = apiHarness(() => new Response(new ReadableStream({ pull(c) { controller.abort(); c.error(new Error("aborted mid-body")); } }, { highWaterMark: 0 }), { status: 200 }),
       { retrySchedule: [0, 0] });
     const deps = depsOf(outbox, h);
     const send = (body: StateRequest, signal?: AbortSignal) => h.client.reportState(RUN, body, signal);
+    const result = await journalAndResolveTerminal(deps, { runId: RUN, claimGeneration: GEN, phase: "running", messagesThroughSeq: FENCE, body: completedReport, send, signal: controller.signal });
+    assert.deepEqual(result, { kind: "unresolved", refusal: "malformed_ack" });
+    assert.equal(stateWires(h.wires).length, 1, "one POST");
+    assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), true, "the selection is retained");
+    assert.deepEqual(
+      await journalAndResolveTerminal(deps, { runId: RUN, claimGeneration: GEN, phase: "running", messagesThroughSeq: FENCE, body: failedReport, send }),
+      { kind: "outstanding" });
+    assert.equal(stateWires(h.wires).length, 1, "the competing failed sends nothing");
+  });
+
+  it("a budget that expires mid-body, through journalAndResolveTerminal, is malformed_ack with the selection held", async () => {
+    const outbox = await disabledOutbox();
+    let t = 0;
+    const budget = new MaintenanceBudget(1000, () => t);
+    // The budget really expires (its signal aborts) while the body is being read.
+    const h = apiHarness(() => new Response(new ReadableStream({
+      pull(c) { t = 10_000_000; try { budget.check(); } catch (e) { c.error(e); } },
+    }, { highWaterMark: 0 }), { status: 200 }), { retrySchedule: [0, 0] });
+    const deps = depsOf(outbox, h);
+    const send = (body: StateRequest, signal?: AbortSignal) => h.client.reportState(RUN, body, signal);
+    const result = await MaintenanceBudget.run(budget, () =>
+      journalAndResolveTerminal(deps, { runId: RUN, claimGeneration: GEN, phase: "running", messagesThroughSeq: FENCE, body: completedReport, send }));
+    assert.deepEqual(result, { kind: "unresolved", refusal: "malformed_ack" });
+    assert.throws(() => budget.check(), "the budget really is exhausted");
+    assert.equal(stateWires(h.wires).length, 1, "one POST");
+    assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), true, "the selection is retained");
+  });
+
+  it("an HTTP timeout mid-body with no caller signal is malformed_ack after one POST", async () => {
+    const outbox = await disabledOutbox();
+    const h = apiHarness((_call, _path, signal) => new Response(new ReadableStream({
+      start(c) { signal?.addEventListener("abort", () => c.error(signal.reason), { once: true }); },
+    }, { highWaterMark: 0 }), { status: 200 }), { retrySchedule: [0, 0], httpTimeoutMs: 50 });
+    const deps = depsOf(outbox, h);
+    const send = (body: StateRequest, signal?: AbortSignal) => h.client.reportState(RUN, body, signal);
+    const result = await journalAndResolveTerminal(deps, { runId: RUN, claimGeneration: GEN, phase: "running", messagesThroughSeq: FENCE, body: completedReport, send });
+    assert.deepEqual(result, { kind: "unresolved", refusal: "malformed_ack" });
+    assert.equal(stateWires(h.wires).length, 1, "one POST");
+    assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), true);
+  });
+
+  it("control: a failure before the headers propagates unclassified through journalAndResolveTerminal and releases the selection", async () => {
+    const outbox = await disabledOutbox();
+    let calls = 0;
+    const h = apiHarness(() => { calls++; if (calls === 1) throw new TypeError("fetch failed"); return Response.json(confirming("failed")); });
+    const deps = depsOf(outbox, h);
+    const send = (body: StateRequest, signal?: AbortSignal) => h.client.reportState(RUN, body, signal);
     await assert.rejects(
-      journalAndResolveTerminal(deps, { runId: RUN, claimGeneration: GEN, phase: "running", messagesThroughSeq: FENCE, body: completedReport, send, signal: controller.signal }),
-      (err: unknown) => err === readError);
-    assert.equal(stateWires(h.wires).length, 1);
-    assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), false, "an unclassified throw releases the selection, as before");
-    assert.equal(warnings(h.lines).length, 0);
+      journalAndResolveTerminal(deps, { runId: RUN, claimGeneration: GEN, phase: "running", messagesThroughSeq: FENCE, body: completedReport, send }),
+      { name: "TypeError", message: "fetch failed" });
+    assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), false, "the selection is released");
+    assert.deepEqual(
+      (await journalAndResolveTerminal(deps, { runId: RUN, claimGeneration: GEN, phase: "running", messagesThroughSeq: FENCE, body: failedReport, send })).kind,
+      "handled", "a competing install is no longer deferred as outstanding");
   });
 
   it("client contract: an outer budget check that throws cannot replace the unreadable classification", async () => {
