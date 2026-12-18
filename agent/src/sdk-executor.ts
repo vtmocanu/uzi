@@ -26,7 +26,7 @@ import { PhaseSwitchUnverifiedError } from "./phase-switch-unverified.js";
 import { isParkAnswer, parkRunEnabled, parkRunEligible, PARK_RUN_CONTINUATION } from "./park-run.js";
 import { chunkedTimeout } from "./chunked-timeout.js";
 import { TrustedExecutionRefusal } from "./trusted-execution-refusal.js";
-import { ClaudeCommandLane, GUARDED_LANE_JOIN_MS } from "./claude-command/lane.js";
+import { ClaudeCommandLane, GuardedCommandUnconfirmedError, GUARDED_LANE_JOIN_MS } from "./claude-command/lane.js";
 import { buildGuardedCommandServer } from "./claude-command/server.js";
 import { GUARDED_COMMAND_SERVER, GUARDED_COMMAND_TOOL, shapeGuardedGrants, type UnavailableRole } from "./claude-command/grants.js";
 import type { CapturedMemoryContext } from "./codex/broker.js";
@@ -930,6 +930,8 @@ interface RunDrive {
    *  first-wins carrier (tripCarrier drops it while a switch trip is already held). The in-place
    *  switch needs it: a lane that did not settle is unproven quiescence. */
   laneSettlementFailure?: Error;
+  /** True while the guarded lane belongs to a planning turn, through its quiesce join. */
+  planningLaneTurn?: boolean;
   /** Issue #4201: the shared SDK env object (also the guarded lane's cliEnv); an applied switch
    *  rewrites CLAUDE_CODE_OAUTH_TOKEN in place so the next spawn carries the new token. */
   credentialEnv?: { CLAUDE_CODE_OAUTH_TOKEN?: string };
@@ -2226,7 +2228,13 @@ export class SdkExecutor implements Executor {
           if (!captured) throw new Error("worker memory context is unavailable for this run");
           return captured;
         },
-        tripTurn: (error) => this.tripCarrier(state, error),
+        tripTurn: (error) => {
+          // A poisoned lane will throw the same error at the turn's join. Preserve the planning
+          // wall so that join can record the failure and the wall sink can park without capture.
+          if (state.planningLaneTurn && state.tripReason === REASON_WALL &&
+              error instanceof GuardedCommandUnconfirmedError) return;
+          this.tripCarrier(state, error);
+        },
       });
       mcpServers[GUARDED_COMMAND_SERVER] = buildGuardedCommandServer(lane);
       this.guardLane = lane;
@@ -5891,6 +5899,7 @@ export class SdkExecutor implements Executor {
     try {
       armIdle();
       if (lane) {
+        state.planningLaneTurn = phase === "plan";
         // Issue #2471: capture the worker-memory context for this turn. A capture failure has
         // already tripped the turn with the runner's own stop (the carrier), and rethrows it.
         // Issue #4076: a ctx.signal already spent by a given-up credential switch stays aborted
@@ -6170,6 +6179,8 @@ export class SdkExecutor implements Executor {
           this.laneUnsettled = true;
           // A planning wall still needs to reach its disposition sink. The sink skips capture.
           if (phase !== "plan" || state.tripReason !== REASON_WALL) this.tripCarrier(state, failure);
+        } finally {
+          state.planningLaneTurn = undefined;
         }
       }
     }

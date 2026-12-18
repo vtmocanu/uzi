@@ -25,7 +25,7 @@ import { providerFixture } from "./plan-revision-provider-fixture.js";
 import { freshClaim, gates, newApi, row, send } from "./gate-revision-harness.js";
 import { executeToGate, executeUntilItEnds, sendWallOnceSessionStored } from "./planning-wall-park-flight.js";
 
-import { ClaudeCommandLane } from "../src/claude-command/lane.js";
+import { ClaudeCommandLane, GuardedCommandUnconfirmedError } from "../src/claude-command/lane.js";
 import { SdkExecutor } from "../src/sdk-executor.js";
 import { QUIESCENT } from "./runner-terminal-disk-deferral-fixture.js";
 
@@ -880,18 +880,44 @@ describe("RunRunner — a wall trip during a planning turn (issue #5155)", () =>
     return { claim, fixture, mrCalls, seen };
   }
 
-  for (const [index, outcome] of (["accepted", "uncertain", "refused", "held", "hold refused"] as const).entries()) {
+  for (const [index, outcome] of (["accepted", "uncertain", "refused", "held", "hold refused", "accepted after early poison"] as const).entries()) {
     it(`local planning wall with a failed turn join: ${outcome}`, async t => {
       const fixture = providerFixture("claude", () => ({ hang: true }));
       const executor = fixture.executor;
       assert.ok(executor instanceof SdkExecutor);
-      const failure = new Error("turn-end guarded lane join failed");
+      const earlyPoison = outcome === "accepted after early poison";
+      const failure = earlyPoison
+        ? new GuardedCommandUnconfirmedError("guarded command cleanup could not be confirmed")
+        : new Error("turn-end guarded lane join failed");
+      const poisonOrder: string[] = [];
+      if (failure instanceof GuardedCommandUnconfirmedError) {
+        const beginTurn = ClaudeCommandLane.prototype.beginTurn;
+        t.mock.method(ClaudeCommandLane.prototype, "beginTurn", function (this: ClaudeCommandLane, signal: AbortSignal) {
+          beginTurn.call(this, signal);
+          // The hanging provider exits asynchronously on abort. Poison synchronously so the
+          // real lane trips the executor before the provider exits and the turn joins the lane.
+          signal.addEventListener("abort", () => {
+            poisonOrder.push("wall abort");
+            this["poison"](failure, true);
+            poisonOrder.push("lane tripped");
+          }, { once: true });
+        });
+      }
       const quiesce = ClaudeCommandLane.prototype.quiesce;
       let failedJoin = false;
       let laterJoins = 0;
       t.mock.method(ClaudeCommandLane.prototype, "quiesce", async function (this: ClaudeCommandLane, deadlineMs: number) {
         if (fixture.starts.length === 1 && !failedJoin) {
           failedJoin = true;
+          if (earlyPoison) {
+            try {
+              await quiesce.call(this, deadlineMs);
+            } catch (error) {
+              if (error === failure) poisonOrder.push("join threw the same poison");
+              throw error;
+            }
+            return;
+          }
           throw failure;
         }
         if (failedJoin) laterJoins++;
@@ -905,7 +931,7 @@ describe("RunRunner — a wall trip during a planning turn (issue #5155)", () =>
         claim_generation: 1,
         config: { run_timeout_seconds: 0.1, ...(withHistory ? { completion_contract_version: 1 } : {}) },
       });
-      if (outcome === "accepted") api.modelWallParkRow = true;
+      if (outcome === "accepted" || earlyPoison) api.modelWallParkRow = true;
       else if (outcome === "uncertain") api.setWallParkResponse("paused", 409);
       else api.setWallParkResponse("running", 409, { total: 7200, used: 1, completionAttempts: withHistory ? 1 : 0 });
       api.setCompletionHoldResponse(outcome === "hold refused" ? "running" : "paused", outcome === "hold refused" ? 409 : 200);
@@ -937,7 +963,8 @@ describe("RunRunner — a wall trip during a planning turn (issue #5155)", () =>
 
       assert.equal(fixture.starts.length, 1);
       assert.equal(failedJoin, true);
-      assert.ok(laterJoins > 0, "subsequent lane joins resolved");
+      assert.ok(laterJoins > 0, "subsequent lane joins ran");
+      if (earlyPoison) assert.deepEqual(poisonOrder, ["wall abort", "lane tripped", "join threw the same poison"]);
       assert.equal(api.wallParkRequests.length, 1, `the wall report reached the API (executor error=${String(thrown)})`);
       assert.equal(api.wallParkRequests[0]!.body.head, "");
       assert.equal(api.wallParkRequests[0]!.body.published, false);
@@ -950,6 +977,12 @@ describe("RunRunner — a wall trip during a planning turn (issue #5155)", () =>
       }
       assert.equal(result?.laneUnsettled, true);
       assert.ok(outcome === "held" ? result?.completionHeld : result?.walled);
+      if (earlyPoison) {
+        assert.deepEqual(result?.walled, { reason: "run exceeded its wall-clock timeout" });
+        assert.equal((await client.getRunOwnership(claim.run_id)).status, "paused");
+        assert.equal(api.sessionOf(claim.run_id), "session-1");
+        assert.equal(seen.flight?.preserveSession, true);
+      }
       assert.equal(api.completionHoldRequests.length, withHistory ? 1 : 0);
       if (withHistory) {
         assert.equal(api.completionHoldRequests[0]!.body.head, "");
