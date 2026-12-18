@@ -1,17 +1,30 @@
 // Fake only the provider boundary: both planning drivers and RunRunner stay real.
 import { PassThrough } from "node:stream";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
-import { SdkExecutor, type SdkQueryFn } from "../src/sdk-executor.js";
+import { SdkExecutor, type SdkExecutorOptions, type SdkQueryFn } from "../src/sdk-executor.js";
 import { CodexExecutor, type CodexExecutorDeps } from "../src/codex/codex-executor.js";
 import { selectCodexBinding } from "../src/codex/select.js";
 import type { CodexNotification, CodexTransport } from "../src/codex/transport.js";
 import { client, homeDir } from "./runner-harness.js";
 import { nullLogger } from "./helpers.js";
 
-export type Frame = { plan: string; waitFor?: Promise<unknown> } | { ask: true } | { failure: true } | { done: true } | { prose: string };
+/** `hang` (Claude only): the turn announces its session, then stays open until the executor aborts it, as a turn
+ *  still running when the run's wall (a `wall` pause) fires. It never plans, so the executor sees a trip, not a result. */
+export type Frame = { plan: string; waitFor?: Promise<unknown> } | { ask: true } | { failure: true } | { done: true } | { prose: string } | { hang: true };
 export interface Start { prompt: string; resume?: string; threadId?: string }
+
+/** Resolve once `signal` aborts (at once when it already has). A ref'd interval keeps the event loop alive meanwhile,
+ *  so an unref'd watchdog timer in the code under test still fires. */
+function untilAborted(signal: AbortSignal): Promise<void> {
+  return new Promise<void>(resolve => {
+    if (signal.aborted) return resolve();
+    const keepAlive = setInterval(() => {}, 1_000);
+    signal.addEventListener("abort", () => { clearInterval(keepAlive); resolve(); }, { once: true });
+  });
+}
+
 export function providerFixture(harness: "claude" | "codex", script: (n: number) => Frame, sessionless = false,
-  options: { subscription?: boolean; deps?: Partial<CodexExecutorDeps> } = {}) {
+  options: { subscription?: boolean; deps?: Partial<CodexExecutorDeps>; executorOptions?: Partial<SdkExecutorOptions> } = {}) {
   const starts: Start[] = [];
   const credential = options.subscription
     ? { auth_mode: "subscription" as const, access_token: "fixture-key", capability: "fixture-cap",
@@ -25,7 +38,10 @@ export function providerFixture(harness: "claude" | "codex", script: (n: number)
       starts.push({ prompt, resume: params.options.resume });
       const f = frame();
       const session_id = sessionless ? undefined : `session-${starts.length}`;
-      if ("failure" in f) {
+      if ("hang" in f) {
+        yield { type: "assistant", session_id, message: { content: [{ type: "text", text: "still planning" }] } } as unknown as SDKMessage;
+        await untilAborted(params.options.abortController!.signal);
+      } else if ("failure" in f) {
         yield { type: "result", subtype: "success", is_error: true, api_error_status: 429,
           terminal_reason: "api_error", result: "API Error: 429", session_id } as SDKMessage;
       } else {
@@ -38,6 +54,7 @@ export function providerFixture(harness: "claude" | "codex", script: (n: number)
     return { starts, credential, executor: new SdkExecutor(nullLogger(), homeDir, {
       queryFn, emptyTurnBackoffBaseMs: 1, emptyTurnMaxRetries: 1,
       installDeps: async () => ({ results: [], truncated: false }),
+      ...options.executorOptions,
     }) };
   }
   const transport = new RevisionTransport(starts, frame);
@@ -94,6 +111,7 @@ class RevisionTransport implements CodexTransport {
       this.push({ kind: "turn_started", method: "turn/started", threadId: "th-revision", turnId: "tn-revision",
         params: { threadId: "th-revision", turn: { id: "tn-revision" } } });
       const f = this.frame();
+      if ("hang" in f) throw new Error("the hang frame is Claude-only: this fake Codex transport has no turn to abort");
       const deliver = (): void => {
         const status = "failure" in f ? "failed" : "completed";
         if ("prose" in f) this.push({ kind: "activity", method: "item/completed",

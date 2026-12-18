@@ -26,7 +26,7 @@ import { PhaseSwitchUnverifiedError } from "./phase-switch-unverified.js";
 import { isParkAnswer, parkRunEnabled, parkRunEligible, PARK_RUN_CONTINUATION } from "./park-run.js";
 import { chunkedTimeout } from "./chunked-timeout.js";
 import { TrustedExecutionRefusal } from "./trusted-execution-refusal.js";
-import { ClaudeCommandLane, GUARDED_LANE_JOIN_MS } from "./claude-command/lane.js";
+import { ClaudeCommandLane, GuardedCommandUnconfirmedError, GUARDED_LANE_JOIN_MS } from "./claude-command/lane.js";
 import { buildGuardedCommandServer } from "./claude-command/server.js";
 import { GUARDED_COMMAND_SERVER, GUARDED_COMMAND_TOOL, shapeGuardedGrants, type UnavailableRole } from "./claude-command/grants.js";
 import type { CapturedMemoryContext } from "./codex/broker.js";
@@ -41,7 +41,7 @@ import type {
   SpawnOptions,
 } from "@anthropic-ai/claude-agent-sdk";
 import { buildCIEvidenceServer, CI_EVIDENCE_SERVER, ciEvidencePrompt, withCIEvidenceAgents } from "./ci-evidence-tools.js";
-import type { Executor, ExecutorResult, InPlaceSwitchSite, RunContext, SecretRemediationDecision, WallParkOutcome } from "./executor.js";
+import type { Executor, ExecutorResult, InPlaceSwitchSite, RunContext, SecretRemediationDecision, WallParkOutcome, WallParkRefresh } from "./executor.js";
 import type { Logger } from "./log.js";
 import { leadEffortIsBuiltin, resolveLeadRequest, type LeadRequest, type PhaseEntry } from "./lead-config-report.js";
 import { toLeadObservation } from "./runtime-observation.js";
@@ -398,6 +398,27 @@ class EventFreeStreamError extends Error {
 }
 
 /**
+ * Issue #5155: the planning phase stopped at the run's wall-clock limit (the capture-first wall park took
+ * or was undeliverable, or the refused park routed to the completion hold). Private transport only: it
+ * passes through runThroughSwitch, the revision catch and the human-defer finally, and phasePlanGate
+ * catches it exactly once, turning it into the ExecutorResult the runner reads (`walled` or
+ * `completionHeld`). It never reaches a caller outside this file.
+ */
+class PlanningWallStop extends Error {
+  constructor(
+    readonly stop: ({ walled: { reason: string } } | { completionHeld: { reason: string } }) &
+      Pick<ExecutorResult, "laneUnsettled">,
+  ) {
+    super("planning stopped at the wall-clock limit");
+    this.name = "PlanningWallStop";
+  }
+}
+
+/** Issue #5155: the slack added to the server's remaining wall after a REFUSED planning wall park, for
+ *  whole-second rounding and the deadline race (the Codex REDRIVE_RACE_ALLOWANCE_MS). */
+const PLANNING_REDRIVE_ALLOWANCE_MS = 5 * 1000;
+
+/**
  * Issue #3137: build the owner follow-up batch for an ordinary turn. In-memory `queuedOwner`
  * entries (follow-ups an interactive park received while the slot was held) go first, in
  * order, under the same rune cap and oversized-first rule as SteeringChannel.pullFollowUps.
@@ -654,6 +675,10 @@ export interface SdkExecutorOptions {
    *  {@link EMPTY_TURN_MAX_RETRIES}; finite nonnegative overrides are floored,
    *  with zero disabling in-process retries. Invalid values use the default. */
   emptyTurnMaxRetries?: number;
+  /** Issue #5155: the slack added to the server's remaining wall when a REFUSED planning wall park re-arms
+   *  the run wall. Default {@link PLANNING_REDRIVE_ALLOWANCE_MS}; finite nonnegative overrides only, so a
+   *  test drives the floor in milliseconds. */
+  redriveAllowanceMs?: number;
   /** issue #3179: the sleep each between-retry backoff slice awaits (default `sleep`). Tests
    *  inject one to observe entry into the backoff and control time without real waits. */
   emptyTurnSleep?: (ms: number) => Promise<void>;
@@ -905,6 +930,8 @@ interface RunDrive {
    *  first-wins carrier (tripCarrier drops it while a switch trip is already held). The in-place
    *  switch needs it: a lane that did not settle is unproven quiescence. */
   laneSettlementFailure?: Error;
+  /** True while the guarded lane belongs to a planning turn, through its quiesce join. */
+  planningLaneTurn?: boolean;
   /** Issue #4201: the shared SDK env object (also the guarded lane's cliEnv); an applied switch
    *  rewrites CLAUDE_CODE_OAUTH_TOKEN in place so the next spawn carries the new token. */
   credentialEnv?: { CLAUDE_CODE_OAUTH_TOKEN?: string };
@@ -928,6 +955,8 @@ interface RunDrive {
   currentAbort?: AbortController;
   currentChild: { pid?: number };
   wallRemainingMs: number;
+  /** Owner-requested planning revisions suspend the worker's wall clock across all their rounds. */
+  wallExempt: boolean;
   wallArmedAt?: number;
   wallTimer?: ReturnType<typeof chunkedTimeout>;
   /** issue #1888: the run selected at least one skill, so a skills plugin that reports load
@@ -1075,6 +1104,10 @@ interface DriveState {
    *  session-less revise prompt (so the first implement prompt must not carry it again). */
   decisionsMemoPlaced?: boolean;
   budget?: { asked: number };
+  /** Issue #5155: set by phasePlanGate when the PLANNING phase stopped at the wall (a `walled` or
+   *  `completionHeld` result). run()'s finally keeps such a result when the guarded lane's run-end join
+   *  fails, instead of replacing it with the join failure; no implement-loop result ever sets it. */
+  planningStop?: boolean;
 }
 
 /** issue #3181: a reap whose joins outlived the maintenance budget: nothing was proven, so it is incomplete. */
@@ -1190,6 +1223,8 @@ export class SdkExecutor implements Executor {
   /** issue #1197 (D-RC2b): bounded in-process re-drive count for a positively-empty
    *  turn before escalating to {@link TransientRecoveryError}. Injectable for tests. */
   private readonly emptyTurnMaxRetries: number;
+  /** Issue #5155: the allowance a refused planning wall park adds to the server's remaining wall. */
+  private readonly redriveAllowanceMs: number;
   /** Every pid spawned across the current run's turns, for the done-path reap
    *  (a CLI that died from a foreign signal is removed at resume time, once its group
    *  is confirmed gone, issue #1656).
@@ -1296,6 +1331,12 @@ export class SdkExecutor implements Executor {
         && opts.emptyTurnMaxRetries >= 0
         ? Math.floor(opts.emptyTurnMaxRetries)
         : EMPTY_TURN_MAX_RETRIES;
+    this.redriveAllowanceMs =
+      typeof opts.redriveAllowanceMs === "number"
+        && Number.isFinite(opts.redriveAllowanceMs)
+        && opts.redriveAllowanceMs >= 0
+        ? opts.redriveAllowanceMs
+        : PLANNING_REDRIVE_ALLOWANCE_MS;
     // The Claude adapter carries the SDK-aware run-lane behavior (decode, process
     // ownership, context read, terminal). All its deps are construction-available.
     this.harness = new ClaudeHarness({
@@ -1744,10 +1785,21 @@ export class SdkExecutor implements Executor {
         // never evicts the warm-start cache. Best-effort, uid-aware (PRD #1809 M3).
         if (drive.provisionDir) await removeProvisionDir(drive.provisionDir, this.log);
         this.unprotectAllCliRoots();
-        if (laneFailure !== undefined && summaryResult !== undefined) rethrow(laneFailure);
-        // The run is already throwing: the original error stands, the join failure is only logged.
-        if (laneFailure !== undefined) {
-          this.log.warn("guarded command lane join failed while the run was already failing", { error: errMessage(laneFailure) });
+        // Issue #5155: a PLANNING stop at the wall (parked, undeliverable or held) is already durable on the
+        // server or retained by the runner; replacing it with this failure would send the flight to the
+        // generic failure arm and strand the run. Keep the stop and tell the runner the lane did not settle
+        // (ExecutorResult.laneUnsettled). The try's own return carries this same object. Every other result,
+        // including each implement-loop `walled` or `completionHeld`, still rethrows below (issue #2471).
+        if (laneFailure !== undefined && drive.planningStop === true && summaryResult !== undefined &&
+            (summaryResult.walled !== undefined || summaryResult.completionHeld !== undefined)) {
+          this.log.warn("guarded command lane join failed after a planning stop; keeping the stop", { error: errMessage(laneFailure) });
+          summaryResult.laneUnsettled = true;
+        } else {
+          if (laneFailure !== undefined && summaryResult !== undefined) rethrow(laneFailure);
+          // The run is already throwing: the original error stands, the join failure is only logged.
+          if (laneFailure !== undefined) {
+            this.log.warn("guarded command lane join failed while the run was already failing", { error: errMessage(laneFailure) });
+          }
         }
       }
     } finally {
@@ -2176,7 +2228,13 @@ export class SdkExecutor implements Executor {
           if (!captured) throw new Error("worker memory context is unavailable for this run");
           return captured;
         },
-        tripTurn: (error) => this.tripCarrier(state, error),
+        tripTurn: (error) => {
+          // A poisoned lane will throw the same error at the turn's join. Preserve the planning
+          // wall so that join can record the failure and the wall sink can park without capture.
+          if (state.planningLaneTurn && state.tripReason === REASON_WALL &&
+              error instanceof GuardedCommandUnconfirmedError) return;
+          this.tripCarrier(state, error);
+        },
       });
       mcpServers[GUARDED_COMMAND_SERVER] = buildGuardedCommandServer(lane);
       this.guardLane = lane;
@@ -2327,6 +2385,7 @@ export class SdkExecutor implements Executor {
       noteProviderEffort,
       currentChild: {},
       wallRemainingMs: initialWallMs,
+      wallExempt: false,
       ...(ctx.codeCrossCheckGate && ctx.codeCrossCheckRepairActive && ctx.codeCrossCheckRepair && ctx.reportCrossCheckDispositions && ctx.claimGeneration ? {
         refreshCodeCrossCheckTools: async () => {
           const row = await ctx.codeCrossCheckRepair!();
@@ -2476,6 +2535,22 @@ export class SdkExecutor implements Executor {
    * finally exactly as before the split.
    */
   private async phasePlanGate(
+    ctx: RunContext,
+    drive: DriveState,
+  ): Promise<ExecutorResult | undefined> {
+    try {
+      return await this.planGateAndRevisions(ctx, drive);
+    } catch (error) {
+      // Issue #5155: the one place a planning-phase wall stop leaves the plan gate. It becomes the
+      // ExecutorResult the runner reads (`walled`, or `completionHeld` from a refused park's hold) and marks
+      // the drive, so run()'s finally keeps it if the guarded lane's run-end join fails.
+      if (!(error instanceof PlanningWallStop)) throw error;
+      drive.planningStop = true;
+      return { branch: ctx.branch, ...error.stop };
+    }
+  }
+
+  private async planGateAndRevisions(
     ctx: RunContext,
     drive: DriveState,
   ): Promise<ExecutorResult | undefined> {
@@ -2902,7 +2977,8 @@ export class SdkExecutor implements Executor {
         } else if (resumeAtGate) {
           // Issue #4158: a retained same-gate handoff already re-presented this gate and took its approve, so no
           // "re-presenting" status is emitted: nothing is re-presented here.
-          if (ctx.resumedGateVerdict === undefined) ctx.emit({
+          // After a planning wall park the runner already explained the fresh gate re-presentation.
+          if (ctx.resumedGateVerdict === undefined && !ctx.planningWallFresh) ctx.emit({
             kind: "status",
             agent: "worker",
             payload: {
@@ -2951,7 +3027,7 @@ export class SdkExecutor implements Executor {
           const planStep = await this.runThroughSwitch(ctx, state, async () => {
             await reportPlanSource();
             try {
-              return await this.drivePlanningTurn(ctx, baseConfig, planResume, planPrompt, state, idleMs, budget, false, planSessionless);
+              return await this.drivePlanningTurn(ctx, baseConfig, planResume, planPrompt, drive, idleMs, budget, false, planSessionless);
             } catch (err) {
               if (err instanceof CredentialSwitchSignal && planResume === undefined) planResume = state.lastTurnSessionId;
               throw err;
@@ -3122,8 +3198,17 @@ export class SdkExecutor implements Executor {
             if (!isCIFix && !isSelfImprove && announceDecisionsMemo(ctx)) decisionsMemoPlaced = true;
             return `${planPrompt}\n\n${advice}`;
           };
-          const runRevisionTurn = () =>
-            this.drivePlanningTurn(ctx, baseConfig, resumeId, revisePrompt, state, idleMs, budget, !automatic, revisionSessionless);
+          const humanRevision = !automatic;
+          const runRevisionTurn = async () => {
+            state.wallExempt = humanRevision;
+            try {
+              return await this.drivePlanningTurn(
+                ctx, baseConfig, resumeId, revisePrompt, drive, idleMs, budget, humanRevision, revisionSessionless,
+              );
+            } finally {
+              state.wallExempt = false;
+            }
+          };
           // Issue #4806: a HUMAN revision keeps its defer window open from before the planning turn (including its
           // ask_user sub-park) until the revised gate is confirmed published and its revise settled, so no switch
           // trips between the turn and the revised gate. The runner closes it early through releaseSwitchDefer;
@@ -5392,17 +5477,21 @@ export class SdkExecutor implements Executor {
     config: ClaudeTurnConfig,
     resumeId: string | undefined,
     prompt: string,
-    state: RunDrive,
+    drive: DriveState,
     idleMs: number,
     budget: { asked: number },
     humanRevision = false,
     // Issue #5065: the session-less rebuild of `prompt`; forwarded only while the turn still carries `prompt`.
     sessionlessPrompt?: () => string | undefined,
   ): Promise<TurnResult & { plan: string }> {
+    const state = drive.state;
     // issue #2213: a quarantined worker stops at the planning boundary, before the prompt is used;
     // the queryFn call-site gate remains the guarantee.
     assertResidueQuarantineOpen("provider_turn");
     let turnPrompt = prompt;
+    // Issue #5155: the server's completion attempts as a REFUSED planning wall park reported them. Local to
+    // this call; the implement loop keeps its own instance.
+    const history = new CompletionHistory();
     // Bounded independently of the park cap. The cap bounds how many times we ASK;
     // this bounds how many times we re-plan, which also covers the rounds where the
     // question could NOT be asked (cap spent, or askUser unwired) and the lead was
@@ -5421,8 +5510,18 @@ export class SdkExecutor implements Executor {
       // NON-empty turn that neither planned nor asked still falls through to
       // REASON_NO_PLAN, so un-gated work is never pushed (contract preserved).
       let turn: TurnResult;
+      // Issue #5155: whether a provider turn was dispatched in THIS round, so a refused wall park re-drives on
+      // that turn's session and a park before any dispatch leaves `resumeId` as it was.
+      let dispatched = false;
       try {
         if (humanRevision) await ctx.beforePlanRevisionTurn?.();
+        // Issue #5155 (PRD #1497 M2, "a re-claim with pause_pending + wall parks before the first turn"): a
+        // wall request already pending parks BEFORE the provider is asked, in every planning round. An
+        // active owner revision usually reaches the same park through the hook above (its control check
+        // throws PauseNowSignal, classified in the catch). A refusal clears the wall mode; the round then
+        // dispatches once. With no seam wired this falls through to dispatch, as before.
+        if (ctx.pauseModeRequested?.() === "wall") await this.routePlanningWall(ctx, drive, history);
+        dispatched = true;
         turn = await this.driveTurnWithEmptyRecovery(
           ctx, config, "plan", resumeId, turnPrompt, state, idleMs,
           undefined, undefined, undefined,
@@ -5431,14 +5530,28 @@ export class SdkExecutor implements Executor {
       } catch (error) {
         if (humanRevision && error instanceof TransientRecoveryError && error.providerOrigin && ctx.retryPlanRevisionTurn) {
           resumeId = error.sessionId;
-          try {
-            // The runner hook owns backoff and control checks; this redrive adds no retry cap
-            // or wall-budget reset and keeps the current clarification/prose recovery state.
-            await ctx.retryPlanRevisionTurn(error);
-          } catch (control) {
-            if (control instanceof PlanRevisionReplacedError) control.sessionId = resumeId;
-            throw control;
+          for (;;) {
+            try {
+              // The runner hook owns backoff and control checks; this redrive adds no retry cap
+              // or wall-budget reset and keeps the current clarification/prose recovery state.
+              await ctx.retryPlanRevisionTurn(error);
+              break;
+            } catch (control) {
+              if (control instanceof PlanRevisionReplacedError) control.sessionId = resumeId;
+              // Issue #5155: a wall request that rejected the hook is a wall trip like any other. A refused
+              // park re-enters the SAME hook with the same cause, which keeps its re-drive count, its
+              // notice and its backoff; every other rejection is rethrown unchanged.
+              if (this.isWallTrip(ctx, control) && await this.routePlanningWall(ctx, drive, history) === "redrive") continue;
+              throw control;
+            }
           }
+          continue;
+        }
+        // Issue #5155: the worker's own wall timer or a `wall` pause stopped the turn (or the revision hook's
+        // control check). The park applies to every planning round; a refusal means the owner extended, so
+        // the same prompt is re-driven on the session this round's turn ran.
+        if (this.isWallTrip(ctx, error) && await this.routePlanningWall(ctx, drive, history) === "redrive") {
+          if (dispatched) resumeId = state.lastTurnSessionId ?? resumeId;
           continue;
         }
         if (error instanceof PlanRevisionReplacedError) error.sessionId = resumeId;
@@ -5486,6 +5599,109 @@ export class SdkExecutor implements Executor {
       state.planAnswerGiven = true;
       turnPrompt = buildPlanAfterAnswerPrompt(verdict.followUp);
     }
+  }
+
+  /**
+   * Issue #5155: whether `error` is a wall trip in the PLANNING phase: the worker's own wall timer
+   * (REASON_WALL), or the sweeper's / owner's `wall` pause that aborted the turn or rejected a plan
+   * revision hook's control check (a PauseNowSignal while the sticky mode is `wall`). A `now` or `disk`
+   * pause, a cancel and every other error are not wall trips and propagate unchanged.
+   */
+  private isWallTrip(ctx: RunContext, error: unknown): boolean {
+    return (error instanceof Error && error.message === REASON_WALL) ||
+      (error instanceof PauseNowSignal && ctx.pauseModeRequested?.() === "wall");
+  }
+
+  /**
+   * Issue #5155 (PRD #1497 M2 for the planning phase): the capture-first wall park for a wall trip, or a
+   * `wall` request already pending, before or during a PLANNING turn. The plan gate holds the run at
+   * `awaiting_approval`, never a wall-parkable `running`, so until now a planning wall trip was terminal.
+   *
+   * Returns `"unwired"` when no seam is wired (stub/test executors): the caller keeps the legacy behaviour,
+   * rethrowing the trip or, for a pending request, dispatching as before. Returns `"redrive"` when the server
+   * REFUSED the park because the owner extended the run in the request-then-park window: the run wall is
+   * re-armed (an extension counts once, see {@link rearmWallAfterRefusal}), the sticky wall mode is cleared
+   * and the caller re-drives the same prompt. Every other outcome throws:
+   *  - `parked` / `undeliverable`: {@link PlanningWallStop} carrying `walled` (both keep clone and HOME and
+   *    send no terminal report, as in the implement loop);
+   *  - `cancelled`, a sticky cancel, a terminal lifecycle fence: the cancel error;
+   *  - a refusal that proves earlier completion attempts under the interlock: {@link PlanningWallStop}
+   *    carrying `completionHeld`, or `walled` when the sink refused the hold (no re-drive either way);
+   *  - a `disk` stop, a pending `now` pause (PauseNowSignal) or a pending credential switch
+   *    (CredentialSwitchSignal): the newer control wins and is raised for its own handling;
+   *  - a guarded command lane that did not settle: its failure, since no later turn could run a command.
+   *
+   * No pre-park completion check: the server refuses a wall park once completion attempts exist.
+   */
+  private async routePlanningWall(
+    ctx: RunContext,
+    drive: DriveState,
+    history: CompletionHistory,
+  ): Promise<"redrive" | "unwired"> {
+    if (!ctx.parkForWall) return "unwired";
+    const state = drive.state;
+    // The precedence every other post-await check uses: terminal fence, sticky cancel, disk stop.
+    this.throwIfTerminal(ctx);
+    if (ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
+    throwIfDiskStop(ctx);
+    const settlement = state.laneSettlementFailure ? { laneUnsettled: true } : {};
+    const outcome = await this.parkForWall(ctx, { completedCount: 0, ...settlement });
+    if (outcome === undefined) return "unwired";
+    if (outcome === "parked" || outcome === "undeliverable") {
+      throw new PlanningWallStop({ walled: { reason: REASON_WALL }, ...settlement });
+    }
+    if (outcome === "cancelled") throw new Error(REASON_CANCELLED);
+    // "refused": the owner extended. A sticky cancel that raced the park wins over the extension.
+    if (ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
+    const refresh = ctx.takeWallParkRefresh?.();
+    history.observe(refresh?.completionAttempts);
+    if (ctx.completionInterlock && history.priorAttempt) {
+      throw new PlanningWallStop(
+        await this.routeSummaryHold(ctx, REASON_WALL, true, { allowDegradedCapture: true, ...settlement })
+          ? { completionHeld: { reason: REASON_WALL }, ...settlement }
+          : { walled: { reason: REASON_WALL }, ...settlement });
+    }
+    this.rearmWallAfterRefusal(drive, refresh);
+    ctx.clearWallMode?.();
+    this.throwIfTerminal(ctx);
+    if (ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
+    this.clearTrip(state);
+    throwIfDiskStop(ctx);
+    this.settlePauseSignal(ctx, state);
+    // A newer owner `now` pause (clearWallMode keeps it) or a credential switch that landed during the park
+    // round-trip is handled before another provider turn. A switch inside a revision's defer window is not
+    // pending by design (steering holds it) and is re-delivered when the window closes.
+    if (ctx.pauseModeRequested?.() === "now") throw new PauseNowSignal();
+    if (ctx.credentialSwitchPending?.()) throw new CredentialSwitchSignal();
+    // A `wall` pause keeps its first-wins trip over a failed lane join, so clearTrip above does not raise it.
+    // The lane refuses every command from here on: stop instead of asking the provider again.
+    if (state.laneSettlementFailure) throw state.laneSettlementFailure;
+    return "redrive";
+  }
+
+  /**
+   * Issue #5155: re-arm the run wall after a REFUSED planning wall park, so an extension counts exactly once
+   * across planning and implementation. A served total above `drive.maxServedWallMs` lifts the wall by the
+   * delta and is WRITTEN BACK to the high-water mark, which phaseRunLoop starts from: its own upward-only
+   * lift then applies only a larger total. With both server totals the wall becomes the server's own
+   * remaining time (total - used, both server-derived, so no cross-host clock comparison), at least the
+   * rounding/race allowance; with none it is at least one claim-time wall (the pre-#1600 re-arm). No
+   * `running` report is sent for this: the row is `awaiting_approval` and would refuse it.
+   */
+  private rearmWallAfterRefusal(drive: DriveState, refresh: WallParkRefresh | undefined): void {
+    const state = drive.state;
+    const total = refresh?.totalSeconds;
+    const used = refresh?.usedSeconds;
+    if (typeof total === "number") {
+      const servedMs = total * 1000;
+      if (servedMs > drive.maxServedWallMs) {
+        state.wallRemainingMs += servedMs - drive.maxServedWallMs;
+        drive.maxServedWallMs = servedMs;
+      }
+    }
+    state.wallRemainingMs = typeof total === "number" && typeof used === "number"
+      ? Math.max((total - used) * 1000, this.redriveAllowanceMs)
+      : Math.max(state.wallRemainingMs, drive.initialWallMs);
   }
 
   /**
@@ -5683,6 +5899,7 @@ export class SdkExecutor implements Executor {
     try {
       armIdle();
       if (lane) {
+        state.planningLaneTurn = phase === "plan";
         // Issue #2471: capture the worker-memory context for this turn. A capture failure has
         // already tripped the turn with the runner's own stop (the carrier), and rethrows it.
         // Issue #4076: a ctx.signal already spent by a given-up credential switch stays aborted
@@ -5960,7 +6177,10 @@ export class SdkExecutor implements Executor {
           // trip and would otherwise lose this failure.
           state.laneSettlementFailure ??= failure;
           this.laneUnsettled = true;
-          this.tripCarrier(state, failure);
+          // A planning wall still needs to reach its disposition sink. The sink skips capture.
+          if (phase !== "plan" || state.tripReason !== REASON_WALL) this.tripCarrier(state, failure);
+        } finally {
+          state.planningLaneTurn = undefined;
         }
       }
     }
@@ -5972,7 +6192,7 @@ export class SdkExecutor implements Executor {
     // With no events seen, resumableSessionId() is the requested resume id.
     if (!sawTerminal && eventsSeen === 0) throw new EventFreeStreamError(resumableSessionId());
     if (sawTerminal && terminal?.outcome === "success" && processedEvents > 0 &&
-        !ctx.cancelRequested?.() && !ctx.terminalLifecycleSignal?.aborted && state.wallRemainingMs > 0) {
+        !ctx.cancelRequested?.() && !ctx.terminalLifecycleSignal?.aborted && (state.wallExempt || state.wallRemainingMs > 0)) {
       await ctx.onModelTurnSettled?.(processedEvents);
     }
     return result;
@@ -6136,7 +6356,7 @@ export class SdkExecutor implements Executor {
             const confirmed = pid !== undefined && (await this.reapDeadCliGroup(state, pid));
             // The wall is disarmed between turns, so a budget spent during the poll is noticed
             // here; it and any cancel/pause trip win over both branches.
-            if (!state.tripReason && state.wallRemainingMs <= 0) state.tripReason = REASON_WALL;
+            if (!state.tripReason && !state.wallExempt && state.wallRemainingMs <= 0) state.tripReason = REASON_WALL;
             if (state.tripReason) throw this.tripError(state);
             if (pid === undefined || !confirmed) {
               this.log.warn("agent CLI died from a foreign signal; its process group is not confirmed gone, not resuming", {
@@ -6246,11 +6466,11 @@ export class SdkExecutor implements Executor {
       // A real cancel/idle/wall trip WINS and keeps its existing outcome — throw it
       // FIRST, before any backoff or re-drive, so it is never reclassified as recovery.
       if (state.tripReason) throw this.tripError(state);
-      // Budget-accounted, cancel-safe backoff — SKIPPED when the wall is already spent
+      // Cancel-safe backoff — charged turns skip it when the wall is already spent
       // (let the next driveTurn's armWall trip REASON_WALL; budget exhaustion is NEVER
       // a recovery trigger). Increasing per attempt; small (seconds) — the long backoff
       // is the server-owned recovery_wait park.
-      if (state.wallRemainingMs > 0) {
+      if (state.wallExempt || state.wallRemainingMs > 0) {
         await this.emptyTurnBackoff(state, this.emptyTurnBackoffBaseMs * attempt);
       }
       // A truthful feed notice each attempt, right before the re-drive: provider-aware
@@ -6392,14 +6612,14 @@ export class SdkExecutor implements Executor {
    */
   private async reapDeadCliGroup(state: RunDrive, pgid: number): Promise<boolean> {
     // Started before the kill: the group kill is synchronous and, under the split, a spawnSync
-    // of setpriv, so its own time is charged to the wall too.
+    // of setpriv. Include it in the elapsed time for charged turns.
     const started = Date.now();
     try {
       this.killCliGroup(pgid);
       for (;;) {
         // A trip (cancel, pause) landing mid-poll, or the wall budget running out during it,
         // ends it; the caller throws the trip / wall outcome.
-        if (state.tripReason || state.wallRemainingMs - (Date.now() - started) <= 0) return false;
+        if (state.tripReason || (!state.wallExempt && state.wallRemainingMs - (Date.now() - started) <= 0)) return false;
         const present = this.cliGroupPresent(pgid);
         if (present === false) return true;
         if (present === undefined) return false;
@@ -6407,16 +6627,14 @@ export class SdkExecutor implements Executor {
         await sleep(CLI_GROUP_REAP_POLL_MS);
       }
     } finally {
-      state.wallRemainingMs -= Date.now() - started;
+      if (!state.wallExempt) state.wallRemainingMs -= Date.now() - started;
     }
   }
 
   /**
-   * issue #1197 (D-RC2b): the between-retry backoff — a cancel-safe, budget-accounted
-   * sleep. Sleeps in short slices so a cancel is observed (thrown) and the wall debited
-   * promptly rather than only at the end of a multi-second wait. Returns early the
-   * moment the wall is spent, so budget exhaustion falls through to the next turn's
-   * armWall (REASON_WALL) rather than continuing to wait.
+   * Issue #1197 (D-RC2b): sleep in short slices to observe cancellation promptly.
+   * For charged turns, debit each slice and stop waiting when the wall is spent so
+   * the next turn's armWall can trip REASON_WALL.
    */
   private async emptyTurnBackoff(state: RunDrive, totalMs: number): Promise<void> {
     let remaining = totalMs;
@@ -6427,7 +6645,7 @@ export class SdkExecutor implements Executor {
       if (state.tripReason) throw this.tripError(state);
       // Budget already exhausted → stop sleeping and let the NEXT driveTurn's armWall
       // trip REASON_WALL. Never convert budget exhaustion into recovery.
-      if (state.wallRemainingMs <= 0) return;
+      if (!state.wallExempt && state.wallRemainingMs <= 0) return;
       const slice = Math.min(EMPTY_TURN_BACKOFF_SLICE_MS, remaining);
       const before = Date.now();
       await this.emptyTurnSleep(slice);
@@ -6436,7 +6654,7 @@ export class SdkExecutor implements Executor {
       // Debit the ACTUAL elapsed time (mirrors disarmWall) so the subsequent turn's
       // armWall sees the true remaining budget; the wall is disarmed between turns, so
       // this backoff is the only place the between-turns wait is charged.
-      state.wallRemainingMs -= Date.now() - before;
+      if (!state.wallExempt) state.wallRemainingMs -= Date.now() - before;
       remaining -= slice;
     }
     if (state.tripReason) throw this.tripError(state);
@@ -6450,7 +6668,7 @@ export class SdkExecutor implements Executor {
    * caller latches pausedAt and breaks; false ⇒ the caller CONTINUES the run (a failed publish,
    * or an executor with no parkForPause wired — the stub/tests, where a pause is inert).
    */
-  private async routeSummaryHold(ctx: RunContext, reason: string, attempted: boolean, options?: { allowDegradedCapture?: boolean }): Promise<boolean> {
+  private async routeSummaryHold(ctx: RunContext, reason: string, attempted: boolean, options?: Parameters<NonNullable<RunContext["enterCompletionHold"]>>[1]): Promise<boolean> {
     if (attempted && ctx.enterCompletionHold) await this.closeAndSettlePlanSummary();
     const held = await routeCompletionHold(ctx, reason, attempted, options);
     if (ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
@@ -6488,7 +6706,7 @@ export class SdkExecutor implements Executor {
    */
   private async parkForWall(
     ctx: RunContext,
-    at: { completedCount: number; total?: number },
+    at: Parameters<NonNullable<RunContext["parkForWall"]>>[0],
   ): Promise<WallParkOutcome | undefined> {
     ctx.emit({
       kind: "steer_ack",
@@ -6610,7 +6828,7 @@ export class SdkExecutor implements Executor {
 
   /** Arm the wall-clock budget for the active turn (paused across the gate). */
   private armWall(state: RunDrive): void {
-    if (state.wallTimer) return;
+    if (state.wallExempt || state.wallTimer) return;
     if (state.wallRemainingMs <= 0) {
       this.trip(state, REASON_WALL);
       return;

@@ -8,7 +8,10 @@ import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { SdkExecutor, type SdkQueryFn } from "../src/sdk-executor.js";
 import type { RunContext, WallParkOutcome } from "../src/executor.js";
 import type { PlanVerdict } from "../src/steering.js";
-import { PauseNowSignal } from "../src/steering.js";
+import { CredentialSwitchSignal, PauseNowSignal, SteeringChannel } from "../src/steering.js";
+import type { WorkerClient } from "../src/client.js";
+import { DiskParkSignal } from "../src/cache-cap.js";
+import { EvalTrialError } from "../src/eval-trial.js";
 import { nonexistentWorktreeFactory, nullLogger } from "./helpers.js";
 
 /**
@@ -113,7 +116,7 @@ interface Spies {
   parkForWallOutcome: WallParkOutcome;
   enterCompletionHoldCalls: string[];
   clearWallModeCalls: number;
-  mode: { value: "milestone" | "now" | "wall" | null };
+  mode: { value: "milestone" | "now" | "wall" | "disk" | null };
 }
 
 function makeCtx(overrides: Partial<RunContext> = {}): { ctx: RunContext; spies: Spies } {
@@ -692,5 +695,550 @@ describe("M3 finite allowance wall redrive", () => {
     assert.deepEqual(acks, outcome === "refused" ? [1, 1] : [1]);
     assert.deepEqual(result.iterationParked, outcome === "refused" ? { outcome: "parked" } : undefined);
     assert.equal(Boolean(result.walled), outcome === "parked");
+  });
+});
+
+// ── Issue #5155: the planning phase parks at the wall ───────────────────────────────────────────────────
+// The plan gate holds the run at `awaiting_approval`, never a wall-parkable `running`, so a planning wall
+// trip used to be terminal. The planning turn now takes the capture-first wall park (ctx.parkForWall) like
+// the implement loop, a REFUSED park re-drives the same prompt with the extension counted once, and a stop
+// at the wall leaves run() as a `walled` / `completionHeld` result.
+
+const WALL_REASON = "run exceeded its wall-clock timeout";
+const APPROVE: PlanVerdict = { kind: "approve", selection: { status: "absent" } };
+type Clock = ReturnType<typeof overflowClock>;
+
+function textFrame(sessionId: string, text = "thinking"): SDKMessage {
+  return { type: "assistant", session_id: sessionId, message: { content: [{ type: "text", text }] } } as unknown as SDKMessage;
+}
+
+function apiError429(sessionId: string): SDKMessage {
+  return {
+    type: "result", subtype: "success", is_error: true, api_error_status: 429, result: "API Error: 429",
+    terminal_reason: "api_error", session_id: sessionId,
+  } as unknown as SDKMessage;
+}
+
+/** A turn that emits `frames`, then exhausts its armed wall: the mocked clock passes the wall's own delay,
+ *  the wall timer fires and the turn's abort signal lands, as in production. */
+function wallTrips(clock: Clock, wallMs: number, frames: SDKMessage[] = []): Script {
+  return (signal) => ({
+    async *[Symbol.asyncIterator]() {
+      yield* frames;
+      clock.move(wallMs); clock.deliver((d) => d === wallMs); await drain();
+      yield* hangUntilAbort(signal);
+    },
+  });
+}
+
+interface RecordedTurn { resume?: string; prompt?: string }
+
+/** fakeTurns that also records each turn's resumed session and its prompt text. */
+function recordedTurns(scripts: Script[]): { queryFn: SdkQueryFn; turns: RecordedTurn[] } {
+  const turns: RecordedTurn[] = [];
+  let i = 0;
+  const queryFn: SdkQueryFn = (params) => {
+    const script = scripts[Math.min(i++, scripts.length - 1)]!;
+    const turn: RecordedTurn = { resume: params.options.resume };
+    turns.push(turn);
+    return (async function* () {
+      for await (const p of params.prompt) {
+        const content = (p as { message?: { content?: unknown } }).message?.content;
+        turn.prompt = typeof content === "string" ? content : JSON.stringify(content);
+      }
+      if (typeof script === "function") yield* script(params.options.abortController!.signal) as AsyncIterable<SDKMessage>;
+      else for (const m of script) yield m;
+    })();
+  };
+  return { queryFn, turns };
+}
+
+/** A real steering channel on claim generation 1: it latches a tripped credential switch exactly as the
+ *  runner's channel does, with no poll loop running. */
+function switchChannel(): SteeringChannel {
+  return new SteeringChannel({} as WorkerClient, "run-1", 1, nullLogger(), new AbortController(), { claimGeneration: 1 });
+}
+
+/** The gate: returns `verdicts` in order (the last repeats) and records each presented plan. */
+function gateOf(verdicts: PlanVerdict[], presented: string[]): RunContext["gatePlan"] {
+  let i = 0;
+  return async (plan: string) => {
+    presented.push(plan);
+    return verdicts[Math.min(i++, verdicts.length - 1)]!;
+  };
+}
+
+describe("Issue #5155 the planning phase parks at the wall", () => {
+  for (const outcome of ["parked", "undeliverable"] as const) it(`an exhausted first plan turn parks once and run() resolves walled (${outcome})`, async (t) => {
+    const clock = overflowClock(t);
+    const { queryFn, turns } = recordedTurns([wallTrips(clock, 100_000)]);
+    const presented: string[] = [];
+    const parks: Array<{ completedCount: number; total?: number }> = [];
+    const { ctx, spies } = makeCtx({
+      config: { run_timeout_seconds: 100 },
+      gatePlan: gateOf([APPROVE], presented),
+      parkForWall: async (at) => { parks.push(at); return outcome; },
+    });
+    const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn, timeoutNow: clock.now }).run(ctx);
+    assert.deepEqual(result.walled, { reason: WALL_REASON }, "the planning stop leaves run() as a walled result");
+    assert.equal(result.completionHeld, undefined);
+    assert.equal(result.laneUnsettled, undefined, "no guarded lane, nothing unsettled");
+    assert.equal(result.branch, "agent/issue-5");
+    assert.deepEqual(parks, [{ completedCount: 0 }], "exactly one park, before any milestone");
+    assert.equal(turns.length, 1, "no re-drive after a park");
+    assert.deepEqual(presented, [], "no plan reached the gate");
+    assert.equal(spies.clearWallModeCalls, 0, "only a refusal clears the wall mode");
+    assert.deepEqual(spies.enterCompletionHoldCalls, []);
+    clock.assertSafe();
+  });
+
+  it("a cancelled park outcome raises the cancel instead of a stop", async (t) => {
+    const clock = overflowClock(t);
+    const { queryFn } = recordedTurns([wallTrips(clock, 100_000)]);
+    const { ctx, spies } = makeCtx({ config: { run_timeout_seconds: 100 } });
+    spies.parkForWallOutcome = "cancelled";
+    await assert.rejects(new SdkExecutor(nullLogger(), homeDir, { queryFn, timeoutNow: clock.now }).run(ctx), { message: "run cancelled" });
+    assert.equal(spies.parkForWallCalls, 1);
+  });
+
+  describe("a refused park re-drives and counts the extension once", () => {
+    const cases = [
+      { name: "the server's own remaining time", refresh: { completionAttempts: 0, totalSeconds: 200, usedSeconds: 150 }, allowance: undefined, armed: 50_000, armedCount: 2 },
+      { name: "at least the default allowance", refresh: { completionAttempts: 0, totalSeconds: 200, usedSeconds: 199.5 }, allowance: undefined, armed: 5_000, armedCount: 2 },
+      { name: "at least the configured allowance", refresh: { completionAttempts: 0, totalSeconds: 200, usedSeconds: 199.5 }, allowance: 7_000, armed: 7_000, armedCount: 2 },
+      // No totals: the wall is at least one claim-time wall again (turns 1 and 2); the served total then lifts
+      // the implementation turn on top of it, since there was no high-water mark to write back.
+      { name: "a claim-time wall when the refusal carries no totals", refresh: { completionAttempts: 0 }, allowance: undefined, armed: 100_000, armedCount: 2 },
+    ] as const;
+    for (const c of cases) it(`re-arms ${c.name}`, async (t) => {
+      const clock = overflowClock(t);
+      const { queryFn, turns } = recordedTurns([
+        wallTrips(clock, 100_000, [textFrame("sess-new")]),
+        [submitPlan("plan", "sess-new"), resultSuccess("sess-new")],
+        [signalDone("sess-new"), resultSuccess("sess-new")],
+      ]);
+      const presented: string[] = [];
+      const { ctx, spies } = makeCtx({
+        config: { run_timeout_seconds: 100 },
+        gatePlan: gateOf([APPROVE], presented),
+        // The ACK implementation turn's report serves the same extension the refusal carried.
+        reportIteration: async () => ({ totalWallSeconds: 200, completionAttempts: 0 }),
+        takeWallParkRefresh: () => c.refresh,
+      });
+      spies.parkForWallOutcome = "refused";
+      const result = await new SdkExecutor(nullLogger(), homeDir, {
+        queryFn, timeoutNow: clock.now, ...(c.allowance === undefined ? {} : { redriveAllowanceMs: c.allowance }),
+      }).run(ctx);
+      assert.equal(result.walled, undefined, "a refusal is not a stop");
+      assert.equal(result.branch, "agent/issue-5");
+      assert.deepEqual(presented, ["plan"]);
+      assert.deepEqual(turns.map((x) => x.resume), [undefined, "sess-new", "sess-new"],
+        "the re-drive resumes the session the tripped turn established");
+      assert.equal(turns[1]!.prompt, turns[0]!.prompt, "the same prompt is re-driven");
+      assert.equal(spies.parkForWallCalls, 1);
+      assert.equal(spies.clearWallModeCalls, 1, "a refusal clears the sticky wall mode");
+      const armed = (ms: number) => clock.requests.filter((r) => r.delay === ms && r.unrefs === 1 && !r.interval).length;
+      assert.equal(armed(c.armed), c.armedCount, `the re-driven plan turn is armed at ${c.armed} ms`);
+      if ("totalSeconds" in c.refresh) {
+        // The extension is lifted once: the implementation turn's served total (200 s) is the refusal's own
+        // total, already written back to the high-water mark, so it lifts nothing again.
+        assert.equal(armed(150_000) + armed(200_000), 0, "the same extension is not lifted a second time in implementation");
+      }
+      clock.assertSafe();
+    });
+  });
+
+  describe("a newer control stops the re-drive after a refused park", () => {
+    type Control = "cancel" | "fence" | "disk" | "now" | "switch";
+    const expectations: Array<{ control: Control; check: (error: unknown) => boolean }> = [
+      { control: "cancel", check: (e) => e instanceof Error && e.message === "run cancelled" },
+      { control: "fence", check: (e) => e instanceof Error && e.message === "run cancelled" },
+      { control: "disk", check: (e) => e instanceof DiskParkSignal },
+      { control: "now", check: (e) => e instanceof PauseNowSignal },
+      { control: "switch", check: (e) => e instanceof CredentialSwitchSignal },
+    ];
+    for (const { control, check } of expectations) it(`${control} raised while the park was being refused wins over the re-drive`, async (t) => {
+      const clock = overflowClock(t);
+      const { queryFn, turns } = recordedTurns([wallTrips(clock, 100_000), [submitPlan("plan"), resultSuccess()]]);
+      let cancelled = false, fenced = false, switchPending = false;
+      const { ctx, spies } = makeCtx({
+        config: { run_timeout_seconds: 100 },
+        cancelRequested: () => cancelled,
+        claimFenced: () => fenced,
+        credentialSwitchPending: () => switchPending,
+        takeWallParkRefresh: () => ({ completionAttempts: 0, totalSeconds: 200, usedSeconds: 100 }),
+        // The control lands after the wall mode was cleared, the last point before the re-drive.
+        clearWallMode: () => {
+          spies.clearWallModeCalls++;
+          spies.mode.value = control === "disk" ? "disk" : control === "now" ? "now" : null;
+          cancelled = control === "cancel";
+          fenced = control === "fence";
+          switchPending = control === "switch";
+        },
+      });
+      spies.parkForWallOutcome = "refused";
+      await assert.rejects(new SdkExecutor(nullLogger(), homeDir, { queryFn, timeoutNow: clock.now }).run(ctx), check);
+      assert.equal(turns.length, 1, "no provider turn after the control");
+      assert.equal(spies.parkForWallCalls, 1);
+    });
+
+    for (const settled of ["applied", "gave_up"] as const) it(`a switch that already settled (${settled}) does not block the re-drive`, async (t) => {
+      const clock = overflowClock(t);
+      const { queryFn, turns } = recordedTurns([wallTrips(clock, 100_000), [submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]]);
+      const channel = switchChannel();
+      const { ctx, spies } = makeCtx({
+        config: { run_timeout_seconds: 100 },
+        credentialSwitchPending: () => channel.pendingCredentialSwitch() !== undefined,
+        takeWallParkRefresh: () => ({ completionAttempts: 0, totalSeconds: 200, usedSeconds: 100 }),
+        parkForWall: async () => {
+          spies.parkForWallCalls++;
+          channel.tripCredentialSwitch(1, "op-1");
+          assert.notEqual(channel.pendingCredentialSwitch(), undefined, "the switch is pending while the park is in flight");
+          channel.settleCredentialSwitch("op-1", settled);
+          return "refused";
+        },
+      });
+      const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn, timeoutNow: clock.now }).run(ctx);
+      assert.equal(result.branch, "agent/issue-5");
+      assert.equal(turns.length, 3, "the refusal re-drove the plan turn and the run implemented");
+    });
+
+    it("a switch still pending when the park is refused stops the re-drive", async (t) => {
+      const clock = overflowClock(t);
+      const { queryFn, turns } = recordedTurns([wallTrips(clock, 100_000), [submitPlan("plan"), resultSuccess()]]);
+      const channel = switchChannel();
+      const { ctx, spies } = makeCtx({
+        config: { run_timeout_seconds: 100 },
+        credentialSwitchPending: () => channel.pendingCredentialSwitch() !== undefined,
+        takeWallParkRefresh: () => ({ completionAttempts: 0, totalSeconds: 200, usedSeconds: 100 }),
+        parkForWall: async () => {
+          spies.parkForWallCalls++;
+          channel.tripCredentialSwitch(1, "op-1");
+          return "refused";
+        },
+      });
+      await assert.rejects(new SdkExecutor(nullLogger(), homeDir, { queryFn, timeoutNow: clock.now }).run(ctx),
+        (e: unknown) => e instanceof CredentialSwitchSignal);
+      assert.equal(turns.length, 1);
+    });
+
+    it("a switch that arrives inside a revision's defer window does not block the re-drive and lands at the revised gate", async (t) => {
+      const clock = overflowClock(t);
+      const { queryFn, turns } = recordedTurns([
+        [submitPlan("plan", "sess-1"), resultSuccess("sess-1")],
+        wallTrips(clock, 100_000),
+        [submitPlan("revised", "sess-1"), resultSuccess("sess-1")],
+      ]);
+      const channel = switchChannel();
+      const presented: string[] = [];
+      const { ctx } = makeCtx({
+        config: { run_timeout_seconds: 100 },
+        credentialSwitchPending: () => channel.pendingCredentialSwitch() !== undefined,
+        takeWallParkRefresh: () => ({ completionAttempts: 0, totalSeconds: 200, usedSeconds: 100 }),
+        // The window the runner opens around a revision turn: a switch tripped inside it is held, not pending.
+        deferCredentialSwitch: async (run) => {
+          channel.beginCredentialSwitchDefer();
+          try { return await run(); } finally { channel.endCredentialSwitchDefer(); }
+        },
+        parkForWall: async () => {
+          channel.tripCredentialSwitch(1, "op-2");
+          assert.equal(channel.pendingCredentialSwitch(), undefined, "inside the window the switch is deferred");
+          return "refused";
+        },
+        gatePlan: async (plan) => {
+          presented.push(plan);
+          if (presented.length === 1) return { kind: "revise", feedback: "tighten step 2", automatic: true, round: 1 };
+          // The window closed: the next poll trips the held switch, and the gate wait rejects with it.
+          channel.tripCredentialSwitch(1, "op-2");
+          if (channel.pendingCredentialSwitch() !== undefined) throw new CredentialSwitchSignal();
+          return APPROVE;
+        },
+      });
+      await assert.rejects(new SdkExecutor(nullLogger(), homeDir, { queryFn, timeoutNow: clock.now }).run(ctx),
+        (e: unknown) => e instanceof CredentialSwitchSignal);
+      assert.deepEqual(presented, ["plan", "revised"], "the revision was re-driven and its plan reached the gate before the switch");
+      assert.equal(turns.length, 3);
+    });
+  });
+
+  it("a wall trip with no park seam wired rethrows the wall error unchanged", async (t) => {
+    const clock = overflowClock(t);
+    const { queryFn, turns } = recordedTurns([wallTrips(clock, 100_000)]);
+    const { ctx, spies } = makeCtx({ config: { run_timeout_seconds: 100 }, parkForWall: undefined });
+    await assert.rejects(new SdkExecutor(nullLogger(), homeDir, { queryFn, timeoutNow: clock.now }).run(ctx), { message: WALL_REASON });
+    assert.equal(turns.length, 1);
+    assert.equal(spies.clearWallModeCalls, 0);
+  });
+
+  it("an eval trial's wall error from the park seam propagates", async (t) => {
+    const clock = overflowClock(t);
+    const { queryFn, turns } = recordedTurns([wallTrips(clock, 100_000)]);
+    const { ctx } = makeCtx({
+      config: { run_timeout_seconds: 100 },
+      parkForWall: async () => { throw new EvalTrialError("wall_exceeded"); },
+    });
+    await assert.rejects(new SdkExecutor(nullLogger(), homeDir, { queryFn, timeoutNow: clock.now }).run(ctx),
+      (e: unknown) => e instanceof EvalTrialError && e.message === "wall_exceeded");
+    assert.equal(turns.length, 1);
+  });
+
+  describe("a refusal that proves earlier completion attempts takes the hold, never a re-drive", () => {
+    for (const accepted of [true, false]) it(`the hold is ${accepted ? "accepted" : "refused by the sink"}`, async (t) => {
+      const clock = overflowClock(t);
+      const { queryFn, turns } = recordedTurns([wallTrips(clock, 100_000), [submitPlan("plan"), resultSuccess()]]);
+      const holds: Array<{ reason: string; options?: { allowDegradedCapture?: boolean } }> = [];
+      const { ctx, spies } = makeCtx({
+        config: { run_timeout_seconds: 100 },
+        completionInterlock: true,
+        takeWallParkRefresh: () => ({ completionAttempts: 2, totalSeconds: 200, usedSeconds: 100 }),
+        enterCompletionHold: async (reason, options) => { holds.push({ reason, options }); return accepted; },
+      });
+      spies.parkForWallOutcome = "refused";
+      const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn, timeoutNow: clock.now }).run(ctx);
+      assert.deepEqual(holds, [{ reason: WALL_REASON, options: { allowDegradedCapture: true } }]);
+      if (accepted) {
+        assert.deepEqual(result.completionHeld, { reason: WALL_REASON });
+        assert.equal(result.walled, undefined);
+      } else {
+        assert.deepEqual(result.walled, { reason: WALL_REASON }, "a hold the sink refuses ends walled, as the implement loop does");
+        assert.equal(result.completionHeld, undefined);
+      }
+      assert.equal(turns.length, 1, "no re-drive");
+      assert.equal(spies.clearWallModeCalls, 0, "the wall mode stays: the run stops at the wall");
+    });
+
+    it("without the completion interlock the same refusal re-drives", async (t) => {
+      const clock = overflowClock(t);
+      const { queryFn, turns } = recordedTurns([wallTrips(clock, 100_000), [submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]]);
+      const { ctx, spies } = makeCtx({
+        config: { run_timeout_seconds: 100 },
+        takeWallParkRefresh: () => ({ completionAttempts: 2, totalSeconds: 200, usedSeconds: 100 }),
+      });
+      spies.parkForWallOutcome = "refused";
+      const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn, timeoutNow: clock.now }).run(ctx);
+      assert.equal(result.completionHeld, undefined);
+      assert.equal(turns.length, 3);
+      assert.deepEqual(spies.enterCompletionHoldCalls, []);
+    });
+  });
+});
+
+describe("Issue #5155 a wall request reaches the park during planning", () => {
+  /** The server-authored `wall` pause the steering channel delivers: the sticky mode and an abort of the
+   *  run signal with a PauseNowSignal, as route('pause', 'wall') does. */
+  function serverWall(spies: Spies, runSignal: AbortController): (signal: AbortSignal) => AsyncIterable<unknown> {
+    return (signal) => ({
+      async *[Symbol.asyncIterator]() {
+        spies.mode.value = "wall";
+        runSignal.abort(new PauseNowSignal());
+        yield* hangUntilAbort(signal);
+      },
+    });
+  }
+
+  for (const outcome of ["parked", "refused"] as const) it(`a server wall pause that aborts the first plan turn reaches parkForWall (${outcome})`, async () => {
+    const runSignal = new AbortController();
+    const spiesRef: { s?: Spies } = {};
+    const { queryFn, turns } = recordedTurns([
+      (signal) => serverWall(spiesRef.s!, runSignal)(signal),
+      [submitPlan("plan", "sess-new"), resultSuccess("sess-new")],
+      [signalDone("sess-new"), resultSuccess("sess-new")],
+    ]);
+    const { ctx, spies } = makeCtx({
+      signal: runSignal.signal,
+      takeWallParkRefresh: () => ({ completionAttempts: 0 }),
+    });
+    spiesRef.s = spies;
+    spies.parkForWallOutcome = outcome;
+    const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
+    assert.equal(spies.parkForWallCalls, 1);
+    if (outcome === "parked") {
+      assert.deepEqual(result.walled, { reason: WALL_REASON });
+      assert.equal(turns.length, 1);
+    } else {
+      assert.equal(result.walled, undefined);
+      assert.equal(spies.clearWallModeCalls, 1);
+      assert.equal(turns.length, 3, "the refused park re-drove the plan turn and the run implemented");
+    }
+  });
+
+  describe("a plan revision hook rejected by a wall request", () => {
+    const humanRevise: PlanVerdict = { kind: "revise", feedback: "tighten step 2", inputId: 4 };
+
+    for (const outcome of ["parked", "refused"] as const) it(`beforePlanRevisionTurn throwing the wall PauseNowSignal parks before any dispatch (${outcome})`, async () => {
+      const { queryFn, turns } = recordedTurns([
+        [submitPlan("plan", "sess-1"), resultSuccess("sess-1")],
+        [submitPlan("revised", "sess-1"), resultSuccess("sess-1")],
+        [signalDone("sess-1"), resultSuccess("sess-1")],
+      ]);
+      const presented: string[] = [];
+      let hooks = 0, defersOpen = 0, defersReleased = 0;
+      const { ctx, spies } = makeCtx({
+        gatePlan: gateOf([humanRevise, APPROVE], presented),
+        beforePlanRevisionTurn: async () => {
+          // The production hook's own control check (PlanRevisionRecovery.checkControl) throws on a wall request.
+          if (hooks++ === 0) { spies.mode.value = "wall"; throw new PauseNowSignal(); }
+        },
+        openCredentialSwitchDefer: () => { defersOpen++; return { release: () => { defersReleased++; } }; },
+        takeWallParkRefresh: () => ({ completionAttempts: 0 }),
+      });
+      spies.parkForWallOutcome = outcome;
+      const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
+      assert.equal(spies.parkForWallCalls, 1);
+      assert.equal(defersOpen, defersReleased, "the revision's defer window is closed whichever way the stop leaves");
+      if (outcome === "parked") {
+        assert.deepEqual(result.walled, { reason: WALL_REASON });
+        assert.equal(turns.length, 1, "no revision turn was dispatched");
+        assert.deepEqual(presented, ["plan"]);
+        assert.equal(hooks, 1);
+      } else {
+        assert.equal(result.walled, undefined);
+        assert.equal(hooks, 2, "the refused park re-entered the hook, which then admitted the turn");
+        assert.deepEqual(presented, ["plan", "revised"]);
+        assert.equal(spies.clearWallModeCalls, 1);
+      }
+    });
+
+    it("a refused park after a retry-hook wall rejection re-enters the same hook with the same cause", async () => {
+      const { queryFn, turns } = recordedTurns([
+        [submitPlan("plan", "sess-1"), resultSuccess("sess-1")],
+        [apiError429("failed-1")],
+        [apiError429("failed-2")],
+        [submitPlan("revised", "failed-2"), resultSuccess("failed-2")],
+        [signalDone("failed-2"), resultSuccess("failed-2")],
+      ]);
+      const presented: string[] = [];
+      const causes: unknown[] = [];
+      const { ctx, spies } = makeCtx({
+        gatePlan: gateOf([humanRevise, APPROVE], presented),
+        beforePlanRevisionTurn: async () => {},
+        retryPlanRevisionTurn: async (cause) => {
+          causes.push(cause);
+          if (causes.length === 1) { spies.mode.value = "wall"; throw new PauseNowSignal(); }
+        },
+        takeWallParkRefresh: () => ({ completionAttempts: 0 }),
+      });
+      spies.parkForWallOutcome = "refused";
+      const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 1, emptyTurnMaxRetries: 1 }).run(ctx);
+      assert.equal(result.walled, undefined);
+      assert.equal(causes.length, 2, "the hook ran again after the refusal");
+      assert.equal(causes[1], causes[0], "with the same transient cause, so its re-drive count and backoff are kept");
+      assert.equal(spies.parkForWallCalls, 1);
+      assert.equal(turns[3]!.resume, "failed-2", "the redrive resumes the failed turn's session");
+      assert.deepEqual(presented, ["plan", "revised"]);
+    });
+
+    it("a parked retry-hook wall rejection stops the plan phase without re-entering the hook", async () => {
+      const { queryFn } = recordedTurns([
+        [submitPlan("plan", "sess-1"), resultSuccess("sess-1")],
+        [apiError429("failed-1")],
+        [apiError429("failed-2")],
+      ]);
+      let hooks = 0;
+      const { ctx, spies } = makeCtx({
+        gatePlan: gateOf([humanRevise], []),
+        beforePlanRevisionTurn: async () => {},
+        retryPlanRevisionTurn: async () => { hooks++; spies.mode.value = "wall"; throw new PauseNowSignal(); },
+      });
+      const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn, emptyTurnBackoffBaseMs: 1, emptyTurnMaxRetries: 1 }).run(ctx);
+      assert.deepEqual(result.walled, { reason: WALL_REASON });
+      assert.equal(hooks, 1);
+      assert.equal(spies.parkForWallCalls, 1);
+    });
+
+    it("a non-wall rejection of a revision hook is rethrown unchanged and never parks", async () => {
+      const boom = new Error("revision hook failed");
+      const { queryFn } = recordedTurns([[submitPlan("plan", "sess-1"), resultSuccess("sess-1")]]);
+      const { ctx, spies } = makeCtx({
+        gatePlan: gateOf([humanRevise], []),
+        beforePlanRevisionTurn: async () => { throw boom; },
+      });
+      await assert.rejects(new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx), (e: unknown) => e === boom);
+      assert.equal(spies.parkForWallCalls, 0);
+    });
+
+    it("a `now` pause rejecting the revision hook is rethrown unchanged and never parks", async () => {
+      const { queryFn } = recordedTurns([[submitPlan("plan", "sess-1"), resultSuccess("sess-1")]]);
+      const { ctx, spies } = makeCtx({
+        gatePlan: gateOf([humanRevise], []),
+        beforePlanRevisionTurn: async () => { spies.mode.value = "now"; throw new PauseNowSignal(); },
+      });
+      await assert.rejects(new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx), PauseNowSignal);
+      assert.equal(spies.parkForWallCalls, 0);
+    });
+  });
+
+  describe("a wall request already pending when planning starts (seeded on a reclaim)", () => {
+    it("parks before the first provider turn: zero queries, one park, walled", async () => {
+      const { queryFn, turns } = recordedTurns([[submitPlan("plan"), resultSuccess()]]);
+      const presented: string[] = [];
+      const { ctx, spies } = makeCtx({ gatePlan: gateOf([APPROVE], presented) });
+      spies.mode.value = "wall";
+      const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
+      assert.deepEqual(result.walled, { reason: WALL_REASON });
+      assert.equal(spies.parkForWallCalls, 1);
+      assert.equal(turns.length, 0, "the provider was never asked");
+      assert.deepEqual(presented, []);
+    });
+
+    it("a refused seeded park clears the mode and dispatches exactly one plan turn", async () => {
+      const { queryFn, turns } = recordedTurns([
+        [submitPlan("plan", "sess-1"), resultSuccess("sess-1")],
+        [signalDone("sess-1"), resultSuccess("sess-1")],
+      ]);
+      const presented: string[] = [];
+      const { ctx, spies } = makeCtx({ gatePlan: gateOf([APPROVE], presented), takeWallParkRefresh: () => ({ completionAttempts: 0 }) });
+      spies.mode.value = "wall";
+      spies.parkForWallOutcome = "refused";
+      const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
+      assert.equal(result.walled, undefined);
+      assert.equal(spies.parkForWallCalls, 1);
+      assert.equal(spies.clearWallModeCalls, 1);
+      assert.deepEqual(presented, ["plan"]);
+      assert.equal(turns.length, 2, "one plan turn, then the implementation turn");
+    });
+
+    it("a refused seeded park yields to a newer `now` pause before any provider turn", async () => {
+      const { queryFn, turns } = recordedTurns([[submitPlan("plan"), resultSuccess()]]);
+      const { ctx, spies } = makeCtx({
+        clearWallMode: () => { spies.clearWallModeCalls++; spies.mode.value = "now"; },
+        takeWallParkRefresh: () => ({ completionAttempts: 0 }),
+      });
+      spies.mode.value = "wall";
+      spies.parkForWallOutcome = "refused";
+      await assert.rejects(new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx), PauseNowSignal);
+      assert.equal(turns.length, 0);
+    });
+
+    it("a seeded wall with no park seam dispatches as before", async () => {
+      const { queryFn, turns } = recordedTurns([[submitPlan("plan"), resultSuccess()]]);
+      const presented: string[] = [];
+      const { ctx, spies } = makeCtx({ gatePlan: gateOf([APPROVE], presented), parkForWall: undefined });
+      spies.mode.value = "wall";
+      await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx).catch(() => undefined);
+      assert.equal(turns.length >= 1, true, "the plan turn dispatched");
+      assert.deepEqual(presented, ["plan"]);
+    });
+
+    it("an owner revision round with the seed parks before dispatching the revision turn", async () => {
+      const { queryFn, turns } = recordedTurns([
+        [submitPlan("plan", "sess-1"), resultSuccess("sess-1")],
+        [submitPlan("revised", "sess-1"), resultSuccess("sess-1")],
+      ]);
+      const presented: string[] = [];
+      const { ctx, spies } = makeCtx({
+        // The wall request lands while the plan waits at the gate; the owner's revision then wakes the run.
+        gatePlan: async (plan) => {
+          presented.push(plan);
+          spies.mode.value = "wall";
+          return { kind: "revise", feedback: "tighten step 2", inputId: 4 };
+        },
+      });
+      const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(ctx);
+      assert.deepEqual(result.walled, { reason: WALL_REASON });
+      assert.equal(spies.parkForWallCalls, 1);
+      assert.equal(turns.length, 1, "the revision turn was never dispatched");
+      assert.deepEqual(presented, ["plan"]);
+    });
   });
 });

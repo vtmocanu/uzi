@@ -538,6 +538,36 @@ describe("live-flight plan revision recovery", () => {
     assert.deepEqual(f.retired, []);
   });
 
+  for (const result of ["proven", "incomplete", "moved", "cancelled"] as const)
+    it(`M4 a taken replacement with ${result} ownership at predecessor expiry`, async () => {
+      const f = fixture();
+      const replacement = { kind: "revise", inputId: 102, feedback: "J", sourceGateRevision: 11 } as const;
+      let taken = false, remaining = 100, probes = 0;
+      f.onEvent(async () => { taken = true; return replacement; });
+      f.onOwner(() => {
+        if (!taken) return;
+        probes++;
+        remaining = 0;
+        if (result === "incomplete") f.setOwner({ status: "awaiting_approval" });
+        if (result === "moved") f.setOwner({ ...CLAIMED, status: "awaiting_approval", gate_revision: 12 });
+        if (result === "cancelled") f.cancel();
+      });
+      const cause = new TransientRecoveryError("silence", { idleStallKind: "zero_evidence" });
+      const retry = f.recovery.retry(cause, undefined, () => remaining);
+      if (result === "proven") {
+        await assert.rejects(retry, error => error instanceof PlanRevisionReplacedError && error.verdict === replacement);
+        assert.deepEqual(f.recovery.fields(102).superseded_revision_input_ids, [101]);
+      } else if (result === "incomplete") {
+        assert.equal(await retry, "wall");
+      } else {
+        await assert.rejects(retry, result === "moved" ? /source gate changed/ : /run cancelled/);
+      }
+      assert.equal(probes, 1);
+      assert.deepEqual(f.waits, [101]);
+      assert.deepEqual(f.retired, []);
+      assert.ok(f.sleeps.every(ms => ms === 30_000), "expired ownership proof cannot retry");
+    });
+
   it("a cancel during backoff stops before a re-drive is charged", async () => {
     const f = fixture(3);
     f.onSleep(() => f.cancel());

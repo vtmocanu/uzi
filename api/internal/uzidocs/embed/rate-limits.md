@@ -289,11 +289,20 @@ inside a dispatched turn have no demonstrated worker seam. This does not gate
 every upstream request; native `multi_agent` and `multi_agent_v2` stay disabled.
 Caller-key evaluators and offline replay have no worker subscription authority.
 
-Waiting charges elapsed wall time or the existing whole-call deadline once,
-with the model idle watchdog disarmed and no fabricated progress, processing
-or productivity. It neither consumes nor creates an owner recovery grant.
-Cancel, reject, replacement revision, pause, wall deadlines and vault/ownership
-controls remain effective; Resume cannot bypass admission. Capture/checkpoint,
+Ordinary dispatch waits count once toward the run wall or existing whole-call
+deadline. An owner-requested Codex revision uses a separate 60-minute admission
+deadline for each new dispatch, starting with the first preparation and shared
+across permit retries. The dispatch is admitted when its permit passes the
+final check. During streaming, the local run wall stays suspended for the
+owner revision. Silent revision recovery has its own 60-minute budget.
+Exhausting either limit stops the attempt with work kept and no terminal
+run result. See [Wall time for owner plan revisions](./run-health.md#wall-time-for-owner-plan-revisions).
+
+The model idle watchdog is disarmed while waiting for admission. Waiting
+records no progress, processing or productivity and neither uses nor creates
+an owner recovery grant. Cancel, reject, replacement revision, pause, applicable wall deadlines
+and existing claim ownership, revision source and credential checks still apply.
+Resume cannot bypass admission. Capture/checkpoint,
 refresh needed for preservation, tool settlement, persistence and teardown are
 not gated. Children wait independently within deadlines that include existing
 setup time, without an exemption, extension or parent-held permit; notification

@@ -441,8 +441,8 @@ func TestProviderHoldNeverFailedByLateReportLiveDB(t *testing.T) {
 }
 
 // TestProviderHoldAwaitingGuardLiveDB (R3): a late same-generation awaiting_input / awaiting_followup
-// write cannot turn the provider hold into a question park. Only the provider hold is guarded: a
-// budget_exhausted wall park still takes both, exactly as before.
+// write cannot turn the provider hold into a question park. A budget_exhausted wall park refuses a
+// late awaiting_input too (issue #5155) and still takes awaiting_followup.
 func TestProviderHoldAwaitingGuardLiveDB(t *testing.T) {
 	e := setupInterlockLiveDB(t)
 	svc, clock := e.providerParkService(t, ppBound)
@@ -461,19 +461,16 @@ func TestProviderHoldAwaitingGuardLiveDB(t *testing.T) {
 		t.Fatalf("provider hold changed: status=%q hold=%v", r.status, r.holdReason)
 	}
 
-	for name, write := range map[string]func(id uuid.UUID) (int64, error){
-		"awaiting_input": func(id uuid.UUID) (int64, error) {
-			return e.q.SetRunAwaitingInput(e.ctx, store.SetRunAwaitingInputParams{ID: id, WorkerID: wid, OpenQuestionID: pgtype.Text{String: "q", Valid: true}})
-		},
-		"awaiting_followup": func(id uuid.UUID) (int64, error) {
-			return e.q.SetRunAwaitingFollowup(e.ctx, store.SetRunAwaitingFollowupParams{ID: id, WorkerID: wid})
-		},
-	} {
-		wall := e.fpSeedRunning(t, w, 1)
-		e.exec(t, `UPDATE runs SET status = 'paused', hold_reason = 'budget_exhausted' WHERE id = $1`, wall)
-		if n, err := write(wall); err != nil || n != 1 {
-			t.Fatalf("control: %s onto a budget_exhausted park rows=%d err=%v, want 1 (unchanged behaviour)", name, n, err)
-		}
+	wall := e.fpSeedRunning(t, w, 1)
+	e.exec(t, `UPDATE runs SET status = 'paused', hold_reason = 'budget_exhausted' WHERE id = $1`, wall)
+	if n, err := e.q.SetRunAwaitingInput(e.ctx, store.SetRunAwaitingInputParams{ID: wall, WorkerID: wid, OpenQuestionID: pgtype.Text{String: "q", Valid: true}}); err != nil || n != 0 {
+		t.Fatalf("SetRunAwaitingInput on a budget_exhausted park: rows=%d err=%v, want 0", n, err)
+	}
+	if r := e.ppRun(t, wall); r.status != "paused" || r.holdReason.String != "budget_exhausted" {
+		t.Fatalf("wall park changed: status=%q hold=%v", r.status, r.holdReason)
+	}
+	if n, err := e.q.SetRunAwaitingFollowup(e.ctx, store.SetRunAwaitingFollowupParams{ID: wall, WorkerID: wid}); err != nil || n != 1 {
+		t.Fatalf("control: SetRunAwaitingFollowup on a budget_exhausted park: rows=%d err=%v, want 1", n, err)
 	}
 }
 

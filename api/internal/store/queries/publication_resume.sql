@@ -62,6 +62,16 @@ UPDATE runs SET
     recovery_wait_phase       = 'publication',
     recovery_retry_not_before = sqlc.narg('retry_not_before')::timestamptz,
     session_id                = COALESCE(sqlc.narg('session_id'), session_id),
+    planning_wall_session_proof_generation = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('session_report_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('session_report_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_report_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
+    planning_wall_session_proof_id = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('session_report_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('session_report_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
     -- Issue #4838: a publication_forge_auth_rejected hold (auth_hold) stamps the same-generation
     -- fence; every other park leaves the column as it is. keep_health keeps the run's health fields
     -- (the hold is not an infrastructure recovery), otherwise the park resets them as before.
