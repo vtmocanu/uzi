@@ -7,6 +7,8 @@ installHarness();
 
 describe("Docker scratch resume runner context", () => {
   const cases = [
+    { name: "Docker planning-wall resume without a session or generation", dockerHost: "tcp://docker:2375", generation: undefined, session: null, wallFresh: true, expected: true },
+    { name: "plain worker planning-wall resume without a session", dockerHost: undefined, generation: 2, session: null, wallFresh: true, expected: false },
     { name: "Docker cold generation 2", dockerHost: "tcp://docker:2375", generation: 2, session: null, expected: true },
     { name: "Docker fresh generation 1", dockerHost: "tcp://docker:2375", generation: 1, session: null, expected: false },
     { name: "plain worker generation 2", dockerHost: undefined, generation: 2, session: null, expected: false },
@@ -18,7 +20,7 @@ describe("Docker scratch resume runner context", () => {
 
   for (const c of cases) {
     it(c.name, async () => {
-      const claim = gitlabClaim(42, { claim_generation: c.generation, session_id: c.session });
+      const claim = gitlabClaim(42, { claim_generation: c.generation, session_id: c.session, planning_wall_fresh: c.wallFresh });
       let captured: RunContext | undefined;
       const { gitlab } = fakeGitlab();
       await runnerWith(() => ({
@@ -38,7 +40,8 @@ describe("Docker scratch resume runner context", () => {
       }).execute(claim);
       assert.ok(captured, "the real runner reached the executor");
       assert.equal(captured.dockerScratchResume, c.expected);
-      assert.equal(captured.resumed, c.session != null, "legacy resumed remains session-only");
+      assert.equal(captured.resumed, c.session != null || c.wallFresh === true);
+      if (c.wallFresh) assert.equal(captured.sessionId, undefined);
     });
   }
 });

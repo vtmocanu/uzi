@@ -232,7 +232,7 @@ func validateRetainedHandoffShape(wkr store.Worker, req StateRequest) error {
 // `claimed`, or from `awaiting_approval` as the exact retry of a lost ACK. Anything else,
 // including an untracked or unclassified report, fails closed.
 func admitRetainedHandoff(owned store.Run, req StateRequest, tracked bool, d gateDecision) error {
-	if !tracked || d.class != gateClassRetain || d.refusal != nil ||
+	if !tracked || d.class != gateClassRetain || d.refusal != nil || planningWallNeedsFreshSession(owned) ||
 		req.ClaimGeneration == nil || owned.ClaimGeneration != *req.ClaimGeneration || owned.ClaimReleasedAt.Valid ||
 		req.PresentationID == nil || !owned.GatePresentationID.Valid || uuid.UUID(owned.GatePresentationID.Bytes) != *req.PresentationID ||
 		// The gate digest excludes the session, so a same-id report could otherwise retain the gate
@@ -310,7 +310,7 @@ func (s *Service) retainedGateRetainableIn(ctx context.Context, q *store.Queries
 	}
 	// Exact session: the delivered session is the locked one, and not the latest reconciliation
 	// predecessor (which a recovery claim withholds from the lead).
-	if payload.SessionID == nil || strings.TrimSpace(*payload.SessionID) == "" ||
+	if planningWallNeedsFreshSession(locked) || payload.SessionID == nil || strings.TrimSpace(*payload.SessionID) == "" ||
 		!locked.SessionID.Valid || *payload.SessionID != locked.SessionID.String {
 		return false, nil
 	}

@@ -199,6 +199,14 @@ func ownerHoldRefusesReport(run store.Run, req StateRequest) bool {
 		(*req.RecoveryCause == recoveryCauseDataVolumeFull || *req.RecoveryCause == recoveryCauseAnthropicSpendLimit) {
 		return false
 	}
+	// Reject a report from the parked planning flight before classifying a gate
+	// presentation or charging refusal budget. The next claim advances the generation.
+	if run.Status == "queued" && run.PlanningWallGeneration.Valid && run.PlanningWallGeneration.Int64 == run.ClaimGeneration {
+		switch req.State {
+		case "awaiting_input", "awaiting_approval":
+			return true
+		}
+	}
 	// Issue #4838: keep the active publication auth hold and its queued state after
 	// Resume until the next claim advances the generation.
 	if publicationAuthFenced(run) {

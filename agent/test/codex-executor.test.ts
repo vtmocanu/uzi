@@ -84,7 +84,7 @@ import { reclaimStrandedRunHomes } from "../src/home-reclaim.js";
 import { RunDiskLocks } from "../src/run-disk-locks.js";
 import { portableTeardownTestDeps } from "./teardown-fixtures.js";
 import { TransientRecoveryError } from "../src/sdk-executor.js";
-import { PlanRevisionRecovery } from "../src/plan-revision-retry.js";
+import { OwnerRevisionAdmissionTimeout, PlanRevisionRecovery, PlanRevisionRecoveryStoppedError } from "../src/plan-revision-retry.js";
 import { WORKER_UID, RUNNER_UID, runnerCommand, commandRootCommand } from "../src/runner-uid.js";
 import { gitEnv } from "../src/git.js";
 import { forgeToolNames } from "../src/forge-tools.js";
@@ -21544,6 +21544,8 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
     } finally { rig.transport.end(); t.mock.timers.reset(); }
   });
 
+  const revisionRecoveryMs = 60 * 60 * 1000;
+
   // The first turn publishes a plan; the human revision produces no model event.
   function silentRevisionRig() {
     const rig = makeMultiEpochRig([c => {
@@ -21623,19 +21625,23 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
       } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
     });
 
-  for (const control of ["source", "claim", "cancel", "pause", "wall"] as const)
+  for (const control of ["source", "claim", "cancel", "pause", "recovery limit"] as const)
     for (const boundary of ["teardown", "backoff", "credential", "effect"] as const)
     it(`3466 ${control} at ${boundary} prevents replacement admission`, async t => {
       const rig = silentRevisionRig();
-      let cancelled = false, paused = false, stopped = false, retries = 0, parks = 0;
+      let cancelled = false, paused = false, stopped = false, retries = 0, parks = 0, stopNotices = 0;
       let released = 0, effects = 0;
+      const recoveryStopText = "plan revision recovery reached its time limit; this attempt stopped and its work is kept";
       const sourceError = new Error("source gate lost");
       const controller = new AbortController();
       const stop = () => {
         stopped = true;
         if (control === "cancel") cancelled = true;
         if (control === "pause") { paused = true; controller.abort(new PauseNowSignal()); }
-        if (control === "wall") t.mock.timers.tick(100000);
+        // At the backoff boundary, cancel and pause also contend with a spent recovery meter.
+        if (control === "recovery limit" || (boundary === "backoff" && (cancelled || paused))) {
+          t.mock.timers.tick(revisionRecoveryMs);
+        }
       };
       const dispose = rig.epochs[0]!.root.dispose!;
       rig.epochs[0]!.root.dispose = async (...args) => {
@@ -21651,6 +21657,7 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
       const effect = rig.deps.launchEffectRoot!;
       rig.deps = { ...rig.deps, launchEffectRoot: async (...args) => { effects++; return effect(...args); } };
       const ctx = revisionContext({
+        emit: message => { if (message.kind === "status" && message.payload.text === recoveryStopText) stopNotices++; },
         signal: controller.signal, cancelRequested: () => cancelled, pauseModeRequested: () => paused ? "now" : null,
         claimFenced: () => control === "claim" && stopped,
         beforePlanRevisionTurn: async () => {
@@ -21672,11 +21679,12 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
       try {
         await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
         await tick(); t.mock.timers.tick(100);
-        if (control === "wall") {
-          const result = await running;
-          assert.equal(result.walled?.reason, "codex run wall-clock timeout");
-          assert.equal(parks, 1);
-        } else await assert.rejects(running, (error: unknown) => {
+        await assert.rejects(running, (error: unknown) => {
+          if (control === "recovery limit") {
+            assert.ok(error instanceof PlanRevisionRecoveryStoppedError);
+            assert.equal(error.message, recoveryStopText);
+            return true;
+          }
           if (control === "source") assert.equal(error, sourceError);
           else if (control === "claim" && (boundary === "credential" || boundary === "effect"))
             assert.ok(error instanceof CodexRequestFailure && error.kind === "parent_abort");
@@ -21686,10 +21694,40 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
         });
         assert.equal(rig.providerLaunches(), 1);
         assert.equal(released, boundary === "credential" || boundary === "effect" ? 2 : 1);
+        assert.equal(parks, 0);
+        assert.equal(stopNotices, control === "recovery limit" ? 1 : 0);
         assert.equal(effects, 1, "no replacement effect root after lost authority");
         assert.equal(retries, boundary === "teardown" && control !== "source" ? 0 : 1);
       } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
     });
+
+  it("an owner rejection queued during disposal wins over a spent revision recovery meter", async t => {
+    const rig = silentRevisionRig();
+    const rejection = new PlanRejectedError("stop this revision", 2);
+    let rejected = false;
+    let parks = 0;
+    const dispose = rig.epochs[0]!.root.dispose!;
+    rig.epochs[0]!.root.dispose = async (...args) => {
+      await dispose(...args);
+      rejected = true;
+      t.mock.timers.tick(revisionRecoveryMs);
+    };
+    const ctx = revisionContext({
+      beforePlanRevisionTurn: async () => { if (rejected) throw rejection; },
+      parkForWall: async () => { parks++; return "parked"; },
+    });
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx);
+    void running.catch(() => undefined);
+    try {
+      await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
+      await tick();
+      t.mock.timers.tick(100);
+      await assert.rejects(running, { name: rejection.name, message: rejection.message });
+      assert.equal(rig.providerLaunches(), 1);
+      assert.equal(parks, 0);
+    } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
+  });
 
   for (const failure of ["vault", "unavailable"] as const)
     for (const replacement of [false, true])
@@ -21831,7 +21869,80 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
     } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
   });
 
-  for (const wallMs of [100000, 34000]) it(`3466 owner wait is free but backoff is charged wall=${wallMs}`, async t => {
+  for (const wallMs of [0, 1000]) it(`M4 owner revision recovery preserves ${wallMs}ms for implementation`, async t => {
+    const thread = "m4-recovery-thread";
+    const rig = makeMultiEpochRig([
+      resumedEpochResponder(thread, "m4-silent", () => {}),
+      resumedEpochResponder(thread, "m4-rebuilt", (transport, th, turn) => {
+        transport.push(toolCall(1, "submit_plan", { plan_md: "Recovered revision" }, th, turn, "recovered-plan"))
+          .push(turnCompleted("completed", th, turn));
+      }),
+      resumedEpochResponder(thread, "m4-implement", () => {}),
+    ]);
+    const idleMs = 2000;
+    const persistMs = 100;
+    rig.deps = { ...rig.deps, wallMs, idleMs, timeoutNow: () => Date.now() };
+    const persist = rig.deps.sessionStore!.persist;
+    t.mock.method(rig.deps.sessionStore!, "persist", async (...args: Parameters<typeof persist>) => {
+      // The silent turn has already unwound when beforeReapingSink persists its session.
+      if (rig.sessionOps.persist === 0) {
+        await tick();
+        t.mock.timers.tick(persistMs);
+      }
+      return persist(...args);
+    });
+    let parks = 0, retries = 0, presented = false;
+    const abort = new AbortController();
+    const ctx = revisionContext({
+      signal: abort.signal,
+      sessionId: thread, approvedPlan: "Source plan", resumePhase: "awaiting_approval",
+      takeResumedGateEvent: async () => ({ kind: "revise", feedback: "Recover this revision", inputId: 11 }),
+      gatePlan: async (markdown, _milestones, _persisted, settles) => {
+        assert.equal(markdown, "Recovered revision");
+        assert.equal(settles, 11);
+        assert.equal(parks, 0, "wall parking is deferred until the revision is presented");
+        presented = true;
+        return { kind: "approve", selection: { status: "ok", selection: { source: "own", exclusions: [] } } };
+      },
+      retryPlanRevisionTurn: async (cause, _observe, remainingRecoveryMs) => {
+        assert.ok(cause instanceof TransientRecoveryError && cause.idleStallKind === "zero_evidence");
+        assert.equal(Date.now(), idleMs + persistMs, "session persistence advanced the clock before recovery");
+        assert.equal(remainingRecoveryMs?.(), revisionRecoveryMs);
+        retries++;
+        t.mock.timers.tick(2500);
+        assert.equal(remainingRecoveryMs?.(), revisionRecoveryMs - 2500);
+      },
+      parkForWall: async () => { parks++; return "parked"; },
+    });
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx);
+    void running.catch(() => undefined);
+    try {
+      await until(() => rig.epochs[0]!.transport.turnStartCount === 1);
+      await tick();
+      t.mock.timers.tick(idleMs);
+      if (wallMs > 0) {
+        await until(() => rig.epochs[2]!.transport.turnStartCount === 1 || parks > 0);
+        assert.equal(parks, 0, "implementation starts with wall budget after revision recovery");
+        t.mock.timers.tick(wallMs - 1);
+        await tick();
+        assert.equal(parks, 0, "implementation still has its last millisecond after recovery");
+        t.mock.timers.tick(1);
+      }
+      assert.equal((await running).walled?.reason, "codex run wall-clock timeout");
+      assert.equal(retries, 1);
+      assert.equal(presented, true);
+      assert.equal(parks, 1);
+      assert.deepEqual(rig.epochs.map(epoch => epoch.transport.turnStartCount), [1, 1, wallMs === 0 ? 0 : 1]);
+    } finally {
+      abort.abort();
+      for (const epoch of rig.epochs) epoch.transport.end();
+      await running.catch(() => undefined);
+      t.mock.timers.reset();
+    }
+  });
+
+  for (const wallMs of [100000, 34000]) it(`3466 owner wait and recovery backoff can outlast the run wall=${wallMs}`, async t => {
     const rig = silentRevisionRig();
     // Three further silent epochs, then a successful owner replacement.
     const silent: Responder = c => {
@@ -21842,7 +21953,7 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
     const extra = makeMultiEpochRig([silent, silent, silent]);
     rig.epochs.splice(1, 0, ...extra.epochs);
     rig.deps = { ...rig.deps, wallMs };
-    let waits = 0, retries = 0, parks = 0, suspended = false, backoff = 0, ownerWait = 0, lastBackoff = 0;
+    let waits = 0, retries = 0, parks = 0, suspended = false, backoff = 0, ownerWait = 0;
     const recovery = new PlanRevisionRecovery({ generation: 1,
       ownership: async () => {
         assert.equal(suspended, false, "source work must be charged");
@@ -21850,7 +21961,7 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
         return { status: "running", claim_generation: 1, gate_revision: 1, claim_released: false };
       }, signal: () => new AbortController().signal, checkControl: () => {}, notice: async () => {},
       policy: { random: () => 0, sleep: async (ms, signal) => {
-        if (ms !== 30000) { backoff += ms; lastBackoff = ms; t.mock.timers.tick(ms); return; }
+        if (ms !== 30000) { backoff += ms; t.mock.timers.tick(ms); return; }
         if (++waits <= 4) { ownerWait += ms; t.mock.timers.tick(ms); return; }
         return new Promise<void>((_resolve, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
       } },
@@ -21867,68 +21978,67 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
     const ctx = revisionContext({ beforePlanRevisionTurn: observer => recovery.beforeTurn(observer),
       retryPlanRevisionTurn: async (cause, observer, remainingWallMs) => {
         retries++;
-        await recovery.retry(cause, waiting => { observer?.(waiting); suspended = waiting; }, remainingWallMs);
+        return recovery.retry(cause, waiting => { observer?.(waiting); suspended = waiting; }, remainingWallMs);
       }, parkForWall: async () => { parks++; return "parked"; } });
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
     const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx);
     void running.catch(() => undefined);
     try {
-      for (let epoch = 0; epoch < (wallMs === 100000 ? 4 : 3); epoch++) {
+      for (let epoch = 0; epoch < 4; epoch++) {
         await until(() => rig.epochs[epoch]!.transport.turnStartCount === (epoch === 0 ? 2 : 1));
         await tick(); t.mock.timers.tick(100);
       }
-      if (wallMs === 100000) {
-        await assert.rejects(running, PlanRejectedError);
-        assert.equal(rig.providerLaunches(), 5);
-        assert.equal(waits, 5);
-        assert.deepEqual(recovery.fields(12).superseded_revision_input_ids, [11]);
-      } else {
-        assert.equal((await running).walled?.reason, "codex run wall-clock timeout");
-        assert.equal(parks, 1);
-        assert.equal(waits, 0);
-        assert.equal(rig.providerLaunches(), 3);
-        assert.equal(rig.client.releaseCalls.length, 3, "no credentials for another root after wall exhaustion");
-        assert.equal(lastBackoff, 10, "final sleep is capped below the 250 ms slice");
-      }
-      assert.equal(ownerWait, wallMs === 100000 ? 120000 : 0);
-      assert.equal(backoff, wallMs === 100000 ? 35000 : 33510);
-      assert.equal(retries, wallMs === 100000 ? 4 : 3);
+      await assert.rejects(running, PlanRejectedError);
+      assert.equal(rig.providerLaunches(), 5);
+      assert.equal(waits, 5);
+      assert.deepEqual(recovery.fields(12).superseded_revision_input_ids, [11]);
+      assert.equal(parks, 0);
+      assert.equal(ownerWait, 120000);
+      assert.equal(backoff, 35000);
+      assert.equal(retries, 4);
       assert.equal(suspended, false);
     } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
   });
 
   for (const entry of ["retry", "beforeTurn", "owner tick"] as const)
     for (const work of ["source", "restoration", "unavailable", "uncertain", "restore unavailable"] as const)
-    for (const extended of [false, true])
-    it(`3466 exhausted ${entry} ${work} work spends wall before owner wait; extended=${extended}`, async t => {
+    for (const meterExpires of [false, true])
+    it(`3466 exhausted ${entry} ${work} work outlasts the run wall; recovery limit reached=${meterExpires}`, async t => {
       const rig = silentRevisionRig();
       rig.deps = { ...rig.deps, wallMs: 1000 };
       let waits = 0, parks = 0, spent = false, replacement = false, afterTick = false, replacementProbes = 0;
       let restoring = false;
-      let proofUnavailable = false, failedProbes = 0;
+      let proofUnavailable = false, restorationUnavailable = false, failedProbes = 0;
+      const sourceDelay = meterExpires ? revisionRecoveryMs : 1000;
+      const failedProofDelay = meterExpires ? revisionRecoveryMs - 100 : 100;
       let status: "running" | "awaiting_approval" = "awaiting_approval";
       const recovery = new PlanRevisionRecovery({ generation: 1,
         ownership: async () => {
           if (!spent && !restoring && rig.epochs[0]!.disposed() > 0 &&
               (entry === "retry" || (entry === "beforeTurn" && replacement && ++replacementProbes === 2) ||
                 (entry === "owner tick" && afterTick))) {
-            if (work === "source") { spent = true; t.mock.timers.tick(1000); }
+            if (work === "source") { spent = true; t.mock.timers.tick(sourceDelay); }
             else if (work === "restoration" || work === "restore unavailable") { restoring = true; status = "running"; }
             else { spent = true; proofUnavailable = true; }
           }
           if (proofUnavailable) {
             failedProbes++;
-            t.mock.timers.tick(100);
+            t.mock.timers.tick(failedProofDelay);
             if (work === "unavailable") throw new RequestError("GET", "/ownership", 503, "unavailable");
             return { status }; // Missing generation/release evidence is not ownership.
           }
           return { status, claim_generation: 1, gate_revision: 1, claim_released: false };
         }, signal: () => new AbortController().signal,
         checkControl: () => {
-          if (failedProbes >= 4) throw new Error("ownership retries exceeded the wall budget");
+          if (failedProbes >= 4) throw new Error("ownership retries exceeded the recovery budget");
         }, notice: async () => {},
         policy: { redrives: 0, sleep: async (ms, signal) => {
-          if (proofUnavailable || (restoring && work === "restore unavailable")) { t.mock.timers.tick(ms); return; }
+          if (proofUnavailable || restorationUnavailable) {
+            t.mock.timers.tick(ms);
+            proofUnavailable = false;
+            restorationUnavailable = false;
+            return;
+          }
           if (entry === "owner tick" && !afterTick) {
             assert.equal(ms, 30000);
             t.mock.timers.tick(ms);
@@ -21950,13 +22060,14 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
       });
       recovery.seed({ status: "awaiting_approval", plan_md: "initial", presentation_id: "source" }, 1,
         async () => {
-          if (restoring && work === "restore unavailable") {
+          if (restoring && work === "restore unavailable" && !spent) {
             spent = true;
+            restorationUnavailable = true;
             failedProbes++;
-            t.mock.timers.tick(100);
+            t.mock.timers.tick(failedProofDelay);
             throw new RequestError("POST", "/state", 503, "unavailable");
           }
-          if (restoring && !spent) { spent = true; t.mock.timers.tick(1000); }
+          if (restoring && !spent) { spent = true; t.mock.timers.tick(sourceDelay); }
           status = "awaiting_approval";
           return { applied: true, status, gateRevision: 1 };
         });
@@ -21973,11 +22084,7 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
             throw error;
           }
         },
-        parkForWall: async () => {
-          parks++; proofUnavailable = false; restoring = false; status = "awaiting_approval";
-          return extended ? "refused" : "parked";
-        },
-        takeWallParkRefresh: () => ({ totalSeconds: 2, usedSeconds: 1 }),
+        parkForWall: async () => { parks++; return "parked"; },
       });
       t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
       const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx);
@@ -21985,27 +22092,26 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
       try {
         await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
         await tick(); t.mock.timers.tick(100);
-        if (extended) await assert.rejects(running, PlanRejectedError);
-        else assert.equal((await running).walled?.reason, "codex run wall-clock timeout");
+        await assert.rejects(running, meterExpires ? PlanRevisionRecoveryStoppedError : PlanRejectedError);
         assert.equal(spent, true);
-        assert.equal(parks, 1, "source work spending the wall takes the wall route before owner waiting");
-        assert.equal(waits, (entry === "retry" ? 0 : 1) + (extended ? 1 : 0),
-          "only existing owner waits are free; extension re-enters the exhausted wait");
-        assert.equal(rig.providerLaunches(), 1, "wall extension must not admit an uncharged reconstruction");
+        assert.equal(parks, 0);
+        const expectedWaits = entry === "retry" ? 0 : 1;
+        assert.equal(waits, expectedWaits + (meterExpires ? 0 : 1));
+        assert.equal(rig.providerLaunches(), 1);
         assert.equal(rig.client.releaseCalls.length, 1);
         assert.equal(rig.epochs[0]!.transport.turnStartCount, 2);
       } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
     });
 
-  it("3466 teardown, backoff and admission consume the same remaining wall", async t => {
+  it("3466 teardown, backoff and admission share the recovery allowance", async t => {
     const rig = silentRevisionRig();
     rig.deps = { ...rig.deps, wallMs: 1000 };
     const dispose = rig.epochs[0]!.root.dispose!;
-    rig.epochs[0]!.root.dispose = async (...args) => { await dispose(...args); t.mock.timers.tick(300); };
+    rig.epochs[0]!.root.dispose = async (...args) => { await dispose(...args); t.mock.timers.tick(revisionRecoveryMs / 3); };
     let probed = false, retries = 0, parks = 0;
     const ctx = revisionContext({ beforePlanRevisionTurn: async () => {
-      if (rig.epochs[0]!.disposed() && !probed) { probed = true; t.mock.timers.tick(300); }
-    }, retryPlanRevisionTurn: async () => { retries++; t.mock.timers.tick(300); },
+      if (rig.epochs[0]!.disposed() && !probed) { probed = true; t.mock.timers.tick(revisionRecoveryMs / 3); }
+    }, retryPlanRevisionTurn: async () => { retries++; t.mock.timers.tick(revisionRecoveryMs / 3); },
     parkForWall: async () => { parks++; return "parked"; } });
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
     const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx);
@@ -22013,52 +22119,269 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
     try {
       await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
       await tick(); t.mock.timers.tick(100);
-      const result = await running;
-      assert.equal(result.walled?.reason, "codex run wall-clock timeout");
+      await assert.rejects(running, PlanRevisionRecoveryStoppedError);
       assert.equal(retries, 1);
-      assert.equal(parks, 1);
+      assert.equal(parks, 0);
       assert.equal(rig.client.releaseCalls.length, 1);
       assert.equal(rig.providerLaunches(), 1);
     } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
   });
 
-  it("3466 spent wall during failed replacement cleanup precedes retry and owner wait", async t => {
+  it("M4 inconclusive lazy launch proofs spend the silent recovery meter", async t => {
     const rig = silentRevisionRig();
-    const wire = rig.deps.wireFileop!;
-    const effect = rig.deps.launchEffectRoot!;
-    let wires = 0, effects = 0, retries = 0, parks = 0;
-    rig.deps = { ...rig.deps, wireFileop: (...args) => {
-      if (++wires === 2) throw new CodexCredentialDeferredError();
-      return wire(...args);
-    }, launchEffectRoot: async (...args) => {
-      const handle = await effect(...args);
-      if (++effects === 1) return handle;
-      return { ...handle, dispose: async (...disposeArgs) => {
-        const result = await handle.dispose(...disposeArgs);
-        t.mock.timers.tick(100000);
-        return result;
-      } };
-    } };
-    const ctx = revisionContext({ retryPlanRevisionTurn: async () => { retries++; },
-      parkForWall: async () => { parks++; return "parked"; } });
+    const adopt = rig.deps.sessionStore!.adopt;
+    let lazyProof = false, probes = 0, retries = 0;
+    rig.deps = { ...rig.deps, sessionStore: { ...rig.deps.sessionStore!, adopt: async (...args) => {
+      const result = await adopt(...args);
+      lazyProof = rig.epochs[0]!.disposed() > 0;
+      return result;
+    } } };
+    const recovery = new PlanRevisionRecovery({
+      generation: 1,
+      ownership: async () => {
+        if (lazyProof) {
+          probes++;
+          return { status: "running" };
+        }
+        return { status: "running", claim_generation: 1, claim_released: false, gate_revision: 1 };
+      },
+      checkControl: () => {
+        assert.ok(probes <= 4, "inconclusive lazy launch proof exceeded the recovery meter");
+      }, signal: () => new AbortController().signal, notice: async () => {},
+      policy: { sleep: async ms => { t.mock.timers.tick(ms); } },
+      steering: { takeRevisionRecoveryEvent: () => undefined, takeRevisionRecoveryControl: () => undefined,
+        awaitRevisionRecoveryEvent: async () => assert.fail("source expiry reached an owner wait"),
+        retirePersistedRevision: () => assert.fail("source expiry settled feedback"), setGateRevision: () => {} },
+    });
+    recovery.seed({ status: "awaiting_approval", plan_md: "initial", presentation_id: "source" }, 1,
+      async () => assert.fail("source expiry restored a gate"));
+    recovery.accept({ kind: "revise", feedback: "change", inputId: 11, sourceGateRevision: 1 });
+    const ctx = revisionContext({
+      codexRootAdmissionActive: () => true,
+      beforePlanRevisionTurn: (observer, remaining) => recovery.beforeTurn(observer, remaining),
+      retryPlanRevisionTurn: async () => { retries++; t.mock.timers.tick(revisionRecoveryMs - 1000); },
+      parkForWall: async () => assert.fail("source expiry reached the wall park"),
+    });
     t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
-    const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx);
+    const executor = makeExecutor(rig, bindingOf(SUBSCRIPTION));
+    const running = executor.run(ctx);
     void running.catch(() => undefined);
     try {
       await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
       await tick(); t.mock.timers.tick(100);
-      assert.equal((await running).walled?.reason, "codex run wall-clock timeout");
-      assert.equal(retries, 1, "spent cleanup cannot enter another backoff or owner wait");
-      assert.equal(parks, 1);
-      assert.equal(rig.providerLaunches(), 1);
+      await assert.rejects(running, PlanRevisionRecoveryStoppedError);
+      assert.equal(probes, 4);
+      assert.equal(retries, 1);
       assert.equal(rig.client.releaseCalls.length, 2);
+      assert.equal(rig.providerLaunches(), 1);
+      assert.equal(rig.epochs[1]!.transport.turnStartCount, 0);
+      assert.equal((await executor.sealLifetime({})).kind, "sealed", "no provider launch was attempted");
     } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
   });
 
-  for (const failure of ["predecessor", "half-built"] as const)
+  it("M4 an owner rejection queued as the recovery limit expires before provider launch wins", async t => {
+    const rig = silentRevisionRig();
+    const rejection = new PlanRejectedError("stop this revision", 2);
+    const adopt = rig.deps.sessionStore!.adopt;
+    let rejected = false, stopNotices = 0;
+    rig.deps = { ...rig.deps, sessionStore: { ...rig.deps.sessionStore!, adopt: async (...args) => {
+      const result = await adopt(...args);
+      if (rig.epochs[0]!.disposed() > 0) {
+        rejected = true;
+        // Shorter than the turn's own idle limit, so only the recovery allowance expires here.
+        t.mock.timers.tick(50);
+      }
+      return result;
+    } } };
+    const ctx = revisionContext({
+      codexRootAdmissionActive: () => true,
+      emit: message => { if (String(message.payload.text).includes("its work is kept")) stopNotices++; },
+      beforePlanRevisionTurn: async () => { if (rejected) throw rejection; },
+      retryPlanRevisionTurn: async () => { t.mock.timers.tick(revisionRecoveryMs - 50); },
+      parkForWall: async () => assert.fail("an owner rejection reached the wall park"),
+    });
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const executor = makeExecutor(rig, bindingOf(SUBSCRIPTION));
+    const running = executor.run(ctx);
+    void running.catch(() => undefined);
+    try {
+      await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
+      await tick(); t.mock.timers.tick(100);
+      await assert.rejects(running, { name: rejection.name, message: rejection.message });
+      assert.equal(rejected, true);
+      assert.equal(stopNotices, 0);
+      assert.equal(rig.providerLaunches(), 1);
+      assert.equal((await executor.sealLifetime({})).kind, "sealed", "no provider launch was attempted");
+    } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
+  });
+
+  it("M4 invokes the provider launcher without yielding after its final capture check", async t => {
+    const rig = silentRevisionRig();
+    const adopt = rig.deps.sessionStore!.adopt;
+    const launch = rig.deps.launchProviderRoot!;
+    let queueCapture = false;
+    let captureClosed = false;
+    let launchAfterCapture: boolean | undefined;
+    rig.deps = {
+      ...rig.deps,
+      sessionStore: { ...rig.deps.sessionStore!, adopt: async (...args) => {
+        const result = await adopt(...args);
+        queueCapture = rig.epochs[0]!.disposed() > 0;
+        return result;
+      } },
+      launchProviderRoot: async (spec, mode) => {
+        if (rig.epochs[0]!.disposed()) launchAfterCapture = captureClosed;
+        return launch(spec, mode);
+      },
+    };
+    const executor = makeExecutor(rig, bindingOf(SUBSCRIPTION));
+    const check = executor["assertCaptureAdmission"].bind(executor);
+    executor["assertCaptureAdmission"] = revision => {
+      check(revision);
+      if (queueCapture && revision !== undefined) {
+        queueCapture = false;
+        queueMicrotask(() => {
+          captureClosed = true;
+          executor["captureRevision"]++;
+        });
+      }
+    };
+    const ctx = revisionContext({ retryPlanRevisionTurn: async () => {} });
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const running = executor.run(ctx);
+    void running.catch(() => undefined);
+    try {
+      await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
+      await tick(); t.mock.timers.tick(100);
+      await assert.rejects(running);
+      assert.equal(captureClosed, true);
+      assert.equal(launchAfterCapture, false);
+    } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
+  });
+
+  for (const ownerRejects of [false, true]) it(`M4 recovery expiry before staging leaves provider launch cleanup provable (owner rejects=${ownerRejects})`, async t => {
+    const rig = silentRevisionRig();
+    const reporter = new LeadConfigReporter({
+      client: { async recordLeadConfig() { return { kind: "ok" }; } },
+      runId: "run-1", claimGeneration: 1, active: true, logger: noopLog,
+    });
+    let expired = false;
+    let queuedRejection: PlanRejectedError | undefined;
+    const rejection = new PlanRejectedError("stop before replacement staging", 2);
+    const enter = reporter.enterPhase.bind(reporter);
+    reporter.enterPhase = (...args) => {
+      if (rig.epochs[0]!.disposed() && !expired) {
+        expired = true;
+        if (ownerRejects) {
+          queuedRejection = rejection;
+          // Expire the recovery allowance without firing the replacement turn's idle timer.
+          t.mock.timers.setTime(Date.now() + revisionRecoveryMs);
+        } else {
+          t.mock.timers.tick(revisionRecoveryMs);
+        }
+      }
+      return enter(...args);
+    };
+    const ctx = revisionContext({
+      leadConfig: reporter,
+      beforePlanRevisionTurn: async () => { if (queuedRejection) throw queuedRejection; },
+      codexRootAdmissionActive: () => true,
+      retryPlanRevisionTurn: async () => {},
+      parkForWall: async () => assert.fail("recovery expiry reached the wall park"),
+    });
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const executor = makeExecutor(rig, bindingOf(SUBSCRIPTION));
+    const running = executor.run(ctx);
+    void running.catch(() => undefined);
+    try {
+      await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
+      await tick(); t.mock.timers.tick(100);
+      if (ownerRejects) await assert.rejects(running, error => error === rejection);
+      else await assert.rejects(running, PlanRevisionRecoveryStoppedError);
+      assert.equal(expired, true);
+      assert.equal(rig.providerLaunches(), 1);
+      assert.equal((await executor.sealLifetime({})).kind, "sealed");
+    } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
+  });
+
+  for (const control of ["vault", "cancel", "fence"] as const)
+    it(`M4 a release refused at recovery expiry preserves ${control}`, async t => {
+      const rig = silentRevisionRig();
+      const release = rig.client.releaseCodex.bind(rig.client);
+      let cancelled = false, fenced = false, released = 0, retries = 0;
+      rig.client.releaseCodex = async (...args) => {
+        if (++released === 1) return release(...args);
+        t.mock.timers.tick(revisionRecoveryMs);
+        cancelled = control === "cancel";
+        fenced = control === "fence";
+        throw new RequestError("POST", "/release", 409, JSON.stringify({ reason: "vault_locked" }));
+      };
+      const ctx = revisionContext({
+        retryPlanRevisionTurn: async () => { retries++; },
+        cancelRequested: () => cancelled, claimFenced: () => fenced,
+        parkForWall: async () => assert.fail("release refusal reached the wall park"),
+      });
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+      const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx);
+      void running.catch(() => undefined);
+      try {
+        await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
+        await tick(); t.mock.timers.tick(100);
+        await assert.rejects(running, error => {
+          if (control === "vault") return error instanceof CodexCredentialDeferredError;
+          if (control === "cancel") return error instanceof Error && error.message === "run cancelled";
+          return error instanceof CodexRequestFailure && error.kind === "parent_abort";
+        });
+        assert.equal(retries, 1);
+        assert.equal(released, 2);
+        assert.equal(rig.providerLaunches(), 1);
+      } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
+    });
+
+  for (const ownerRejects of [false, true]) {
+    it(`3466 failed replacement cleanup with a spent recovery limit, owner rejects=${ownerRejects}`, async t => {
+      const rig = silentRevisionRig();
+      const wire = rig.deps.wireFileop!;
+      const effect = rig.deps.launchEffectRoot!;
+      let wires = 0, effects = 0, retries = 0, parks = 0;
+      let rejected = false;
+      const rejection = new PlanRejectedError("stop during replacement cleanup", 2);
+      rig.deps = { ...rig.deps, wireFileop: (...args) => {
+        if (++wires === 2) throw new CodexCredentialDeferredError();
+        return wire(...args);
+      }, launchEffectRoot: async (...args) => {
+        const handle = await effect(...args);
+        if (++effects === 1) return handle;
+        return { ...handle, dispose: async (...disposeArgs) => {
+          const result = await handle.dispose(...disposeArgs);
+          rejected = ownerRejects;
+          t.mock.timers.tick(revisionRecoveryMs);
+          return result;
+        } };
+      } };
+      const ctx = revisionContext({
+        beforePlanRevisionTurn: async () => { if (rejected) throw rejection; },
+        retryPlanRevisionTurn: async () => { retries++; },
+        parkForWall: async () => { parks++; return "parked"; } });
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+      const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx);
+      void running.catch(() => undefined);
+      try {
+        await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
+        await tick(); t.mock.timers.tick(100);
+        await assert.rejects(running, ownerRejects ? PlanRejectedError : PlanRevisionRecoveryStoppedError);
+        assert.equal(retries, 1, "spent cleanup cannot enter another backoff or owner wait");
+        assert.equal(parks, 0);
+        assert.equal(rig.providerLaunches(), 1);
+        assert.equal(rig.client.releaseCalls.length, 2);
+      } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
+    });
+  }
+
+  for (const failure of ["predecessor", "half-built", "half-built at recovery expiry"] as const)
     it(`3466 unverified ${failure} cleanup is terminal and evicts released credentials`, async t => {
       const rig = silentRevisionRig();
-      let retries = 0, wires = 0;
+      let retries = 0, wires = 0, stopNotices = 0;
       const diagnostics = recordingLog();
       if (failure === "predecessor") rig.epochs[0]!.root.dispose = async () => { throw new Error("disposal unverified"); };
       else {
@@ -22072,12 +22395,18 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
             return { ...handle, dispose: async () => ({ clean: false, reason: "fixture cleanup unverified" }) };
           },
           wireFileop: (...args) => {
-            if (++wires === 2) throw new CodexCredentialDeferredError();
+            if (++wires === 2) {
+              if (failure === "half-built") throw new CodexCredentialDeferredError();
+              t.mock.timers.tick(revisionRecoveryMs);
+            }
             return wire(...args);
           },
         };
       }
-      const ctx = revisionContext({ retryPlanRevisionTurn: async () => { retries++; } });
+      const ctx = revisionContext({
+        emit: message => { if (String(message.payload.text).includes("its work is kept")) stopNotices++; },
+        retryPlanRevisionTurn: async () => { retries++; },
+      });
       t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
       const running = makeExecutor(rig, bindingOf(SUBSCRIPTION), diagnostics.log).run(ctx);
       void running.catch(() => undefined);
@@ -22090,6 +22419,7 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
           return true;
         });
         assert.equal(retries, failure === "predecessor" ? 0 : 1);
+        assert.equal(stopNotices, 0, "unproven cleanup never claims the work was kept");
         assert.equal(rig.client.releaseCalls.length, failure === "predecessor" ? 1 : 2);
         assert.equal(rig.providerLaunches(), 1);
         assert.ok(diagnostics.added.includes(FRESH_TOKEN));
@@ -23080,6 +23410,29 @@ describe("CodexExecutor: transient provider retry (issue #2099)", () => {
       const wall = { remainingMs: budget! };
       await executor.transientBackoff(makeCtx().ctx, { pending: false }, wall, wait!);
       assert.equal(wall.remainingMs, left, "finish only after the requested wait or remaining wall is spent");
+    }
+  });
+
+  for (const wallMs of [0, 1000]) it(`M4 exempt transient backoff waits on both attempts and preserves ${wallMs}ms of wall`, async (t) => {
+    const executor = makeExecutor(makeRig(), bindingOf(SUBSCRIPTION)) as unknown as {
+      transientBackoff(ctx: RunContext, pause: { pending: boolean }, wall: { exempt: boolean; remainingMs: number }, totalMs: number): Promise<void>;
+    };
+    const wall = { exempt: true, remainingMs: wallMs };
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    const baseMs = 100;
+    for (const attempt of [1, 2]) {
+      const backoffMs = baseMs * attempt;
+      let finished = false;
+      const backoff = executor.transientBackoff(makeCtx().ctx, { pending: false }, wall, backoffMs)
+        .then(() => { finished = true; });
+      t.mock.timers.tick(backoffMs - 1);
+      await tick();
+      assert.equal(finished, false, "an exempt retry still waits until the end of its backoff");
+      t.mock.timers.tick(1);
+      await tick();
+      assert.equal(finished, true, "an exempt retry wakes after its full backoff");
+      await backoff;
+      assert.equal(wall.remainingMs, wallMs, "exempt backoff leaves the run wall intact");
     }
   });
 
@@ -29764,6 +30117,202 @@ describe("M2 lazy root operation admission", () => {
     assert.ok(check(), "M2 event barrier did not settle");
   };
 
+  describe("M4 owner revision root admission deadline", () => {
+    const admissionMs = 100;
+    const thread = "m4-revision-thread";
+    const turn = "m4-revision-turn";
+
+    function revisionRig() {
+      const rig = makeRig({ responder: resumedEpochResponder(thread, turn, () => {}) });
+      rig.deps = { ...rig.deps, wallMs: 0, ownerRevisionAdmissionMs: admissionMs, timeoutNow: () => Date.now() };
+      return rig;
+    }
+
+    function revisionContext(inputId?: number): Partial<RunContext> {
+      return {
+        sessionId: thread, approvedPlan: "Source plan", planApproved: false, resumePhase: "awaiting_approval",
+        takeResumedGateEvent: async () => ({ kind: "revise", feedback: "Revise the rollback steps", inputId }),
+      };
+    }
+
+    for (const mode of ["identified", "legacy idless", "fenced at expiry"] as const) {
+      it(`M4 a held ${mode} owner revision admission at zero wall stops before provider dispatch`, async t => {
+        const rig = revisionRig();
+        const abort = new AbortController();
+        let waiting: AbortSignal | undefined;
+        let parks = 0, gates = 0, evidence = 0;
+        let fenced = false;
+        const { ctx } = makeCtx({
+          ...revisionContext(mode === "legacy idless" ? undefined : 41),
+          signal: abort.signal, claimFenced: () => fenced,
+          gatePlan: async () => { gates++; return { kind: "reject", reason: "unexpected gate" }; },
+          parkForWall: async () => { parks++; return "parked"; },
+          onModelTurnSettled: async () => { evidence++; },
+          prepareCodexRootDispatch: async signal => {
+            waiting = signal;
+            signal.throwIfAborted();
+            await new Promise<never>((_, reject) => {
+              signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+            });
+            return () => true;
+          },
+        });
+        t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+        const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx);
+        const outcome = running.then(() => ({ error: undefined }), (error: unknown) => ({ error }));
+        try {
+          await ready(() => waiting !== undefined);
+          assert.equal(rig.transport.requests.filter(r => r.method === "thread/resume").length, 1);
+          t.mock.timers.tick(admissionMs - 1);
+          await tick();
+          assert.equal(waiting!.aborted, false, "admission remains open one millisecond before its deadline");
+          assert.equal(rig.transport.turnStartCount, 0);
+          fenced = mode === "fenced at expiry";
+          t.mock.timers.tick(1);
+          assert.equal(waiting!.aborted, true, "the admission deadline interrupts the held prepare");
+          if (fenced) {
+            assert.ok(waiting!.reason instanceof CodexRequestFailure, "checkDispatch supplies the fence error at expiry");
+            assert.equal(waiting!.reason.kind, "parent_abort");
+            assert.equal((await outcome).error, waiting!.reason);
+          } else {
+            assert.ok(waiting!.reason instanceof OwnerRevisionAdmissionTimeout);
+            assert.ok((await outcome).error instanceof OwnerRevisionAdmissionTimeout);
+          }
+          assert.equal(rig.transport.turnStartCount, 0);
+          assert.deepEqual({ parks, gates, evidence }, { parks: 0, gates: 0, evidence: 0 });
+        } finally {
+          abort.abort();
+          rig.transport.end();
+          await outcome;
+          t.mock.timers.reset();
+        }
+      });
+    }
+
+    it("M4 a late valid permit cannot dispatch with its deadline callback pending", async t => {
+      const rig = revisionRig();
+      let now = 0, checks = 0;
+      rig.deps = { ...rig.deps, timeoutNow: () => now };
+      const { ctx } = makeCtx({
+        ...revisionContext(41),
+        prepareCodexRootDispatch: async signal => () => {
+          assert.equal(signal.aborted, false, "the native timer callback is still pending");
+          if (++checks === 2) now = admissionMs;
+          return true;
+        },
+        gatePlan: async () => assert.fail("late admission reached the revised plan gate"),
+        parkForWall: async () => assert.fail("late admission reached the wall park"),
+      });
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx);
+      let settled = false;
+      const outcome = running.catch((error: unknown) => error).finally(() => { settled = true; });
+      try {
+        await ready(() => settled || rig.transport.turnStartCount > 0);
+        assert.equal(rig.transport.turnStartCount, 0);
+        assert.ok(await outcome instanceof OwnerRevisionAdmissionTimeout);
+        assert.equal(checks, 2, "expiry occurs at the final permit guard");
+      } finally {
+        rig.transport.end();
+        await outcome;
+        t.mock.timers.reset();
+      }
+    });
+
+    it("M4 invalid permits and inactive-to-active handover share one owner revision admission deadline", async t => {
+      const rig = revisionRig();
+      const abort = new AbortController();
+      const passes: { active: boolean; at: number }[] = [];
+      let active = false;
+      let parks = 0;
+      const { ctx } = makeCtx({
+        ...revisionContext(41), signal: abort.signal, codexRootAdmissionActive: () => active,
+        gatePlan: async () => assert.fail("admission timeout must precede the revised plan gate"),
+        parkForWall: async () => { parks++; return "parked"; },
+        prepareCodexRootDispatch: async (signal, check) => {
+          passes.push({ active, at: Date.now() });
+          assert.ok(passes.length <= 5, "invalid permit loop exceeded the deadline");
+          // Yield a macrotask on each pass so the fake deadline can fire while
+          // this prepare is outstanding, even if its predecessor never waited.
+          await tick();
+          t.mock.timers.tick(25);
+          signal.throwIfAborted();
+          check();
+          active = true;
+          return () => false;
+        },
+      });
+      t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+      const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx);
+      let settled = false;
+      const outcome = running.then(result => ({ result, error: undefined }),
+        (error: unknown) => ({ result: undefined, error })).finally(() => { settled = true; });
+      try {
+        await ready(() => settled || rig.transport.turnStartCount > 0);
+        assert.equal(rig.transport.turnStartCount, 0, "an invalid permit cannot dispatch");
+        const result = await outcome;
+        assert.ok(result.error instanceof OwnerRevisionAdmissionTimeout,
+          JSON.stringify({ result, passes, parks }));
+        assert.deepEqual(passes, [
+          { active: false, at: 0 }, { active: true, at: 25 }, { active: true, at: 50 }, { active: true, at: 75 },
+        ]);
+        assert.equal(Date.now(), admissionMs);
+        assert.equal(parks, 0);
+      } finally {
+        abort.abort();
+        rig.transport.end();
+        await running.catch(() => undefined);
+        t.mock.timers.reset();
+      }
+    });
+
+    for (const mode of ["validated permit", "legacy idless without a hook"] as const) {
+      it(`M4 a ${mode} owner revision runs beyond admission expiry at zero wall`, async t => {
+        const rig = revisionRig();
+        const abort = new AbortController();
+        const gates: { markdown: string; settles?: number }[] = [];
+        let parks = 0, preparations = 0;
+        const negotiated = mode === "validated permit";
+        const { ctx } = makeCtx({
+          ...revisionContext(negotiated ? 41 : undefined), signal: abort.signal,
+          prepareCodexRootDispatch: negotiated ? async (_signal, check) => {
+            preparations++;
+            check();
+            return () => true;
+          } : undefined,
+          gatePlan: async (markdown, _milestones, _persisted, settles) => {
+            gates.push({ markdown, settles });
+            return { kind: "reject", reason: "test complete" };
+          },
+          parkForWall: async () => { parks++; return "parked"; },
+        });
+        t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+        const running = makeExecutor(rig, bindingOf(negotiated ? SUBSCRIPTION : API_KEY)).run(ctx);
+        const outcome = assert.rejects(running, (error: unknown) =>
+          error instanceof PlanRejectedError && error.reason === "test complete");
+        void outcome.catch(() => undefined);
+        try {
+          await ready(() => rig.transport.turnStartCount === 1);
+          t.mock.timers.tick(admissionMs + 1);
+          await tick();
+          assert.deepEqual(gates, []);
+          rig.transport.push(toolCall(1, "submit_plan", { plan_md: "Revised plan" }, thread, turn, "m4-plan"))
+            .push(turnCompleted("completed", thread, turn));
+          await outcome;
+          assert.deepEqual(gates, [{ markdown: "Revised plan", settles: negotiated ? 41 : undefined }]);
+          assert.equal(preparations, negotiated ? 1 : 0);
+          assert.equal(rig.transport.turnStartCount, 1);
+          assert.equal(parks, 0);
+        } finally {
+          abort.abort();
+          rig.transport.end();
+          await running.catch(() => undefined);
+          t.mock.timers.reset();
+        }
+      });
+    }
+  });
+
   it("admission readiness waits for checkout I/O beyond a fixed turn count", async t => {
     const rig = makeRig();
     rig.transport.push(threadStarted()).push(signalDone()).push(turnCompleted("completed")).end();
@@ -29882,7 +30431,7 @@ describe("M2 lazy root operation admission", () => {
       } finally { abort.abort(); rig.transport.end(); await result; t.mock.timers.reset(); }
     });
 
-  it("M2 HTTP cooldown and source proof debit the wall exactly once across turns", async t => {
+  it("M2 HTTP cooldown and source proof debit the wall without an M4 admission deadline on charged turns", async t => {
     const { CodexOperationController } = await import("../src/codex-operation-controller.js");
     const rig = makeRig({ responder: c => {
       if (c.method === "thread/start") return { thread: { id: "m2-wall" } };
@@ -29893,10 +30442,11 @@ describe("M2 lazy root operation admission", () => {
       }
       return {};
     } });
-    rig.deps = { ...rig.deps, wallMs: 2000, idleMs: 10, timeoutNow: () => Date.now() };
+    rig.deps = { ...rig.deps, wallMs: 2000, ownerRevisionAdmissionMs: 50, idleMs: 10, timeoutNow: () => Date.now() };
     let releaseHTTP!: () => void, releaseProof!: () => void;
     let reads = 0, proofs = 0, operations = 0, parks = 0, evidence = 0;
     let sleeping = false;
+    const admissionSignals: AbortSignal[] = [];
     const controller = new CodexOperationController(7, {
       supported: () => true, negotiation: () => 1, engage: () => {},
       now: () => Date.now(), waiting: () => () => {},
@@ -29924,6 +30474,7 @@ describe("M2 lazy root operation admission", () => {
       parkForWall: async () => { parks++; return "parked"; },
       onModelTurnSettled: async () => { evidence++; },
       prepareCodexRootDispatch: async (signal, check) => {
+        admissionSignals.push(signal);
         if (++operations === 1) await controller.admit({
           kind: "root", operation_id: "00000000-0000-4000-8000-000000000093",
         }, signal, check, async () => {
@@ -29941,7 +30492,9 @@ describe("M2 lazy root operation admission", () => {
     void running.catch(() => undefined);
     try {
       await ready(() => !!releaseHTTP);
-      t.mock.timers.tick(137); releaseHTTP();
+      t.mock.timers.tick(137);
+      assert.equal(admissionSignals[0]!.aborted, false, "the charged first plan has no owner admission deadline");
+      releaseHTTP();
       await ready(() => !!releaseProof);
       t.mock.timers.tick(89); releaseProof();
       await ready(() => sleeping);
@@ -29959,6 +30512,7 @@ describe("M2 lazy root operation admission", () => {
       t.mock.timers.tick(862);
       await tick();
       assert.equal(parks, 0, "no double debit: one millisecond still remains at 1999");
+      assert.equal(admissionSignals[1]!.aborted, false, "automatic revision also waits on the original run wall");
       t.mock.timers.tick(1);
       assert.ok((await running).walled);
       assert.equal(parks, 1, "HTTP sleep and proof all spend the original 2000ms wall");
