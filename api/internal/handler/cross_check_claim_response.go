@@ -16,10 +16,17 @@ func writeWorkerRunClaim(w http.ResponseWriter, payload *workersvc.ClaimPayload)
 		httpx.JSON(w, http.StatusOK, payload)
 		return
 	}
-	raw, err := workersvc.MarshalCrossCheckClaim(payload)
+	raw, leadKindOmitted, err := workersvc.MarshalCrossCheckClaimReport(payload)
 	if err != nil {
 		httpx.Error(w, http.StatusInternalServerError, "checker claim refused")
 		return
+	}
+	if leadKindOmitted {
+		// Only this response path reports the omission; the validation marshals stay silent.
+		// Run ids, stage and a fixed reason only: never claim, candidate, issue or steering text.
+		slog.Warn("cross-check claim encoded without lead_kind",
+			"lead_run_id", payload.CrossCheck.LeadRunID, "checker_run_id", payload.RunID,
+			"stage", payload.CrossCheck.Stage, "reason", "claim_size_limit")
 	}
 	if payload.CrossCheck.CandidateIdentityVersion == "semantic_v1" {
 		w.Header().Set("X-Uzi-Candidate-Identity-Version", "semantic_v1")
