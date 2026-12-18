@@ -262,8 +262,10 @@ for the available decisions.
 
 Claude can park during planning. If a wall request is already pending when
 the worker reclaims a run, it attempts the park before the next planning turn.
-If the API refuses the park because you extended in time, the worker retries
-the same prompt in the same conversation and counts the extension once.
+If the API refuses the park because you extended in time and the guarded
+command lane settled, the worker retries the same prompt in the same
+conversation and counts the extension once. If the lane did not settle,
+the worker stops.
 
 After a confirmed planning park, **Extend** or **Resume** with time left
 starts a fresh Claude conversation on the next claim for an unapproved
