@@ -101,7 +101,9 @@ describe("CliAuth approve", () => {
     renderPage();
     await screen.findByLabelText(/Enter the code/);
     expect(screen.getByLabelText("Scope")).toBeTruthy();
-    expect(screen.getByRole("option", { name: /Admin \(read-only\)/ })).toBeTruthy();
+    expect(
+      screen.getByRole("option", { name: "Admin (your own reads and writes, plus read-only admin views)" }),
+    ).toBeTruthy();
 
     cleanup();
     asUser(false);

@@ -28,7 +28,7 @@ export function ScopePicker({
       <Field label="Scope" htmlFor={id}>
         <Select id={id} value={value} onChange={(e) => onChange(e.target.value as CliTokenScope)}>
           <option value="user">User — your own access</option>
-          <option value="admin_ro">Admin (read-only) — whole factory</option>
+          <option value="admin_ro">Admin (your own reads and writes, plus read-only admin views)</option>
         </Select>
       </Field>
     </div>
