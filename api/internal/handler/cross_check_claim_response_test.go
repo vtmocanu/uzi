@@ -271,7 +271,7 @@ func TestPlanCheckerClaimResponseLogsLeadKindSizeOmission(t *testing.T) {
 	const planMarker, issueMarker = "PLAN-MARKER-5184-q7", "ISSUE-MARKER-5184-z3"
 	p := checkerResponseFixture(t)
 	p.CrossCheck.PlanMd = planMarker
-	digest, err := p.CrossCheck.PlanCrossCheckCandidate.Digest()
+	digest, err := p.CrossCheck.Digest()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -283,6 +283,8 @@ func TestPlanCheckerClaimResponseLogsLeadKindSizeOmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// len(base) includes the trailing newline, so the padded claim encodes at 2 MiB - 1 without
+	// lead_kind (admitted) and over the limit with it (dropped for size).
 	branch = strings.Repeat("x", (2<<20)-len(base))
 	p.CrossCheck.LeadKind = "self_improve"
 
