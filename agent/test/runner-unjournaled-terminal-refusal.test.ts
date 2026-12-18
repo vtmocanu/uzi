@@ -1403,7 +1403,7 @@ describe("a completed report answered for this run without applying it logs no s
 
 interface Withheld {
   /** Every quiesce the flight asked for, in order, with the clone path the flight held at the call. */
-  quiesces: Array<{ site: string; forceProcessScan: boolean | undefined; clone: string | undefined; docker: string | undefined }>;
+  quiesces: Array<{ site: string; forceProcessScan: boolean | undefined; clone: string | undefined; process: string | undefined; docker: string | undefined }>;
   /** Interleaved quiesce sites and `attempt-removed` markers, in call order. */
   order: string[];
   custody: { settleGuardedInventory: number; retireRunnerClone: number; forgetGeneration: number; deleteRecoveryPin: number; release: number };
@@ -1474,8 +1474,9 @@ function withholdSpies(r: Rig): Withheld {
   mock.method(m, "quiesceRun", async (...a: unknown[]) => {
     const opts = a[2] as { site: string; forceProcessScan?: boolean };
     const flight = a[0] as { worktreePath?: string };
-    const res = await quiesce(...a) as { outcome: { docker?: { state?: string } } };
-    out.quiesces.push({ site: opts.site, forceProcessScan: opts.forceProcessScan, clone: flight.worktreePath, docker: res.outcome.docker?.state });
+    const res = await quiesce(...a) as { outcome: { process?: { state?: string }; docker?: { state?: string } } };
+    out.quiesces.push({ site: opts.site, forceProcessScan: opts.forceProcessScan, clone: flight.worktreePath,
+      process: res.outcome.process?.state, docker: res.outcome.docker?.state });
     out.order.push(opts.site);
     return res;
   });
@@ -1680,8 +1681,10 @@ describe("a resolved but custody-ineligible unjournaled terminal withholds custo
     assert.ok(clone !== undefined && path.dirname(clone) === path.dirname(worktreeDirFor(7)), `the quiesce was invoked on a retained clone of this repo; ${clone}`);
     assertCustodyWithheld(r, w, clone);
     assert.equal(q[0]!.forceProcessScan, true, "the quiesce forces the process scan");
-    assert.notEqual(q[0]!.docker, undefined, "the quiesce recorded a Docker outcome");
-    assert.notEqual(q[0]!.docker, "not_wired", "the Docker teardown was wired and ran, not skipped as not_wired");
+    // The runner runs the process proof only on Linux (runner.ts quiesceRun `processes`), so elsewhere there is no outcome.
+    assert.equal(q[0]!.process, process.platform === "linux" ? "quiescent" : undefined,
+      "the cleanup quiesce proved the run's processes quiescent");
+    assert.equal(q[0]!.docker, "docker_unconfirmed", "the Docker teardown was wired and completed cleanly (not not_wired, not docker_error)");
     assert.ok(teardowns.includes(q[0]!.site), `the Docker teardown ran at the cleanup quiesce; teardowns ${JSON.stringify(teardowns)}`);
     assert.equal(w.quiesces.some(x => x.site === "terminal_retire"), false, "no terminal_retire quiesce for a withheld flight");
     // The attempt was registered (unconditionally) and is gone from the live-attempt ledger after the quiesce.
