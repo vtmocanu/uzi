@@ -1,4 +1,4 @@
-import { it, mock } from "node:test";
+import { describe, it, mock } from "node:test";
 import { codexRig } from "./runner-codex-sinks-fixture.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -6,6 +6,10 @@ import path from "node:path";
 import { RequestError } from "../src/client.js";
 import type { Executor } from "../src/executor.js";
 import { MaintenanceBudget } from "../src/maintenance-budget.js";
+import { RunRunner } from "../src/runner.js";
+import type { WorkerClient } from "../src/client.js";
+import type { GitCache } from "../src/git.js";
+import { nullLogger } from "./helpers.js";
 import { api, client, fakeGitlab, git, gitlabClaim, installHarness, runner } from "./runner-harness.js";
 import {
   HELD_LINUX_ONLY, JOIN_TOKEN, command, commit, deferTerminalEvidence, frozenRecords, heldServer, packObjects,
@@ -246,3 +250,169 @@ for (const scenario of ["wallpark", "wallpark-healthy", "wallpark-probe", "clari
     }
   });
 }
+
+// Issue #5162 (review rework B1): a flight whose unjournaled terminal was answered without confirming custody
+// (`unjournaledCustodyIneligible`) must never reach a custody action on the credential-free owner-cancel path. The
+// real `disposeCredentialFreeOwnerCancel` runs over a stubbed capture scope, quiescence, git cache and recovery
+// coordinator; every custody effect is counted.
+describe("owner cancel withholds custody for a custody-ineligible unjournaled terminal (issue #5162)", () => {
+  const RUN = "run-5162-owner-cancel";
+  const GEN = 9;
+  const SHA = "a".repeat(40);
+  type Site = "owner_cancel" | "owner_cancel_after_inspection";
+  interface Internals {
+    disposeCredentialFreeOwnerCancel(claim: unknown, flight: unknown): Promise<"released" | "retained">;
+    freeCaptureFlights: WeakMap<object, unknown>;
+    runFreeCapture: unknown;
+    quiesceRun: unknown;
+    transferRestorePointToTrustedBare: unknown;
+    settleGuardedInventory: unknown;
+  }
+  interface Counts { transfer: number; settle: number; release: number; forget: number; pin: number; scans: Site[] }
+
+  function rig(guarded: boolean, hooks: { onQuiesce?: (site: Site) => void; onTransfer?: () => void; onRelease?: () => void; onForget?: () => void } = {}) {
+    const budget = new MaintenanceBudget(60_000);
+    const counts: Counts = { transfer: 0, settle: 0, release: 0, forget: 0, pin: 0, scans: [] };
+    const flight = {
+      iterationParkState: "none" as const, runId: RUN, claimGeneration: GEN,
+      executor: { withCredentialFreeCapture: () => undefined } as unknown as Executor,
+      cancellationBudget: budget, runLog: nullLogger(),
+      worktreePath: "/unused/worktree", barePath: "/unused/bare", trustedPublishedStart: SHA,
+      steering: { isCancelled: () => true, claimFence: () => undefined },
+      preserveRecoveryClone: false, preserveSession: false,
+      unjournaledCustodyIneligible: undefined as boolean | undefined,
+    };
+    const stubClient = {
+      protocolFeatures: guarded ? [] : ["recovery_release_exact_echo"],
+      hasHeldPublicationV2: () => guarded,
+      attachCustodyAuthority: () => undefined,
+      releaseRecoveryCustody: async () => {
+        counts.release++; hooks.onRelease?.();
+        return { run_id: RUN, generation: GEN, released: true, holds_released: 1, retained: false };
+      },
+    };
+    const stubGit = {
+      withRecoveryOperation: async (_signal: unknown, _deadline: unknown, action: () => Promise<unknown>, b: MaintenanceBudget) =>
+        MaintenanceBudget.run(b, action),
+      credentialFreeCancelCleanHead: async () => SHA,
+      revParse: async () => SHA,
+      deleteRecoveryPin: async () => { counts.pin++; },
+    };
+    const recovery = { enabled: true, forgetGeneration: async () => { counts.forget++; hooks.onForget?.(); } };
+    const run = new RunRunner(stubClient as unknown as WorkerClient, stubGit as unknown as GitCache,
+      () => ({ executor: {} as Executor }), nullLogger(), 20, undefined, { recovery: recovery as never });
+    const r = run as unknown as Internals;
+    r.runFreeCapture = async (_c: unknown, f: unknown, _d: number, signal: AbortSignal | undefined,
+      action: (held: unknown) => Promise<unknown>) => {
+      const held = { context: undefined, signal, deadlineAt: Infinity };
+      r.freeCaptureFlights.set(held, f);
+      try { return { kind: "observed_empty", value: await action(held) }; } finally { r.freeCaptureFlights.delete(held); }
+    };
+    r.quiesceRun = async (_f: unknown, _e: unknown, opts: { site: Site }) => {
+      counts.scans.push(opts.site); hooks.onQuiesce?.(opts.site);
+      return {
+        outcome: { process: { state: "quiescent", processes: [], killed: [], detail: "fixture" }, docker: { state: "not_wired", removed: [], detail: "fixture" } },
+        blocked: false,
+      };
+    };
+    r.transferRestorePointToTrustedBare = async () => { counts.transfer++; hooks.onTransfer?.(); return SHA; };
+    r.settleGuardedInventory = async () => { counts.settle++; };
+    const claim = { run_id: RUN, kind: "issue", claim_generation: GEN, inventory_guarded: guarded,
+      secrets: { codex: { auth_mode: "api_key", access_token: "k", capability: "c" } }, repo: { id: "repo-1" } };
+    return { run: r, flight, claim, counts, budget };
+  }
+
+  const custody = (c: Counts) => ({ settle: c.settle, release: c.release, forget: c.forget, pin: c.pin });
+
+  for (const guarded of [true, false]) {
+    const branch = guarded ? "guardedV2" : "recovery_release_exact_echo";
+
+    it(`${branch} control: the same rig without the flag reaches its custody actions`, async () => {
+      const x = rig(guarded);
+      try {
+        const out = await x.run.disposeCredentialFreeOwnerCancel(x.claim, x.flight);
+        if (guarded) {
+          assert.equal(out, "retained", "the guarded branch freezes the inventory and stays retained by design");
+          assert.equal(x.counts.transfer, 1);
+          assert.equal(x.counts.settle, 1, "the guarded inventory is frozen");
+        } else {
+          assert.equal(out, "released");
+          assert.deepEqual(custody(x.counts), { settle: 0, release: 1, forget: 1, pin: 1 }, "release, forget and pin all run");
+          assert.equal(x.flight.preserveRecoveryClone, false);
+        }
+      } finally { x.budget.dispose(); }
+    });
+
+    it(`${branch}: the flag set before the dispose retains after the owner_cancel quiesce and touches no custody`, async () => {
+      const x = rig(guarded);
+      x.flight.unjournaledCustodyIneligible = true;
+      try {
+        assert.equal(await x.run.disposeCredentialFreeOwnerCancel(x.claim, x.flight), "retained");
+        assert.deepEqual(x.counts.scans, ["owner_cancel"], "the owner_cancel quiesce (process scan and Docker teardown) still ran");
+        assert.equal(x.counts.transfer, 0, "no restore-point transfer");
+        assert.deepEqual(custody(x.counts), { settle: 0, release: 0, forget: 0, pin: 0 });
+        assert.equal(x.flight.preserveRecoveryClone, true);
+      } finally { x.budget.dispose(); }
+    });
+
+    it(`${branch}: the flag set while the owner_cancel quiesce is awaited retains with no custody`, async () => {
+      const x = rig(guarded, { onQuiesce: site => { if (site === "owner_cancel") x.flight.unjournaledCustodyIneligible = true; } });
+      try {
+        assert.equal(await x.run.disposeCredentialFreeOwnerCancel(x.claim, x.flight), "retained");
+        assert.deepEqual(x.counts.scans, ["owner_cancel"], "the quiesce ran and nothing followed it");
+        assert.equal(x.counts.transfer, 0);
+        assert.deepEqual(custody(x.counts), { settle: 0, release: 0, forget: 0, pin: 0 });
+        assert.equal(x.flight.preserveRecoveryClone, true);
+      } finally { x.budget.dispose(); }
+    });
+  }
+
+  it("guardedV2: the flag set during the restore-point transfer stops before the final scan and the inventory freeze", async () => {
+    const x = rig(true, { onTransfer: () => { x.flight.unjournaledCustodyIneligible = true; } });
+    try {
+      assert.equal(await x.run.disposeCredentialFreeOwnerCancel(x.claim, x.flight), "retained");
+      assert.equal(x.counts.transfer, 1);
+      assert.deepEqual(x.counts.scans, ["owner_cancel"], "no after-inspection scan");
+      assert.deepEqual(custody(x.counts), { settle: 0, release: 0, forget: 0, pin: 0 });
+      assert.equal(x.flight.preserveRecoveryClone, true);
+    } finally { x.budget.dispose(); }
+  });
+
+  it("guardedV2: the flag set during the after-inspection scan stops before the inventory freeze", async () => {
+    const x = rig(true, { onQuiesce: site => { if (site === "owner_cancel_after_inspection") x.flight.unjournaledCustodyIneligible = true; } });
+    try {
+      assert.equal(await x.run.disposeCredentialFreeOwnerCancel(x.claim, x.flight), "retained");
+      assert.equal(x.counts.transfer, 1);
+      assert.equal(x.counts.settle, 0, "settleGuardedInventory is not called");
+      assert.equal(x.flight.preserveRecoveryClone, true);
+    } finally { x.budget.dispose(); }
+  });
+
+  it("recovery_release_exact_echo: the flag set during the final scan sends no release", async () => {
+    const x = rig(false, { onQuiesce: site => { if (site === "owner_cancel_after_inspection") x.flight.unjournaledCustodyIneligible = true; } });
+    try {
+      assert.equal(await x.run.disposeCredentialFreeOwnerCancel(x.claim, x.flight), "retained");
+      assert.deepEqual(x.counts.scans, ["owner_cancel", "owner_cancel_after_inspection"]);
+      assert.deepEqual(custody(x.counts), { settle: 0, release: 0, forget: 0, pin: 0 });
+      assert.equal(x.flight.preserveRecoveryClone, true);
+    } finally { x.budget.dispose(); }
+  });
+
+  it("recovery_release_exact_echo: the flag set during the release answer forgets nothing and deletes no pin", async () => {
+    const x = rig(false, { onRelease: () => { x.flight.unjournaledCustodyIneligible = true; } });
+    try {
+      assert.equal(await x.run.disposeCredentialFreeOwnerCancel(x.claim, x.flight), "retained");
+      assert.deepEqual(custody(x.counts), { settle: 0, release: 1, forget: 0, pin: 0 });
+      assert.equal(x.flight.preserveRecoveryClone, true);
+    } finally { x.budget.dispose(); }
+  });
+
+  it("recovery_release_exact_echo: the flag set during forgetGeneration deletes no pin", async () => {
+    const x = rig(false, { onForget: () => { x.flight.unjournaledCustodyIneligible = true; } });
+    try {
+      assert.equal(await x.run.disposeCredentialFreeOwnerCancel(x.claim, x.flight), "retained");
+      assert.deepEqual(custody(x.counts), { settle: 0, release: 1, forget: 1, pin: 0 });
+      assert.equal(x.flight.preserveRecoveryClone, true);
+    } finally { x.budget.dispose(); }
+  });
+});

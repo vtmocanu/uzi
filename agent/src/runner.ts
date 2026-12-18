@@ -3416,10 +3416,10 @@ interface RunFlight {
    *  retirement and custody settle of the flight and keeps its clone; `retainedAt` is the first retention exit that
    *  recorded it. Only an unjournaled refusal sets it, and nothing persists it. */
   terminalUnresolved?: { refusal: TerminalRefusalCode; retainedAt?: TerminalRetentionSite };
-  /** Issue #5162: set when an unjournaled terminal report was RESOLVED by the api (a returned ACK or a thrown stale
-   *  claim) but the outcome fails `unjournaledCustodyAllowed` for the submitted status: it did not apply what the
-   *  flight submitted and did not prove custody. It withholds custody (see {@link RunRunner.terminalCustodyWithheld})
-   *  without latching `terminalUnresolved`, so dispatch reads stay unchanged. Never persisted. */
+  /** Issue #5162: set when an unjournaled terminal report's classified outcome fails `unjournaledCustodyAllowed` for the
+   *  submitted status: a RESOLVED answer (a returned ACK or a thrown stale claim) that did not apply what the flight
+   *  submitted, and also an unresolved refusal outcome (which additionally sets the latch). It withholds custody (see {@link RunRunner.terminalCustodyWithheld});
+   *  a resolved answer leaves `terminalUnresolved` clear, so dispatch reads stay unchanged. Never persisted. */
   unjournaledCustodyIneligible?: boolean;
   /** Issue #5162: the one-shot log guard of the custody-ineligible retention line. */
   custodyIneligibleLogged?: boolean;
@@ -9575,7 +9575,9 @@ export class RunRunner {
 
   /**
    * Issue #5162: a latched flight keeps its clone, session and guarded inventory open at a retention exit `site`, and
-   * records the first exit in `retainedAt`. A no-op when the flight is not latched. It sends nothing, settles
+   * records the first exit in `retainedAt`. Also retains a flight that is only custody-ineligible
+   * (`unjournaledCustodyIneligible`, no latch), without recording `retainedAt`; a no-op only when the flight is neither
+   * latched nor custody-ineligible. It sends nothing, settles
    * nothing and persists nothing; the one info line carries fixed text and the site code only.
    */
   private retainUnresolvedTerminal(flight: RunFlight, site: TerminalRetentionSite): void {

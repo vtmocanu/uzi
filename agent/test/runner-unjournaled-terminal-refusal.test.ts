@@ -1470,7 +1470,7 @@ describe("a resolved but custody-ineligible unjournaled terminal withholds custo
     const w = withholdSpies(r);
     answerSequence(r.claim.run_id, failedAnswer, [raw(200, { run: { id: r.claim.run_id, status: "failed" } })]);
     await r.run.execute(r.claim);
-    assert.equal(r.flight().unjournaledCustodyIneligible, undefined, "an already-terminal answer in the submitted status is eligible");
+    assert.equal(r.flight().unjournaledCustodyIneligible, undefined, "a 200 failed answer to a submitted failed is applied, hence custody-eligible");
     assert.equal(r.calls.settleRecoveryGeneration, 1, "generation custody settles");
     assert.ok(w.observed.settlementObserver >= 1, "the settlement journal observes it");
   });
@@ -1519,13 +1519,16 @@ describe("a resolved but custody-ineligible unjournaled terminal withholds custo
     const fallbacks = mock.method(methods(r.run), "prepareCompletionFallback");
     const w = withholdSpies(r);
     const real = client.reportState.bind(client);
+    let completedSends = 0;
     mock.method(client, "reportState", (async (id: string, body: StateRequest, ...rest: unknown[]) => {
-      if (body.status === "completed")
+      if (body.status === "completed") {
+        completedSends++;
         throw new RequestError("POST", `/api/worker/v1/runs/${id}/state`, 409, JSON.stringify({ disposition: "stale_claim" }));
+      }
       return (real as (...a: unknown[]) => unknown)(id, body, ...rest);
     }) as typeof client.reportState);
     await r.run.execute(r.claim);
-    assert.match(String((r.wires("completed")[0] as { completion_final_head?: unknown } | undefined)?.completion_final_head ?? "x"), /^([0-9a-f]{40}|x)$/);
+    assert.ok(completedSends >= 1, "the completed report was actually sent (and answered with the thrown stale claim)");
     assert.equal(fallbacks.mock.callCount(), 0, "no completion fallback");
     assert.equal(r.flight().unjournaledCustodyIneligible, true, "the thrown stale claim is custody-ineligible");
     assert.equal(r.calls.settleAfterCompletion, 0, "no post-completion settlement");
