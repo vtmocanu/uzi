@@ -4,7 +4,7 @@
 
 **Priority:** Medium
 
-**Status:** Draft r3.3, 2026-11-27. Checked against the Asana API reference, fact-checked against the code at #4173 M6 (PR #4757, `d77731b2b`), and approved by an architecture review after one fix. Not yet reviewed by the maintainer. Three Asana facts the reference does not settle are marked *(live check)* and are confirmed on a real workspace before the code that relies on them.
+**Status:** Complete, 2026-12-18, closed by maintainer decision without the live acceptance. A1 to A3 are merged (#4779, #4993, #5019). The A3 live acceptance was not run and is no longer tracked here; anything a live pass finds is filed as a new bug. Last draft revision r3.3, 2026-11-27.
 
 **Delivery:** one PR per milestone, each merged before the next starts. No implementation or validation step touches `.github/workflows/**`.
 
@@ -158,7 +158,7 @@ Only the changes a second kind needs before its first line of code. YouTrack's b
 - The full contract suite on the Asana driver. `caseUpdate` is split into a label update and a description update, so the label assertion still runs on Asana. The Asana subject skips exactly: the description update (A11), label events (A6), and the owner-tag cases `caseSameNameTag`, `caseRenamedEligibilityTag` and `caseListLabelsOnlyUsableTags` (`Subject.SameName` nil), because Asana resolves other tags by name (A6).
 - Web: the connect form offers Asana, with the workspace choice when the account has several; the States panel shows sections and the fixed `Completed`. The CLI needs no new verb (`uzi issue-tracker list` and `uzi repo issue-tracker-states` are kind-neutral); `api/cmd/uzi` is checked for anything YouTrack-worded.
 - `docs/issue-trackers.md`: an Asana section with the dedicated account (SA2), the allowlist entry (SA1), one eligibility tag per project (A7), the request cost per pass (A8), scheduled auto-approval not offered (A10) and the parity table.
-- **Acceptance (maintainer-owned, live):** connect, link, tag, run, board move, close and reopen on a real Asana workspace from a hosted Kubernetes install, plus a regression pass on a YouTrack-linked repo and on GitHub, GitLab and Forgejo.
+- **Acceptance (maintainer-owned, live; historical scope, not run before closure on 2026-12-18):** connect, link, tag, run, board move, close and reopen on a real Asana workspace from a hosted Kubernetes install, plus a regression pass on a YouTrack-linked repo and on GitHub, GitLab and Forgejo.
 
 ## Testing decisions
 
@@ -170,15 +170,17 @@ Only the changes a second kind needs before its first line of code. YouTrack's b
 
 - **The seam still leaks YouTrack.** A1 holds what the checks found; the contract suite on a second driver may find more. Each one is fixed in the seam and recorded, never special-cased in callers.
 - **A long-lived eligibility tag stops intake.** A7's ceiling fails closed. The docs recommend one tag per project; a later PRD can filter the listing server-side if teams need more.
-- **Rate limits on a free workspace.** The tag listing keeps a pass small, and 429s are honoured; the live acceptance measures a real pass.
+- **Rate limits on a free workspace.** The tag listing keeps a pass small, and 429s are honoured; the live acceptance would have measured a real pass.
 - **The key is uzi-only.** It is linked to the task wherever uzi shows it; the merge request body is the gap.
 
-## Open questions for the maintainer
+## Resolved questions for the maintainer
 
-1. Should the owner choose the key prefix at link time (a new link field), or is the derived one (A2) enough?
-2. Sections plus completion (A5), or should the first version also support an enum custom field as the status?
-3. Is "PRD link not offered" on Asana (A11) acceptable, or should the driver patch `html_notes` with a sanitizer?
-4. One Asana workspace per user (out of scope): acceptable for now?
+Answered on 2026-11-27 ([#4765 comment](https://github.com/vtmocanu/uzi/issues/4765#issuecomment-7214302053)); all four keep v1 as drafted.
+
+1. **Key prefix:** keep the derived prefix (A2). An override adds API and UI work without guaranteeing uniqueness; revisit if operators hit the ambiguity.
+2. **Status:** sections plus completion only (A5). A custom-field status would be a second source of truth; defer until a team has a concrete workflow for it.
+3. **PRD link in the task:** not offered (A11). The task body stays intact, with no rich-text round trip or concurrent-edit risk.
+4. **One Asana workspace per uzi user:** acceptable for v1. Several workspaces would change connection identity and reconnect semantics.
 
 ## Decision Log
 
