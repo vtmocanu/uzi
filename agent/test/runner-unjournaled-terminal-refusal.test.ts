@@ -35,14 +35,29 @@ const tmpRoots: string[] = [];
 /** Every park or hold POST the client put on the wire, below every runner and client seam, in arrival order. */
 const PARK_WIRE = /\/runs\/([^/]+)\/(wall-park|iteration-park|pause|completion\/hold|phase-switch-hold|base-attestation-hold|repo-agent-source-hold)$/;
 let parkPosts: Array<{ runId: string; endpoint: string }> = [];
+/** Armed by a case: the first /state POST of this body status reaches the fake api (which records it) and the client gets
+ *  back its HTTP status with a body stream that errors on first read, a real body-read interruption after the headers. */
+let interruptStateAnswer: { status: string; httpStatus: number } | undefined;
+const STATE_WIRE = /\/runs\/[^/]+\/state$/;
 beforeEach(() => {
   parkPosts = [];
+  interruptStateAnswer = undefined;
   const real = globalThis.fetch;
-  mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+  mock.method(globalThis, "fetch", async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : (input as Request).url;
-    const match = (init?.method ?? "GET") === "POST" ? PARK_WIRE.exec(new URL(url).pathname) : null;
+    const pathname = new URL(url).pathname;
+    const isPost = (init?.method ?? "GET") === "POST";
+    const match = isPost ? PARK_WIRE.exec(pathname) : null;
     if (match) parkPosts.push({ runId: decodeURIComponent(match[1]!), endpoint: match[2]! });
-    return real(input, init);
+    const res = await real(input, init);
+    if (isPost && interruptStateAnswer !== undefined && STATE_WIRE.test(pathname) && typeof init?.body === "string" &&
+        (JSON.parse(init.body) as StateRequest).status === interruptStateAnswer.status) {
+      const { httpStatus } = interruptStateAnswer;
+      interruptStateAnswer = undefined;
+      await res.arrayBuffer();
+      return new Response(new ReadableStream({ pull(c) { c.error(new Error("socket reset")); } }, { highWaterMark: 0 }), { status: httpStatus });
+    }
+    return res;
   });
 });
 afterEach(async () => {
@@ -1604,4 +1619,36 @@ describe("a resolved but custody-ineligible unjournaled terminal withholds custo
     assert.equal(w.quiesces.some(x => x.site === "terminal_withheld"), false);
     assert.equal(r.flight().unjournaledCustodyIneligible, undefined);
   });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// An answered but unreadable terminal ACK through the runner's reserve-exhausted call site and the real client.
+// ---------------------------------------------------------------------------------------------------------------------
+
+describe("the runner's unjournaled terminal send classifies an interrupted ACK body (issue #5162)", () => {
+  for (const httpStatus of [200, 409]) {
+    for (const status of ["completed", "failed"] as const) {
+      it(`${status} answered ${httpStatus} with an interrupted body: one POST, malformed_ack, selection held, no fallback, no retirement`, async () => {
+        const r = await buildRig(status === "failed" ? { executor: { run: async () => { throw new Error("agent boom"); } } } : {});
+        // A retry would be visible: the client would re-POST immediately on a transient read error.
+        (client as unknown as { terminalRetrySchedule: number[] }).terminalRetrySchedule = [0, 0];
+        interruptStateAnswer = { status, httpStatus };
+        const obs = observeCompletion(r, async () => undefined);
+        await r.run.execute(r.claim);
+        const flight = r.flight();
+        const sequence = r.stateSequence();
+        assert.equal(sequence.filter(s => s === status).length, 1, "the interrupted terminal was POSTed exactly once, never re-sent");
+        assert.equal(sequence.filter(s => s === "completed" || s === "failed").length, 1, "no other terminal status reached the wire");
+        assert.equal(r.wires(status === "completed" ? "failed" : "completed").length, 0, "no fallback or competing terminal");
+        assert.equal(flight.terminalUnresolved?.refusal, "malformed_ack");
+        assert.equal(flight.terminalResolved, false);
+        assert.equal(r.outbox.hasUnjournaledSelection(r.claim.run_id, GEN), true, "the unjournaled selection is still held");
+        assert.equal(obs.retireSites.includes("unjournaled_terminal_sent"), false, "no finalize retirement as sent");
+        assert.equal(r.calls.settleAfterCompletion, 0);
+        assert.equal(r.warnings().length, 1);
+        assert.equal(r.warnings()[0]!["refusal"], "malformed_ack");
+        assert.equal(r.warnings()[0]!["status"], status);
+      });
+    }
+  }
 });

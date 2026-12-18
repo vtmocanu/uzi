@@ -4197,7 +4197,11 @@ export class WorkerClient {
           } catch (readErr) {
             // Issue #5162: an answer was received but cannot be read, so the api may have applied this terminal.
             // Inside the unjournaled terminal scope it is classified, never retried. A byte overflow is already
-            // classified (malformed_ack) and a caller abort is not a server answer: both rethrow unchanged.
+            // classified (malformed_ack) and a caller abort is not a server answer: neither becomes the unreadable
+            // error. The overflow error is rethrown as is. For a budget abort the error that finally escapes
+            // reportState is the outer catch's budget-check error, not this read error. Accepted boundary: a budget
+            // expiry mid-body releases the selection. The runner sends completed/failed outside any MaintenanceBudget,
+            // and the api's already-terminal 409 stays authoritative.
             const scope = currentUnjournaledTerminalAckScope();
             if (scope === undefined || scope.runId !== runId || scope.status !== body.status ||
                 isResponseBodyOverflow(readErr) || signal?.aborted) throw readErr;
