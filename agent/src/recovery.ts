@@ -2223,7 +2223,7 @@ export class RecoveryCoordinator {
 
   /** Issue #5162: the dispatch guard handed to a release POST. It re-reads the held selection synchronously at the
    *  transport boundary, after every awaited proof, and throws {@link UnjournaledSelectionVeto} (no POST).
-   *  Undefined when no selection hook is wired, so the release call keeps its original argument shape. */
+   *  Undefined when no selection hook is wired: the caller then enters no dispatch-guard scope at all. */
   private selectionDispatchGuard(runId: string, gen: number): (() => void) | undefined {
     if (this.unjournaledSelectionHeld === undefined) return undefined;
     return () => { if (this.selectionVetoes(runId, gen)) throw new UnjournaledSelectionVeto(); };

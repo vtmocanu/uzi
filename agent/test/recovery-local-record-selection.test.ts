@@ -233,6 +233,62 @@ test("a selection that becomes held after the early check is refused at the disp
   assert.equal(w.coordinator["finalRetry"].size, 0, "no attempt is charged");
 });
 
+/** Rewrite the generation's saved FINAL into a held_publication request over the same exact released hold. */
+async function asHeldPublication(w: World, generation: number): Promise<RecoveryRecord> {
+  const g = w.gens.get(generation)!;
+  const disposition = { kind: "held_publication" as const, publication_id: "51620000-0000-4000-8000-0000000000a1",
+    source_sha: g.record.sourceSha, coverage_digest: g.record.coverageDigest! };
+  const patched = await w.coordinator["writeExistingRecord"](g.record, cur => ({ ...cur, finalRequest: { disposition } }));
+  g.exact = { ...g.exact!, state: "released", final_receipt: disposition } as typeof g.exact;
+  return patched;
+}
+
+test("held_publication: a selection that becomes held after the early check is refused at the dispatch guard: no POST, no retainFinal, no attempt charge", linuxOnly, async () => {
+  const w = await world([{ generation: 8, kind: "replay" }]);
+  const before = await asHeldPublication(w, 8);
+  let held = false;
+  Object.assign(w.coordinator, { unjournaledSelectionHeld: () => held });
+  let received: (() => void) | undefined, thrown: unknown, entered = 0;
+  w.client.releaseRecoveryCustody = async () => {
+    entered++; // reaching the client means the synchronous pre-check passed
+    received = currentReleaseDispatchGuard();
+    held = true; // the selection lands after every awaited proof
+    try { received?.(); } catch (err) { thrown = err; throw err; }
+    w.client.posts.push({ runId: RUN, generation: 8, evidence: undefined, disposition: undefined });
+    return { run_id: RUN, generation: 8, released: true, holds_released: 1 };
+  };
+  await liveNow(w);
+  assert.equal(entered, 1, "the held release reached the transport");
+  assert.ok(thrown instanceof UnjournaledSelectionVeto, "the dispatch guard vetoed");
+  assert.equal(w.client.posts.length, 0, "no POST");
+  const after = (await w.coordinator.inspect(RUN)).find(r => r.generation === 8)!;
+  assert.deepEqual(after.finalRequest, before.finalRequest, "the saved held FINAL is unchanged");
+  assert.equal(after.finalRequest?.disposition.kind, "held_publication");
+  assert.equal(after.reason, before.reason, "no retry or failure reason is written");
+  assert.equal(after.finalAcknowledged, undefined);
+  assert.equal(w.coordinator["finalRetry"].size, 0, "no attempt is charged");
+});
+
+test("held_publication: a selection held after the live filter but before the release is refused at the early check: no release call, no POST, no attempt charge", linuxOnly, async () => {
+  const w = await world([{ generation: 8, kind: "replay" }]);
+  const before = await asHeldPublication(w, 8);
+  let held = false, flipped = 0, calls = 0;
+  Object.assign(w.coordinator, { unjournaledSelectionHeld: () => held });
+  // The live filter has passed; the selection lands as the last awaited proof (the refusal seal) resolves, before the synchronous early check.
+  const seal = w.coordinator["refusalSealAllows"].bind(w.coordinator);
+  Object.assign(w.coordinator, { refusalSealAllows: async (...args: Parameters<typeof seal>) => { const ok = await seal(...args); flipped++; held = true; return ok; } });
+  w.client.releaseRecoveryCustody = async () => { calls++; throw new Error("the release must not be called"); };
+  await liveNow(w);
+  assert.ok(flipped >= 1, "the selection landed during the awaited proofs");
+  assert.equal(calls, 0, "the release is never called");
+  assert.equal(w.client.posts.length, 0, "no POST");
+  const after = (await w.coordinator.inspect(RUN)).find(r => r.generation === 8)!;
+  assert.deepEqual(after.finalRequest, before.finalRequest, "the saved held FINAL is unchanged");
+  assert.equal(after.reason, before.reason, "no retry or failure reason is written");
+  assert.equal(after.finalAcknowledged, undefined);
+  assert.equal(w.coordinator["finalRetry"].size, 0, "no attempt is charged");
+});
+
 test("the unadopted-generation settle returns retained with no hold read, release or retry sleep while a selection is held", linuxOnly, async () => {
   const w = await world([{ generation: 7, kind: "ack" }]);
   const gen = 99;
