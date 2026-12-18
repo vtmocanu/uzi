@@ -49,6 +49,10 @@ func ValidateCrossCheckClaim(payload *ClaimPayload) error {
 	if err != nil || len(digest) != 32 {
 		return ErrCrossCheckRefused
 	}
+	// lead_kind is plan-stage only and only ever "self_improve"; anything else is refused.
+	if input.LeadKind != "" && (input.Stage != "plan" || input.LeadKind != runkind.SelfImprove) {
+		return ErrCrossCheckRefused
+	}
 	var guidanceDigest, instructionsDigest []byte
 	instructionsEnabled := false
 	if input.Stage == "code" {
@@ -109,22 +113,37 @@ func ValidateCrossCheckClaim(payload *ClaimPayload) error {
 
 // MarshalCrossCheckClaim returns the exact JSON encoder representation, including
 // its newline, for the handler to write unchanged. Errors never include payload
-// bytes. The checker limit counts HTML escaping and applies without a marker.
+// bytes. The checker limit counts HTML escaping and applies without a marker. For a
+// checker claim, the optional issue comments and lead_kind ride along only when the result
+// still fits under the limit, and the owner steering only within its own growth bound.
 func MarshalCrossCheckClaim(payload *ClaimPayload) ([]byte, error) {
 	if err := ValidateCrossCheckClaim(payload); err != nil {
 		return nil, err
 	}
 	// For a checker claim the envelope limit is evaluated on the payload WITHOUT the steering
-	// field or the issue comments, so a claim's accept/refuse decision never depends on whether they ride along.
+	// field, the issue comments or lead_kind, so a claim's accept/refuse decision never depends on
+	// whether they ride along.
 	// Steering growth is bounded separately by ownerSteeringWireMaxBytes; comments are kept only
-	// when the result still fits under the limit. A shallow copy keeps the caller's payload intact.
+	// when the result still fits under the limit. lead_kind is attached last, only when the result
+	// (with any kept comments) still fits under that same limit: the worker's readCrossCheckText
+	// in agent/src/client.ts caps the body at the limit, plus the steering allowance only when the
+	// steering marker is sent, so lead_kind is never sent past the limit. Steering carries lead_kind
+	// only when it was attached. A shallow copy keeps the caller's payload intact, and the checker
+	// input is copied too so lead_kind can be toggled without touching the caller's CrossCheck.
 	cp := *payload
 	steering := payload.CrossCheckOwnerSteering
 	comments := payload.IssueComments
 	cp.CrossCheckOwnerSteering = nil
+	var checkerInput *ClaimPlanCrossCheck
+	leadKind := ""
 	if payload.Kind == runkind.CrossCheck {
 		// Only a checker claim decides whether its comments fit; ordinary claims keep them as before.
 		cp.IssueComments = nil
+		// ValidateCrossCheckClaim has verified payload.CrossCheck is non-nil for this kind.
+		input := *payload.CrossCheck
+		leadKind, input.LeadKind = input.LeadKind, ""
+		checkerInput = &input
+		cp.CrossCheck = checkerInput
 	}
 	raw, err := json.Marshal(&cp)
 	if err != nil {
@@ -150,7 +169,22 @@ func MarshalCrossCheckClaim(payload *ClaimPayload) ([]byte, error) {
 			}
 			cp.IssueComments = nil
 		}
+		if leadKind != "" {
+			checkerInput.LeadKind = leadKind
+			if withComments {
+				cp.IssueComments = comments
+			}
+			if wl, err := json.Marshal(&cp); err == nil && len(wl) < limit {
+				raw = wl
+			} else {
+				// Not attached: clear it again so the steering marshal below stays without it.
+				checkerInput.LeadKind = ""
+			}
+			cp.IssueComments = nil
+		}
 		if steering != nil {
+			// checkerInput.LeadKind is non-empty only when lead_kind was attached above, so this
+			// marshal carries it exactly as it carries comments: only if it was attached.
 			cp.CrossCheckOwnerSteering = steering
 			if withComments {
 				cp.IssueComments = comments

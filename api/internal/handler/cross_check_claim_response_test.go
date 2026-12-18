@@ -186,3 +186,68 @@ func TestPlanCheckerClaimResponseRepoInstructionsConsentField(t *testing.T) {
 		t.Fatalf("normal plan claim body: status=%d %s", rec.Code, rec.Body.String())
 	}
 }
+
+// lead_kind rides the outer claim struct but never decides admission: the largest accepted plan
+// claim keeps its exact size and bytes when the field is set (the field is dropped), a normal
+// claim carries the key, and a code claim carrying it is refused.
+func TestPlanCheckerClaimResponseLeadKindField(t *testing.T) {
+	p := checkerResponseFixture(t)
+	branch := ""
+	p.Branch = &branch
+	base, err := workersvc.MarshalCrossCheckClaim(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch = strings.Repeat("x", (2<<20)-len(base))
+	plain := httptest.NewRecorder()
+	writeWorkerRunClaim(plain, p)
+	if plain.Code != http.StatusOK || plain.Body.Len() != 2<<20 || strings.Contains(plain.Body.String(), "lead_kind") {
+		t.Fatalf("largest accepted plan claim: status=%d bytes=%d", plain.Code, plain.Body.Len())
+	}
+	p.CrossCheck.LeadKind = "self_improve"
+	rec := httptest.NewRecorder()
+	writeWorkerRunClaim(rec, p)
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Uzi-Claim-Kind") != "cross_check" ||
+		!bytes.Equal(rec.Body.Bytes(), plain.Body.Bytes()) || strings.Contains(rec.Body.String(), "lead_kind") {
+		t.Fatalf("lead_kind on the largest accepted claim: status=%d bytes=%d marker=%q", rec.Code, rec.Body.Len(), rec.Header().Get("X-Uzi-Claim-Kind"))
+	}
+	if p.CrossCheck.LeadKind != "self_improve" {
+		t.Fatal("the response writer changed the caller's lead_kind")
+	}
+	small := checkerResponseFixture(t)
+	small.CrossCheck.LeadKind = "self_improve"
+	rec = httptest.NewRecorder()
+	writeWorkerRunClaim(rec, small)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"lead_kind":"self_improve"`) {
+		t.Fatalf("normal self_improve claim body: status=%d %s", rec.Code, rec.Body.String())
+	}
+	var decoded workersvc.ClaimPayload
+	if err := json.Unmarshal(rec.Body.Bytes(), &decoded); err != nil || decoded.CrossCheck == nil || decoded.CrossCheck.LeadKind != "self_improve" {
+		t.Fatalf("lead_kind did not survive delivery: %v", err)
+	}
+	ordinary := checkerResponseFixture(t)
+	rec = httptest.NewRecorder()
+	writeWorkerRunClaim(rec, ordinary)
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "lead_kind") {
+		t.Fatalf("claim without lead_kind carries the key: status=%d", rec.Code)
+	}
+}
+
+func TestCodeCheckerClaimResponseRefusesLeadKind(t *testing.T) {
+	p := checkerResponseFixture(t)
+	p.CrossCheck.Stage = "code"
+	p.CrossCheck.HeadCommit = strings.Repeat("b", 40)
+	p.CrossCheck.CodeContext = json.RawMessage(`{"issue_title":"","issue_description":""}`)
+	p.CrossCheck.CandidateDigest = "4a89fd146fc716236e990fd1bb8b44beb515b7e45768f19c14848c8c2ce91351"
+	rec := httptest.NewRecorder()
+	writeWorkerRunClaim(rec, p)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("baseline code claim: %d %s", rec.Code, rec.Body.String())
+	}
+	p.CrossCheck.LeadKind = "self_improve"
+	rec = httptest.NewRecorder()
+	writeWorkerRunClaim(rec, p)
+	if rec.Code != http.StatusInternalServerError || rec.Header().Get("X-Uzi-Claim-Kind") != "" || strings.Contains(rec.Body.String(), "lead_kind") {
+		t.Fatalf("code claim with lead_kind delivered: status=%d", rec.Code)
+	}
+}

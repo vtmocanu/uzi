@@ -1767,11 +1767,14 @@ export interface ClaimPlanCrossCheck {
   planning_diff: string;
   /** Plan stage only: the server's claim-time repository-instructions consent for this check. */
   plan_repo_instructions_enabled?: boolean;
+  /** Plan stage only; server-derived from the lead row; optional; selects the self-improvement
+   *  coverage rule in the plan checker brief; never read from fenced data. */
+  lead_kind?: "self_improve";
   /** Worker-produced from the bare repository at base_commit, never accepted from the server. */
   repo_instructions_evidence?: import("./plan-cross-check-instructions.js").PlanRepoInstructionsEvidence;
 }
 
-export interface ClaimCodeCrossCheck extends Omit<ClaimPlanCrossCheck, "stage" | "planning_diff" | "plan_repo_instructions_enabled" | "repo_instructions_evidence"> {
+export interface ClaimCodeCrossCheck extends Omit<ClaimPlanCrossCheck, "stage" | "planning_diff" | "plan_repo_instructions_enabled" | "repo_instructions_evidence" | "lead_kind"> {
   coverage_supported?: boolean;
   /** Computed locally from Git, never trusted from a server claim. */
   code_inventory?: import("./code-cross-check-coverage.js").CodeInventory;
