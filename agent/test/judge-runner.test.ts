@@ -2282,13 +2282,14 @@ for (const [name, answer, refusal] of refusedAcks) {
   });
 }
 
-for (const [name, ack] of [
-  ["a stale claim", { applied: false, status: "running", runId: "judge-1", staleClaim: true }],
-  ["a stale revision source", { applied: false, status: "running", runId: "judge-1", staleRevisionSource: true }],
-  ["an already-terminal run", { applied: false, status: "completed", runId: "judge-1" }],
-  ["an applied report", { applied: true, status: "completed", runId: "judge-1" }],
-] as Array<[string, StateAck]>) {
-  it("issue #5162 judge control: " + name + " is delivered, logged as completed and releases the selection", async () => {
+for (const [name, ack, confirmed] of [
+  ["a stale claim", { applied: false, status: "running", runId: "judge-1", staleClaim: true }, false],
+  ["a stale revision source", { applied: false, status: "running", runId: "judge-1", staleRevisionSource: true }, false],
+  ["an already-terminal run", { applied: false, status: "completed", runId: "judge-1" }, false],
+  ["an applied report", { applied: true, status: "completed", runId: "judge-1" }, true],
+  ["a 200 naming the run in another terminal status", { applied: true, status: "failed", runId: "judge-1" }, false],
+] as Array<[string, StateAck, boolean]>) {
+  it("issue #5162 judge control: " + name + " is resolved, releases the selection and is logged as completed only when applied", async () => {
     const { root, outbox } = await r1DisabledStore("empty");
     try {
       const { logger, lines } = recordingLogger();
@@ -2296,7 +2297,10 @@ for (const [name, ack] of [
       await runner.execute(judgeClaim({ claim_generation: 8 }));
       assert.deepEqual(terminals().map((s) => s.body.status), ["completed"]);
       assert.equal(refusalLines(lines, REFUSAL_WARN).length, 0);
-      assert.equal(refusalLines(lines, "judge run completed").length, 1);
+      assert.equal(refusalLines(lines, "judge run completed").length, confirmed ? 1 : 0, "the success line is for an applied completion only");
+      const unconfirmed = refusalLines(lines, "judge run completion report resolved without confirmation");
+      assert.equal(unconfirmed.length, confirmed ? 0 : 1, "an unconfirmed completion logs the one unconfirmed line");
+      if (!confirmed) assert.equal(unconfirmed[0]!.disposition, name.includes("stale claim") ? "stale_claim" : name.includes("stale revision") ? "stale_source" : "already_terminal");
       assert.equal(outbox.hasUnjournaledSelection("judge-1", 8), false);
     } finally { await r1fs.rm(root, { recursive: true, force: true }); }
   });

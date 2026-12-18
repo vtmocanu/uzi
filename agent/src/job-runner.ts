@@ -1662,6 +1662,12 @@ export class JobRunner {
       // delivered. terminal-resolve already logged it; return before the success line, so no `failed` follows
       // (the catch below is reached only by a throw, such as a transport failure).
       if (reported.kind !== "handled") return;
+      // Issue #5162: a stale claim or source, or a run the api already ended in another status, answered for this run
+      // without applying this completion: say so instead of claiming it. Typed fields only, no api text.
+      if (reported.disposition !== "applied" && reported.disposition !== "journaled") {
+        log.info("job run completion report resolved without confirmation", { disposition: reported.disposition });
+        return;
+      }
       log.info("job run completed", { findings: store.result.findings.length, status: store.result.status });
     } catch (err) {
       log.warn("job completed report failed", { error: errMessage(err) });

@@ -128,8 +128,9 @@ export function makeTerminalOutboxDeps(
  * verdict separately, before this, and never through this path.
  *
  * Issue #5162: the result says whether the outcome was delivered. `handled` is a journaled outcome, a send the
- * api confirmed (applied, a stale claim or source, an already-terminal run), or the un-wired `!deps` send, which
- * stays unclassified (it mirrors the no-outbox send, out of scope). `unresolved` is a report the api received and
+ * api answered for this run (applied, a stale claim or source, an already-terminal run), or the un-wired `!deps`
+ * send, which stays unclassified (it mirrors the no-outbox send, out of scope). Its `disposition` says which: only
+ * `applied` is an api-confirmed transition by this send, and `journaled` keeps today's semantics. `unresolved` is a report the api received and
  * refused or answered without confirming this run, with the typed code; `outstanding` and `winner_unavailable`
  * are competing calls that neither installed nor sent. A caller must not log a success, settle anything or send
  * a competing outcome for any of the three non-`handled` kinds.
@@ -142,7 +143,7 @@ export async function postTerminalState(
   const send: SendTerminalState = (b, sig) => client.reportState(args.runId, b, sig);
   if (!deps) {
     await send(args.body);
-    return { kind: "handled" };
+    return { kind: "handled", disposition: "journaled" };
   }
   return journalAndResolveTerminal(deps, {
     runId: args.runId,
@@ -154,9 +155,14 @@ export async function postTerminalState(
   });
 }
 
+/** Issue #5162: how a `handled` terminal call was settled. Only `applied` is an api-confirmed transition by this
+ *  send; `journaled` keeps today's semantics (a journaled outcome, or the un-wired `!deps` send); `stale_claim`,
+ *  `stale_source` and `already_terminal` mean the api answered for this run without applying the submitted status. */
+export type TerminalDisposition = "applied" | "journaled" | "stale_claim" | "stale_source" | "already_terminal";
+
 /** Issue #5162: what a write-ahead terminal call settled (see {@link postTerminalState}). */
 export type TerminalPostResult =
-  | { kind: "handled" }
+  | { kind: "handled"; disposition: TerminalDisposition }
   | { kind: "unresolved"; refusal: TerminalRefusalCode }
   | { kind: "outstanding" }
   | { kind: "winner_unavailable" };
@@ -182,14 +188,16 @@ const unresolved = (refusal: TerminalRefusalCode): UnjournaledTerminalOutcome =>
  *  1. a 200 whose `applied` is present and not a boolean: `malformed_ack`; a 200 with `applied:false`: `not_applied`.
  *  2. a 200 (or the unmodelled 2xx, which carries no run id) must confirm the run: `run.id` equal, ignoring case, to
  *     `runId` and `run.status` in {@link KNOWN_RUN_STATUSES}, else `malformed_ack`; one that also carries a stale or
- *     `messages_pending` / `gap_unrecoverable` marker contradicts itself (`malformed_ack`); otherwise `applied`.
+ *     `messages_pending` / `gap_unrecoverable` marker contradicts itself (`malformed_ack`); otherwise the status is
+ *     compared with `submitted`: equal is `applied`, another terminal status is `already_terminal` (the run ended
+ *     differently from what this report asked for), and a non-terminal status is `not_applied`.
  *  3. a non-200 naming a foreign run is `malformed_ack`; `staleClaim` / `staleRevisionSource` resolve as
  *     `stale_claim` / `stale_source`; `messages_pending` / `gap_unrecoverable` stay unresolved with that code; a
  *     terminal status resolves as `already_terminal` only with this run's id (no id: `malformed_ack`); anything
  *     else (including the `{applied:false, status:undefined}` an unmodelled 4xx with terminal text returns) is
  *     `not_applied`.
  */
-export function classifyUnjournaledTerminalAck(ack: StateAck, runId: string): UnjournaledTerminalOutcome {
+export function classifyUnjournaledTerminalAck(ack: StateAck, runId: string, submitted: string): UnjournaledTerminalOutcome {
   const evidence = stateAckEvidence(ack);
   if (evidence.malformedApplied) return unresolved("malformed_ack");
   if (evidence.explicitUnapplied) return unresolved("not_applied");
@@ -198,7 +206,11 @@ export function classifyUnjournaledTerminalAck(ack: StateAck, runId: string): Un
     if (!sameRun || ack.status === undefined || !KNOWN_RUN_STATUSES.has(ack.status)) return unresolved("malformed_ack");
     if (ack.staleClaim || ack.staleRevisionSource || ack.reason === "messages_pending" || ack.reason === "gap_unrecoverable")
       return unresolved("malformed_ack");
-    return { kind: "applied" };
+    if (ack.status === submitted) return { kind: "applied" };
+    // A 200 naming this run in another terminal status (the api answers a job `completed` with 200 `failed` when it
+    // fails the run without a result) is an answer for this run that did not apply what was submitted.
+    if (TERMINAL_STATUSES.has(ack.status)) return { kind: "already_terminal", status: ack.status };
+    return unresolved("not_applied");
   }
   if (ack.runId !== undefined && !sameRun) return unresolved("malformed_ack");
   if (ack.staleClaim) return { kind: "stale_claim" };
@@ -312,7 +324,7 @@ export async function journalAndResolveTerminal(
     let keepSelection = false;
     try {
       const outcome = await sendAndClassifyUnjournaledTerminal(deps, installed.canonical, runId, messagesThroughSeq, send, signal);
-      if (outcome.kind !== "unresolved") return { kind: "handled" };
+      if (outcome.kind !== "unresolved") return { kind: "handled", disposition: outcome.kind };
       keepSelection = true;
       warnUnjournaledTerminalUnresolved(deps.log, {
         runId, claimGeneration, status: typeof body.status === "string" ? body.status : "unknown", refusal: outcome.refusal,
@@ -323,7 +335,7 @@ export async function journalAndResolveTerminal(
     }
   }
   await resolvePendingTerminal(deps, { runId, claimGeneration, send, signal });
-  return { kind: "handled" };
+  return { kind: "handled", disposition: "journaled" };
 }
 
 /** Send an unjournaled terminal and classify how it ended: a returned ACK through
@@ -345,7 +357,7 @@ async function sendAndClassifyUnjournaledTerminal(
     if (refused === undefined) throw err;
     return refused;
   }
-  return classifyUnjournaledTerminalAck(ack, runId);
+  return classifyUnjournaledTerminalAck(ack, runId, typeof canonical.status === "string" ? canonical.status : "");
 }
 
 /**

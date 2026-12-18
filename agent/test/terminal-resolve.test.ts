@@ -1076,9 +1076,9 @@ describe("issue #5162: journalAndResolveTerminal as a direct caller on the unjou
     const { outbox } = await mkOutbox();
     const deps = depsFor(outbox, new FakeClient());
     const { send, bodies } = scriptedSend([{ applied: true, status: "completed", runId: "r1" }, { applied: true, status: "failed", runId: "r1" }]);
-    assert.deepEqual(await withKeyUnavailable(outbox, () => journalAndResolveTerminal(deps, { ...direct, body: { status: "completed" }, send })), { kind: "handled" });
+    assert.deepEqual(await withKeyUnavailable(outbox, () => journalAndResolveTerminal(deps, { ...direct, body: { status: "completed" }, send })), { kind: "handled", disposition: "applied" });
     assert.equal(outbox.hasUnjournaledSelection("r1", GEN), false);
-    assert.deepEqual(await withKeyUnavailable(outbox, () => journalAndResolveTerminal(deps, { ...direct, body: { status: "failed" }, send })), { kind: "handled" });
+    assert.deepEqual(await withKeyUnavailable(outbox, () => journalAndResolveTerminal(deps, { ...direct, body: { status: "failed" }, send })), { kind: "handled", disposition: "applied" });
     assert.equal(bodies.length, 2);
   });
 
@@ -1090,6 +1090,6 @@ describe("issue #5162: journalAndResolveTerminal as a direct caller on the unjou
       withKeyUnavailable(outbox, () => journalAndResolveTerminal(deps, { ...direct, body: { status: "completed" }, send })),
       /api unreachable/);
     assert.equal(outbox.hasUnjournaledSelection("r1", GEN), false);
-    assert.deepEqual(await withKeyUnavailable(outbox, () => journalAndResolveTerminal(deps, { ...direct, body: { status: "failed" }, send })), { kind: "handled" });
+    assert.deepEqual(await withKeyUnavailable(outbox, () => journalAndResolveTerminal(deps, { ...direct, body: { status: "failed" }, send })), { kind: "handled", disposition: "applied" });
   });
 });

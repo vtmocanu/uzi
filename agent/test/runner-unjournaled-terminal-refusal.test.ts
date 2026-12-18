@@ -1123,3 +1123,140 @@ describe("evidence readiness behind the latch (issue #5162, C7)", () => {
     });
   }
 });
+
+// ── a completed report the api answered for this run without applying it (issue #5162, m1) ──────────────────
+// A resolved-but-unconfirmed answer (a stale claim, a 200 or 409 naming another terminal status) sends no `failed`
+// and logs the one "resolved without confirmation" line instead of the success line. A 200 naming a non-terminal
+// status stays unresolved.
+
+const UNCONFIRMED = "run completion report resolved without confirmation";
+
+/** Spies on the consumers that act on a terminal ACK's `applied`: the settlement observation, the publication-record
+ *  discard, the credential-switch ledger cleanup, and the return value of journalAndSendTerminal. */
+function custodyProbe(r: Rig): { settleApplied: Array<boolean | undefined>; discardApplied: Array<boolean | undefined>; ledgerCleanups: () => number; returned: unknown[] } {
+  const m = methods(r.run);
+  const settleApplied: Array<boolean | undefined> = [];
+  const discardApplied: Array<boolean | undefined> = [];
+  const returned: unknown[] = [];
+  const observe = m["observeSettlementTerminalAck"]!.bind(r.run);
+  mock.method(m, "observeSettlementTerminalAck", (...a: unknown[]) => {
+    if ((a[2] as StateRequest).status === "completed") settleApplied.push((a[3] as { applied?: boolean }).applied);
+    return observe(...a);
+  });
+  const discard = m["discardPublicationRecordsOnTerminalAck"]!.bind(r.run);
+  mock.method(m, "discardPublicationRecordsOnTerminalAck", (...a: unknown[]) => {
+    if ((a[1] as StateRequest).status === "completed") discardApplied.push((a[2] as { applied?: boolean }).applied);
+    return discard(...a);
+  });
+  const send = m["journalAndSendTerminal"]!.bind(r.run);
+  mock.method(m, "journalAndSendTerminal", async (...a: unknown[]) => {
+    const out = await send(...a);
+    if ((a[2] as StateRequest).status === "completed") returned.push(out);
+    return out;
+  });
+  const ledger = (r.run as unknown as { credentialSwitchLedger?: { cleanup: AnyFn } }).credentialSwitchLedger;
+  assert.ok(ledger, "the rig wired a credential-switch ledger stub");
+  const cleanup = mock.method(ledger, "cleanup", async () => undefined);
+  return { settleApplied, discardApplied, returned, ledgerCleanups: () => cleanup.mock.callCount() };
+}
+
+const ledgerStub = { cleanup: async (): Promise<void> => undefined, pruneGenerationsBelow: async (): Promise<void> => undefined };
+const unconfirmedRig = (opts: RigOptions = {}): Promise<Rig> =>
+  buildRig({ ...opts, runner: { ...opts.runner, credentialSwitchLedger: ledgerStub as never } });
+
+const unconfirmedLines = (r: Rig): Array<Record<string, unknown>> => r.lines.filter(l => l["msg"] === UNCONFIRMED);
+
+describe("a completed report answered for this run without applying it logs no success (issue #5162, m1)", () => {
+  it("m1a: a same-run 200 running for a completed latches not_applied and retains the finalize record", async () => {
+    const r = await buildRig();
+    answerSequence(r.claim.run_id, completedAnswer, [raw(200, { run: { id: r.claim.run_id, status: "running" } })]);
+    await r.run.execute(r.claim);
+    await assertRetainedRefusal(r, "not_applied");
+    assert.equal(unconfirmedLines(r).length, 0, "an unresolved answer logs the warning, not the unconfirmed line");
+  });
+
+  it("m1b: a same-run 200 failed for a completed sends no failed, logs the unconfirmed line, and grants no custody or settlement", async () => {
+    const r = await unconfirmedRig();
+    const probe = custodyProbe(r);
+    answerSequence(r.claim.run_id, completedAnswer, [raw(200, { run: { id: r.claim.run_id, status: "failed" } })]);
+    await r.run.execute(r.claim);
+    assert.equal(r.wires("failed").length, 0, "no competing failed");
+    assert.equal(r.wires("completed").length, 1);
+    assert.equal(r.flight().terminalUnresolved, undefined, "an answer naming this run is resolved");
+    assert.equal(r.flight().terminalResolved, true, "the flight is resolved, so no failed fallback follows");
+    assert.deepEqual(probe.returned, ["resolved_unconfirmed"]);
+    const unconfirmed = unconfirmedLines(r);
+    assert.equal(unconfirmed.length, 1, "exactly one unconfirmed line");
+    assert.deepEqual([unconfirmed[0]!["run_id"], unconfirmed[0]!["claim_generation"], unconfirmed[0]!["disposition"]], [r.claim.run_id, GEN, "already_terminal"]);
+    assert.equal(r.lines.some(l => l["msg"] === "run completed"), false, "no success log");
+    assert.equal(r.calls.settleAfterCompletion, 0, "settlement is blocked");
+    assert.deepEqual(probe.settleApplied, [false], "the settlement observation sees an unapplied answer");
+    assert.ok(probe.discardApplied.length > 0 && probe.discardApplied.every(a => a === false), "publication records are not discarded");
+    assert.equal(probe.ledgerCleanups(), 0, "the credential ledger is not cleaned up");
+  });
+
+  it("m1b (applied control): the same completed applied logs the success line and acts on the real answer", async () => {
+    const r = await unconfirmedRig();
+    const probe = custodyProbe(r);
+    await r.run.execute(r.claim);
+    assert.deepEqual(probe.returned, [undefined]);
+    assert.equal(unconfirmedLines(r).length, 0);
+    assert.equal(r.lines.some(l => l["msg"] === "run completed"), true);
+    assert.equal(r.calls.settleAfterCompletion, 1);
+    assert.deepEqual(probe.settleApplied, [true]);
+    assert.ok(probe.discardApplied.includes(true), "an applied answer reaches the publication-record discard as applied");
+    assert.equal(probe.ledgerCleanups(), 1);
+  });
+
+  it("m1c: the same 200 failed at the fresh pre-receipt stage is not read as a refusal: no abandon, the transfer is untouched", async () => {
+    const abandons = mock.method(client, "abandonFreshResume", async () => undefined);
+    let rig!: Rig;
+    const stub = new StubExecutor(nullLogger());
+    rig = await unconfirmedRig({
+      executor: { run: async (...a: Parameters<Executor["run"]>) => {
+        (rig.flight() as unknown as { freshResume?: unknown }).freshResume = { claim: { id: "fresh-5162" }, stage: "pre_receipt" };
+        return stub.run(...a);
+      } } as unknown as Executor,
+    });
+    const probe = custodyProbe(rig);
+    answerSequence(rig.claim.run_id, completedAnswer, [raw(200, { run: { id: rig.claim.run_id, status: "failed" } })]);
+    await rig.run.execute(rig.claim);
+    assert.equal(abandons.mock.callCount(), 0, "the real ACK (applied) never trips the fresh pre-receipt refusal");
+    assert.equal((rig.flight() as unknown as { freshResume?: { stage: string } }).freshResume?.stage, "pre_receipt");
+    assert.deepEqual(probe.returned, ["resolved_unconfirmed"]);
+    assert.equal(rig.flight().terminalResolved, true);
+    assert.equal(rig.wires("failed").length, 0);
+    assert.equal(unconfirmedLines(rig).length, 1);
+  });
+
+  it("m1d: a stale-claim 409 logs the unconfirmed line with its disposition and sends no failed", async () => {
+    const r = await buildRig();
+    api.failStateWhen(r.claim.run_id, completedAnswer, { httpStatus: 409, runStatus: "running", disposition: "stale_claim" });
+    await r.run.execute(r.claim);
+    assert.equal(r.wires("failed").length, 0);
+    assert.deepEqual(unconfirmedLines(r).map(l => l["disposition"]), ["stale_claim"]);
+    assert.equal(r.lines.some(l => l["msg"] === "run completed"), false, "no success log");
+  });
+
+  it("m1e: an already-terminal 409 in the submitted status logs the unconfirmed line yet still settles (control)", async () => {
+    const r = await buildRig();
+    api.failStateWhen(r.claim.run_id, completedAnswer, { httpStatus: 409, runStatus: "completed" });
+    await r.run.execute(r.claim);
+    assert.equal(r.wires("failed").length, 0);
+    assert.deepEqual(unconfirmedLines(r).map(l => l["disposition"]), ["already_terminal"]);
+    assert.equal(r.lines.some(l => l["msg"] === "run completed"), false, "no success log");
+    assert.equal(r.calls.settleAfterCompletion, 1, "custody is governed by the matching status, so the settlement runs");
+  });
+
+  it("m1f: a report-only completion answered by a stale-claim 409 logs the unconfirmed line and not the report-only success", async () => {
+    const r = await buildRig({ executor: { run: async (ctx: { branch: string }) => ({ branch: ctx.branch, reportOnly: true, summary: "findings" }) } as unknown as Executor });
+    api.failStateWhen(r.claim.run_id, completedAnswer, { httpStatus: 409, runStatus: "running", disposition: "stale_claim" });
+    await r.run.execute(r.claim);
+    const completed = r.wires("completed");
+    assert.equal(completed.length, 1);
+    assert.equal((completed[0] as { report_only?: boolean }).report_only, true, "the report-only branch ran");
+    assert.equal(r.wires("failed").length, 0);
+    assert.deepEqual(unconfirmedLines(r).map(l => l["disposition"]), ["stale_claim"]);
+    assert.equal(r.lines.some(l => l["msg"] === "run completed report-only (no MR)"), false, "no report-only success log");
+  });
+});

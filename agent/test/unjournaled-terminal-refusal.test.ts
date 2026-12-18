@@ -158,23 +158,32 @@ describe("issue #5162 D-d: classifying the ACK of an unjournaled terminal report
   for (const [name, status, body, expected] of cases) {
     it(name, async () => {
       const ack = await ackOf(status, body);
-      assert.deepEqual(classifyUnjournaledTerminalAck(ack, RUN), expected, JSON.stringify({ applied: ack.applied, runId: ack.runId, status: ack.status }));
+      assert.deepEqual(classifyUnjournaledTerminalAck(ack, RUN, "completed"), expected, JSON.stringify({ applied: ack.applied, runId: ack.runId, status: ack.status }));
     });
   }
 
-  it("a confirming 200 resolves for every status the api can report", async () => {
+  it("a same-run 200 is read against the submitted status: equal applies, another terminal status is already_terminal, a non-terminal one is not applied", async () => {
     for (const status of KNOWN_RUN_STATUSES) {
-      assert.deepEqual(classifyUnjournaledTerminalAck(await ackOf(200, confirming(status)), RUN), { kind: "applied" }, status);
+      const expected = status === "completed" ? { kind: "applied" }
+        : ["completed", "failed", "cancelled"].includes(status) ? { kind: "already_terminal", status } : unresolved("not_applied");
+      assert.deepEqual(classifyUnjournaledTerminalAck(await ackOf(200, confirming(status)), RUN, "completed"), expected, status);
     }
+    assert.deepEqual(classifyUnjournaledTerminalAck(await ackOf(200, confirming("running")), RUN, "completed"), unresolved("not_applied"),
+      "a 200 running for a submitted completed is not an applied completion");
+    assert.deepEqual(classifyUnjournaledTerminalAck(await ackOf(200, confirming("failed")), RUN, "completed"), { kind: "already_terminal", status: "failed" },
+      "the api answers a job completed with a 200 failed when it failed the run without a result");
+    assert.deepEqual(classifyUnjournaledTerminalAck(await ackOf(200, confirming("failed")), RUN, "failed"), { kind: "applied" });
+    assert.deepEqual(classifyUnjournaledTerminalAck(await ackOf(409, confirming("completed")), RUN, "completed"), { kind: "already_terminal", status: "completed" });
+    assert.deepEqual(classifyUnjournaledTerminalAck(await ackOf(409, confirming("running", RUN, { disposition: "stale_claim" })), RUN, "completed"), { kind: "stale_claim" });
   });
 
   it("rows are evaluated in order: a malformed applied outranks stale evidence, and a foreign id outranks a terminal status", () => {
     // Pure objects for combinations the client cannot produce from one body.
-    assert.deepEqual(classifyUnjournaledTerminalAck({ applied: false, status: "completed", runId: 5 }, RUN), { kind: "unresolved", refusal: "malformed_ack" },
+    assert.deepEqual(classifyUnjournaledTerminalAck({ applied: false, status: "completed", runId: 5 }, RUN, "completed"), { kind: "unresolved", refusal: "malformed_ack" },
       "a present run id that is not this run's (here a number) is foreign");
-    assert.deepEqual(classifyUnjournaledTerminalAck({ applied: false, status: "completed", runId: RUN, staleClaim: true }, RUN), { kind: "stale_claim" });
-    assert.deepEqual(classifyUnjournaledTerminalAck({ applied: false, status: undefined }, RUN), { kind: "unresolved", refusal: "not_applied" });
-    assert.deepEqual(classifyUnjournaledTerminalAck({ staleClaim: true } as StateAck, RUN), { kind: "stale_claim" },
+    assert.deepEqual(classifyUnjournaledTerminalAck({ applied: false, status: "completed", runId: RUN, staleClaim: true }, RUN, "completed"), { kind: "stale_claim" });
+    assert.deepEqual(classifyUnjournaledTerminalAck({ applied: false, status: undefined }, RUN, "completed"), { kind: "unresolved", refusal: "not_applied" });
+    assert.deepEqual(classifyUnjournaledTerminalAck({ staleClaim: true } as StateAck, RUN, "completed"), { kind: "stale_claim" },
       "an ACK that omits `applied` altogether is read as a refusal");
   });
 });
@@ -314,11 +323,12 @@ describe("issue #5162: postTerminalState on the reserve-exhausted path", () => {
     const outbox = await disabledOutbox();
     const h = apiHarness(() => Response.json(confirming()));
     const deps = depsOf(outbox, h);
-    assert.deepEqual(await post(deps, h, completedReport), { kind: "handled" });
+    assert.deepEqual(await post(deps, h, completedReport), { kind: "handled", disposition: "applied" });
     assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), false);
     assert.deepEqual(stateWires(h.wires).map((w) => [w.body?.status, w.body?.messages_through_seq]), [["completed", FENCE]]);
     assert.equal(warnings(h.lines).length, 0);
-    assert.deepEqual(await post(deps, h, failedReport), { kind: "handled" }, "a released selection lets a later call send");
+    // The harness still answers 200 `completed`, which for a submitted `failed` is another terminal status.
+    assert.deepEqual(await post(deps, h, failedReport), { kind: "handled", disposition: "already_terminal" }, "a released selection lets a later call send");
     assert.equal(stateWires(h.wires).length, 2);
   });
 
@@ -369,20 +379,31 @@ describe("issue #5162: postTerminalState on the reserve-exhausted path", () => {
   });
 
   it("controls: stale claim, stale source and an already-terminal run are handled and release the selection", async () => {
-    for (const body of [
-      confirming("cancelled", RUN, { disposition: "stale_claim" }),
-      confirming("running", RUN, { reason: "stale_revision_source" }),
-      confirming("cancelled"),
-    ]) {
+    for (const [body, disposition] of [
+      [confirming("cancelled", RUN, { disposition: "stale_claim" }), "stale_claim"],
+      [confirming("running", RUN, { reason: "stale_revision_source" }), "stale_source"],
+      [confirming("cancelled"), "already_terminal"],
+    ] as const) {
       const outbox = await disabledOutbox();
       const h = apiHarness(() => Response.json(body, { status: 409 }));
       const deps = depsOf(outbox, h);
-      assert.deepEqual(await post(deps, h, completedReport), { kind: "handled" }, JSON.stringify(body));
+      assert.deepEqual(await post(deps, h, completedReport), { kind: "handled", disposition }, JSON.stringify(body));
       assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), false);
       assert.equal(warnings(h.lines).length, 0);
-      assert.deepEqual(await post(deps, h, failedReport), { kind: "handled" });
+      assert.deepEqual(await post(deps, h, failedReport).then((r) => r.kind), "handled");
       assert.equal(stateWires(h.wires).length, 2, "the released selection lets a later outcome send, as at base");
     }
+  });
+
+  it("a same-run 200 for another status: failed answering a completed is already_terminal, running answering it stays unresolved", async () => {
+    const mismatched = apiHarness(() => Response.json(confirming("failed")));
+    assert.deepEqual(await post(depsOf(await disabledOutbox(), mismatched), mismatched, completedReport), { kind: "handled", disposition: "already_terminal" });
+    assert.equal(warnings(mismatched.lines).length, 0);
+    const running = apiHarness(() => Response.json(confirming("running")));
+    const outbox = await disabledOutbox();
+    assert.deepEqual(await post(depsOf(outbox, running), running, completedReport), { kind: "unresolved", refusal: "not_applied" });
+    assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), true, "an unconfirmed running answer keeps the selection");
+    assert.deepEqual(await post(depsOf(outbox, running), running, failedReport), { kind: "outstanding" });
   });
 
   it("control: a dropped connection throws unchanged, releases the selection, and the fallback failed installs and sends", async () => {
@@ -397,7 +418,7 @@ describe("issue #5162: postTerminalState on the reserve-exhausted path", () => {
     await assert.rejects(post(deps, h, completedReport), { name: "TypeError", message: "fetch failed" });
     assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), false, "an unclassified throw releases the selection");
     assert.equal(warnings(h.lines).length, 0);
-    assert.deepEqual(await post(deps, h, failedReport), { kind: "handled" });
+    assert.deepEqual((await post(deps, h, failedReport)).kind, "handled");
     assert.deepEqual(stateWires(h.wires).map((w) => w.body?.status), ["completed", "failed"], "the fallback failed was sent once");
   });
 
@@ -424,9 +445,9 @@ describe("issue #5162: postTerminalState on the reserve-exhausted path", () => {
     assert.equal(h.wires.length, 1, "no wire for the competing outcome");
     assert.equal(h.lines.filter((l) => l.msg === OUTSTANDING_MSG).length, 1);
     release(Response.json(confirming()));
-    assert.deepEqual(await first, { kind: "handled" });
+    assert.deepEqual(await first, { kind: "handled", disposition: "applied" });
     assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), false, "the applied holder releases the selection");
-    assert.deepEqual(await post(deps, h, failedReport), { kind: "handled" });
+    assert.deepEqual((await post(deps, h, failedReport)).kind, "handled");
   });
 
   it("a pending policy outcome defers the call as winner_unavailable with no wire and no selection", async () => {
@@ -458,7 +479,7 @@ describe("issue #5162: postTerminalState on the reserve-exhausted path", () => {
 
   it("the un-wired send (no outbox) stays unclassified: a refusal is handled, and a throw propagates", async () => {
     const refusing = apiHarness(() => Response.json(confirming("running", RUN, { reason: "messages_pending" }), { status: 409 }));
-    assert.deepEqual(await post(undefined, refusing, completedReport), { kind: "handled" });
+    assert.deepEqual(await post(undefined, refusing, completedReport), { kind: "handled", disposition: "journaled" });
     assert.equal(stateWires(refusing.wires).length, 1);
     assert.equal(warnings(refusing.lines).length, 0);
     const throwing = apiHarness(() => Response.json({ error: "refused" }, { status: 422 }));
@@ -470,7 +491,7 @@ describe("issue #5162: postTerminalState on the reserve-exhausted path", () => {
       const outbox = await enabledOutbox();
       const h = apiHarness(() => Response.json(body, { status: 409 }));
       const deps = depsOf(outbox, h);
-      assert.deepEqual(await post(deps, h, completedReport), { kind: "handled" }, JSON.stringify(body));
+      assert.deepEqual(await post(deps, h, completedReport), { kind: "handled", disposition: "journaled" }, JSON.stringify(body));
       assert.equal(warnings(h.lines).length, 0);
       assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), false);
       assert.equal(stateWires(h.wires).length, 1);

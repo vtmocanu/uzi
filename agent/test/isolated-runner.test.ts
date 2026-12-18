@@ -724,20 +724,24 @@ for (const [name, answer, refusal] of refusedAcks) {
   });
 }
 
-for (const [name, make] of [
-  ["a stale claim", (id: string): StateAck => ({ applied: false, status: "running", runId: id, staleClaim: true })],
-  ["a stale revision source", (id: string): StateAck => ({ applied: false, status: "running", runId: id, staleRevisionSource: true })],
-  ["an already-terminal run", (id: string): StateAck => ({ applied: false, status: "completed", runId: id })],
-  ["an applied report", (id: string): StateAck => ({ applied: true, status: "completed", runId: id })],
-] as Array<[string, (id: string) => StateAck]>) {
-  it("issue #5162 isolated control: " + name + " is delivered, logged as completed and releases the selection", async () => {
+for (const [name, make, confirmed] of [
+  ["a stale claim", (id: string): StateAck => ({ applied: false, status: "running", runId: id, staleClaim: true }), false],
+  ["a stale revision source", (id: string): StateAck => ({ applied: false, status: "running", runId: id, staleRevisionSource: true }), false],
+  ["an already-terminal run", (id: string): StateAck => ({ applied: false, status: "completed", runId: id }), false],
+  ["an applied report", (id: string): StateAck => ({ applied: true, status: "completed", runId: id }), true],
+  ["a 200 naming the run in another terminal status", (id: string): StateAck => ({ applied: true, status: "failed", runId: id }), false],
+] as Array<[string, (id: string) => StateAck, boolean]>) {
+  it("issue #5162 isolated control: " + name + " is resolved, releases the selection and is logged as completed only when applied", async () => {
     const { root, outbox } = await r1DisabledStore("empty");
     try {
       const { runner: r, lines, terminals } = refusalIsolated(make, outbox);
       await r.execute(isolatedClaim({ claim_generation: 8 }));
       assert.deepEqual(terminals().map((s) => s.status), ["completed"]);
       assert.equal(refusalLines(lines, REFUSAL_WARN).length, 0);
-      assert.equal(refusalLines(lines, "isolated run completed").length, 1);
+      assert.equal(refusalLines(lines, "isolated run completed").length, confirmed ? 1 : 0, "the success line is for an applied completion only");
+      const unconfirmed = refusalLines(lines, "isolated run completion report resolved without confirmation");
+      assert.equal(unconfirmed.length, confirmed ? 0 : 1, "an unconfirmed completion logs the one unconfirmed line");
+      if (!confirmed) assert.equal(unconfirmed[0]!.disposition, name.includes("stale claim") ? "stale_claim" : name.includes("stale revision") ? "stale_source" : "already_terminal");
       assert.equal(outbox.hasUnjournaledSelection("iso-1", 8), false);
     } finally { await r1fs.rm(root, { recursive: true, force: true }); }
   });

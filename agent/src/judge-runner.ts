@@ -547,6 +547,12 @@ export class JudgeRunner {
       // delivered. terminal-resolve already logged it; return before the success line, so no `failed` follows
       // (the catch below is reached only by a throw, such as a transport failure).
       if (reported.kind !== "handled") return;
+      // Issue #5162: a stale claim or source, or a run the api already ended in another status, answered for this run
+      // without applying this completion: say so instead of claiming it. Typed fields only, no api text.
+      if (reported.disposition !== "applied" && reported.disposition !== "journaled") {
+        this.log.info("judge run completion report resolved without confirmation", { run_id: judgeRunId, disposition: reported.disposition });
+        return;
+      }
       this.log.info("judge run completed", { run_id: judgeRunId, target: targetId, verdict: review.verdict });
     } catch (err) {
       this.log.warn("judge post/complete failed", { run_id: judgeRunId, error: providerScrub(errMessage(err)) });

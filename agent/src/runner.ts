@@ -399,6 +399,14 @@ function redactToolchainEvidence(detection: ToolchainDetection, redactText: (tex
   return { ...detection, evidence };
 }
 
+/** Issue #5162: the custody view of a terminal ACK. An unjournaled send whose answer resolved for this run without
+ *  applying what it submitted (stale claim or source, another terminal status) must not read as applied to the
+ *  custody consumers (the credential ledger, publication records, settlement). The real ACK is never mutated: the
+ *  fresh-resume fence reads it as answered. Unprobed and journaled sends pass through. */
+function unconfirmedAckView<A extends { applied?: boolean }>(ack: A, outcome: UnjournaledTerminalOutcome | undefined): A {
+  return outcome !== undefined && outcome.kind !== "applied" ? { ...ack, applied: false } : ack;
+}
+
 /** `body` with its `failure_reason` scrubbed of the run's secrets, then capped to MAX_FAILURE_REASON_LEN. The
  *  scrub sees the whole reason, so a secret that straddles the cap is masked before the cut. The same object
  *  when the reason is absent, carries no secret and is within the cap. */
@@ -3056,6 +3064,10 @@ type TerminalRetentionSite =
  *  unjournaled terminal of the same run and generation is outstanding or refused (`outstanding`), or while a selected
  *  winner is unavailable (`winner_unavailable`). A caller logs no success and settles nothing for either. */
 type TerminalNonDelivery = "outstanding" | "winner_unavailable";
+/** Issue #5162: the unjournaled terminal was answered for this run without applying what it submitted (a stale claim
+ *  or source, a run already terminal in another status, a 200 naming another terminal status). It delivered nothing
+ *  to confirm: the caller logs no success line, but settles and sends no competing outcome exactly as for `undefined`. */
+type TerminalUnconfirmed = "resolved_unconfirmed";
 
 interface RunFlight {
   evalLeadConfig?: LeadConfigReporter;
@@ -9561,7 +9573,10 @@ export class RunRunner {
    * generation is outstanding or refused, so this competing outcome installed and sent nothing) and
    * `winner_unavailable` (a selected winner is unavailable, so the outcome was deferred) are non-delivery kinds: the
    * caller logs no success, settles nothing and sends no competing outcome. `undefined` is every other return,
-   * including a throw-free early return.
+   * including a throw-free early return. `resolved_unconfirmed` is a `completed` send the api answered for this run
+   * without applying it (a stale claim or source, another terminal status): it behaves like `undefined` for custody,
+   * settlement and the `failed` latch, and the one "run completion report resolved without confirmation" line is
+   * logged here, so no caller logs the completion as delivered.
    */
   private async journalAndSendTerminal(
     flight: RunFlight,
@@ -9575,7 +9590,7 @@ export class RunRunner {
     // because the abort has not yet reported terminal. Every other caller passes nothing, so their
     // behaviour is identical.
     beforeResolve?: () => Promise<void>,
-  ): Promise<TerminalNonDelivery | undefined> {
+  ): Promise<TerminalNonDelivery | TerminalUnconfirmed | undefined> {
     if (flight.policyHold || flight.iterationParkState !== "none") return;
     // Issue #5162 (entry guard): an unresolved unjournaled terminal report forbids every later terminal outcome of the
     // flight, so nothing is journaled, reaped or sent behind it.
@@ -9664,6 +9679,8 @@ export class RunRunner {
     // propagates, and resolvePendingTerminal keeps the journal for a later resolve, exactly as
     // designed. #1539: this wrapper wraps the send passed to BOTH branches (the reserve-exhausted
     // unjournaled send and the journaled resolve), the same as journalAndResolveTerminal does today.
+    // Issue #5162: set from the probe when the unjournaled send resolved without applying what it submitted.
+    let resolvedUnconfirmed = false;
     const wrappedSend: SendTerminalState = async (b, sig) => {
       const incarnation = this.client.capturePublicationCompletionRetirement?.();
       const publicationSend = this.eligiblePublicationCompletion(flight, b);
@@ -9677,7 +9694,7 @@ export class RunRunner {
             (ack.status === "completed" || ack.status === "failed") &&
             (probed === undefined || unjournaledCustodyAllowed(probed, ack.status)))
           await this.releaseUnjournaledCompletion(flight, b, incarnation);
-        await this.discardPublicationRecordsOnTerminalAck(flight.runId, b, ack);
+        await this.discardPublicationRecordsOnTerminalAck(flight.runId, b, unconfirmedAckView(ack, probed));
         return ack;
       } catch (err) {
         if (err instanceof StaleClaimError) return { applied: false, staleClaim: true };
@@ -9753,6 +9770,13 @@ export class RunRunner {
           throw e;
         } finally {
           if (sentBody !== undefined) flight.unjournaledProbes?.delete(sentBody);
+          // Only a `completed` body reports it: a `failed` send keeps today's log lines and return value.
+          resolvedUnconfirmed = body.status === "completed" && probe.outcome !== undefined &&
+            probe.outcome.kind !== "unresolved" && probe.outcome.kind !== "applied";
+          if (resolvedUnconfirmed && probe.outcome !== undefined)
+            flight.runLog.info("run completion report resolved without confirmation", {
+              run_id: flight.runId, claim_generation: flight.claimGeneration, disposition: probe.outcome.kind,
+            });
           // The completion fallback prepares the inventory for a `failed` the latch forbids: the guarded inventory
           // stays open for the retention exit instead.
           if (deferred && !this.completionReceipts.has(this.completionKey(flight.runId, flight.claimGeneration)) &&
@@ -9790,7 +9814,8 @@ export class RunRunner {
       if (selection !== undefined && flight.terminalUnresolved === undefined)
         deps.outbox.releaseUnjournaledSelection(flight.runId, flight.claimGeneration, selection);
     }
-    return !installed.journaled && "deferred" in installed ? "winner_unavailable" : undefined;
+    if (!installed.journaled && "deferred" in installed) return "winner_unavailable";
+    return resolvedUnconfirmed ? "resolved_unconfirmed" : undefined;
   }
 
   /**
@@ -12074,7 +12099,7 @@ export class RunRunner {
     // Issue #5162: it returns the non-delivery kind of a competing call that neither installed nor sent
     // (`outstanding`, `winner_unavailable`), else `undefined`. A caller logs no success for a non-delivery kind, and
     // no post-completion settle runs for it or for an unjournaled outcome that grants no custody.
-    const journalTerminalReport = async (body: Parameters<RunFlight["reportState"]>[0]): Promise<TerminalNonDelivery | undefined> => {
+    const journalTerminalReport = async (body: Parameters<RunFlight["reportState"]>[0]): Promise<TerminalNonDelivery | TerminalUnconfirmed | undefined> => {
       // Issue #5162: the preservation and the settlement head below act before journalAndSendTerminal's own guard.
       this.assertTerminalOpen(flight);
       if (this.terminalPreservationEnabled())
@@ -12083,9 +12108,11 @@ export class RunRunner {
       if (!(body as StateRequest).report_only) await this.persistSettlementPushedHead(claim, flight, body);
       unjournaledCustodyBlocked = false;
       const sent = await this.journalAndSendTerminal(flight, TERMINAL_JOURNAL_PHASE, body, reportState);
-      if (sent !== undefined) return sent;
+      if (sent !== undefined && sent !== "resolved_unconfirmed") return sent;
       if (!unjournaledCustodyBlocked) await this.settleAfterCompletion(claim, flight, body);
-      return undefined;
+      // `resolved_unconfirmed` settles exactly like `undefined` (custody is governed by `unjournaledCustodyBlocked`) but
+      // is returned so no caller logs a completion success the api never confirmed.
+      return sent;
     };
     const finishCommittedPublish = async (
       body: Parameters<RunFlight["reportState"]>[0],
@@ -12119,9 +12146,10 @@ export class RunRunner {
             return res;
           });
           // Issue #5162: a competing call that neither installed nor sent logs no success and settles nothing.
-          if (sent !== undefined) return;
+          if (sent !== undefined && sent !== "resolved_unconfirmed") return;
           if (!unjournaledCustodyBlocked) await this.settleAfterCompletion(claim, flight, body);
-          runLog.info(logMessage, fields);
+          // `resolved_unconfirmed` already logged its one unconfirmed line in journalAndSendTerminal.
+          if (sent === undefined) runLog.info(logMessage, fields);
         });
         return;
       }
@@ -12975,7 +13003,7 @@ export class RunRunner {
           failure_reason: REASON_ISSUES_PROMPT_DIFF_UNKNOWN,
           ...(result.summary ? { report_md: redactText(result.summary) } : {}),
         };
-        let diffUnknownOutcome: TerminalNonDelivery | undefined;
+        let diffUnknownOutcome: TerminalNonDelivery | TerminalUnconfirmed | undefined;
         try {
           diffUnknownOutcome = await journalTerminalReport(body);
         } catch (e) {
@@ -15759,9 +15787,13 @@ export class RunRunner {
           throw e;
         }
         finally { senders.delete(sending); }
+        // Issue #5162: the custody view of the ACK. A resolved-but-unconfirmed answer reads unapplied to the custody
+        // consumers below; `ack` itself stays the real answer (the fresh-resume fence reads it).
+        let custodyAck = ack;
         if (probe !== undefined) {
-          const outcome = classifyUnjournaledTerminalAck(ack, runId);
+          const outcome = classifyUnjournaledTerminalAck(ack, runId, probedStatus ?? "");
           probe.outcome = outcome;
+          custodyAck = unconfirmedAckView(ack, outcome);
           if (outcome.kind === "unresolved") {
             this.latchTerminalUnresolved(flight, outcome.refusal, probedStatus);
             // Issue #4628: before the fresh resume receipt a refused park or fail report abandons the transfer and stops
@@ -15850,7 +15882,7 @@ export class RunRunner {
         // Issue #4201: the ledger is cleaned up only at a terminal state (and keeps any entry still
         // sending or ambiguous for this generation); never while a switch could still be applying.
         if (this.credentialSwitchLedger && (body.status === "completed" || body.status === "failed") &&
-            ack.applied !== false && flight.steering.pendingCredentialSwitchOp() === undefined) {
+            custodyAck.applied !== false && flight.steering.pendingCredentialSwitchOp() === undefined) {
           void this.credentialSwitchLedger.cleanup(runId, flight.claimGeneration).catch((err: unknown) => {
             runLog.warn("credential switch ledger cleanup failed", { run_id: runId, error: errMessage(err) });
           });
@@ -15908,7 +15940,7 @@ export class RunRunner {
         // write-ahead `pushed` head on a completed outcome, else stop the records). Here, inside the
         // send, so it lands BEFORE the terminal resolve retires the outbox journal.
         if (body.status === "completed" || body.status === "failed") {
-          await this.observeSettlementTerminalAck(runId, flight.claimGeneration, body, ack);
+          await this.observeSettlementTerminalAck(runId, flight.claimGeneration, body, custodyAck);
         }
         // The non-stale terminal ACK supplies authoritative status. Cancellation can stamp
         // a failed request cancelled; StateRequest itself has no cancelled status.
