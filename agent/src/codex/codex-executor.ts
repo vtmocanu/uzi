@@ -6269,9 +6269,9 @@ export class CodexExecutor implements Executor {
       };
       // Keep this check synchronous with invoking the launcher. Capture can
       // close admission while the preceding source proof is awaiting I/O.
-      const checkProviderPreparation = (): void => {
+      const checkProviderPreparation = (checkRecovery = true): void => {
         this.assertCaptureAdmission(revision);
-        try { this.epochAdmission?.(); }
+        try { this.epochAdmission?.(checkRecovery); }
         catch (error) {
           if (error instanceof PlanRevisionRecoveryStoppedError) throw new ProviderLaunchPrevented(error);
           throw error;
@@ -6341,7 +6341,8 @@ export class CodexExecutor implements Executor {
             spec = { ...spec, providerBinding: binding.providerBinding, model: slot,
               ...(this.opts.codexExtraCa ? { codexExtraCa: this.opts.codexExtraCa } : {}) };
           }
-          checkProviderPreparation();
+          // Let the source proof read any queued owner verdict before honoring recovery expiry.
+          checkProviderPreparation(false);
           const root = this.trackProviderRoot(await providerLaunchSeam(spec));
           launched = true;
           return root;

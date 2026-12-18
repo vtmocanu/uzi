@@ -8,7 +8,7 @@ import type { Readable } from "node:stream";
 import { type Executor, type ExecutorResult, type RunContext, type WallParkOutcome } from "../src/executor.js";
 import { RESUME_LINEAGE_BREAK_EVENT, RunRunner, type ExecutorFactory } from "../src/runner.js";
 import type { ClaimResponse } from "../src/protocol.js";
-import { nullLogger } from "./helpers.js";
+import { nullLogger, recordingLogger } from "./helpers.js";
 import { mockCommittedTracking } from "./runner-tracking-fixture.js";
 import {
   api,
@@ -24,6 +24,10 @@ import {
 import { providerFixture } from "./plan-revision-provider-fixture.js";
 import { freshClaim, gates, newApi, row, send } from "./gate-revision-harness.js";
 import { executeToGate, executeUntilItEnds, sendWallOnceSessionStored } from "./planning-wall-park-flight.js";
+
+import { ClaudeCommandLane } from "../src/claude-command/lane.js";
+import { SdkExecutor } from "../src/sdk-executor.js";
+import { QUIESCENT } from "./runner-terminal-disk-deferral-fixture.js";
 
 installHarness();
 
@@ -355,6 +359,71 @@ describe("RunRunner — capture-first wall park (PRD #1497 M2)", () => {
       fs.rmSync(homeRoot, { recursive: true, force: true });
     }
   });
+
+  for (const [index, [status, httpStatus, expected, notice]] of ([
+    ["paused", 200, "parked", /run parked at its wall-clock limit/],
+    ["running", 409, "refused", /wall park refused/],
+    ["paused", 409, "undeliverable", /wall park outcome uncertain/],
+  ] as const).entries()) {
+    it(`degraded wall transport order: ${status} ${httpStatus}`, async t => {
+      const { gitlab } = fakeGitlab();
+      const { logger, lines } = recordingLogger();
+      const claim = gitlabClaim(1510 + index, { claim_generation: 1 });
+      if (httpStatus === 200) api.modelWallParkRow = true;
+      else api.setWallParkResponse(status, httpStatus);
+      api.setOwnershipStatus(claim.run_id, "running", 1);
+      const order: string[] = [];
+      api.usageHandler = () => { order.push("usage"); return { status: 200, body: {} }; };
+      const post = client.postMessages.bind(client);
+      const feed: string[] = [];
+      let reportStarted = false;
+      t.mock.method(client, "postMessages", async (...args: Parameters<typeof post>) => {
+        if (reportStarted) order.push("post-report feed");
+        await post(...args);
+        for (const message of args[1]) {
+          if (message.kind === "status" && /could not be verified/.test(String(message.payload.text))) {
+            feed.push(String(message.payload.text));
+            order.push("warning");
+          }
+        }
+      });
+      const report = client.reportWallPark.bind(client);
+      t.mock.method(client, "reportWallPark", async (...args: Parameters<typeof report>) => {
+        reportStarted = true;
+        order.push("report");
+        if (expected === "undeliverable") api.setOwnershipStatus(claim.run_id, "paused", 1);
+        return report(...args);
+      });
+      let outcome: WallParkOutcome | undefined;
+      const runner = runnerWith(() => ({
+        homeDir,
+        executor: {
+          async run(ctx) {
+            const leg = ctx.usage!.startLeg();
+            leg.observeAssistant({ message: { id: "wall-usage", model: "claude", usage: { input_tokens: 7 } } });
+            leg.close();
+            outcome = await ctx.parkForWall?.({ completedCount: 0 });
+            return { branch: ctx.branch, walled: { reason: "run exceeded its wall-clock timeout" } };
+          },
+        },
+      }), gitlab, undefined, logger, {
+        quiesceRun: async () => ({ ...QUIESCENT, process: { ...QUIESCENT.process!, state: "unverified" } }),
+      });
+      await runner.execute(claim);
+
+      assert.equal(outcome, expected);
+      if (expected === "parked") assert.equal((await client.getRunOwnership(claim.run_id)).status, "paused");
+      assert.deepEqual(order, ["usage", "warning", "report"]);
+      assert.equal(api.usageRequests.length, 1);
+      assert.match(JSON.stringify(api.usageRequests[0]), /wall-usage/);
+      assert.equal(feed.length, 1);
+      assert.match(feed[0]!, /pending/i);
+      assert.doesNotMatch(feed[0]!, /and parked/i);
+      const logs = JSON.stringify(lines);
+      assert.match(logs, notice);
+      if (expected !== "parked") assert.doesNotMatch(logs, /run parked at its wall-clock limit/);
+    });
+  }
 
   it("an UNDELIVERABLE wall_park (server unreachable) ends the flight NON-TERMINAL with clone + HOME kept and reportGenericFailure NEVER called", async () => {
     const { gitlab } = fakeGitlab();
@@ -809,6 +878,88 @@ describe("RunRunner — a wall trip during a planning turn (issue #5155)", () =>
     const seen = captureFlight(runner, "enterWallPark");
     await executeUntilItEnds(runner, claim);
     return { claim, fixture, mrCalls, seen };
+  }
+
+  for (const [index, outcome] of (["accepted", "uncertain", "refused", "held", "hold refused"] as const).entries()) {
+    it(`local planning wall with a failed turn join: ${outcome}`, async t => {
+      const fixture = providerFixture("claude", () => ({ hang: true }));
+      const executor = fixture.executor;
+      assert.ok(executor instanceof SdkExecutor);
+      const failure = new Error("turn-end guarded lane join failed");
+      const quiesce = ClaudeCommandLane.prototype.quiesce;
+      let failedJoin = false;
+      let laterJoins = 0;
+      t.mock.method(ClaudeCommandLane.prototype, "quiesce", async function (this: ClaudeCommandLane, deadlineMs: number) {
+        if (fixture.starts.length === 1 && !failedJoin) {
+          failedJoin = true;
+          throw failure;
+        }
+        if (failedJoin) laterJoins++;
+        await quiesce.call(this, deadlineMs);
+      });
+      t.mock.method(executor, "reapAttributedProcesses", async () => ({ killed: [], left: [], complete: true }));
+      const { gitlab, calls } = fakeGitlab();
+      const iid = 515550 + index;
+      const withHistory = outcome === "held" || outcome === "hold refused";
+      const claim = gitlabClaim(iid, {
+        claim_generation: 1,
+        config: { run_timeout_seconds: 0.1, ...(withHistory ? { completion_contract_version: 1 } : {}) },
+      });
+      if (outcome === "accepted") api.modelWallParkRow = true;
+      else if (outcome === "uncertain") api.setWallParkResponse("paused", 409);
+      else api.setWallParkResponse("running", 409, { total: 7200, used: 1, completionAttempts: withHistory ? 1 : 0 });
+      api.setCompletionHoldResponse(outcome === "hold refused" ? "running" : "paused", outcome === "hold refused" ? 409 : 200);
+      api.setOwnershipStatus(claim.run_id, "running", 1);
+      let result: ExecutorResult | undefined;
+      let thrown: unknown;
+      const run = executor.run.bind(executor);
+      t.mock.method(executor, "run", async (ctx: RunContext) => {
+        try {
+          const commands = { protect: () => ({}), unprotect: () => true };
+          return (result = await run({
+            ...ctx,
+            capturedMemory: () => ({ commands, context: {}, flight: {}, lifecycleRevision: 1 }) as never,
+          }));
+        }
+        catch (error) { thrown = error; throw error; }
+      });
+      const runner = runnerWith(() => ({ executor, homeDir }), gitlab, undefined, nullLogger(), {
+        quiesceRun: async () => QUIESCENT,
+      });
+      let captures = 0;
+      const capture = runner["captureHoldContext"].bind(runner);
+      runner["captureHoldContext"] = (...args) => {
+        captures++;
+        return capture(...args);
+      };
+      const seen = captureFlight(runner, "enterWallPark");
+      await executeUntilItEnds(runner, claim);
+
+      assert.equal(fixture.starts.length, 1);
+      assert.equal(failedJoin, true);
+      assert.ok(laterJoins > 0, "subsequent lane joins resolved");
+      assert.equal(api.wallParkRequests.length, 1, `the wall report reached the API (executor error=${String(thrown)})`);
+      assert.equal(api.wallParkRequests[0]!.body.head, "");
+      assert.equal(api.wallParkRequests[0]!.body.published, false);
+      assert.ok(!("laneUnsettled" in api.wallParkRequests[0]!.body));
+      assert.equal(captures, 0, "capture stayed closed despite successful process quiescence");
+      assert.equal(calls.length, 0);
+      if (outcome === "refused") {
+        assert.equal(thrown, failure);
+        return;
+      }
+      assert.equal(result?.laneUnsettled, true);
+      assert.ok(outcome === "held" ? result?.completionHeld : result?.walled);
+      assert.equal(api.completionHoldRequests.length, withHistory ? 1 : 0);
+      if (withHistory) {
+        assert.equal(api.completionHoldRequests[0]!.body.head, "");
+        assert.ok(!("laneUnsettled" in api.completionHoldRequests[0]!.body));
+      }
+      assert.ok(!stateStatuses(claim.run_id).some(status => status === "failed" || status === "completed"));
+      assert.equal(seen.flight?.keepGuardedInventoryOpen, true);
+      assert.ok(fs.existsSync(worktreeDirFor(iid)));
+      assert.ok(fs.existsSync(homeDir));
+    });
   }
 
   it("parks the run instead of failing it: one wall_park, the row paused for budget_exhausted, no terminal report, work retained", async () => {

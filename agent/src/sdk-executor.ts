@@ -405,7 +405,10 @@ class EventFreeStreamError extends Error {
  * `completionHeld`). It never reaches a caller outside this file.
  */
 class PlanningWallStop extends Error {
-  constructor(readonly stop: { walled: { reason: string } } | { completionHeld: { reason: string } }) {
+  constructor(
+    readonly stop: ({ walled: { reason: string } } | { completionHeld: { reason: string } }) &
+      Pick<ExecutorResult, "laneUnsettled">,
+  ) {
     super("planning stopped at the wall-clock limit");
     this.name = "PlanningWallStop";
   }
@@ -5633,9 +5636,12 @@ export class SdkExecutor implements Executor {
     this.throwIfTerminal(ctx);
     if (ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
     throwIfDiskStop(ctx);
-    const outcome = await this.parkForWall(ctx, { completedCount: 0 });
+    const settlement = state.laneSettlementFailure ? { laneUnsettled: true } : {};
+    const outcome = await this.parkForWall(ctx, { completedCount: 0, ...settlement });
     if (outcome === undefined) return "unwired";
-    if (outcome === "parked" || outcome === "undeliverable") throw new PlanningWallStop({ walled: { reason: REASON_WALL } });
+    if (outcome === "parked" || outcome === "undeliverable") {
+      throw new PlanningWallStop({ walled: { reason: REASON_WALL }, ...settlement });
+    }
     if (outcome === "cancelled") throw new Error(REASON_CANCELLED);
     // "refused": the owner extended. A sticky cancel that raced the park wins over the extension.
     if (ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
@@ -5643,9 +5649,9 @@ export class SdkExecutor implements Executor {
     history.observe(refresh?.completionAttempts);
     if (ctx.completionInterlock && history.priorAttempt) {
       throw new PlanningWallStop(
-        await this.routeSummaryHold(ctx, REASON_WALL, true, { allowDegradedCapture: true })
-          ? { completionHeld: { reason: REASON_WALL } }
-          : { walled: { reason: REASON_WALL } });
+        await this.routeSummaryHold(ctx, REASON_WALL, true, { allowDegradedCapture: true, ...settlement })
+          ? { completionHeld: { reason: REASON_WALL }, ...settlement }
+          : { walled: { reason: REASON_WALL }, ...settlement });
     }
     this.rearmWallAfterRefusal(drive, refresh);
     ctx.clearWallMode?.();
@@ -6162,7 +6168,8 @@ export class SdkExecutor implements Executor {
           // trip and would otherwise lose this failure.
           state.laneSettlementFailure ??= failure;
           this.laneUnsettled = true;
-          this.tripCarrier(state, failure);
+          // A planning wall still needs to reach its disposition sink. The sink skips capture.
+          if (phase !== "plan" || state.tripReason !== REASON_WALL) this.tripCarrier(state, failure);
         }
       }
     }
@@ -6650,7 +6657,7 @@ export class SdkExecutor implements Executor {
    * caller latches pausedAt and breaks; false ⇒ the caller CONTINUES the run (a failed publish,
    * or an executor with no parkForPause wired — the stub/tests, where a pause is inert).
    */
-  private async routeSummaryHold(ctx: RunContext, reason: string, attempted: boolean, options?: { allowDegradedCapture?: boolean }): Promise<boolean> {
+  private async routeSummaryHold(ctx: RunContext, reason: string, attempted: boolean, options?: Parameters<NonNullable<RunContext["enterCompletionHold"]>>[1]): Promise<boolean> {
     if (attempted && ctx.enterCompletionHold) await this.closeAndSettlePlanSummary();
     const held = await routeCompletionHold(ctx, reason, attempted, options);
     if (ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
@@ -6688,7 +6695,7 @@ export class SdkExecutor implements Executor {
    */
   private async parkForWall(
     ctx: RunContext,
-    at: { completedCount: number; total?: number },
+    at: Parameters<NonNullable<RunContext["parkForWall"]>>[0],
   ): Promise<WallParkOutcome | undefined> {
     ctx.emit({
       kind: "steer_ack",

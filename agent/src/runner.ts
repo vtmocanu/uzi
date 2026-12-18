@@ -879,6 +879,7 @@ interface FinalizeCaptureContinuation {
 }
 
 interface HoldCaptureOptions {
+  laneUnsettled?: boolean;
   publishCheckpoint?: boolean;
   allowDegradedCapture?: boolean;
   retainOnLiveRefusal?: boolean;
@@ -20557,7 +20558,7 @@ export class RunRunner {
           return this.enterIterationPark(flight, claim, runLog, at);
         }
         : undefined,
-      parkForWall: async () => {
+      parkForWall: async ({ laneUnsettled }) => {
         if (claim.eval_trial) {
           // Issue #5142: the executor decided the trial is at its wall. Fire the wall before throwing, so the
           // deadline this stop names is fixed now and not at dispatchFailure, after the awaits between the two.
@@ -20565,7 +20566,7 @@ export class RunRunner {
           throw new EvalTrialError("wall_exceeded");
         }
         const episode = this.isCodexCapture(claim, flight) ? this.newCaptureEpisode(flight) : undefined;
-        const outcome = await this.runGatedSink(flight, () => this.enterWallPark(flight, claim, runLog, { episode }));
+        const outcome = await this.runGatedSink(flight, () => this.enterWallPark(flight, claim, runLog, { episode, laneUnsettled }));
         if (outcome === "refused" && !(flight.wallParkRefresh?.completionAttempts && flight.wallParkRefresh.completionAttempts > 0)) steering.rearmLifecycle();
         return outcome;
       },
@@ -22713,13 +22714,10 @@ export class RunRunner {
     const progress = this.captureProgressFor(flight, episode);
     this.captureAuthority(flight, Infinity);
     if (progress.wallOutcome !== undefined) return progress.wallOutcome;
-    if (progress.dispositionStarted) {
-      if (flight.parked) return "parked";
+    if (progress.dispositionStarted && flight.parked) return "parked";
+    if (progress.dispositionStarted || progress.local?.kind !== "hold" || Date.now() >= episode.deadlineAt) {
       flight.uncertainWallPark = true;
-      return "undeliverable";
-    }
-    if (progress.local?.kind !== "hold" || Date.now() >= episode.deadlineAt) {
-      flight.uncertainWallPark = true;
+      runLog.warn("wall park outcome uncertain; retaining local work", { run_id: flight.runId });
       return "undeliverable";
     }
     return this.withCaptureDisposition(flight, episode, signal =>
@@ -29231,8 +29229,9 @@ export class RunRunner {
       });
       return { verified: false, published: false, mode: "same_worker_only", head: "" };
     };
-    if (holdQuiescence?.blocked) captured = residueHold(holdQuiescence.outcome.process?.state);
-    for (let attempt = 0; !options.dispositionOnly && !holdQuiescence?.blocked && attempt < COMPLETION_HOLD_CAPTURE_ATTEMPTS; attempt++) {
+    const skipCapture = options.laneUnsettled || holdQuiescence?.blocked;
+    if (skipCapture) captured = residueHold(options.laneUnsettled ? "guarded_lane_unsettled" : holdQuiescence?.outcome.process?.state);
+    for (let attempt = 0; !options.dispositionOnly && !skipCapture && attempt < COMPLETION_HOLD_CAPTURE_ATTEMPTS; attempt++) {
       // Restore provisional retention before a shared cancellation signal can throw.
       checkCancellation();
       options.signal?.throwIfAborted();
@@ -29977,13 +29976,14 @@ export class RunRunner {
       await this.quiesceRun(flight, flight.executor, { mode: "own", site: "wall_park" });
     if (wallQuiescence?.blocked && (options.heldAuthenticated || options.heldCapture))
       throw new RunResidueBlockedError("wall capture process proof unavailable");
-    if (wallQuiescence?.blocked) {
+    const skipCapture = options.laneUnsettled || wallQuiescence?.blocked;
+    if (skipCapture) {
       runLog.warn("wall park: clone not provably quiescent; skipping the capture and parking degraded", {
         run_id: flight.runId,
-        state: wallQuiescence.outcome.process?.state,
+        state: options.laneUnsettled ? "guarded_lane_unsettled" : wallQuiescence?.outcome.process?.state,
       });
     }
-    for (let attempt = 0; !options.dispositionOnly && !wallQuiescence?.blocked && attempt < COMPLETION_HOLD_CAPTURE_ATTEMPTS; attempt++) {
+    for (let attempt = 0; !options.dispositionOnly && !skipCapture && attempt < COMPLETION_HOLD_CAPTURE_ATTEMPTS; attempt++) {
       if (flight.active?.shuttingDown || flight.steering.isCancelled()) break;
       try {
         const result = await this.captureHoldContext(claim, flight, runLog, options);
@@ -30020,7 +30020,7 @@ export class RunRunner {
         kind: "status",
         agent: "worker",
         payload: {
-          text: "Reached the time limit and parked. The latest local work could not be verified and lives on this worker only — keep this worker until you decide.",
+          text: "Reached the time limit. The wall park is pending. The latest local work could not be verified and lives on this worker only — keep this worker until you decide.",
         },
       });
     }
@@ -30078,6 +30078,7 @@ export class RunRunner {
       // remains nonterminal and bypasses finalize unless that same proof was obtained.
       if (!refusedRunning || !provedRunning) {
         flight.uncertainWallPark = !provedRunning;
+        runLog.warn("wall park outcome uncertain; retaining local work", { run_id: flight.runId });
         return "undeliverable";
       }
     }
@@ -30119,7 +30120,7 @@ export class RunRunner {
     // Issue #1600: keep the refusal's budget for the executor, which re-drives the turn without
     // passing reportIteration and would otherwise re-arm an exhausted wall.
     flight.wallParkRefresh = refresh;
-    runLog.info("wall park refused; executor will evaluate completion history before resuming", {
+    runLog.info("wall park refused; executor will evaluate whether to stop or retry", {
       run_id: flight.runId,
       server_status: status || "unknown",
     });

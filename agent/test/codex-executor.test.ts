@@ -22259,23 +22259,32 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
     } finally { for (const epoch of rig.epochs) epoch.transport.end(); t.mock.timers.reset(); }
   });
 
-  it("M4 recovery expiry before staging leaves provider launch cleanup provable", async t => {
+  for (const ownerRejects of [false, true]) it(`M4 recovery expiry before staging leaves provider launch cleanup provable (owner rejects=${ownerRejects})`, async t => {
     const rig = silentRevisionRig();
     const reporter = new LeadConfigReporter({
       client: { async recordLeadConfig() { return { kind: "ok" }; } },
       runId: "run-1", claimGeneration: 1, active: true, logger: noopLog,
     });
     let expired = false;
+    let queuedRejection: PlanRejectedError | undefined;
+    const rejection = new PlanRejectedError("stop before replacement staging", 2);
     const enter = reporter.enterPhase.bind(reporter);
     reporter.enterPhase = (...args) => {
       if (rig.epochs[0]!.disposed() && !expired) {
         expired = true;
-        t.mock.timers.tick(revisionRecoveryMs);
+        if (ownerRejects) {
+          queuedRejection = rejection;
+          // Expire the recovery allowance without firing the replacement turn's idle timer.
+          t.mock.timers.setTime(Date.now() + revisionRecoveryMs);
+        } else {
+          t.mock.timers.tick(revisionRecoveryMs);
+        }
       }
       return enter(...args);
     };
     const ctx = revisionContext({
       leadConfig: reporter,
+      beforePlanRevisionTurn: async () => { if (queuedRejection) throw queuedRejection; },
       codexRootAdmissionActive: () => true,
       retryPlanRevisionTurn: async () => {},
       parkForWall: async () => assert.fail("recovery expiry reached the wall park"),
@@ -22287,7 +22296,8 @@ describe("CodexExecutor: zero-evidence idle recovery (#3462)", () => {
     try {
       await until(() => rig.epochs[0]!.transport.turnStartCount === 2);
       await tick(); t.mock.timers.tick(100);
-      await assert.rejects(running, PlanRevisionRecoveryStoppedError);
+      if (ownerRejects) await assert.rejects(running, error => error === rejection);
+      else await assert.rejects(running, PlanRevisionRecoveryStoppedError);
       assert.equal(expired, true);
       assert.equal(rig.providerLaunches(), 1);
       assert.equal((await executor.sealLifetime({})).kind, "sealed");

@@ -113,7 +113,7 @@ export async function routeCompletionHold(
   ctx: RunContext,
   reason: string,
   attempted: boolean,
-  options?: { allowDegradedCapture?: boolean },
+  options?: Parameters<NonNullable<RunContext["enterCompletionHold"]>>[1],
 ): Promise<boolean> {
   if (attempted && ctx.enterCompletionHold) {
     return await ctx.enterCompletionHold(reason, options);

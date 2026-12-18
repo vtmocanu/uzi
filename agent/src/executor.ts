@@ -823,7 +823,7 @@ export interface RunContext {
    * Absent on the stub/test executors ⇒ a wall trip has no seam and the executor falls back to the
    * legacy behaviour (the caller treats the absent seam as "no park").
    */
-  parkForWall?(at: { completedCount: number; total?: number }): Promise<WallParkOutcome>;
+  parkForWall?(at: { completedCount: number; total?: number; laneUnsettled?: boolean }): Promise<WallParkOutcome>;
   /** Iteration exhaustion sink: every outcome stops the flight, including refusals and unknown ACKs. */
   parkForIteration?(at: { iterationCount: number; maxIterations: number }): Promise<IterationParkOutcome>;
   /**
@@ -980,7 +980,7 @@ export interface RunContext {
    *  live refusals retain clone and HOME because they prove no covering handoff. Other callers
    *  retain their legacy routing. The runner's proof and custody guards determine cleanup,
    *  so a declined hold must not be described as a confirmed park. */
-  enterCompletionHold?(reason: string, options?: { allowDegradedCapture?: boolean }): Promise<boolean>;
+  enterCompletionHold?(reason: string, options?: { allowDegradedCapture?: boolean; laneUnsettled?: boolean }): Promise<boolean>;
   /** PRD #1226 M5 (D6): the completion-question LIVE window. Called at the completion-STALL point
    *  or on an eligible lead request with authoritative unmet milestones, instead of routing straight to the
    *  hold. Authors a completion-interlock question (reports `awaiting_input` marked
