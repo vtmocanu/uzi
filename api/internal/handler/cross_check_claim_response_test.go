@@ -310,6 +310,10 @@ func TestPlanCheckerClaimResponseLogsLeadKindSizeOmission(t *testing.T) {
 	}
 	want := map[string]any{"lead_run_id": p.CrossCheck.LeadRunID, "checker_run_id": p.RunID,
 		"stage": "plan", "reason": "claim_size_limit"}
+	// Count the raw attrs first: recordAttrs collapses a duplicate key, which could hide text.
+	if r.NumAttrs() != len(want) {
+		t.Fatalf("record carries %d attrs, want exactly %d", r.NumAttrs(), len(want))
+	}
 	got := recordAttrs(r)
 	if len(got) != len(want) {
 		t.Fatalf("attrs %v, want exactly %v", got, want)
