@@ -13,7 +13,6 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
-	"github.com/vtmocanu/uzi/api/internal/clitoken"
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
@@ -169,10 +168,6 @@ func evalCompareSelector(query url.Values) ([]uuid.UUID, string, bool) {
 }
 
 func (h *Handler) setEvalWeights(w http.ResponseWriter, r *http.Request) {
-	if credential, ok := mw.CLICredentialFromContext(r.Context()); ok && credential.Scope != clitoken.ScopeUser {
-		httpx.Error(w, http.StatusForbidden, "eval weights require a user-scoped CLI token")
-		return
-	}
 	var req apitypes.EvalWeightRequest
 	if err := httpx.DecodeJSONStrictBounded(r, &req, 1024); err != nil {
 		httpx.RespondDecodeError(w, err, "invalid eval weights")
@@ -226,12 +221,9 @@ func (h *Handler) cancelEval(w http.ResponseWriter, r *http.Request) {
 	writeEvalView(w, http.StatusOK, view, err)
 }
 
-// extendEval adds seconds to the trial time limit of a running eval's trials. A read-only token cannot write.
+// extendEval adds seconds to the trial time limit of a running eval's trials. Any of the owner's credentials can
+// extend it: a session, a uzc_ token or a uza_ token. Another user's eval answers 404 (evalsvc.ErrNotFound).
 func (h *Handler) extendEval(w http.ResponseWriter, r *http.Request) {
-	if credential, ok := mw.CLICredentialFromContext(r.Context()); ok && credential.Scope == clitoken.ScopeAdminRO {
-		httpx.Error(w, http.StatusForbidden, "read-only credential")
-		return
-	}
 	id, ok := httpx.PathUUID(w, r, "id", "eval")
 	if !ok {
 		return
@@ -347,10 +339,6 @@ func (h *Handler) getEvalPublicationPolicy(w http.ResponseWriter, r *http.Reques
 }
 
 func (h *Handler) configureEvalPublicationPolicy(w http.ResponseWriter, r *http.Request) {
-	if credential, ok := mw.CLICredentialFromContext(r.Context()); ok && credential.Scope != clitoken.ScopeUser {
-		httpx.Error(w, http.StatusForbidden, "eval publication policy requires a user-scoped CLI token")
-		return
-	}
 	repo, ok := httpx.PathUUID(w, r, "repo", "repository")
 	if !ok {
 		return
