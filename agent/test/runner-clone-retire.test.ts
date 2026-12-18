@@ -179,6 +179,99 @@ describe("verified successor retirement", () => {
     });
   }
 
+  // Issue #5162 (C7), 18c: a Claude-harness retire carries no `processProof`; the verified successor's own `open` callback
+  // is observed at every mutation boundary and takes the same revocation rollback. Each closing seam, with and without a
+  // cross-device move, leaves the clone back at its canonical path, the anchored journal and the ledger as at the move,
+  // and nothing disposed; the control keeps `open` true and retires.
+  for (const exdev of [false, true]) {
+    for (const seam of ["post-ack ledger read", "final acknowledgement", "ledger append", "fault after the move"] as const) {
+      it(`18c: open closing at the ${seam} restores the clone, anchored journal and ledger EXDEV=${exdev}`, async (t) => {
+        const s = await seedCompleted();
+        let open = true, injected = false, movedTo: string | undefined, moveJournal = "", moveLedger = "";
+        const moves: string[][] = [], disposals: string[] = [];
+        const journalKey = `uzi-recovery.${s.branch}.clone`, ledgerKey = `uzi-attempts.${s.branch}.entry`;
+        const raw = (key: string) => command(s.bare, "config", "--get-all", key);
+        const rename = fsp.rename.bind(fsp), rm = fsp.rm.bind(fsp);
+        t.mock.method(fsp, "rename", async (...args: Parameters<typeof fsp.rename>) => {
+          const from = String(args[0]), to = String(args[1]);
+          if (from === s.expected.clonePath && exdev && path.dirname(to) === holdingRoot())
+            throw Object.assign(new Error("cross device"), { code: "EXDEV" });
+          if (from === s.expected.clonePath) { moveJournal = raw(journalKey); moveLedger = raw(ledgerKey); }
+          await rename(...args);
+          if (from === s.expected.clonePath) movedTo = to;
+          if (from === s.expected.clonePath || to === s.expected.clonePath) moves.push([from, to]);
+        });
+        t.mock.method(fsp, "rm", async (...args: Parameters<typeof fsp.rm>) => {
+          if (args[1]?.recursive) disposals.push(String(args[0]));
+          return rm(...args);
+        });
+        const close = (): void => {
+          assert.ok(movedTo);
+          assert.equal(fs.existsSync(s.expected.clonePath), false, "canonical is actually absent when the authority closes");
+          injected = true; open = false;
+        };
+        let postmoveAcknowledgements = 0;
+        s.opts.verifiedSuccessor.acknowledged = async () => {
+          if (movedTo && !injected) {
+            postmoveAcknowledgements++;
+            if ((seam === "post-ack ledger read" && postmoveAcknowledgements === 1) ||
+                (seam === "final acknowledgement" && postmoveAcknowledgements === 2)) { await Promise.resolve(); close(); }
+          }
+          return true;
+        };
+        (s.opts.verifiedSuccessor as { open?: () => boolean }).open = () => open;
+        if (seam === "ledger append") {
+          // A verified successor never clears the anchored journal, so the boundary after the move that writes is the
+          // `retired` ledger append: the authority closes right after it lands.
+          const seamed = git as unknown as { runGit: (...a: unknown[]) => Promise<unknown> };
+          const runGit = seamed.runGit.bind(git);
+          t.mock.method(seamed, "runGit", async (...a: unknown[]) => {
+            const out = await runGit(...a);
+            const args = a[1];
+            if (!injected && movedTo && Array.isArray(args) && args[0] === "config" && args[2] === "--add" && args[3] === ledgerKey) close();
+            return out;
+          });
+        }
+        if (seam === "fault after the move") {
+          const physical = git.hasPhysicalTerminalProtection.bind(git);
+          t.mock.method(git, "hasPhysicalTerminalProtection", async (owner: string) => {
+            if (movedTo && postmoveAcknowledgements >= 2 && !injected) { close(); throw new Error("injected protection read failure"); }
+            return physical(owner);
+          });
+        }
+        await assert.rejects(git.retireRunnerClone(s.bare, s.expected.clonePath, s.branch, s.owner, { ...s.opts }),
+          seam === "fault after the move" ? /injected protection read failure/ : /verified successor retirement authority closed/);
+        assert.equal(injected, true, "the authority closed at the seam");
+        assert.ok(movedTo);
+        assert.deepEqual(moves, [[s.expected.clonePath, movedTo], [movedTo, s.expected.clonePath]], "moved out and back");
+        assert.equal(raw(journalKey), moveJournal, "restore the exact anchored journal at move time");
+        assert.equal(raw(ledgerKey), moveLedger, "restore every raw ledger value in order");
+        assert.equal(fs.readFileSync(path.join(s.expected.clonePath, "predecessor.txt"), "utf8"), "successor bytes\n");
+        assert.equal(command(s.expected.clonePath, "rev-parse", "HEAD"), s.tip);
+        assert.deepEqual(disposals, [], "nothing is disposed");
+        await assertPredecessors(s, true);
+      });
+    }
+
+    it(`18c (control): an open callback that stays true retires the successor EXDEV=${exdev}`, async (t) => {
+      const s = await seedCompleted();
+      let checks = 0;
+      (s.opts.verifiedSuccessor as { open?: () => boolean }).open = () => { checks++; return true; };
+      const rename = fsp.rename.bind(fsp);
+      t.mock.method(fsp, "rename", async (...args: Parameters<typeof fsp.rename>) => {
+        if (exdev && String(args[0]) === s.expected.clonePath && path.dirname(String(args[1])) === holdingRoot())
+          throw Object.assign(new Error("cross device"), { code: "EXDEV" });
+        return rename(...args);
+      });
+      await git.retireRunnerClone(s.bare, s.expected.clonePath, s.branch, s.owner, { ...s.opts });
+      assert.ok(checks > 0, "open is observed at the mutation boundaries");
+      assert.equal(fs.existsSync(s.expected.clonePath), false, "the successor is retired");
+      const anchored = JSON.parse(command(s.bare, "config", "--get", `uzi-recovery.${s.branch}.clone`)) as import("../src/git.js").RecoveryJournalEntry;
+      assert.equal(anchored.clonePath, s.expected.retainedSources![0]!.clonePath, "the journal stays anchored on the first predecessor");
+      assert.equal(s.ledger().at(-1)!.state, "retired");
+    });
+  }
+
   type Seed = Awaited<ReturnType<typeof seedCompleted>>;
   async function assertPredecessors(s: Seed, anchored: boolean) {
     const fresh = new GitCache(fx.dataDir, nullLogger());

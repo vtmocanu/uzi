@@ -546,12 +546,12 @@ async function drive(o: DriveOpts) {
   // Observe canonical storage (a running report carrying the checker's digest).
   const storage: PlanCrossCheckStateRequest[] = [];
   const report = client.reportPlanCrossCheckGateState.bind(client);
-  client.reportPlanCrossCheckGateState = async (id, fields, signal) => {
+  client.reportPlanCrossCheckGateState = async (id, fields, signal, opts) => {
     if (id === c.run_id && fields.status === "running" && fields.candidate_digest === digest) {
       storage.push(fields);
       tl.events.push("storage");
     }
-    return report(id, fields, signal);
+    return report(id, fields, signal, opts);
   };
   let gaveUp = false;
   const prior = api.onState.bind(api);
@@ -1270,10 +1270,10 @@ describe("issue #3953 m3: boundaries keep their dispositions; the latch is never
     // The adopted approve's canonical storage is held until the queued cancel row has been ACKed, so the
     // order "cancel before storage" is fixed rather than a race between two polls.
     const base = client.reportPlanCrossCheckGateState.bind(client);
-    client.reportPlanCrossCheckGateState = async (id, fields, signal) => {
+    client.reportPlanCrossCheckGateState = async (id, fields, signal, opts) => {
       if (fields.status === "running" && fields.candidate_digest === digest)
         await until(() => cancelId > 0 && api.isAcked(id, cancelId));
-      return base(id, fields, signal);
+      return base(id, fields, signal, opts);
     };
     const d = await drive({ capture: "giveup", switchRounds: [1], afterSwitch: async (c) => {
       cancelId = send(c.run_id, row("cancel"))[0]!.id;
@@ -1771,14 +1771,14 @@ describe("issue #3990: in-place continuation of retained checked storage", () =>
       setup: (c, x) => {
         let armed = true;
         const report = client.reportPlanCrossCheckGateState.bind(client);
-        client.reportPlanCrossCheckGateState = async (id, fields, signal) => {
+        client.reportPlanCrossCheckGateState = async (id, fields, signal, opts) => {
           seen.push(`${fields.status}:${fields.candidate_digest ?? ""}`);
           if (armed && id === c.run_id && fields.status === "running" && fields.candidate_digest === digest) {
             armed = false;
             api.requestCredentialSwitch(c.run_id, 1);
             assert.ok(await handlerWait(() => x.switchSeen.delivered), "the worker polled the switch");
           }
-          return report(id, fields, signal);
+          return report(id, fields, signal, opts);
         };
       } });
     const { c, tl } = d;

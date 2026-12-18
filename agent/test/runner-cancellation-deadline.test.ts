@@ -232,6 +232,7 @@ for (const testCase of [
     const calls: string[] = [];
     const receiver = {
       completionReceipts: new Map(), completionKey: () => "fixture:7",
+      terminalCustodyWithheld: RunRunner.prototype["terminalCustodyWithheld"],
       recovery: { enabled: true },
       client: {
         hasHeldPublicationV2: () => true,

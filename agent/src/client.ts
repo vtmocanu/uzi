@@ -24,6 +24,7 @@ import { decodeRunEnvClaim, decodeRunEnvRedactResponse } from "./run-env-claim.j
 import { SEMANTIC_GATE_ACK_MAX_BYTES, semanticGateAckSchema } from "./semantic-gate-wire.js";
 import { decodeInterruptedCalls, interruptedRegistration, type InterruptedRegistration, type InterruptedCalls } from "./interrupted-calls.js";
 import { Readable } from "node:stream";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { checkpointPublishDispatcher } from "./checkpoint-publish-transport.js";
 import type { ReadableStreamReadResult } from "node:stream/web";
 import { MaintenanceResources } from "./recovery-maintenance.js";
@@ -575,6 +576,65 @@ export class StateReportUnappliedError extends RequestError {
     super(refusal.method, refusal.path, refusal.status, refusal.body, refusal.retryAfterHeaderMs);
     this.name = "StateReportUnappliedError";
   }
+}
+
+/** Issue #5162: why an unjournaled terminal report stayed unresolved. `messages_pending` and `gap_unrecoverable`
+ *  are the api's typed 409 reasons; `not_applied` is any other received refusal; `malformed_ack` is an
+ *  answer that does not confirm the requested run (see `terminal-resolve.ts`, which classifies). */
+export type TerminalRefusalCode = "messages_pending" | "gap_unrecoverable" | "not_applied" | "malformed_ack";
+
+/** Issue #5162: a terminal report the api received and refused (or answered without confirming it), so its
+ *  outcome is unresolved. It is also what a dispatch guard throws to stop a later send. Not a `RequestError`
+ *  and never transient: `isTransient` is false for it, so a guarded send is neither retried nor slept on, and
+ *  `reportRetainedHandoffOnce` rethrows it unchanged. The message is fixed text and never echoes a response. */
+export class TerminalReportUnresolvedError extends Error {
+  constructor(readonly refusal?: TerminalRefusalCode) {
+    super("terminal report refused; outcome unresolved");
+    this.name = "TerminalReportUnresolvedError";
+  }
+}
+
+/** Issue #5162: thrown by a recovery release dispatch guard when an unjournaled selection became held after the
+ *  caller's last check. No POST was sent; never transient ({@link isTransient}). */
+export class UnjournaledSelectionVeto extends Error {
+  constructor() {
+    super("unjournaled selection held; release not dispatched");
+    this.name = "UnjournaledSelectionVeto";
+  }
+}
+
+/** Issue #5162: the release dispatch guard travels in async scope, not as a release argument, so the release call
+ *  keeps its original arity (a real runner's fakes deep-compare it). */
+const releaseDispatchGuard = new AsyncLocalStorage<() => void>();
+export function withReleaseDispatchGuard<T>(guard: () => void, fn: () => Promise<T>): Promise<T> {
+  return releaseDispatchGuard.run(guard, fn);
+}
+export function currentReleaseDispatchGuard(): (() => void) | undefined {
+  return releaseDispatchGuard.getStore();
+}
+
+/** Issue #5162: thrown by a state report inside {@link withUnjournaledTerminalAckScope} when the api answered 200 or
+ *  409 and the acknowledgement body then could not be read. The api may have applied the report, so it is never
+ *  re-POSTed ({@link isTransient}) and never carries body text (the message is fixed). */
+export class TerminalAckUnreadableError extends Error {
+  constructor() {
+    super("terminal acknowledgement received but unreadable");
+    this.name = "TerminalAckUnreadableError";
+  }
+}
+
+export function isTerminalAckUnreadable(err: unknown): boolean {
+  return err instanceof TerminalAckUnreadableError;
+}
+
+/** Issue #5162: the unjournaled terminal send travels in async scope (like {@link withReleaseDispatchGuard}) so the
+ *  `send` seam keeps its arity. A state report only converts an unreadable ACK body when its run and status match. */
+const unjournaledTerminalAckScope = new AsyncLocalStorage<{ runId: string; status: string }>();
+export function withUnjournaledTerminalAckScope<T>(scope: { runId: string; status: string }, fn: () => Promise<T>): Promise<T> {
+  return unjournaledTerminalAckScope.run(scope, fn);
+}
+function currentUnjournaledTerminalAckScope(): { runId: string; status: string } | undefined {
+  return unjournaledTerminalAckScope.getStore();
 }
 
 /** A source-bearing request must never degrade into an ordinary unfenced write. */
@@ -1624,6 +1684,16 @@ const EXPLICIT_UNAPPLIED_ACKS = new WeakSet<StateAck>();
 /** Issue #4158: ACKs whose 200 body carried an `applied` field that is not a boolean; the retained handoff's strict send
  *  reads this as an unreadable acknowledgement (other callers keep reading it as the field's omission). */
 const MALFORMED_APPLIED_ACKS = new WeakSet<StateAck>();
+
+/** Issue #5162: what the `/state` ACK reader saw in the 200 body's `applied` field, for the unjournaled terminal
+ *  classifier. `ack.applied` alone cannot say: for a modelled ACK it is `res.status === 200`, so a 200 whose body
+ *  carries `applied:false` has `ack.applied === true` plus `explicitUnapplied`, and a 200 whose `applied` is present
+ *  but not a boolean has `malformedApplied`. The unmodelled 2xx (`{ applied: true, status: undefined }`) sets neither
+ *  and carries no `runId`, so a caller that requires `ack.runId` to equal the requested run rejects it. A 409 never
+ *  sets either marker. */
+export function stateAckEvidence(ack: StateAck): { explicitUnapplied: boolean; malformedApplied: boolean } {
+  return { explicitUnapplied: EXPLICIT_UNAPPLIED_ACKS.has(ack), malformedApplied: MALFORMED_APPLIED_ACKS.has(ack) };
+}
 
 /** Transport for the worker→API control plane (PRD §Worker protocol). */
 export class WorkerClient {
@@ -3335,15 +3405,18 @@ export class WorkerClient {
   }
 
   /** Checked plan writes never downgrade their immutable generation or gate identity. */
-  async reportPlanCrossCheckGateState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal): Promise<StateAck> {
+  async reportPlanCrossCheckGateState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal,
+    opts?: { dispatchGuard?: () => void }): Promise<StateAck> {
     if (!Number.isSafeInteger(body.claim_generation) || (body.claim_generation ?? 0) <= 0 ||
         !this.serverFeatures.has("gate_revision_v1"))
       throw new Error("checked plan state requires generation and gate_revision_v1");
-    return this.reportStateOnce(runId, `${WORKER_API_PREFIX}/runs/${runId}/state`, body, signal, CROSS_CHECK_RESPONSE_MAX_BYTES);
+    return this.reportStateOnce(runId, `${WORKER_API_PREFIX}/runs/${runId}/state`, body, signal, CROSS_CHECK_RESPONSE_MAX_BYTES,
+      undefined, undefined, undefined, opts?.dispatchGuard);
   }
 
   /** Semantic authority fields never downgrade; advisory observations negotiate separately. */
-  async reportSemanticPlanGateState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal): Promise<StateAck> {
+  async reportSemanticPlanGateState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal,
+    opts?: { dispatchGuard?: () => void }): Promise<StateAck> {
     const frozen: PlanCrossCheckStateRequest = JSON.parse(JSON.stringify(body));
     if (!Number.isSafeInteger(frozen.claim_generation) || (frozen.claim_generation ?? 0) <= 0 ||
         !this.hasFeature("claim_generation_fence") || !this.hasFeature("gate_revision_v1") ||
@@ -3352,7 +3425,7 @@ export class WorkerClient {
         (frozen.status === "awaiting_approval" && !frozen.presentation_id))
       throw new Error("semantic plan state requires exact candidate, generation and gate negotiation");
     const ack = await this.reportStateOnce(runId, `${WORKER_API_PREFIX}/runs/${runId}/state`, frozen, signal,
-      SEMANTIC_GATE_ACK_MAX_BYTES);
+      SEMANTIC_GATE_ACK_MAX_BYTES, undefined, undefined, undefined, opts?.dispatchGuard);
     if (ack.semanticGateMalformed) throw new Error("malformed semantic presentation ACK");
     if (ack.applied && (ack.runId !== runId || ack.status !== frozen.status || ack.staleClaim))
       throw new Error("semantic state ACK does not confirm the requested run and status");
@@ -3421,8 +3494,14 @@ export class WorkerClient {
    * fail on real runs.
    */
   async reportState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal,
-    options?: { iterationCancellation?: true; registrationEpoch?: number; checkpointPublication?: CheckpointPublicationInput; retainedHandoffSessionId?: string }): Promise<StateAck> {
+    options?: { iterationCancellation?: true; registrationEpoch?: number; checkpointPublication?: CheckpointPublicationInput; retainedHandoffSessionId?: string;
+      /** Issue #5162: runs synchronously at the start of every dispatch of this report (each transient retry,
+       *  each strict-decode resend and each variant included) and immediately before the transport call; a
+       *  throw rejects before it, so a report the caller has since forbidden is never sent. Without it every
+       *  send is unchanged. A `TerminalReportUnresolvedError` is rethrown as is, never retried or rewrapped. */
+      dispatchGuard?: () => void }): Promise<StateAck> {
     const path = `${WORKER_API_PREFIX}/runs/${runId}/state`;
+    const guard = options?.dispatchGuard;
     const evalGuard = currentEvalOutputGuard(runId);
     evalGuard?.requireGeneration(body.claim_generation);
     if (options?.iterationCancellation) {
@@ -3435,7 +3514,7 @@ export class WorkerClient {
           Object.keys(frozen).some(key => !["status", "failure_reason", "claim_generation", "session_id"].includes(key)))
         throw new Error("iteration cancellation requires exact cancellation body and positive generation");
       this.sealCodexAdmission(path, frozen);
-      return this.reportStateOnce(runId, path, frozen, signal, CROSS_CHECK_RESPONSE_MAX_BYTES);
+      return this.reportStateOnce(runId, path, frozen, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, undefined, undefined, undefined, guard);
     }
     this.sealCodexAdmission(path, body);
     if ((body.status as string) === CREDENTIAL_SWITCH_UNCERTAIN_STATE) {
@@ -3446,7 +3525,7 @@ export class WorkerClient {
           !Number.isSafeInteger(body.claim_generation) || (body.claim_generation ?? 0) <= 0 ||
           typeof body.op_id !== "string" || body.op_id === "")
         throw new ReportPreconditionError("credential switch uncertain report requires the Claude apply feature or Codex negotiation, a registration nonce, a positive claim_generation and an op_id");
-      return this.reportStateOnce(runId, path, { ...body, register_nonce: nonce }, signal, CROSS_CHECK_RESPONSE_MAX_BYTES);
+      return this.reportStateOnce(runId, path, { ...body, register_nonce: nonce }, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, undefined, undefined, undefined, guard);
     }
     if (body.op_id !== undefined) {
       if (body.status !== "credential_switch_failed" && body.status !== "credential_switch_held")
@@ -3466,7 +3545,7 @@ export class WorkerClient {
               !Number.isSafeInteger(body.claim_generation) || (body.claim_generation ?? 0) <= 0)
             throw new ReportPreconditionError("Codex switch failed report requires a positive claim_generation and an op_id");
           // Codex operation clears must retain their fences through strict-decode refusal.
-          return this.reportStateOnce(runId, path, body, signal, CROSS_CHECK_RESPONSE_MAX_BYTES);
+          return this.reportStateOnce(runId, path, body, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, undefined, undefined, undefined, guard);
         }
       }
     }
@@ -3477,7 +3556,7 @@ export class WorkerClient {
       const outbound: PlanCrossCheckStateRequest = Object.freeze(structuredClone(body));
       const evidence: StateAttemptEvidence = { ambiguous: false, refusals: 0 };
       try {
-        return await this.reportStateOnce(runId, path, outbound, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+        return await this.reportStateOnce(runId, path, outbound, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence, undefined, undefined, guard);
       } catch (err) {
         if (!evidence.ambiguous && evidence.refusals > 0 && err instanceof StateDecodeRefusalError)
           throw new StateReportUnappliedError(runId, err);
@@ -3489,10 +3568,11 @@ export class WorkerClient {
       const outbound: PlanCrossCheckStateRequest = Object.freeze(structuredClone(body));
       const evidence: StateAttemptEvidence = { ambiguous: false, refusals: 0 };
       try {
-        return await this.reportStateOnce(runId, path, outbound, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+        return await this.reportStateOnce(runId, path, outbound, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence, undefined, undefined, guard);
       } catch (error) {
         if (!evidence.ambiguous && evidence.refusals > 0 && error instanceof StateDecodeRefusalError)
           throw new StateReportUnappliedError(runId, error);
+        if (error instanceof TerminalReportUnresolvedError) throw error;
         if (evidence.refusedAfterAmbiguity) throw new Error("Codex idle park outcome uncertain", { cause: error });
         throw error;
       }
@@ -3524,8 +3604,9 @@ export class WorkerClient {
         throw new PublicationAuthHoldUnavailableError("api does not advertise the forge-auth hold");
       const evidence: StateAttemptEvidence = { ambiguous: false, refusals: 0 };
       try {
-        return await this.reportStateOnce(runId, path, Object.freeze({ ...body }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+        return await this.reportStateOnce(runId, path, Object.freeze({ ...body }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence, undefined, undefined, guard);
       } catch (error) {
+        if (error instanceof TerminalReportUnresolvedError) throw error;
         if (evidence.refusedAfterAmbiguity) throw new Error("publication park outcome uncertain", { cause: error });
         // Issue #4838: the api answers 503 publication_hold_unavailable only when it could not park transactionally and
         // wrote nothing, so the hold arm retains at once instead of reconciling through ownership reads.
@@ -3556,15 +3637,16 @@ export class WorkerClient {
       const first = this.retainedEvidenceDropped ? withoutRetainedEvidence(body) : body;
       try {
         try {
-          return await this.reportStateOnce(runId, path, Object.freeze({ ...first }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+          return await this.reportStateOnce(runId, path, Object.freeze({ ...first }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence, undefined, undefined, guard);
         } catch (error) {
           if (!isStrictDecodeError(error) || !(error instanceof StateDecodeRefusalError) ||
               (first.recovery_detail_reason === undefined && first.recovery_detail_finding === undefined)) throw error;
           this.retainedEvidenceDropped = true;
           this.log.warn("retained park evidence rejected by an api that cannot decode it; re-sent without it and stopped sending it for this registration", { run_id: runId });
-          return await this.reportStateOnce(runId, path, Object.freeze({ ...withoutRetainedEvidence(first) }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+          return await this.reportStateOnce(runId, path, Object.freeze({ ...withoutRetainedEvidence(first) }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence, undefined, undefined, guard);
         }
       } catch (error) {
+        if (error instanceof TerminalReportUnresolvedError) throw error;
         // A later validation refusal says nothing about an earlier possibly applied send.
         if (evidence.refusedAfterAmbiguity) throw new Error("retained recovery park outcome uncertain", { cause: error });
         throw error;
@@ -3580,8 +3662,9 @@ export class WorkerClient {
         throw new SpendLimitParkUnsupportedError();
       const evidence: StateAttemptEvidence = { ambiguous: false, refusals: 0 };
       try {
-        return await this.reportStateOnce(runId, path, Object.freeze({ ...body }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+        return await this.reportStateOnce(runId, path, Object.freeze({ ...body }), signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence, undefined, undefined, guard);
       } catch (error) {
+        if (error instanceof TerminalReportUnresolvedError) throw error;
         if (evidence.refusedAfterAmbiguity || evidence.definiteAfterAmbiguity)
           throw new Error("spend-limit park outcome uncertain", { cause: error });
         // Only an unsupported-protocol signal closes the gate: an unknown or server-only
@@ -3606,7 +3689,7 @@ export class WorkerClient {
         memory_episode: outbound.memory_episode });
       // No generation send gate or strict-decode downgrade: this park requires every fence.
       return this.reportStateOnce(runId, path, outbound, signal, CROSS_CHECK_RESPONSE_MAX_BYTES,
-        undefined, { incarnation, binding });
+        undefined, { incarnation, binding }, undefined, guard);
     }
     if (body.status === "credential_switch_held" || body.status === "credential_switch_hold_settled") {
       // issue #3181: fenced on the current registration. The nonce is the one the most recent
@@ -3616,7 +3699,7 @@ export class WorkerClient {
       if (!this.hasFeature(CREDENTIAL_SWITCH_HOLD_FEATURE) || !nonce ||
           !Number.isSafeInteger(body.claim_generation) || (body.claim_generation ?? 0) <= 0)
         throw new ReportPreconditionError("credential switch hold report requires the credential_switch_hold feature, a registration nonce and a positive claim_generation");
-      return this.reportStateOnce(runId, path, { ...body, register_nonce: nonce }, signal, CROSS_CHECK_RESPONSE_MAX_BYTES);
+      return this.reportStateOnce(runId, path, { ...body, register_nonce: nonce }, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, undefined, undefined, undefined, guard);
     }
     if (body.status === "clarification_settled") {
       // Issue #3985: a settlement is not an ordinary running report. It is sent once, whole, and
@@ -3626,7 +3709,7 @@ export class WorkerClient {
           !Number.isSafeInteger(body.claim_generation) || (body.claim_generation ?? 0) <= 0 ||
           !body.clarification_settlement)
         throw new Error("clarification settlement requires the clarification_revision_settlement_v1 feature, a positive claim_generation and clarification_settlement");
-      return this.reportStateOnce(runId, path, body, signal, CROSS_CHECK_RESPONSE_MAX_BYTES);
+      return this.reportStateOnce(runId, path, body, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, undefined, undefined, undefined, guard);
     }
     if (body.status === "followup_finalize") {
       // Issue #4479: sent whole or not at all, like a settlement. Never stripped, downgraded or
@@ -3642,7 +3725,7 @@ export class WorkerClient {
       // it is rethrown as an uncertain outcome, which the runner keeps as unconfirmed.
       const evidence: StateAttemptEvidence = { ambiguous: false, refusals: 0 };
       try {
-        return await this.reportStateOnce(runId, path, body, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+        return await this.reportStateOnce(runId, path, body, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence, undefined, undefined, guard);
       } catch (error) {
         if ((evidence.refusedAfterAmbiguity || evidence.definiteAfterAmbiguity) && isFollowupFinalizeUnsupported(error))
           throw new Error("follow-up finalize outcome uncertain", { cause: error });
@@ -3665,8 +3748,9 @@ export class WorkerClient {
       // as an uncertain outcome, which the runner stops on rather than reads as "nothing applied".
       const evidence: StateAttemptEvidence = { ambiguous: false, refusals: 0 };
       try {
-        return await this.reportStateOnce(runId, path, outbound, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence);
+        return await this.reportStateOnce(runId, path, outbound, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, evidence, undefined, undefined, guard);
       } catch (error) {
+        if (error instanceof TerminalReportUnresolvedError) throw error;
         if (evidence.refusedAfterAmbiguity || evidence.definiteAfterAmbiguity)
           throw new Error("plan approval expiry outcome uncertain", { cause: error });
         throw error;
@@ -3675,12 +3759,12 @@ export class WorkerClient {
     // Once a source fence is negotiated, never retry its write without that fence
     // on a rolled-back strict decoder. Initial older-API calls retain compatibility.
     if (hasRevisionSourceFields(body))
-      return this.reportStateOnce(runId, path, body, signal, CROSS_CHECK_RESPONSE_MAX_BYTES);
+      return this.reportStateOnce(runId, path, body, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, undefined, undefined, undefined, guard);
     if (body.require_running === true) {
       if (body.status !== "awaiting_input" || !Number.isSafeInteger(body.claim_generation) ||
           (body.claim_generation ?? 0) <= 0)
         throw new Error("guarded question state requires awaiting_input and positive claim_generation");
-      return this.reportStateOnce(runId, path, body, signal, CROSS_CHECK_RESPONSE_MAX_BYTES);
+      return this.reportStateOnce(runId, path, body, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, undefined, undefined, undefined, guard);
     }
     // PRD #1247 fix round (E): reports without the advisory-evidence path below retain
     // the legacy generation fallback. /state carries claim_generation on EVERY mutating report (M5b's
@@ -3742,6 +3826,7 @@ export class WorkerClient {
         evidence,
         undefined,
         b.claim_generation,
+        guard,
       );
     // Issue #5142: eval_wall_stopped_at is the newest field of a wall-stop report, so on the exact strict-decode refusal
     // (StateDecodeRefusalError) of an api that advertised the feature and cannot decode it, strip ONLY it, drop the
@@ -3885,7 +3970,7 @@ export class WorkerClient {
    *  Any 400, strict-decode refusal, 409 or unreadable ACK throws RetainedHandoffSendError; only an
    *  applied ACK is returned, for the runner to check against the gate it expects. */
   private async reportRetainedHandoffOnce(runId: string, path: string, body: PlanCrossCheckStateRequest, signal: AbortSignal | undefined,
-    options: { registrationEpoch?: number; checkpointPublication?: CheckpointPublicationInput; retainedHandoffSessionId?: string } | undefined): Promise<StateAck> {
+    options: { registrationEpoch?: number; checkpointPublication?: CheckpointPublicationInput; retainedHandoffSessionId?: string; dispatchGuard?: () => void } | undefined): Promise<StateAck> {
     if (options?.registrationEpoch !== undefined || options?.checkpointPublication !== undefined)
       throw new RetainedHandoffSendError("retained handoff report cannot carry a registration epoch or checkpoint publication");
     const frozen = Object.freeze(structuredClone(body)) as PlanCrossCheckStateRequest;
@@ -3915,9 +4000,12 @@ export class WorkerClient {
     }
     let ack: StateAck;
     try {
-      ack = await this.reportStateOnce(runId, path, frozen, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, { ambiguous: false, refusals: 0 });
+      ack = await this.reportStateOnce(runId, path, frozen, signal, CROSS_CHECK_RESPONSE_MAX_BYTES, { ambiguous: false, refusals: 0 },
+        undefined, undefined, options?.dispatchGuard);
     } catch (err) {
       if (signal?.aborted) throw err;
+      // Issue #5162: a dispatch guard's typed refusal is not a send failure; the runner reads it as the latch.
+      if (err instanceof TerminalReportUnresolvedError) throw err;
       throw new RetainedHandoffSendError(`retained handoff report failed: ${err instanceof Error ? err.message : String(err)}`,
         { status: err instanceof RequestError ? err.status : undefined, cause: err });
     }
@@ -4023,9 +4111,10 @@ export class WorkerClient {
   private async reportStateOnce(runId: string, path: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal, maxAckBytes?: number, evidence?: StateAttemptEvidence, memoryPark?: {
     incarnation: MemoryIncarnation;
     binding: NonNullable<StateAck["memoryParkAccepted"]>;
-  }, admissionGeneration?: number): Promise<StateAck> {
+  }, admissionGeneration?: number, dispatchGuard?: () => void): Promise<StateAck> {
+    // Issue #5162: every variant (the evidence-free resend included) is sent through the same guard.
     const send = (variant: PlanCrossCheckStateRequest) =>
-      this.reportStateVariant(runId, path, variant, signal, maxAckBytes, evidence, memoryPark, admissionGeneration);
+      this.reportStateVariant(runId, path, variant, signal, maxAckBytes, evidence, memoryPark, admissionGeneration, dispatchGuard);
     if (body.capability_inference_evidence === undefined) return send(body);
     // Own the nested metadata and choose its wire presence once. Heartbeat refresh
     // or caller mutation during backoff cannot change a variant's transport retries.
@@ -4050,7 +4139,7 @@ export class WorkerClient {
   private async reportStateVariant(runId: string, path: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal, maxAckBytes?: number, evidence?: StateAttemptEvidence, memoryPark?: {
     incarnation: MemoryIncarnation;
     binding: NonNullable<StateAck["memoryParkAccepted"]>;
-  }, admissionGeneration?: number): Promise<StateAck> {
+  }, admissionGeneration?: number, dispatchGuard?: () => void): Promise<StateAck> {
     // Field presence carries the source-fence intent through feature shrink and
     // durable terminal replay. Absence of support cannot authorize an ordinary write.
     if (hasRevisionSourceFields(body) && (!this.hasFeature("plan_revision_retry_v1") ||
@@ -4093,7 +4182,7 @@ export class WorkerClient {
       try {
         const outbound = { ...body };
         this.sealCodexAdmission(path, { ...outbound, claim_generation: admissionGeneration ?? outbound.claim_generation });
-        const res = await this.fetchRaw("POST", path, outbound, this.httpTimeoutMs, signal);
+        const res = await this.fetchRaw("POST", path, outbound, this.httpTimeoutMs, signal, undefined, undefined, dispatchGuard);
         // 409 = the server declined the transition and is telling us the run's real
         // status. Not an error, and not a retry: the server has moved on.
         if (res.status === 200 || res.status === 409) {
@@ -4102,7 +4191,22 @@ export class WorkerClient {
           // the ACK so a FRESH run — frozen mid-run at plan-approval, after its claim was
           // already issued — learns its scaled cap here (a resume gets it on the claim
           // config instead). Absent/non-numeric ⇒ left undefined = "no budget update".
-          const fields = await readRunAck(res, maxAckBytes);
+          let fields: Awaited<ReturnType<typeof readRunAck>>;
+          try {
+            fields = await readRunAck(res, maxAckBytes);
+          } catch (readErr) {
+            // Issue #5162: fetchRaw returned a 200/409, so the api answered and may have applied this terminal.
+            // Inside the matching unjournaled terminal scope, any failure reading that body (stream error, HTTP
+            // timeout, caller abort, budget expiry) is classified as an unreadable answer and never retried: a
+            // fallback `failed` would compete with a send the api already received. A byte overflow keeps its own
+            // class (malformed_ack) and is rethrown as is. Failures before fetchRaw returns the response never reach
+            // this catch and keep the transport path. The outer catch rethrows the unreadable error first, before
+            // its budget check and abort rethrow, so neither can replace the classification.
+            const scope = currentUnjournaledTerminalAckScope();
+            if (scope === undefined || scope.runId !== runId || scope.status !== body.status ||
+                isResponseBodyOverflow(readErr)) throw readErr;
+            throw new TerminalAckUnreadableError();
+          }
           if (fields.staleClaim === true ||
               (fields.status && !["claimed", "running", "awaiting_approval"].includes(fields.status)))
             this.retireCodexAdmission(runId, admissionRecord);
@@ -4271,6 +4375,11 @@ export class WorkerClient {
         // but no status came back. Undefined reads as "not parked", which is safe.
         return { applied: true, status: undefined };
       } catch (err) {
+        // Issue #5162: first, so an outer budget check that throws cannot replace the classification.
+        if (err instanceof TerminalAckUnreadableError) throw err;
+        // Likewise an overflowing answer inside the matching scope keeps its malformed_ack class.
+        const ackScope = currentUnjournaledTerminalAckScope();
+        if (isResponseBodyOverflow(err) && ackScope?.runId === runId && ackScope.status === body.status) throw err;
         MaintenanceBudget.current()?.check();
         if (evidence) {
           if (evidence.ambiguous && err instanceof RequestError && err.status === 400)
@@ -4282,8 +4391,9 @@ export class WorkerClient {
         if (signal?.aborted) throw err;
         if (this.isAlreadyTerminal(err)) {
           // A 4xx whose TEXT says terminal. The status is not recoverable here, and
-          // an absent status is the safe answer for every caller.
-          this.log.info("state already terminal server-side, treating as success", { run_id: runId, status: body.status });
+          // an absent status is the safe answer for every caller. Free text proves nothing about
+          // the run (issue #5162): this is an unapplied acknowledgement, never a confirmation.
+          this.log.info("state report refused with terminal text; returning an unapplied acknowledgement", { run_id: runId, status: body.status });
           return { applied: false, status: undefined };
         }
         // Issue #4838: no transient re-POST of the forge-auth park; the runner reconciles through ownership.
@@ -4750,6 +4860,7 @@ export class WorkerClient {
       true,
       undefined,
       { runId, targetGeneration: generation },
+      currentReleaseDispatchGuard(),
     )) as RecoveryReleaseResponse;
   }
 
@@ -5872,6 +5983,7 @@ export class WorkerClient {
     runId: string,
     args: { head: string; claimGeneration?: number },
     signal?: AbortSignal,
+    opts?: { dispatchGuard?: () => void },
   ): Promise<{ status: string }> {
     const path = `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/completion/hold`;
     this.sealCodexAdmission(path, { claim_generation: args.claimGeneration });
@@ -5894,7 +6006,7 @@ export class WorkerClient {
       this.sealCodexAdmission(path, { claim_generation: args.claimGeneration });
       const body: { head: string; claim_generation?: number } = { head: args.head };
       if (includeField) body.claim_generation = args.claimGeneration;
-      const res = await this.fetchRaw("POST", path, body, this.httpTimeoutMs, signal);
+      const res = await this.fetchRaw("POST", path, body, this.httpTimeoutMs, signal, undefined, undefined, opts?.dispatchGuard);
       if (res.status === 200 || res.status === 409) {
         const fields = await readRunAck(res);
         return { status: fields.status ?? "" };
@@ -5921,12 +6033,13 @@ export class WorkerClient {
     runId: string,
     args: { head: string; claimGeneration: number },
     signal?: AbortSignal,
+    opts?: { dispatchGuard?: () => void },
   ): Promise<BaseAttestationHoldOutcome> {
     if (!Number.isSafeInteger(args.claimGeneration) || args.claimGeneration <= 0) {
       return { outcome: "unknown", detail: "no claim generation to fence the hold" };
     }
     const path = `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/base-attestation-hold`;
-    return this.requestPreflightHold(path, { head: args.head, claim_generation: args.claimGeneration }, BASE_ATTESTATION_HOLD_REASON, signal);
+    return this.requestPreflightHold(path, { head: args.head, claim_generation: args.claimGeneration }, BASE_ATTESTATION_HOLD_REASON, signal, opts);
   }
 
   /** Issue #3252: ask the server to hold this flight's claim on the `phase_switch_unavailable` hold
@@ -5938,6 +6051,7 @@ export class WorkerClient {
     runId: string,
     args: { head?: string; claimGeneration: number; phase: "plan" | "implement" },
     signal?: AbortSignal,
+    opts?: { dispatchGuard?: () => void },
   ): Promise<PhaseSwitchHoldOutcome> {
     if (!Number.isSafeInteger(args.claimGeneration) || args.claimGeneration <= 0) {
       return { outcome: "unknown", detail: "no claim generation to fence the hold" };
@@ -5949,7 +6063,7 @@ export class WorkerClient {
       phase: args.phase,
     };
     try {
-      const res = await this.fetchRaw("POST", path, body, this.httpTimeoutMs, signal);
+      const res = await this.fetchRaw("POST", path, body, this.httpTimeoutMs, signal, undefined, undefined, opts?.dispatchGuard);
       if (res.status === 200) {
         const fields = await readRunAck(res);
         if (fields.status === "paused" && fields.holdReason === PHASE_SWITCH_HOLD_REASON) {
@@ -5976,12 +6090,13 @@ export class WorkerClient {
     runId: string,
     args: { commit: string; claimGeneration: number },
     signal?: AbortSignal,
+    opts?: { dispatchGuard?: () => void },
   ): Promise<BaseAttestationHoldOutcome> {
     if (!Number.isSafeInteger(args.claimGeneration) || args.claimGeneration <= 0) {
       return { outcome: "unknown", detail: "no claim generation to fence the hold" };
     }
     const path = `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/repo-agent-source-hold`;
-    return this.requestPreflightHold(path, { commit: args.commit, claim_generation: args.claimGeneration }, REPO_AGENT_SOURCE_HOLD_REASON, signal);
+    return this.requestPreflightHold(path, { commit: args.commit, claim_generation: args.claimGeneration }, REPO_AGENT_SOURCE_HOLD_REASON, signal, opts);
   }
 
   private async requestPreflightHold(
@@ -5989,9 +6104,10 @@ export class WorkerClient {
     body: Record<string, unknown>,
     reason: string,
     signal?: AbortSignal,
+    opts?: { dispatchGuard?: () => void },
   ): Promise<BaseAttestationHoldOutcome> {
     try {
-      const res = await this.fetchRaw("POST", path, body, this.httpTimeoutMs, signal);
+      const res = await this.fetchRaw("POST", path, body, this.httpTimeoutMs, signal, undefined, undefined, opts?.dispatchGuard);
       if (res.status === 200) {
         const fields = await readRunAck(res);
         if (fields.status === "paused" && fields.holdReason === reason) {
@@ -6019,11 +6135,14 @@ export class WorkerClient {
    *  (ErrRunNotOwned — the claim was reclaimed) DOES throw, and a genuine transport/5xx throws —
    *  either surfaces as an UNDELIVERABLE park (enterWallPark keeps the work and ends non-terminal,
    *  D17). Returns the body status and budget with `applied`; an unmodelled 2xx or an unreadable
-   *  body yields an empty status and cannot confirm a park. */
+   *  body yields an empty status and cannot confirm a park. `opts.dispatchGuard` (issue #5162) runs
+   *  right before each transport call (the strict-decode resend included); a throw dispatches nothing
+   *  and propagates unchanged, like any other thrown failure. */
   async reportWallPark(
     runId: string,
     args: { head: string; published: boolean; claimGeneration?: number; checkpointContainsLatest?: boolean },
     signal?: AbortSignal,
+    opts?: { dispatchGuard?: () => void },
   ): Promise<{ applied: boolean; status: string; budgetTotalSeconds?: number; budgetUsedSeconds?: number; completionAttempts?: number }> {
     const path = `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/wall-park`;
     this.sealCodexAdmission(path, { claim_generation: args.claimGeneration });
@@ -6038,7 +6157,7 @@ export class WorkerClient {
       if (includeField) body.claim_generation = args.claimGeneration;
       // PRD #1809 D8: the caller passes it only when the api advertised run_checkpoint_durability.
       if (args.checkpointContainsLatest !== undefined) body.checkpoint_contains_latest = args.checkpointContainsLatest;
-      const res = await this.fetchRaw("POST", path, body, this.httpTimeoutMs, signal);
+      const res = await this.fetchRaw("POST", path, body, this.httpTimeoutMs, signal, undefined, undefined, opts?.dispatchGuard);
       if (res.status === 200 || res.status === 409) {
         const fields = await readRunAck(res);
         // Issue #1600: a refused park's 409 carries the run's fresh budget; pass it through so the
@@ -6059,8 +6178,10 @@ export class WorkerClient {
   }
 
   /** One fenced request; the caller owns episode retries. All response bodies are bounded before
-   * decoding, including errors. Unknown delivery never becomes a generic run failure. */
-  async reportIterationPark(runId: string, request: IterationParkRequest, signal?: AbortSignal): Promise<IterationParkResult> {
+   * decoding, including errors. Unknown delivery never becomes a generic run failure.
+   * `opts.dispatchGuard` (issue #5162) runs right before the transport call; a throw dispatches nothing
+   * and reads as `{ outcome: "unknown" }`, like every other failure to deliver. */
+  async reportIterationPark(runId: string, request: IterationParkRequest, signal?: AbortSignal, opts?: { dispatchGuard?: () => void }): Promise<IterationParkResult> {
     const body = { ...request };
     const positiveGeneration = (value: unknown): value is number =>
       typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -6081,7 +6202,7 @@ export class WorkerClient {
     const path = `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/iteration-park`;
     const deadline = AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(this.httpTimeoutMs)]);
     try {
-      const res = await this.fetchRaw("POST", path, body, this.httpTimeoutMs, deadline);
+      const res = await this.fetchRaw("POST", path, body, this.httpTimeoutMs, deadline, undefined, undefined, opts?.dispatchGuard);
       const raw = await readBoundedBytes(res, 16 * 1024, true, deadline);
       const ack: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
       if (!isRecord(ack)) return { outcome: "unknown" };
@@ -6104,15 +6225,17 @@ export class WorkerClient {
   }
 
   /** Request an ordinary pause. A running ACK records intent; only a paused status confirms a park.
-   * One HTTP attempt, bounded by httpTimeoutMs, with no generation or owner fallback. */
-  async requestWorkerPause(runId: string, claimGeneration: number, signal?: AbortSignal): Promise<StateAck> {
+   * One HTTP attempt, bounded by httpTimeoutMs, with no generation or owner fallback.
+   * `opts.dispatchGuard` (issue #5162) runs right before the transport call; a throw dispatches nothing and
+   * surfaces as the status-0 "worker pause transport failed" error, as any non-HTTP failure does. */
+  async requestWorkerPause(runId: string, claimGeneration: number, signal?: AbortSignal, opts?: { dispatchGuard?: () => void }): Promise<StateAck> {
     if (!Number.isSafeInteger(claimGeneration) || claimGeneration <= 0)
       throw new Error("worker pause requires positive claim_generation");
     const path = `${WORKER_API_PREFIX}/runs/${encodeURIComponent(runId)}/pause`;
     const admissionOwned = this.codexAdmission.get(runId);
     const admissionRecord = admissionOwned?.generation === claimGeneration ? admissionOwned : undefined;
     try {
-      const res = await this.fetchRaw("POST", path, { claim_generation: claimGeneration }, this.httpTimeoutMs, signal);
+      const res = await this.fetchRaw("POST", path, { claim_generation: claimGeneration }, this.httpTimeoutMs, signal, undefined, undefined, opts?.dispatchGuard);
       if (res.status !== 200 && res.status !== 409) throw await this.toError("POST", path, res);
       const fields = await readRunAck(res, CROSS_CHECK_RESPONSE_MAX_BYTES);
       if (fields.status === undefined || fields.applied === undefined)
@@ -6543,8 +6666,9 @@ export class WorkerClient {
     fenceResponseAbort = false,
     semanticContext?: { generation: number; round: number },
     custody?: CustodyDescriptor,
+    dispatchGuard?: () => void,
   ): Promise<unknown> {
-    const res = await this.fetchRaw("POST", path, body, timeoutMs, callerSignal, undefined, custody);
+    const res = await this.fetchRaw("POST", path, body, timeoutMs, callerSignal, undefined, custody, dispatchGuard);
     if (res.status >= 400) throw await this.toError("POST", path, res);
     MaintenanceBudget.current()?.check();
     if (res.status === 204) {
@@ -6780,6 +6904,9 @@ export class WorkerClient {
     callerSignal?: AbortSignal,
     requestHeaders?: Readonly<Record<string, string>>,
     custody?: CustodyDescriptor,
+    /** Issue #5162: runs synchronously at entry and right before each transport call (see maintenanceFetch);
+     *  a throw rejects before the call, so a request the caller has since forbidden is never dispatched. */
+    dispatchGuard?: () => void,
   ): Promise<Response> {
     if (method === "POST") this.sealCodexAdmission(path, body);
     const headers: Record<string, string> = {
@@ -6811,7 +6938,7 @@ export class WorkerClient {
       if (guard) init.redirect = "error";
     }
     return maintenanceFetch(this.transport ?? fetch, this.baseUrl + path, init,
-      this.custodyAuthority && custody ? { authority: this.custodyAuthority, desc: custody } : undefined);
+      this.custodyAuthority && custody ? { authority: this.custodyAuthority, desc: custody } : undefined, dispatchGuard);
   }
 
   private async toError(method: string, path: string, res: Response): Promise<RequestError> {
@@ -6909,7 +7036,12 @@ export function isFetchRejection(error: unknown): boolean {
 /** A request's custody check: the shared authority plus the run/generation the request acts on. */
 interface CustodyDispatch { authority: CustodyAuthority; desc: CustodyDescriptor }
 
-async function maintenanceFetch(transport: typeof fetch, url: string, init: RequestInit, custody?: CustodyDispatch): Promise<Response> {
+async function maintenanceFetch(transport: typeof fetch, url: string, init: RequestInit, custody?: CustodyDispatch,
+  dispatchGuard?: () => void): Promise<Response> {
+  // Issue #5162: the caller's dispatch guard runs synchronously at entry and again immediately before every
+  // `transport(...)` call below; a throw rejects before that call, so a request the caller has since
+  // forbidden is never dispatched. Without a guard every path is unchanged.
+  dispatchGuard?.();
   // Issue #4158: a definite custody refusal is raised BEFORE the rpcAttempts charge and before any
   // I/O (CustodyFenceRefusal = no POST); it is never a transport rejection.
   custody?.authority.check(custody.desc);
@@ -6917,10 +7049,14 @@ async function maintenanceFetch(transport: typeof fetch, url: string, init: Requ
   const resourceSignal = MaintenanceResources.signalIfActive();
   if (resourceSignal) init = { ...init, signal: AbortSignal.any([resourceSignal, ...(init.signal ? [init.signal] : [])]) };
   const budget = MaintenanceBudget.current();
-  if (!budget && !resourceSignal && !MaintenanceBudget.ownedSignal()) return markTransportRejection(transport(url, init), init.signal);
+  if (!budget && !resourceSignal && !MaintenanceBudget.ownedSignal()) {
+    dispatchGuard?.();
+    return markTransportRejection(transport(url, init), init.signal);
+  }
   if (!budget || MaintenanceBudget.ownedSignal()) {
     budget?.check();
     init.signal?.throwIfAborted();
+    dispatchGuard?.();
     const res = await markTransportRejection(transport(url, init), init.signal);
     if (init.signal) responseSignals.set(res, init.signal);
     ownResponse(res, init.signal);
@@ -6936,6 +7072,9 @@ async function maintenanceFetch(transport: typeof fetch, url: string, init: Requ
     // Re-checked synchronously at the real dispatch (raceIO defers the action), outside
     // markTransportRejection. A refusal here consumes the already-charged rpcAttempts unit only.
     custody?.authority.check(custody.desc);
+    // Issue #5162: the guard is re-run here too, because the deferral leaves a window after the entry
+    // call in which the caller's state can change. A refusal also consumes only the charged unit.
+    dispatchGuard?.();
     return markTransportRejection(transport(url, { ...init, signal }), signal);
   }, late => {
     // One detached cancellation attempt; an uncooperative body cannot block the caller.
@@ -7032,6 +7171,12 @@ class ResponseBodyOverflowError extends Error {
     super(`response body exceeds ${maxBytes} bytes`);
     this.name = "ResponseBodyOverflowError";
   }
+}
+
+/** Issue #5162: true for an api answer whose body overflowed its byte cap (permanent, never retried): a received
+ *  but unreadable acknowledgement, which the unjournaled terminal classifier reads as `malformed_ack`. */
+export function isResponseBodyOverflow(err: unknown): boolean {
+  return err instanceof ResponseBodyOverflowError;
 }
 
 /** Most bytes of an error response body toError reads. */
@@ -7593,8 +7738,11 @@ export function isTransientStatus(status: number): boolean {
  *  2xx pr-description response, {@link PrDescriptionMalformedResponse}). */
 export function isTransient(err: unknown): boolean {
   // A malformed 2xx pr-description body: the api answered, so retrying could re-apply a write.
+  // Issue #5162: a refused terminal report is final, and it is what a dispatch guard throws to stop a send.
   if (err instanceof PrDescriptionMalformedResponse || err instanceof ResponseBodyOverflowError ||
-      err instanceof MemorySettlementResponseError || err instanceof EvalOutputGuardError) return false;
+      err instanceof MemorySettlementResponseError || err instanceof EvalOutputGuardError ||
+      err instanceof TerminalReportUnresolvedError || err instanceof UnjournaledSelectionVeto ||
+      err instanceof TerminalAckUnreadableError) return false;
   if (err instanceof RequestError) {
     return isTransientStatus(err.status);
   }

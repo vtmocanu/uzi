@@ -46,6 +46,10 @@ interface RecordedRegister {
   authorized: boolean;
 }
 
+/** Issue #5162: how a held /state answer ends: "continue" falls through to the fake's normal handling (an applied
+ *  answer unless another injection matches), "drop" destroys the connection, a raw answer is sent verbatim. */
+type HeldStateAnswer = "continue" | "drop" | { status: number; body: string };
+
 /**
  * In-process HTTP server that speaks the worker protocol (PRD §Worker
  * protocol). Records every request for assertions and supports failure
@@ -413,6 +417,17 @@ export class FakeApi {
    *  "drop" destroys the connection after persistence (a lost ACK), a promise holds the ACK until it
    *  settles (the window between persistence and the response). One-shot. */
   private readonly afterPersistHooks = new Map<string, { matches: (body: StateRequest) => boolean; action: "drop" | Promise<void> }>();
+  /** Issue #5162: one-shot held /state answers (see {@link holdStateAnswer}). */
+  private readonly heldStateAnswers = new Map<string, {
+    matches: (body: StateRequest) => boolean;
+    enter: (body: StateRequest) => void;
+    released: Promise<HeldStateAnswer>;
+  }>();
+  /** Issue #5162: the one-shot held wall-park answer (see {@link holdWallParkResponse}). */
+  private heldWallPark: {
+    enter: (body: Record<string, unknown>) => void;
+    released: Promise<HeldStateAnswer>;
+  } | undefined;
   // PRD #1247 M5b: the per-batch MessagesRequest wrapper as it landed (the runMatch handler
   // otherwise keeps only the flattened `messages[]`, discarding the top-level claim_generation
   // a capability worker stamps). Additive record; lets a runner test assert the batcher was
@@ -1287,6 +1302,37 @@ export class FakeApi {
    *  just-persisted gate). One-shot. The dropStatesWhen hook drops BEFORE anything is recorded. */
   afterPersistState(runId: string, matches: (body: StateRequest) => boolean, action: "drop" | Promise<void>): void {
     this.afterPersistHooks.set(runId, { matches, action });
+  }
+
+  /** Issue #5162: hold the next /state report for this run matching `matches` BEFORE the fake evaluates it (the wire
+   *  record already holds it, nothing else is applied), until `release` is called. `entered` resolves with the held
+   *  body once it arrived; `release` ends the hold with `"continue"` (the default: the fake's normal handling, so an
+   *  applied answer unless `dropStatesWhen` or another injection matches), `"drop"` (the connection is destroyed) or
+   *  a raw `{status, body}` answer sent verbatim. One-shot: the worker's retries of the same report are not held. */
+  holdStateAnswer(
+    runId: string,
+    matches: (body: StateRequest) => boolean,
+  ): { entered: Promise<StateRequest>; release: (answer?: HeldStateAnswer) => void } {
+    let enter!: (body: StateRequest) => void;
+    let free!: (answer: HeldStateAnswer) => void;
+    const entered = new Promise<StateRequest>(resolve => { enter = resolve; });
+    const released = new Promise<HeldStateAnswer>(resolve => { free = resolve; });
+    this.heldStateAnswers.set(runId, { matches, enter, released });
+    return { entered, release: (answer = "continue") => free(answer) };
+  }
+
+  /** Issue #5162: hold the next wall-park POST (any run) after it is recorded in `wallParkRequests`, until `release` is
+   *  called. `entered` resolves with the held request body; `release` ends the hold with `"continue"` (the fake's
+   *  normal wall-park answer), `"drop"` (the connection is destroyed) or a raw `{status, body}` answer sent verbatim.
+   *  One-shot: the client's own retry or strict-decode resend of the same park is not held, and a request the
+   *  client never sends is never recorded. The fixed wall-park answer below is untouched. */
+  holdWallParkResponse(): { entered: Promise<Record<string, unknown>>; release: (answer?: HeldStateAnswer) => void } {
+    let enter!: (body: Record<string, unknown>) => void;
+    let free!: (answer: HeldStateAnswer) => void;
+    const entered = new Promise<Record<string, unknown>>(resolve => { enter = resolve; });
+    const released = new Promise<HeldStateAnswer>(resolve => { free = resolve; });
+    this.heldWallPark = { enter, released };
+    return { entered, release: (answer = "continue") => free(answer) };
   }
 
   /** PRD #1795: answer the next /state report for this run matching `matches` with `httpStatus`
@@ -2602,6 +2648,21 @@ export class FakeApi {
     if (req.method === "POST" && wallParkMatch) {
       const runId = wallParkMatch[1] as string;
       this.wallParkRequests.push({ runId, body: json });
+      const heldPark = this.heldWallPark;
+      if (heldPark) {
+        this.heldWallPark = undefined;
+        heldPark.enter(structuredClone(json));
+        const answer = await heldPark.released;
+        if (answer === "drop") {
+          res.destroy();
+          return;
+        }
+        if (answer !== "continue") {
+          res.writeHead(answer.status, { "Content-Type": "application/json" });
+          res.end(answer.body);
+          return;
+        }
+      }
       if (this.wallParkLoseFirstReply && !this.wallParkCommitted) {
         this.wallParkCommitted = true;
         this.setOwnershipStatus(runId, "paused", json.claim_generation as number);
@@ -2740,6 +2801,21 @@ export class FakeApi {
   ): Promise<void> {
     this.stateAttempts++;
     this.stateWire.push({ runId, body: structuredClone(json) as unknown as StateRequest });
+    const held = this.heldStateAnswers.get(runId);
+    if (held?.matches(json as unknown as StateRequest)) {
+      this.heldStateAnswers.delete(runId);
+      held.enter(structuredClone(json) as unknown as StateRequest);
+      const answer = await held.released;
+      if (answer === "drop") {
+        res.destroy();
+        return;
+      }
+      if (answer !== "continue") {
+        res.writeHead(answer.status, { "Content-Type": "application/json" });
+        res.end(answer.body);
+        return;
+      }
+    }
     if (this.strictDecodeStateRemaining > 0) {
       this.strictDecodeStateRemaining--;
       // The exact 400 shape httpx.DecodeJSON (DisallowUnknownFields) produces for an unknown field.

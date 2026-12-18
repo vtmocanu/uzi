@@ -237,7 +237,13 @@ export type TerminalBlockedReason =
  *  `winner_unavailable` retains the selected first writer and defers a competing outcome. */
 export type TerminalJournalResult =
   | { journaled: true; adopted: boolean }
-  | { journaled: false; reason: "reserve_exhausted" | "winner_unavailable" };
+  /** `selection` (issue #5162) is present only for a caller that passed `selectUnjournaled`: the token of the
+   *  process-local selection this result recorded under the run lock (see `unjournaledSelections`). */
+  | { journaled: false; reason: "reserve_exhausted"; selection?: symbol }
+  /** `unjournaled_selection` (issue #5162): an earlier install for this run and generation ended
+   *  `reserve_exhausted` for a caller that sends its outcome unjournaled, and that selection is still held, so
+   *  this competing terminal install defers: nothing is read for arbitration and nothing is written. */
+  | { journaled: false; reason: "winner_unavailable" | "unjournaled_selection" };
 
 /** PRD #1391 M3 (Run B): one pending terminal journal listed by {@link Outbox.listPendingTerminals}
  *  and folded into the heartbeat outbox entry — the phase captured at journal time (`phase_at_journal`,
@@ -1978,6 +1984,8 @@ export class Outbox {
     // this check from publishing the deletion fence; reservation/selection are synchronous.
     if ([...this.policyInspections.values()].some(scope => scope.runId.toLowerCase() === key) || this.deletingRuns.size >= this.policyCatalogLimit || this.deletingRuns.has(key) ||
         [...this.policyFlights.values()].some(flight => flight.runId.toLowerCase() === key)) return;
+    // Issue #5162: a held unjournaled selection for this run keeps the run's subtree (finalize record included).
+    if ([...this.unjournaledSelections.keys()].some(k => k.slice(0, k.lastIndexOf("\u0000")).toLowerCase() === key)) return;
     if ([...this.runs.values()].some(rs => rs.runId.toLowerCase() === key &&
         [...rs.terminals.values()].some(meta => meta.outcomeKind === "policy_hold" || meta.outcomeKind === "unknown"))) return;
     this.deletingRuns.add(key);
@@ -2122,6 +2130,27 @@ export class Outbox {
     return `${runId}\u0000${gen}`;
   }
 
+  /** Issue #5162: the unjournaled selection. A terminal install that ends `reserve_exhausted` for a caller that
+   *  then sends its outcome unjournaled records a fresh token here, keyed like {@link withRunLock} keys the run
+   *  (the run id as given) plus the generation, INSIDE the run lock. While it is held every later install for
+   *  that run and generation (terminal, policy hold, opted in or not) defers in {@link journalTerminal} under the
+   *  same lock, so a competing outcome can neither write nor send behind an outstanding or refused unjournaled
+   *  terminal. In memory only: nothing is persisted, and a restart starts empty. The holder keeps it while its
+   *  outcome is unresolved and releases it with its token ({@link releaseUnjournaledSelection}). */
+  private readonly unjournaledSelections = new Map<string, symbol>();
+
+  /** Release a selection, only when `token` is the one this run and generation currently hold. A stale or foreign
+   *  token changes nothing. Synchronous and idempotent. */
+  releaseUnjournaledSelection(runId: string, gen: number, token: symbol): void {
+    const key = Outbox.holdKey(runId, gen);
+    if (this.unjournaledSelections.get(key) === token) this.unjournaledSelections.delete(key);
+  }
+
+  /** Whether an unjournaled selection is held for (runId, gen): an unresolved terminal outcome no journal records. */
+  hasUnjournaledSelection(runId: string, gen: number): boolean {
+    return this.unjournaledSelections.has(Outbox.holdKey(runId, gen));
+  }
+
   /** Take the resolve hold for (runId, gen). The drainer then skips this terminal until it is released. */
   holdTerminalResolve(runId: string, gen: number): void {
     this.heldTerminalResolves.add(Outbox.holdKey(runId, gen));
@@ -2167,6 +2196,9 @@ export class Outbox {
     messagesThroughSeq: number,
     canonicalBody: Record<string, unknown>,
     outcomeKind: "terminal" | "policy_hold" = "terminal",
+    /** Issue #5162: `selectUnjournaled` makes a terminal `reserve_exhausted` result record an unjournaled selection
+     *  (and return its token as `selection`) inside the run lock. The selection CHECK below does not depend on it. */
+    opts?: { selectUnjournaled?: true },
   ): Promise<TerminalJournalResult> {
     if (outcomeKind === "policy_hold") {
       const policy = validatePolicyHoldRequest(canonicalBody);
@@ -2174,7 +2206,20 @@ export class Outbox {
       canonicalBody = policy as unknown as Record<string, unknown>;
     }
     return this.withRunLock(runId, async () => {
-      if (!this.validRunId(runId) || !Number.isSafeInteger(claimGeneration) || claimGeneration < 0) return { journaled: false, reason: "reserve_exhausted" };
+      const selectionKey = Outbox.holdKey(runId, claimGeneration);
+      // Issue #5162, CHECK (every caller): a held unjournaled selection defers a competing install before any
+      // arbitration read or write. A policy hold sees the existing `winner_unavailable` deferral.
+      if (this.unjournaledSelections.has(selectionKey))
+        return { journaled: false, reason: outcomeKind === "policy_hold" ? "winner_unavailable" : "unjournaled_selection" };
+      // Issue #5162, RECORD (opt-in only): every terminal `reserve_exhausted` return below goes through this, so the
+      // token is recorded before the run lock is released. Anything else is returned exactly as before.
+      const exhausted = (): TerminalJournalResult => {
+        if (opts?.selectUnjournaled !== true || outcomeKind !== "terminal") return { journaled: false, reason: "reserve_exhausted" };
+        const selection = Symbol("unjournaled-terminal-selection");
+        this.unjournaledSelections.set(selectionKey, selection);
+        return { journaled: false, reason: "reserve_exhausted", selection };
+      };
+      if (!this.validRunId(runId) || !Number.isSafeInteger(claimGeneration) || claimGeneration < 0) return exhausted();
       let selected = this.runs.get(runId)?.terminals.get(claimGeneration);
       if (!selected && !this.disabled) {
         const physical = await this.inspectTerminal(runId, claimGeneration, terminalFileName(claimGeneration));
@@ -2208,7 +2253,7 @@ export class Outbox {
         // An unreadable first writer or exhausted policy inventory is not absence.
         if (selected || await this.hasPendingPolicyOutcome(runId)) return { journaled: false, reason: "winner_unavailable" };
         this.writable();
-        return { journaled: false, reason: "reserve_exhausted" };
+        return exhausted();
       }
       if (selected?.unpersistedPolicy && outcomeKind === "policy_hold") {
         canonicalBody = selected.unpersistedPolicy as unknown as Record<string, unknown>;
@@ -2233,7 +2278,7 @@ export class Outbox {
             messages_through_seq: messagesThroughSeq, phase_at_journal: phaseAtJournal })).digest("hex"),
           ...(fits ? { unpersistedPolicy: Object.freeze({ ...canonicalBody }) as unknown as PolicyHoldRequest, policyBytes: bytes } : {}),
         };
-        if (!this.admitPolicyMetadata(runId, meta)) return { journaled: false, reason: "reserve_exhausted" };
+        if (!this.admitPolicyMetadata(runId, meta)) return exhausted();
         this.ensureInMemoryRun(runId, this.now()).terminals.set(claimGeneration, meta);
       }
       const dir = this.runDir(runId);
@@ -2241,7 +2286,7 @@ export class Outbox {
         this.log.warn("outbox: run dir is a symlink; refusing terminal journal (skipped, not followed)", {
           run_id: runId,
         });
-        return { journaled: false, reason: "reserve_exhausted" };
+        return exhausted();
       }
       const winner = this.runs.get(runId)?.terminals.get(claimGeneration);
       if (winner?.outcomeKind === "unknown" || (winner?.unpersistedPolicy && outcomeKind !== "policy_hold")) return { journaled: false, reason: "winner_unavailable" };
@@ -2263,15 +2308,15 @@ export class Outbox {
           case "key_unavailable":
             return { journaled: false, reason: "winner_unavailable" };
           case "mac_failure":
-            return { journaled: false, reason: "reserve_exhausted" };
+            return exhausted();
           case "malformed":
           case "oversized":
           case "symlink":
             this.runs.get(runId)?.terminals.delete(claimGeneration);
-            return { journaled: false, reason: "reserve_exhausted" };
+            return exhausted();
         }
       }
-      if (!this.writable()) return { journaled: false, reason: "reserve_exhausted" };
+      if (!this.writable()) return exhausted();
       const since = winner?.since ?? this.now();
       const record: TerminalJournalData = {
         ...(outcomeKind === "policy_hold" ? { outcome_kind: outcomeKind } : {}),
@@ -2292,7 +2337,7 @@ export class Outbox {
       // Reserve the largest closed-vocabulary blocked-state update, so every accepted
       // new journal remains readable after any legitimate blocked-state rewrite.
       const blocked = this.seal(MAC_DOMAIN_TERMINAL, { ...record, blocked: true, blocked_reason: "completion_permit_mismatch" });
-      if (Math.max(Buffer.byteLength(serialized), Buffer.byteLength(blocked)) > this.terminalReadMaxBytes) return { journaled: false, reason: "reserve_exhausted" };
+      if (Math.max(Buffer.byteLength(serialized), Buffer.byteLength(blocked)) > this.terminalReadMaxBytes) return exhausted();
       const dst = path.join(dir, terminalFileName(claimGeneration));
       let adopted: boolean;
       try {
@@ -2322,14 +2367,14 @@ export class Outbox {
             run_id: runId,
             claim_generation: claimGeneration,
           });
-          return { journaled: false, reason: "reserve_exhausted" };
+          return exhausted();
         }
         throw err;
       }
       if (adopted) {
         const existing = await this.readTerminalAuthed(runId, claimGeneration);
         const meta = existing && coerceTerminal(existing, runId, claimGeneration, this.runs.get(runId)?.terminals.get(claimGeneration)?.fileName);
-        if (!meta) return { journaled: false, reason: "reserve_exhausted" };
+        if (!meta) return exhausted();
         const rs = this.ensureInMemoryRun(runId, meta.since);
         rs.terminals.set(claimGeneration, meta);
       }
@@ -2878,6 +2923,7 @@ export class Outbox {
     expectedIdentity: Readonly<object>,
     reauthenticate = false,
     proofBudget?: { signal: AbortSignal; deadline: number },
+    opts?: { holderSelection?: symbol; selectionSettled?: () => boolean },
   ): Promise<boolean> {
     if (this.disabled) return false;
     return this.withRunLock(runId, async () => {
@@ -2900,18 +2946,42 @@ export class Outbox {
             meta !== expectedIdentity || signal.aborted || proofBudget?.signal.aborted ||
             (proofBudget && Date.now() >= proofBudget.deadline) || !eligible()) return false;
         if (!await this.installedLifetimeMatches(file, meta.lifetime, proofBudget, this.authenticatedFileVersions.get(parsed!)) || signal.aborted || !eligible()) return false;
+        if (this.selectionRetainsFinalize(runId, claimGeneration, opts)) return false;
         await fs.unlink(file);
-      } else await fs.unlink(file);
+      } else {
+        if (this.selectionRetainsFinalize(runId, claimGeneration, opts)) return false;
+        await fs.unlink(file);
+      }
       rs.finalizes.delete(claimGeneration);
       return true;
     }, signal);
   }
 
-  /** Issue #1742: retire one finalize record (unlink the file, drop it from the pending set). */
-  async retireFinalize(runId: string, claimGeneration: number): Promise<boolean> {
+  /** Issue #5162: a held unjournaled selection retains the finalize record (the last check before an unlink, under
+   *  the run lock). Exceptions, neither of which releases the selection: the holder's own token, or a caller whose
+   *  `selectionSettled` observation says the outcome is settled server-side. */
+  private selectionRetainsFinalize(runId: string, gen: number, opts?: { holderSelection?: symbol; selectionSettled?: () => boolean }): boolean {
+    const held = this.unjournaledSelections.get(Outbox.holdKey(runId, gen));
+    if (held === undefined) return false;
+    if (opts?.holderSelection === held) return false;
+    return opts?.selectionSettled?.() !== true;
+  }
+
+  /** Issue #1742: retire one finalize record (unlink the file, drop it from the pending set).
+   *  Issue #5162: a caller-supplied synchronous `eligible` is evaluated under the run lock, immediately before
+   *  the unlink, so a flag that flips while this call waits for the lock keeps the record (returns false).
+   *  Without it the behaviour is unchanged. */
+  async retireFinalize(
+    runId: string,
+    claimGeneration: number,
+    eligible?: () => boolean,
+    opts?: { holderSelection?: symbol; selectionSettled?: () => boolean },
+  ): Promise<boolean> {
     if (this.disabled) return false;
     return this.withRunLock(runId, async () => {
       if (!this.validRunId(runId) || this.scopeProtected(runId) || !this.runs.get(runId)?.finalizes.has(claimGeneration)) return false;
+      if (eligible !== undefined && !eligible()) return false;
+      if (this.selectionRetainsFinalize(runId, claimGeneration, opts)) return false;
       try {
         await fs.unlink(path.join(this.runDir(runId), finalizeFileName(claimGeneration)));
       } catch { return false; }

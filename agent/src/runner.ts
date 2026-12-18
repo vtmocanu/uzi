@@ -46,7 +46,7 @@ import { PhaseSwitchUnverifiedError, type PhaseSettings, type PhaseSwitchCause }
 import type { BaseAttestationHoldOutcome, PhaseSwitchHoldOutcome, MemoryIncarnation, MemoryParkReference, WorkerMemoryPressureResult } from "./protocol.js";
 import { BASE_ATTESTATION_HOLD_REASON, PHASE_SWITCH_HOLD_REASON, CAPABILITY_INFERENCE_EVIDENCE_FEATURE, CHECKPOINT_PUBLICATION_WITHHELD_FEATURE, PLAN_AGENT_SOURCE_FEATURE, REPO_AGENT_SOURCE_FEATURE, REPO_AGENT_SOURCE_HOLD_REASON } from "./protocol.js";
 import { PublicationContextLatch, publicationContextReason } from "./publication-context.js";
-import { RetainedHandoffSendError, RequestError, ReportPreconditionError, SpendLimitParkUnsupportedError, StateReportUnappliedError, isRunOwnershipLost, isTransient, isTransientStatus, HELD_PUBLICATION_FEATURE, CHECKPOINT_PUBLISH_TIMEOUT_MS, CREDENTIAL_SWITCH_HOLD_FEATURE, CLARIFICATION_REVISION_SETTLEMENT_FEATURE, FOLLOWUP_FINALIZE_ADMISSION_FEATURE, PLAN_APPROVAL_EXPIRY_FEATURE, isFollowupFinalizeUnsupported } from "./client.js";
+import { RetainedHandoffSendError, RequestError, ReportPreconditionError, SpendLimitParkUnsupportedError, StateReportUnappliedError, isRunOwnershipLost, isTransient, isTransientStatus, HELD_PUBLICATION_FEATURE, CHECKPOINT_PUBLISH_TIMEOUT_MS, CREDENTIAL_SWITCH_HOLD_FEATURE, CLARIFICATION_REVISION_SETTLEMENT_FEATURE, FOLLOWUP_FINALIZE_ADMISSION_FEATURE, PLAN_APPROVAL_EXPIRY_FEATURE, isFollowupFinalizeUnsupported, UnjournaledSelectionVeto, withReleaseDispatchGuard } from "./client.js";
 import type { ClarificationSettlement, PlanCrossCheckReconciliation } from "./protocol.js";
 import { RecoveryClosureLimitError, recoveryClosureLimitDetail, formatRecoveryDecodedLimit } from "./recovery-closure.js";
 import { MaintenanceBudget, RetainedSwitchSettlement } from "./maintenance-budget.js";
@@ -231,12 +231,19 @@ import {
   type PublicationRecord,
 } from "./publication-intent.js";
 import {
+  classifyThrownTerminalRefusal,
+  classifyUnjournaledTerminalAck,
   makeTerminalOutboxDeps,
   installTerminalWriteAhead,
   resolvePendingTerminal,
   sendUnjournaledTerminal,
+  TerminalReportUnresolvedError,
+  unjournaledCustodyAllowed,
+  warnUnjournaledTerminalUnresolved,
   type SendTerminalState,
   type TerminalOutboxDeps,
+  type TerminalRefusalCode,
+  type UnjournaledTerminalOutcome,
 } from "./terminal-resolve.js";
 import { rmTeardownTree, type TeardownTestDeps } from "./rmtree.js";
 import { prepareRunTmpdir } from "./run-tmpdir.js";
@@ -390,6 +397,14 @@ function redactToolchainEvidence(detection: ToolchainDetection, redactText: (tex
     if (entry) evidence[cap] = { ...entry, triggers: entry.triggers.map((t) => ({ ...t, path: redactText(t.path) })) };
   }
   return { ...detection, evidence };
+}
+
+/** Issue #5162: the custody view of a terminal ACK. An unjournaled send whose answer resolved for this run without
+ *  applying what it submitted (stale claim or source, another terminal status) must not read as applied to the
+ *  custody consumers (the credential ledger, publication records, settlement). The real ACK is never mutated: the
+ *  fresh-resume fence reads it as answered. Unprobed and journaled sends pass through. */
+function unconfirmedAckView<A extends { applied?: boolean }>(ack: A, outcome: UnjournaledTerminalOutcome | undefined): A {
+  return outcome !== undefined && outcome.kind !== "applied" ? { ...ack, applied: false } : ack;
 }
 
 /** `body` with its `failure_reason` scrubbed of the run's secrets, then capped to MAX_FAILURE_REASON_LEN. The
@@ -3040,6 +3055,21 @@ type SourceGenesis = Readonly<{
 
 type ClaimCheckpointEvidence = Readonly<{ tip?: string; attestedSource?: string; writeUnresolved?: boolean }>;
 
+/** Issue #5162: where a flight with an unresolved unjournaled terminal report (`RunFlight.terminalUnresolved`)
+ *  first kept its clone, session and custody. One fixed code per retention exit, never response text. */
+type TerminalRetentionSite =
+  | "dispatch_entry" | "dispatch_generic" | "generic_failure" | "generic_failure_send" | "permanent_failure"
+  | "teardown" | "custody_settle" | "hold_dispatch" | "park_send" | "recovery_cancel" | "inventory_prepare";
+
+/** Issue #5162: a write-ahead terminal call that neither installed nor sent: a competing outcome deferred while an
+ *  unjournaled terminal of the same run and generation is outstanding or refused (`outstanding`), or while a selected
+ *  winner is unavailable (`winner_unavailable`). A caller logs no success and settles nothing for either. */
+type TerminalNonDelivery = "outstanding" | "winner_unavailable";
+/** Issue #5162: the unjournaled terminal was answered for this run without applying what it submitted (a stale claim
+ *  or source, a run already terminal in another status, a 200 naming another terminal status). It delivered nothing
+ *  to confirm: the caller logs no success line, but settles and sends no competing outcome exactly as for `undefined`. */
+type TerminalUnconfirmed = "resolved_unconfirmed";
+
 interface RunFlight {
   evalLeadConfig?: LeadConfigReporter;
   /** Issue #5142: an eval trial flight's extendable wall (its deadline, its one timer and expiry signal). */
@@ -3377,6 +3407,23 @@ interface RunFlight {
    *  latch closes. Distinct from `hasPendingTerminal`: that reads the on-disk journal (kept), this
    *  survives the journal's retirement. false until the first terminal resolve or deferral. */
   terminalResolved: boolean;
+  /** Issue #5162: the outcome probes of unjournaled terminal sends in flight, keyed by the exact fenced body object a
+   *  reserve-exhausted send hands to `flight.reportState` (`withTerminalFence` returns a fresh object per send). The
+   *  choke point records the classified outcome on the probe. Lazily created by its only writer and read optionally,
+   *  so a flight built without it keeps working. Never persisted. */
+  unjournaledProbes?: WeakMap<object, { outcome?: UnjournaledTerminalOutcome }>;
+  /** Issue #5162: the sticky, process-local latch an unjournaled terminal report the api received and refused (or
+   *  answered without confirming this run) sets. It forbids every later report, park, hold, dispatch, finalize
+   *  retirement and custody settle of the flight and keeps its clone; `retainedAt` is the first retention exit that
+   *  recorded it. Only an unjournaled refusal sets it, and nothing persists it. */
+  terminalUnresolved?: { refusal: TerminalRefusalCode; retainedAt?: TerminalRetentionSite };
+  /** Issue #5162: set when an unjournaled terminal report's classified outcome fails `unjournaledCustodyAllowed` for the
+   *  submitted status: a RESOLVED answer (a returned ACK or a thrown stale claim) that did not apply what the flight
+   *  submitted, and also an unresolved refusal outcome (which additionally sets the latch). It withholds custody (see {@link RunRunner.terminalCustodyWithheld});
+   *  a resolved answer leaves `terminalUnresolved` clear, so dispatch reads stay unchanged. Never persisted. */
+  unjournaledCustodyIneligible?: boolean;
+  /** Issue #5162: the one-shot log guard of the custody-ineligible retention line. */
+  custodyIneligibleLogged?: boolean;
   /** #1539: the outcome of the permanent-failure hook's pre-settle reap, or undefined when the
    *  hook never ran (every ordinary path). true iff the reap confirmed while the run was still
    *  actively-claimed; false on a guard miss or a blocked/failed reap. reportGenericFailure reads it
@@ -4507,6 +4554,10 @@ export class RunRunner {
         pendingGenerationReport: (runId, generation) => !!this.outbox &&
           (this.outbox.isDisabled() || this.outbox.hasPendingTerminal(runId, generation) ||
             !!this.outbox.finalizeRecordIdentity(runId, generation)),
+        // Issue #5162: a held unjournaled selection is an unresolved terminal outcome no journal records. It is a
+        // separate read from pendingGenerationReport so the coordinator can set it aside only for an operation that
+        // carries exact, binding-checked closed-hold cleanup authority (ExactCleanupAuthority).
+        unjournaledSelectionHeld: (runId, generation) => !!this.outbox && this.outbox.hasUnjournaledSelection(runId, generation),
         isExecuting: (runId) => this.isExecuting(runId) && !this.inventoryReservations.has(runId),
         writerExclusion: opts.maintenanceExclusion,
         // The terminal boundary retains its execution tail only when settlement stayed unconfirmed.
@@ -4565,7 +4616,7 @@ export class RunRunner {
         deleteSettlementRefs: (bare, runId, holdId) => gitCache.deleteSettlementRefs(bare, runId, holdId),
         deleteRecoveryPin: (bare, runId, gen) => this.inAuthority(() => gitCache.deleteRecoveryPin(bare, runId, gen),
           { signal: this.shutdownSignal.signal, timeoutMs: SETTLER_AUTHORITY_WAIT_MS }),
-        forgetGeneration: (runId, gen) => recovery.forgetGeneration(runId, gen),
+        forgetGeneration: (runId, gen, authority) => recovery.forgetGeneration(runId, gen, authority),
         onAuthoritativeGenerationReleased: opts.queueTerminalRejectionReconciliation,
       },
       // issue #1751 M2: the live leg's local checks + `published` pin, in the trusted bare.
@@ -4807,6 +4858,8 @@ export class RunRunner {
       if (body.status === "failed" && flight.completionHoldOutcome === "unresolved") return "completion_hold";
       if (flight.steering?.claimFence() !== undefined) return "claim_fence";
       if (this.terminalDeps()?.outbox.hasPendingTerminal(flight.runId, flight.claimGeneration) ?? false) return "pending_terminal";
+      // Issue #5162: a held unjournaled selection is a terminal outcome outstanding or refused that no journal records.
+      if (this.terminalDeps()?.outbox.hasUnjournaledSelection(flight.runId, flight.claimGeneration) ?? false) return "unjournaled_selection";
       if (flight.completionSendAttempted ||
           this.attemptedPublicationTerminals.has(this.completionKey(flight.runId, flight.claimGeneration))) return "previously_attempted";
       if (flight.permanentFailureReap !== undefined) return "permanent_failure_reap";
@@ -4840,14 +4893,19 @@ export class RunRunner {
       typeof body.completion_final_head === "string" && /^[0-9a-f]{40}$/.test(body.completion_final_head);
   }
 
+  /** Issue #5162: record that a completed publication terminal was sent for this generation, whatever the answer. */
+  private markPublicationTerminalAttempt(runId: string, claimGeneration: number, body: StateRequest): void {
+    if (body.status === "completed" && body.completion_final_head)
+      this.attemptedPublicationTerminals.set(this.completionKey(runId, claimGeneration), {});
+  }
+
   async observeSettlementTerminalAck(
     runId: string,
     claimGeneration: number,
     body: StateRequest,
     ack: StateAck,
   ): Promise<void> {
-    if (body.status === "completed" && body.completion_final_head)
-      this.attemptedPublicationTerminals.set(this.completionKey(runId, claimGeneration), {});
+    this.markPublicationTerminalAttempt(runId, claimGeneration, body);
     const receipt = ack.completedPublicationReceipt;
     if (receipt && body.status === "completed" && receipt.run_id === runId &&
         receipt.generation === claimGeneration && receipt.final_head === body.completion_final_head) {
@@ -6672,6 +6730,17 @@ export class RunRunner {
       });
       return false;
     }
+    // Issue #5162: a held unjournaled selection is an unresolved terminal outcome no journal records (the earlier
+    // attempt's refused or outstanding unjournaled terminal). The drain above cannot see it, and the ownership probe
+    // below would PROCEED over it, so end the attempt here, before the probe.
+    if (this.outbox?.hasUnjournaledSelection(runId, claimGen)) {
+      this.log.info(QUEUED_DUPLICATE_END_LOG, {
+        run_id: runId,
+        reason: "an unresolved unjournaled terminal outcome is held",
+        claim_generation: claimGen,
+      });
+      return false;
+    }
     const deadline = this.now() + this.queuedDuplicateProbeBudgetMs;
     for (;;) {
       if (this.shuttingDownGlobal) {
@@ -6810,10 +6879,13 @@ export class RunRunner {
     // HOME/cache/lifecycle cleanup. Catch selection and steering.stop alone are too early.
     const flight = observedFlight;
     const observation = await this.closedSourceObservation(claim, flight);
+    // Issue #5162: a latched flight (an unjournaled terminal the api refused) never counts as resolved evidence,
+    // even when an earlier applied send had set `terminalResolved`: saved-evidence replay would otherwise act on a
+    // terminal whose outcome is unresolved.
     const evidenceReady = !!flight && flight.archiveAccepted === true && flight.evidenceJoinsConfirmed === true &&
       !flight.sourceJoinFailed && !flight.evidenceJoinFailed &&
-      flight.terminalResolved === true && !flight.parked && !flight.active?.shuttingDown &&
-      !this.shuttingDownGlobal && residueQuarantine() === undefined;
+      flight.terminalResolved === true && !this.terminalCustodyWithheld(flight) && !flight.parked &&
+      !flight.active?.shuttingDown && !this.shuttingDownGlobal && residueQuarantine() === undefined;
     evidenceSettled?.(evidenceReady);
     return observation;
   }
@@ -7187,6 +7259,14 @@ export class RunRunner {
       // can discharge this default; retainStoppedSource's denial is never cleared.
       const priorSourceExitDenied = flight.sourceExitDenied || flight.sourceDispatchDenied;
       flight.sourceDispatchDenied = true;
+      // Issue #5162: an unjournaled terminal report the api refused latched this flight unresolved. Whatever ended the
+      // flight, no terminal, park or hold is dispatched behind it and the clone and custody stay. A shutting-down
+      // flight skips this check and takes the one after the shutdownInterruption closure below (D-e).
+      if (flight.terminalUnresolved !== undefined && flight.active?.shuttingDown !== true) {
+        this.retainUnresolvedTerminal(flight, "dispatch_entry");
+        await batcher.close().catch(() => undefined);
+        return;
+      }
       if (flight.completionHoldOutcome === "unresolved") {
         await batcher.close().catch(() => undefined);
         runLog.warn("completion hold unresolved; retaining artifacts without terminal dispatch");
@@ -7476,6 +7556,15 @@ export class RunRunner {
         // it. Reporting `failed` here would turn a recoverable interruption into a dead
         // run — the exact outcome the fetch-back exists to prevent.
       };
+      // Issue #5162 (D-e): a latched flight that is shutting down keeps its shutdown checkpoint: the interruption
+      // above commits the WIP marker, fetches back and publishes the checkpoint, and sends no state report. The base
+      // steps between the first latch check and here send nothing either.
+      if (flight.terminalUnresolved !== undefined) {
+        this.retainUnresolvedTerminal(flight, "dispatch_entry");
+        if (flight.active?.shuttingDown === true) await shutdownInterruption();
+        else await batcher.close().catch(() => undefined);
+        return;
+      }
       // PRD #35: a usage-limit death is not an ordinary failure. Handled before the
       // generic path below because that path is terminal in both senses — it reports
       // `failed` and it lets the finally erase the session this run wants to resume from.
@@ -8138,6 +8227,14 @@ export class RunRunner {
           await batcher.close().catch(() => undefined);
           return;
         }
+        // Issue #5162: the permanent-failure hook joined above may have latched the flight (its own unjournaled
+        // `failed` was refused). The terminal-disk deferral and the generic failure below would then park or report
+        // behind it, so the flight retains its clone and custody instead.
+        if (flight.terminalUnresolved !== undefined) {
+          this.retainUnresolvedTerminal(flight, "dispatch_generic");
+          await batcher.close().catch(() => undefined);
+          return;
+        }
         // Issue #4838: an interrupted enrollment may have committed at the api. Cancel and stale claims keep their
         // own arms; everything else retains the work without a terminal report.
         if (flight.publicationEnrollmentUncertain && !flight.steering.isCancelled() && flight.steering.claimFence() === undefined) {
@@ -8590,6 +8687,9 @@ export class RunRunner {
       // run-owned process (process half `survivors`/`unverified`) keeps the clone AND its recovery
       // journal — retiring a tree a live process still writes would hand the next attempt a
       // half-removed clone. The Docker half never blocks the retire; it is logged.
+      // Issue #5162: an unresolved unjournaled terminal report keeps the clone, the session and the guarded
+      // inventory whatever path ended the flight, so no teardown retire or settle below acts on a refused outcome.
+      if (this.terminalCustodyWithheld(flight)) this.retainUnresolvedTerminal(flight, "teardown");
       if (flight.retainedLocalCustody || flight.completedRetainedSuccessor) {
         flight.preserveRecoveryClone = true;
         flight.preserveSession = true;
@@ -8683,6 +8783,16 @@ export class RunRunner {
           await this.settleGuardedInventory(claim, flight, undefined, undefined, undefined, true);
         }
       }
+      // Issue #5162: a withheld terminal keeps the clone, so the terminal_retire quiesce above is skipped
+      // (preserveRecoveryClone). Its run-owned processes and Docker residue still end with the flight: reap them
+      // before the attempt leaves the live ledger. No custody action and no clone mutation.
+      if (!flight.policyHold && !this.cancellationExpired(flight) && this.terminalCustodyWithheld(flight)) {
+        try {
+          await this.quiesceRun(flight, executor, { mode: "own", site: "terminal_withheld", forceProcessScan: true });
+        } catch (e) {
+          runLog.warn("terminal withheld: run-owned quiesce failed; the clone and custody stay retained", { error: errMessage(e) });
+        }
+      }
       if (residueQuarantine() !== undefined) flight.preserveRecoveryClone = true;
       if (!flight.policyHold && !this.cancellationExpired(flight) && flight.worktreePath && !flight.predecessorCapture && !flight.preserveRecoveryClone && !retireBlocked) {
         try {
@@ -8722,14 +8832,18 @@ export class RunRunner {
       }
       // A completed retained episode keeps its predecessors and shared HOME. Only an
       // authenticated covering FINAL for this exact successor can retire its own clone.
+      // Issue #5162: a latched flight (an unjournaled terminal the api refused) never retires its clone, even when an
+      // earlier applied send set `terminalResolved`; the latch is rechecked in `acknowledged()` and through the
+      // `open` callback at every mutation boundary of `retireRunnerClone`.
       if (!flight.policyHold && !this.cancellationExpired(flight) && flight.completedRetainedSuccessor && flight.terminalResolved && !flight.parked && !flight.stoppedSourceKept &&
+          !this.terminalCustodyWithheld(flight) &&
           claim.inventory_guarded === true && !terminalDisposeUnproven && flight.barePath && flight.branch && flight.worktreePath &&
           flight.attemptId && !flight.retainedLocalCustody) {
         const acknowledged = async () => {
-          if (flight.policyHold || (terminalCodex && !successorProcessProof()) || flight.active?.shuttingDown || this.shuttingDownGlobal || flight.steering.claimFence() !== undefined ||
+          if (flight.policyHold || this.terminalCustodyWithheld(flight) || (terminalCodex && !successorProcessProof()) || flight.active?.shuttingDown || this.shuttingDownGlobal || flight.steering.claimFence() !== undefined ||
               residueQuarantine() !== undefined) return false;
           const state = await this.recovery.inventoryCleanupState(runId, flight.claimGeneration);
-          if (flight.policyHold || (terminalCodex && !successorProcessProof()) || flight.active?.shuttingDown || this.shuttingDownGlobal || flight.steering.claimFence() !== undefined ||
+          if (flight.policyHold || this.terminalCustodyWithheld(flight) || (terminalCodex && !successorProcessProof()) || flight.active?.shuttingDown || this.shuttingDownGlobal || flight.steering.claimFence() !== undefined ||
               residueQuarantine() !== undefined) return false;
           return state === "acknowledged";
         };
@@ -8741,7 +8855,7 @@ export class RunRunner {
                 discard: true, attemptId: flight.attemptId, dispositionClass: "verified_successor",
                 ...(terminalCodex ? { processProof: successorProcessProof } : {}),
                 verifiedSuccessor: { key: this.cloneCoordinates(claim).key, generation: flight.claimGeneration,
-                  expected: flight.completedRetainedSuccessor!, acknowledged },
+                  expected: flight.completedRetainedSuccessor!, acknowledged, open: () => !this.terminalCustodyWithheld(flight) },
               }));
               flight.preserveRecoveryClone = false;
               ownAttemptRetired = true;
@@ -8963,14 +9077,18 @@ export class RunRunner {
    * The graceful-shutdown branch deliberately never calls this, so the record survives a SIGTERM.
    * Never throws.
    */
-  private async retireFinalizeRecord(flight: RunFlight, site: string): Promise<void> {
+  private async retireFinalizeRecord(flight: RunFlight, site: string, holderSelection?: symbol): Promise<void> {
     if (flight.policyHold || (flight.iterationParkState !== "none" && flight.iterationParkState !== "confirmed") ||
         flight.completionHoldOutcome === "unresolved" || !this.outbox) return;
     const incarnation = this.client.capturePublicationCompletionRetirement?.();
     if (await this.recoveryInventoryPending(flight.runId, flight.claimGeneration)) return;
     if (flight.policyHold) return;
     try {
-      const retired = await this.outbox.retireFinalize(flight.runId, flight.claimGeneration);
+      // Issue #5162 (I2): a flight latched unresolved keeps its finalize record, whichever site retires. The outbox
+      // evaluates this predicate under the run lock, right before the unlink, so a latch that lands while the
+      // retirement waited (or while the inventory read above awaited) still keeps the record.
+      const retired = await this.outbox.retireFinalize(flight.runId, flight.claimGeneration,
+        () => flight.terminalUnresolved === undefined, holderSelection !== undefined ? { holderSelection } : undefined);
       if (retired === true && incarnation)
         await this.notifyPublicationCompletionRetired(flight.runId, flight.claimGeneration, incarnation);
     } catch (err) {
@@ -9117,7 +9235,12 @@ export class RunRunner {
                 !outbox.hasUndrainedMessages(runId) && !outbox.isTerminalResolveHeld(runId, generation);
               if (kind === "terminal") retired = await outbox.retireTerminalIfEligible(runId, generation,
                 { ...context, ...budget, eligible });
-              else retired = await outbox.retireFinalizeIfEligible(runId, generation, eligible, budget.signal, context.expectedIdentity!, true, budget);
+              // Issue #5162: this callback runs only after recovery.ts's retireAcknowledgedFinalReport /
+              // retireArchivedReport observed this run's EXACT generation terminal at the api
+              // (getRunOwnership status terminal and claim_generation === generation), so a held unjournaled
+              // selection for it is settled server-side and must not retain the finalize record.
+              else retired = await outbox.retireFinalizeIfEligible(runId, generation, eligible, budget.signal, context.expectedIdentity!, true, budget,
+                { selectionSettled: () => true });
               if (retired) authority = mode;
             });
         } catch (err) {
@@ -9203,6 +9326,8 @@ export class RunRunner {
         !["issue", "task", "prompt", "self_improve"].includes(flight.runKind) ||
         !Number.isSafeInteger(flight.claimGeneration) || flight.claimGeneration <= 0 ||
         flight.terminalResolved || flight.completionSendAttempted || flight.workerMemory?.hold ||
+        // Issue #5162: a refused unjournaled terminal is unresolved; a policy hold never races it.
+        flight.terminalUnresolved !== undefined ||
         this.outbox.hasPendingTerminal(flight.runId, flight.claimGeneration) ||
         flight.steering.claimFence() !== undefined || flight.steering.isCancelled() ||
         flight.cancel.signal.aborted || flight.steering.terminalLifecycleSignal().aborted ||
@@ -9435,12 +9560,77 @@ export class RunRunner {
   }
 
   /**
+   * Issue #5162: throw the typed unresolved-terminal error once the flight's unjournaled terminal report latched
+   * (`flight.terminalUnresolved`), so nothing is sent, parked or settled behind a refused outcome. The I1 report
+   * guard, the entry and pre-latch guards of {@link RunRunner.journalAndSendTerminal} and every client dispatch guard
+   * call it; the error is never retried or rewrapped by the client.
+   */
+  private assertTerminalOpen(flight: RunFlight): void {
+    if (flight.terminalUnresolved !== undefined) throw new TerminalReportUnresolvedError(flight.terminalUnresolved.refusal);
+  }
+
+  /** Issue #5162: latch the flight's unresolved unjournaled terminal and log the ONE warning, on the first latch only.
+   *  Fixed text and typed fields: never a reason, a response body or an error message from the api. */
+  private latchTerminalUnresolved(flight: RunFlight, refusal: TerminalRefusalCode, status: string | undefined): void {
+    if (flight.terminalUnresolved !== undefined) return;
+    flight.terminalUnresolved = { refusal };
+    warnUnjournaledTerminalUnresolved(flight.runLog, {
+      runId: flight.runId, claimGeneration: flight.claimGeneration, status: status ?? "unknown", refusal,
+    });
+  }
+
+  /**
+   * Issue #5162: a latched flight keeps its clone, session and guarded inventory open at a retention exit `site`, and
+   * records the first exit in `retainedAt`. Also retains a flight that is only custody-ineligible
+   * (`unjournaledCustodyIneligible`, no latch), without recording `retainedAt`; a no-op only when the flight is neither
+   * latched nor custody-ineligible. It sends nothing, settles
+   * nothing and persists nothing; the one info line carries fixed text and the site code only.
+   */
+  private retainUnresolvedTerminal(flight: RunFlight, site: TerminalRetentionSite): void {
+    const latch = flight.terminalUnresolved;
+    if (latch === undefined) {
+      if (flight.unjournaledCustodyIneligible !== true) return;
+      flight.preserveRecoveryClone = true;
+      flight.preserveSession = true;
+      flight.keepGuardedInventoryOpen = true;
+      flight.recoveryRetentionCause ??= "an unjournaled terminal report was answered without confirming custody";
+      if (!flight.custodyIneligibleLogged) {
+        flight.custodyIneligibleLogged = true;
+        flight.runLog.info("terminal answered without confirming custody; retaining the clone and custody", { run_id: flight.runId, site });
+      }
+      return;
+    }
+    flight.preserveRecoveryClone = true;
+    flight.preserveSession = true;
+    flight.keepGuardedInventoryOpen = true;
+    flight.recoveryRetentionCause ??= "an unjournaled terminal report was refused; its outcome is unresolved";
+    latch.retainedAt ??= site;
+    flight.runLog.info("terminal report unresolved; retaining the clone and custody", { run_id: flight.runId, site });
+  }
+
+  /** Issue #5162: true when custody (settle, release, retirement, fallback) must not proceed for the flight: its
+   *  unjournaled terminal latched unresolved, or was answered without applying what it submitted. Dispatch reads
+   *  stay on the latch alone. */
+  private terminalCustodyWithheld(flight: RunFlight): boolean {
+    return flight.terminalUnresolved !== undefined || flight.unjournaledCustodyIneligible === true;
+  }
+
+  /**
    * PRD #1391 Run B M3b: journal a run-lane terminal outcome WRITE-AHEAD (before the first network
    * attempt), then resolve it over `send` (the phase-publish reportState choke point at a run site,
    * or flight.reportState at reportGenericFailure / the permanent-failure hook). Falls back to a
    * direct un-journaled send when no outbox is wired. The caller MUST have closed / final-flushed the
    * batcher first, so `batcher.currentSeq()` is the run's DURABLE emitted tail — the fence source,
    * never a server value.
+   *
+   * Issue #5162: the result says whether this call delivered. `outstanding` (an unjournaled terminal of this run and
+   * generation is outstanding or refused, so this competing outcome installed and sent nothing) and
+   * `winner_unavailable` (a selected winner is unavailable, so the outcome was deferred) are non-delivery kinds: the
+   * caller logs no success, settles nothing and sends no competing outcome. `undefined` is every other return,
+   * including a throw-free early return. `resolved_unconfirmed` is a `completed` send the api answered for this run
+   * without applying it (a stale claim or source, another terminal status): it behaves like `undefined` for custody,
+   * settlement and the `failed` latch, and the one "run completion report resolved without confirmation" line is
+   * logged here, so no caller logs the completion as delivered.
    */
   private async journalAndSendTerminal(
     flight: RunFlight,
@@ -9454,8 +9644,11 @@ export class RunRunner {
     // because the abort has not yet reported terminal. Every other caller passes nothing, so their
     // behaviour is identical.
     beforeResolve?: () => Promise<void>,
-  ): Promise<void> {
+  ): Promise<TerminalNonDelivery | TerminalUnconfirmed | undefined> {
     if (flight.policyHold || flight.iterationParkState !== "none") return;
+    // Issue #5162 (entry guard): an unresolved unjournaled terminal report forbids every later terminal outcome of the
+    // flight, so nothing is journaled, reaped or sent behind it.
+    this.assertTerminalOpen(flight);
     // An ambiguous hold must not install a competing failure journal. Committed completion
     // callbacks remain authoritative and are still delivered.
     if (body.status === "failed" && flight.completionHoldOutcome === "unresolved") return;
@@ -9540,16 +9733,22 @@ export class RunRunner {
     // propagates, and resolvePendingTerminal keeps the journal for a later resolve, exactly as
     // designed. #1539: this wrapper wraps the send passed to BOTH branches (the reserve-exhausted
     // unjournaled send and the journaled resolve), the same as journalAndResolveTerminal does today.
+    // Issue #5162: set from the probe when the unjournaled send resolved without applying what it submitted.
+    let resolvedUnconfirmed = false;
     const wrappedSend: SendTerminalState = async (b, sig) => {
       const incarnation = this.client.capturePublicationCompletionRetirement?.();
       const publicationSend = this.eligiblePublicationCompletion(flight, b);
       const attempt = beginPublicationAttempt(b, publicationSend);
       try {
         const ack = await send(b, sig);
+        // Issue #5162 (C4): an unjournaled send whose resolved outcome grants no custody (a stale claim or source, a
+        // run terminal in another status) releases nothing. A journaled send has no probe and is unchanged.
+        const probed = flight.unjournaledProbes?.get(b)?.outcome;
         if (ack.applied && ack.status === b.status &&
-            (ack.status === "completed" || ack.status === "failed"))
+            (ack.status === "completed" || ack.status === "failed") &&
+            (probed === undefined || unjournaledCustodyAllowed(probed, ack.status)))
           await this.releaseUnjournaledCompletion(flight, b, incarnation);
-        await this.discardPublicationRecordsOnTerminalAck(flight.runId, b, ack);
+        await this.discardPublicationRecordsOnTerminalAck(flight.runId, b, unconfirmedAckView(ack, probed));
         return ack;
       } catch (err) {
         if (err instanceof StaleClaimError) return { applied: false, staleClaim: true };
@@ -9565,61 +9764,114 @@ export class RunRunner {
       phase,
       messagesThroughSeq: fence,
       body,
+      // Issue #5162 (D-g, B1): only this reserve branch and journalAndResolveTerminal opt in. A reserve-exhausted
+      // install then records the process-local unjournaled selection under the outbox run lock, and the `finally`
+      // below keeps it only while the outcome stays unresolved. Without the release the selection would leak.
+      selectUnjournaled: true,
     });
-    // Issue #1742 retirement site (a): G's terminal journal is installed, so the #1391 lease takes
-    // over and the finalize-pending record is no longer needed (independent of the send below).
-    // Retire finalize evidence only after the reaped inventory has been persisted.
-    // #1539: run the hook (abort + reap for the permanent failure hook) after the install
-    // decision, including deferral, and BEFORE any resolve/send.
-    if (flight.policyHold) return;
-    await beforeResolve?.();
-    if (flight.policyHold) return;
-    // The durable first winner, rather than the competing caller body, selects ordering.
-    const selected = installed.journaled
-      ? (await deps.outbox.readTerminalJournal(flight.runId, flight.claimGeneration))?.body
-      : ("canonical" in installed ? installed.canonical : undefined);
-    const deferred = !!selected && this.eligiblePublicationCompletion(flight, selected) &&
-      (preexistingPending || previouslyAttempted || admitted);
-    if (deferred) await this.bindCompletionSource(flight);
-    // Issue #2545: the defer decision reads the durable first winner (`selected`), never this caller's
-    // own body, which may have lost the install to a different outcome.
-    if (!deferred && (installed.journaled || !("deferred" in installed))) {
-      const winner = selected as { status?: unknown; fail_origin?: unknown } | undefined;
-      await flight.prepareTerminalInventory(winner ? {
-        ...(typeof winner.status === "string" ? { status: winner.status } : {}),
-        ...(typeof winner.fail_origin === "string" ? { fail_origin: winner.fail_origin } : {}),
-      } : undefined);
-    }
-    if (installed.journaled && !deferred) await this.retireFinalizeRecord(flight, "terminal_journal_installed");
-    if (!installed.journaled && "deferred" in installed) {
-      // Preserve finalize and the selected winner; reach the latch before the hook releases its hold.
-    } else if (!installed.journaled) {
-      // reserve_exhausted: a throw skips terminalResolved. A fresh, proven-unapplied completion
-      // clears its attempt markers; an ambiguous or previously attempted completion still suppresses failed.
-      try {
-        await sendUnjournaledTerminal(deps, installed.canonical, fence, wrappedSend);
-      } finally {
-        if (deferred && !this.completionReceipts.has(this.completionKey(flight.runId, flight.claimGeneration))) await this.prepareCompletionFallback(flight);
+    // Issue #5162 (I4): a competing call meeting an outstanding or refused unjournaled terminal of this run and
+    // generation installed nothing and sends nothing. It returns BEFORE beforeResolve (whose abort and reap would
+    // abort the holder's in-flight send), any publication marker, the inventory preparation, the finalize
+    // retirement and `terminalResolved`: only the holder resolves the flight. It awaits nothing of the holder.
+    if (!installed.journaled && "deferred" in installed && installed.outstanding === true) return "outstanding";
+    const selection = !installed.journaled && "canonical" in installed ? installed.selection : undefined;
+    try {
+      // Issue #1742 retirement site (a): G's terminal journal is installed, so the #1391 lease takes
+      // over and the finalize-pending record is no longer needed (independent of the send below).
+      // Retire finalize evidence only after the reaped inventory has been persisted.
+      // #1539: run the hook (abort + reap for the permanent failure hook) after the install
+      // decision, including deferral, and BEFORE any resolve/send.
+      if (flight.policyHold) return;
+      await beforeResolve?.();
+      if (flight.policyHold) return;
+      // The durable first winner, rather than the competing caller body, selects ordering.
+      const selected = installed.journaled
+        ? (await deps.outbox.readTerminalJournal(flight.runId, flight.claimGeneration))?.body
+        : ("canonical" in installed ? installed.canonical : undefined);
+      const deferred = !!selected && this.eligiblePublicationCompletion(flight, selected) &&
+        (preexistingPending || previouslyAttempted || admitted);
+      if (deferred) await this.bindCompletionSource(flight);
+      // Issue #2545: the defer decision reads the durable first winner (`selected`), never this caller's
+      // own body, which may have lost the install to a different outcome.
+      if (!deferred && (installed.journaled || !("deferred" in installed))) {
+        const winner = selected as { status?: unknown; fail_origin?: unknown } | undefined;
+        await flight.prepareTerminalInventory(winner ? {
+          ...(typeof winner.status === "string" ? { status: winner.status } : {}),
+          ...(typeof winner.fail_origin === "string" ? { fail_origin: winner.fail_origin } : {}),
+        } : undefined);
       }
-      // Issue #1742 retirement site (b): no journal could be installed and the unjournaled terminal
-      // send resolved, so the api holds G's outcome.
-      await this.retireFinalizeRecord(flight, "unjournaled_terminal_sent");
-    } else {
-      await resolvePendingTerminal(deps, {
-        runId: flight.runId,
-        claimGeneration: flight.claimGeneration,
-        send: wrappedSend,
-      });
+      if (installed.journaled && !deferred) await this.retireFinalizeRecord(flight, "terminal_journal_installed");
+      if (!installed.journaled && "deferred" in installed) {
+        // Preserve finalize and the selected winner; reach the latch before the hook releases its hold.
+      } else if (!installed.journaled) {
+        // reserve_exhausted: a throw skips terminalResolved. A fresh, proven-unapplied completion
+        // clears its attempt markers; an ambiguous or previously attempted completion still suppresses failed.
+        // Issue #5162 (D-a): the api's received refusal of this unjournaled send is classified at flight.reportState
+        // (the probe below carries the classification), and it latches the flight unresolved. That reverses #2598 on
+        // THIS path only: the fresh decode refusal clears its markers as before, but the latch now forbids the
+        // ordinary `failed` that used to follow. The no-outbox send above and the journaled path keep #2598.
+        const probe: { outcome?: UnjournaledTerminalOutcome } = {};
+        let sentBody: object | undefined;
+        try {
+          await sendUnjournaledTerminal(deps, installed.canonical, flight.runId, fence, (b, sig) => {
+            sentBody = b;
+            (flight.unjournaledProbes ??= new WeakMap()).set(b, probe);
+            return wrappedSend(b, sig);
+          });
+        } catch (e) {
+          // A refusal is surfaced as the typed error whatever shape it was thrown in (a thrown 4xx, a returned ACK).
+          if (flight.terminalUnresolved !== undefined) throw new TerminalReportUnresolvedError(flight.terminalUnresolved.refusal);
+          throw e;
+        } finally {
+          if (sentBody !== undefined) flight.unjournaledProbes?.delete(sentBody);
+          // Only a `completed` body reports it: a `failed` send keeps today's log lines and return value. The status
+          // read is that of `installed.canonical`, the body actually sent, not the caller's.
+          resolvedUnconfirmed = (installed.canonical as { status?: unknown }).status === "completed" && probe.outcome !== undefined &&
+            probe.outcome.kind !== "unresolved" && probe.outcome.kind !== "applied";
+          if (resolvedUnconfirmed && probe.outcome !== undefined)
+            flight.runLog.info("run completion report resolved without confirmation", {
+              run_id: flight.runId, claim_generation: flight.claimGeneration, disposition: probe.outcome.kind,
+            });
+          // The completion fallback prepares the inventory for a `failed` the latch forbids: the guarded inventory
+          // stays open for the retention exit instead.
+          if (deferred && !this.completionReceipts.has(this.completionKey(flight.runId, flight.claimGeneration)) &&
+              !this.terminalCustodyWithheld(flight)) await this.prepareCompletionFallback(flight);
+        }
+        // Issue #1742 retirement site (b): no journal could be installed and the unjournaled terminal
+        // send resolved, so the api holds G's outcome.
+        // This call still holds its own selection (released in the trailing finally), so it passes its token.
+        await this.retireFinalizeRecord(flight, "unjournaled_terminal_sent", selection);
+      } else {
+        await resolvePendingTerminal(deps, {
+          runId: flight.runId,
+          claimGeneration: flight.claimGeneration,
+          send: wrappedSend,
+        });
+      }
+      if (deferred && installed.journaled) {
+        if (!this.completionReceipts.has(this.completionKey(flight.runId, flight.claimGeneration))) await this.prepareCompletionFallback(flight);
+        await this.retireFinalizeRecord(flight, "completion_ack_observed");
+      }
+      // Issue #5162 (pre-latch guard): a latch that landed while this call resolved (another unjournaled terminal of
+      // the flight was refused) must not be followed by the resolved latch below.
+      this.assertTerminalOpen(flight);
+      // PRD #1391 Run B M3 (N2/D5): latch terminal resolution or selected-winner deferral, so
+      // a later reportGenericFailure never reports a SECOND `failed` — even after a 200 RETIRED the
+      // journal (hasPendingTerminal then reads false). An unjournaled throw skips this latch;
+      // completionSendAttempted still suppresses failed unless the fresh send was proven unapplied.
+      // Issue #5162: an unjournaled terminal the api received and refused latches `terminalUnresolved` instead and
+      // never reaches here (`flight.reportState` throws before any consumer), so the `failed` it suppresses is
+      // the one the latch forbids.
+      flight.terminalResolved = true;
+    } finally {
+      // Issue #5162 (D-g, I4): the unjournaled selection stays held only while the outcome is unresolved. A resolved
+      // outcome, a policy return and any throw this module cannot classify (a dropped connection: the SC2 fallback
+      // `failed` must be able to install and send as before) release it.
+      if (selection !== undefined && flight.terminalUnresolved === undefined)
+        deps.outbox.releaseUnjournaledSelection(flight.runId, flight.claimGeneration, selection);
     }
-    if (deferred && installed.journaled) {
-      if (!this.completionReceipts.has(this.completionKey(flight.runId, flight.claimGeneration))) await this.prepareCompletionFallback(flight);
-      await this.retireFinalizeRecord(flight, "completion_ack_observed");
-    }
-    // PRD #1391 Run B M3 (N2/D5): latch terminal resolution or selected-winner deferral, so
-    // a later reportGenericFailure never reports a SECOND `failed` — even after a 200 RETIRED the
-    // journal (hasPendingTerminal then reads false). An unjournaled throw skips this latch;
-    // completionSendAttempted still suppresses failed unless the fresh send was proven unapplied.
-    flight.terminalResolved = true;
+    if (!installed.journaled && "deferred" in installed) return "winner_unavailable";
+    return resolvedUnconfirmed ? "resolved_unconfirmed" : undefined;
   }
 
   /**
@@ -9646,6 +9898,12 @@ export class RunRunner {
    * latch, and reports no second `failed` (fact 2). When no outbox is wired this degrades to today's
    * direct `failed` report + abort + reap. The abort is guarded so a concurrent abort (a racing
    * steering-cancel/shutdown) is never doubled.
+   *
+   * Issue #5162: on `reserve_exhausted` this hook's `failed` is sent unjournaled and holds the unjournaled
+   * selection while it is outstanding or refused, so a competing outcome of the same generation returns
+   * `outstanding` without sending. A refusal latches the flight (`terminalUnresolved`) and reportGenericFailure
+   * then reports nothing and keeps the clone; a transport failure releases the selection and takes this
+   * handler's base catch. A hook that meets an already-latched flight returns before reserving an outcome.
    *
    * A process-local resolve hold (Outbox.holdTerminalResolve) is taken BEFORE the install and released
    * in the `finally`, so the per-worker drainer (Worker.resolveRunTerminal) cannot send the journaled
@@ -9710,12 +9968,18 @@ export class RunRunner {
     if (flight.terminalWinner === "auth_hold") return;
     // issue #4838: while publication enrollment is unsettled the work is retained, never reported failed.
     if (flight.publicationEnrollmentUncertain) return;
+    // Issue #5162: an unresolved unjournaled terminal report already latched this flight, so the hook neither
+    // reserves an outcome nor journals, aborts or reports one; the flight keeps its clone and custody.
+    if (flight.terminalUnresolved !== undefined) {
+      this.retainUnresolvedTerminal(flight, "permanent_failure");
+      return;
+    }
     // issue #4838: reserve the terminal outcome synchronously, before any await, so the finalize catch can see it.
     flight.terminalWinner ??= "failure_hook";
     const outbox = this.outbox;
     if (outbox) outbox.holdTerminalResolve(flight.runId, flight.claimGeneration);
     try {
-      await this.journalAndSendTerminal(
+      const sent = await this.journalAndSendTerminal(
         flight,
         TERMINAL_JOURNAL_PHASE,
         {
@@ -9728,7 +9992,10 @@ export class RunRunner {
           // (2) Abort after the install/deferral decision preserves the selected outcome (D5/D4), so
           // execute() falls into its catch (→ reportGenericFailure, which awaits this handler's settlement,
           // finds the pending winner / the terminalResolved latch, and does NOT report a second
-          // `failed`). (3) Then reap this generation's provider while the run is still actively-claimed
+          // `failed`). Issue #5162: when this hook's own unjournaled `failed` is refused instead, the flight
+          // latches `terminalUnresolved` and reportGenericFailure retains the clone and sends nothing; a competing
+          // outcome meeting the held unjournaled selection never reaches this hook (it returns `outstanding` first,
+          // so it aborts nothing). (3) Then reap this generation's provider while the run is still actively-claimed
           // and record the outcome + the reaped safety epoch, for reportGenericFailure to settle on.
           if (!flight.cancel.signal.aborted) flight.cancel.abort();
           flight.steering?.abortLifecycle();
@@ -9746,8 +10013,14 @@ export class RunRunner {
           flight.permanentFailureReapSafety = reapedSafety;
         },
       );
+      // Issue #5162: a competing call that met the held unjournaled selection installed and sent nothing. It must
+      // abort nothing and reap nothing; the finally below still releases this hook's resolve hold.
+      if (sent === "outstanding") return;
     } catch (e) {
-      flight.runLog.error("could not journal/report the message-transport failure", {
+      // Issue #5162: a refused unjournaled `failed` latched the flight; the retention exit records it, so the
+      // transport-failure error line (which would read as an unreported failure) is skipped.
+      if (flight.terminalUnresolved !== undefined) this.retainUnresolvedTerminal(flight, "permanent_failure");
+      else flight.runLog.error("could not journal/report the message-transport failure", {
         error: errMessage(e),
       });
       if (flight.policyHold) return;
@@ -9901,6 +10174,22 @@ export class RunRunner {
     // breaker never tripped (every ordinary failure), so this is a no-op on the common path.
     await batcher.awaitPermanentFailureSettled();
     if (flight.policyHold) return;
+    // Issue #5162: an unresolved unjournaled terminal report (the hook's own refused `failed` included) latched the
+    // flight. No second `failed`, no reap, no custody settle: the flight keeps its clone and custody.
+    if (flight.terminalUnresolved !== undefined) {
+      this.retainUnresolvedTerminal(flight, "generic_failure");
+      await batcher.close().catch(() => undefined);
+      return;
+    }
+    // Issue #5162: an unjournaled terminal the api answered without confirming custody (a `failed` answered
+    // `completed`, a stale claim) retains exactly like a latched one, after the owner-cancel dispose's own quiesce
+    // (which now stops there). No second `failed`, no custody settle.
+    if (flight.unjournaledCustodyIneligible === true) {
+      this.retainUnresolvedTerminal(flight, "generic_failure");
+      if (this.isCredentialFreeOwnerCancel(claim, flight)) await this.disposeCredentialFreeOwnerCancel(claim, flight);
+      await batcher.close().catch(() => undefined);
+      return;
+    }
     const ownerCancel = this.isCredentialFreeOwnerCancel(claim, flight);
     if (ownerCancel) await this.disposeCredentialFreeOwnerCancel(claim, flight);
     // PRD #1391 Run B M3 (fact 2, D5, N2): suppress a SECOND `failed` when a terminal outcome
@@ -9993,15 +10282,20 @@ export class RunRunner {
         ? safeReason.slice(0, MAX_FAILURE_REASON_LEN)
         : safeReason.slice(0, MAX_FAILURE_REASON_LEN - archiveSuffix.length) + archiveSuffix;
     // Cap what lands in the run row (matches the GitLab error-body cap). Journal it WRITE-AHEAD then
-    // resolve it (D3): on reserve_exhausted it degrades to today's direct send, whose throw the
+    // resolve it (D3): on reserve_exhausted it degrades to today's direct send, whose TRANSPORT throw the
     // .catch below still logs; on the journaled path journalAndSendTerminal never throws (a send that
-    // fails now leaves the durable journal for a later resolve).
+    // fails now leaves the durable journal for a later resolve). Issue #5162: on reserve_exhausted the
+    // api's received refusal of that direct send is a typed, latched outcome (`terminalUnresolved`), not a
+    // transport failure: it is never logged as one and never followed by another outcome.
     const requiresRevisionSourceFence = flight.planRevisionRetryNegotiated === true && err instanceof PlanRejectedError && err.sourceGateRevision !== undefined;
     let staleRevisionRejection = false;
     let revisionRejectionConfirmed = false;
     // Issue #5068: a plan-expired flight sends and journals NO terminal report: the server's expiry transition
     // already persisted `cancelled`, and a `failed` here would be refused or, worse, overwrite it.
-    if (!planExpired) await this.journalAndSendTerminal(
+    // Issue #5162: a refused unjournaled `failed` throws the typed error, which latches the flight: it is neither a
+    // transport failure to log nor an outcome to retry, so the retention exit below takes over. A competing call that
+    // met an outstanding or refused unjournaled terminal returns `outstanding` and sent nothing.
+    const sent = !planExpired ? await this.journalAndSendTerminal(
       flight,
       TERMINAL_JOURNAL_PHASE,
       {
@@ -10014,6 +10308,8 @@ export class RunRunner {
       },
       async (b, sig) => {
         const ack = await flight.reportState(b, sig);
+        // An answer that latched the flight confirms nothing: no ACK-gated flag below is written.
+        if (flight.terminalUnresolved !== undefined) return ack;
         if (flight.sourceNormalFailure && ack.applied && ack.status === "failed" && !ack.staleClaim && !ack.staleRevisionSource)
           flight.sourceNormalFailure.acknowledged = true;
         if (flight.sourceBlockingNormal && ack.applied && ack.status === "failed" && !ack.staleClaim && !ack.staleRevisionSource)
@@ -10023,11 +10319,16 @@ export class RunRunner {
           revisionRejectionConfirmed = true;
         return ack;
       },
-    ).catch((e) =>
-      runLog.error("could not report failed state", {
+    ).catch((e): undefined => {
+      if (flight.terminalUnresolved === undefined) runLog.error("could not report failed state", {
         error: errMessage(e),
-      }),
-    );
+      });
+      return undefined;
+    }) : undefined;
+    if (this.terminalCustodyWithheld(flight)) {
+      this.retainUnresolvedTerminal(flight, "generic_failure_send");
+      return; // an unresolved terminal grants neither a competing outcome nor custody settlement
+    }
     if (!planExpired && requiresRevisionSourceFence && !revisionRejectionConfirmed) {
       flight.preserveSession = true;
       flight.recoveryRetentionCause = staleRevisionRejection
@@ -10035,6 +10336,15 @@ export class RunRunner {
         : "source-fenced rejection outcome is unconfirmed";
       await this.retainStoppedSource(flight, flight.executor, "stale_revision_rejection", { memo: false, stale: true, record: "none" });
       return; // refusal grants neither terminal authority nor custody settlement
+    }
+    // Issue #5162 (I4, fail-closed): this generic `failed` sent nothing because an unjournaled terminal of the
+    // generation (the message-transport hook's, tripped by this function's own batcher close) is outstanding. Neither
+    // settle below may run while that answer is pending: the clone and the guarded inventory stay, and settlement is
+    // left to the existing recovery path of the holder's outcome. Nothing is awaited (the batcher is already closed).
+    if (sent === "outstanding") {
+      flight.preserveRecoveryClone = true;
+      flight.keepGuardedInventoryOpen = true;
+      return;
     }
     // PRD #1349 M2 (D4.5) / #1531: now the provider is reaped, run the non-status-gated custody
     // settle AFTER the terminal report. The credentialed fresh-forge comparison is safe reaped: a
@@ -10062,6 +10372,8 @@ export class RunRunner {
    * it never throws and never changes the run's honest report.
    */
   private async settleUnadoptedGuardedClaim(claim: ClaimResponse, flight: RunFlight, runLog: Logger, fetchedOnly = false): Promise<void> {
+    // Issue #5162: an unadopted hold is custody too; a withheld terminal settles none of it.
+    if (this.terminalCustodyWithheld(flight)) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
     if (flight.cancellationBudget && this.cancellationExpired(flight)) return;
     if (!MaintenanceBudget.current() && flight.cancellationBudget) {
       return this.runCancellationMaintenance(flight, () => this.settleUnadoptedGuardedClaim(claim, flight, runLog, fetchedOnly)).catch(() => undefined);
@@ -11739,11 +12051,22 @@ export class RunRunner {
     // uploads the verified bundle (model-free). Best-effort — it MUST NOT disturb the run's
     // honest terminal reporting (the source is protected by the pin + server hold regardless),
     // so every error is swallowed. Runs AFTER the state report lands.
+    // Issue #5162 (C4): set when the last unjournaled terminal send resolved with an outcome that grants no custody
+    // (a stale source, a run terminal in another status): no custody action and no post-completion settle follows it.
+    let unjournaledCustodyBlocked = false;
     const driveRecoveryTerminal = async (
       body: Parameters<RunFlight["reportState"]>[0],
     ): Promise<void> => {
       const status = (body as { status?: string }).status;
       if (flight.completionHoldOutcome === "unresolved") return;
+      // Issue #5162 (C4): an unjournaled send's classified outcome rides its probe. Only an applied report, or a run
+      // already terminal in the submitted status, may release or capture this generation's custody; a `completed`
+      // answered by `cancelled` must not release it. A journaled send has no probe and is unchanged.
+      const unjournaled = flight.unjournaledProbes?.get(body)?.outcome;
+      if (unjournaled !== undefined && !unjournaledCustodyAllowed(unjournaled, status ?? "")) {
+        unjournaledCustodyBlocked = true;
+        return;
+      }
       try {
         if (this.completionReceipts.has(this.completionKey(flight.runId, flight.claimGeneration))) return;
         if (claim.inventory_guarded === true && ["completed", "failed", "cancelled"].includes(status ?? "")) {
@@ -11840,13 +12163,24 @@ export class RunRunner {
     // never sent). The reportState choke point promotes it to `pending_settle` when it observes the
     // completion ACK, and the settle itself runs only AFTER the terminal outcome resolved (the
     // outbox journal retired / terminalResolved latched), off the terminal send path.
-    const journalTerminalReport = async (body: Parameters<RunFlight["reportState"]>[0]) => {
+    // Issue #5162: it returns the non-delivery kind of a competing call that neither installed nor sent
+    // (`outstanding`, `winner_unavailable`), `resolved_unconfirmed` for a completed the api answered without applying
+    // it (settles like `undefined`, but the caller logs no success), else `undefined`. No post-completion settle runs
+    // for a non-delivery kind or for an unjournaled outcome that grants no custody.
+    const journalTerminalReport = async (body: Parameters<RunFlight["reportState"]>[0]): Promise<TerminalNonDelivery | TerminalUnconfirmed | undefined> => {
+      // Issue #5162: the preservation and the settlement head below act before journalAndSendTerminal's own guard.
+      this.assertTerminalOpen(flight);
       if (this.terminalPreservationEnabled())
         await this.preserveTerminalInLane(claim, flight, body, { quiesce: true, site: "terminal_preservation", signal: publicationSignal, deadlineAt: heldCapture?.deadlineAt });
       // A report-only capped slice carries permit identity, but has no pushed settlement head.
       if (!(body as StateRequest).report_only) await this.persistSettlementPushedHead(claim, flight, body);
-      await this.journalAndSendTerminal(flight, TERMINAL_JOURNAL_PHASE, body, reportState);
-      await this.settleAfterCompletion(claim, flight, body);
+      unjournaledCustodyBlocked = false;
+      const sent = await this.journalAndSendTerminal(flight, TERMINAL_JOURNAL_PHASE, body, reportState);
+      if (sent !== undefined && sent !== "resolved_unconfirmed") return sent;
+      if (!unjournaledCustodyBlocked && flight.unjournaledCustodyIneligible !== true) await this.settleAfterCompletion(claim, flight, body);
+      // `resolved_unconfirmed` settles exactly like `undefined` (custody is governed by `unjournaledCustodyBlocked`) but
+      // is returned so no caller logs a completion success the api never confirmed.
+      return sent;
     };
     const finishCommittedPublish = async (
       body: Parameters<RunFlight["reportState"]>[0],
@@ -11867,23 +12201,28 @@ export class RunRunner {
         body = { ...body, completion_final_head: finalHead };
       if (deferCommittedTerminal) {
         deferCommittedTerminal(async () => {
+          // Issue #5162: the batcher close and the settlement head act before journalAndSendTerminal's own guard.
+          this.assertTerminalOpen(flight);
           await batcher.close();
           // Journal write-ahead here too (D3): the deferred Codex sink sends through
           // flight.reportState + driveRecoveryTerminal, so wrap that pair as the resolve `send`.
           await this.persistSettlementPushedHead(claim, flight, body);
-          await this.journalAndSendTerminal(flight, TERMINAL_JOURNAL_PHASE, body, async (b) => {
+          unjournaledCustodyBlocked = false;
+          const sent = await this.journalAndSendTerminal(flight, TERMINAL_JOURNAL_PHASE, body, async (b) => {
             const res = await flight.reportState(b);
             await driveRecoveryTerminal(b);
             return res;
           });
-          await this.settleAfterCompletion(claim, flight, body);
-          runLog.info(logMessage, fields);
+          // Issue #5162: a competing call that neither installed nor sent logs no success and settles nothing.
+          if (sent !== undefined && sent !== "resolved_unconfirmed") return;
+          if (!unjournaledCustodyBlocked && flight.unjournaledCustodyIneligible !== true) await this.settleAfterCompletion(claim, flight, body);
+          // `resolved_unconfirmed` already logged its one unconfirmed line in journalAndSendTerminal.
+          if (sent === undefined) runLog.info(logMessage, fields);
         });
         return;
       }
       await closeBatcher();
-      await journalTerminalReport(body);
-      runLog.info(logMessage, fields);
+      if (await journalTerminalReport(body) === undefined) runLog.info(logMessage, fields);
     };
     const runId = claim.run_id;
     const result = flight.result!;
@@ -11987,11 +12326,11 @@ export class RunRunner {
         await closeBatcher();
         // PRD #1391 Run B M3 (N1): journal write-ahead so the completion-interlock failure survives an
         // outage as this exact outcome, not a generic agent_failure.
-        await journalTerminalReport({ status: "failed", failure_reason: COMPLETION_INTERLOCK_UNHELD_REASON });
-        runLog.info("run failed: completion interlock could not park the incomplete run", {
-          run_id: runId,
-          reason: holdReason,
-        });
+        if (await journalTerminalReport({ status: "failed", failure_reason: COMPLETION_INTERLOCK_UNHELD_REASON }) === undefined)
+          runLog.info("run failed: completion interlock could not park the incomplete run", {
+            run_id: runId,
+            reason: holdReason,
+          });
       };
       await finalizeHold(holdReason, { publishCheckpoint: false }, finish);
     };
@@ -12233,10 +12572,10 @@ export class RunRunner {
       await closeBatcher();
       // PRD #1391 Run B M3 (N1): journal write-ahead so an outage keeps the exact not_code
       // completion, not a generic agent_failure.
-      await journalTerminalReport({ status: "completed", fix_verdict: "not_code" });
-      runLog.info("ci_fix run completed with not_code verdict", {
-        run_id: runId,
-      });
+      if (await journalTerminalReport({ status: "completed", fix_verdict: "not_code" }) === undefined)
+        runLog.info("ci_fix run completed with not_code verdict", {
+          run_id: runId,
+        });
       return;
     }
 
@@ -12265,16 +12604,17 @@ export class RunRunner {
       await closeBatcher();
       // PRD #1391 Run B M3 (N1): journal write-ahead so the typed orphan-checkpoint failure
       // survives an outage as this exact outcome, not a generic agent_failure.
-      await journalTerminalReport({
+      const orphanCheckpointOutcome = await journalTerminalReport({
         status: "failed",
         failure_reason:
           "signal_done was called with report_only, but this run published committed work to a checkpoint ref (refs/uzi-checkpoints/" +
           (flight.checkpointCoordinates?.checkpoint_key ?? runnerClone.branch) +
           ") on origin. A report-only completion opens no branch or merge request and would orphan that checkpoint. If this run has code to land, call signal_done WITHOUT report_only so the work lands as a merge request; report_only is only valid for a run that committed nothing.",
       });
-      runLog.info("run failed: report_only declared after a checkpoint was published", {
-        run_id: runId,
-      });
+      if (orphanCheckpointOutcome === undefined)
+        runLog.info("run failed: report_only declared after a checkpoint was published", {
+          run_id: runId,
+        });
     };
     // #3944: the one orphan-guard probe shared by the three report-only sites below. It also
     // proves a publish whose ack was lost (the attempted tip), and for an ISSUE run only lets
@@ -12386,12 +12726,12 @@ export class RunRunner {
         await closeBatcher();
         // PRD #1391 Run B M3 (N1): journal write-ahead so the report_only completion (report_md) is
         // the durable outcome after an outage, not a generic agent_failure.
-        await journalTerminalReport({
+        const reportOnlyOutcome = await journalTerminalReport({
           status: "completed",
           report_only: true,
           report_md: result.summary === undefined ? undefined : redactText(result.summary),
         });
-        runLog.info("run completed report-only (no MR)", { run_id: runId });
+        if (reportOnlyOutcome === undefined) runLog.info("run completed report-only (no MR)", { run_id: runId });
         return;
       }
     }
@@ -12658,7 +12998,7 @@ export class RunRunner {
             await closeBatcher();
             // PRD #1391 Run B M3 (N1): journal the scope-capped report_only completion write-ahead
             // so its exact outcome survives an outage, not a generic agent_failure.
-            await journalTerminalReport({
+            const scopeCappedOutcome = await journalTerminalReport({
               status: "completed",
               report_only: true,
               scope_capped: true,
@@ -12667,9 +13007,10 @@ export class RunRunner {
                 result.summary ??
                 "Stopped by operator scope directive before any committed work; nothing to land."),
             });
-            runLog.info("run completed scope-capped with no committed work (no MR)", {
-              run_id: runId,
-            });
+            if (scopeCappedOutcome === undefined)
+              runLog.info("run completed scope-capped with no committed work (no MR)", {
+                run_id: runId,
+              });
             return;
           }
           // published checkpoint exists → there IS work to land; fall through to push+MR.
@@ -12684,14 +13025,15 @@ export class RunRunner {
           await closeBatcher();
           // PRD #1391 Run B M3 (N1): journal write-ahead so the undeclared empty-diff failure is the
           // durable outcome after an outage, not a generic agent_failure.
-          await journalTerminalReport({
+          const emptyDiffOutcome = await journalTerminalReport({
             status: "failed",
             failure_reason:
               "signal_done was called but no changes were committed, and report_only was not set. If this run's deliverable is a report or command output with no code change, call signal_done with report_only: true.",
           });
-          runLog.info("run failed: signal_done with empty diff and no report_only", {
-            run_id: runId,
-          });
+          if (emptyDiffOutcome === undefined)
+            runLog.info("run failed: signal_done with empty diff and no report_only", {
+              run_id: runId,
+            });
           return;
         }
       }
@@ -12731,16 +13073,18 @@ export class RunRunner {
           failure_reason: REASON_ISSUES_PROMPT_DIFF_UNKNOWN,
           ...(result.summary ? { report_md: redactText(result.summary) } : {}),
         };
+        let diffUnknownOutcome: TerminalNonDelivery | TerminalUnconfirmed | undefined;
         try {
-          await journalTerminalReport(body);
+          diffUnknownOutcome = await journalTerminalReport(body);
         } catch (e) {
           if (isCheckedLifecycleControl(e)) throw e;
           throw new TerminalReportError(REASON_ISSUES_PROMPT_DIFF_UNKNOWN, PROMPT_PUBLICATION_UNVERIFIED, e, body.report_md);
         }
-        runLog.info("prompt run failed: diff unknown in issues mode, nothing published", {
-          run_id: runId,
-          has_proposal: result.proposal !== undefined,
-        });
+        if (diffUnknownOutcome === undefined)
+          runLog.info("prompt run failed: diff unknown in issues mode, nothing published", {
+            run_id: runId,
+            has_proposal: result.proposal !== undefined,
+          });
         return;
       }
       // Preserve the null-vs-[] split: changedFiles returns null on diff-FAILURE (keep
@@ -12763,16 +13107,17 @@ export class RunRunner {
           await closeBatcher();
           // PRD #1391 Run B M3 (N1): journal write-ahead so the prompt-kind orphan-checkpoint failure
           // survives an outage as this exact outcome, not a generic agent_failure.
-          await journalTerminalReport({
+          const promptOrphanOutcome = await journalTerminalReport({
             status: "failed",
             failure_reason:
               "signal_done was called with report_only, but this run published committed work to a checkpoint ref (refs/uzi-checkpoints/" +
               (flight.checkpointCoordinates?.checkpoint_key ?? runnerClone.branch) +
               ") on origin. A report-only completion opens no branch or merge request and would orphan that checkpoint. If this run has code to land, call signal_done WITHOUT report_only so the work lands as a merge request; report_only is only valid for a run that committed nothing.",
           });
-          runLog.info("prompt run failed: report_only after a checkpoint was published", {
-            run_id: runId,
-          });
+          if (promptOrphanOutcome === undefined)
+            runLog.info("prompt run failed: report_only after a checkpoint was published", {
+              run_id: runId,
+            });
           return;
         }
         batcher.emit({
@@ -12786,7 +13131,7 @@ export class RunRunner {
         // PRD #1391 Run B M3 (N1): journal write-ahead so the prompt report_only completion (its
         // report_md AND any structured proposal) is the durable outcome after an outage, not a
         // generic agent_failure that loses the proposal.
-        await journalTerminalReport({
+        const promptReportOnlyOutcome = await journalTerminalReport({
           status: "completed",
           report_only: true,
           report_md: result.summary === undefined ? undefined : redactText(result.summary),
@@ -12799,10 +13144,11 @@ export class RunRunner {
             ? { proposal: redactStrings(result.proposal, redactText) }
             : {}),
         });
-        runLog.info("prompt run completed report-only (no MR): zero-diff", {
-          run_id: runId,
-          has_proposal: result.proposal !== undefined,
-        });
+        if (promptReportOnlyOutcome === undefined)
+          runLog.info("prompt run completed report-only (no MR): zero-diff", {
+            run_id: runId,
+            has_proposal: result.proposal !== undefined,
+          });
         return;
       }
     }
@@ -14408,11 +14754,11 @@ export class RunRunner {
       await closeBatcher().catch(() => undefined);
       // PRD #1391 Run B M3 (N1): journal write-ahead so the fail-closed completion-interlock outcome
       // survives an outage as this exact outcome, not a generic agent_failure.
-      await journalTerminalReport({ status: "failed", failure_reason: failureReason });
-      runLog.info("run failed closed: completion interlock could not guarantee a non-closing MR", {
-        run_id: runId,
-        reason,
-      });
+      if (await journalTerminalReport({ status: "failed", failure_reason: failureReason }) === undefined)
+        runLog.info("run failed closed: completion interlock could not guarantee a non-closing MR", {
+          run_id: runId,
+          reason,
+        });
     };
 
     if (interlocked) {
@@ -15264,6 +15610,12 @@ export class RunRunner {
       inventoryGuarded: claim.inventory_guarded === true,
       prepareTerminalInventory: async (pending?: PendingTerminal) => {
         if (flight.iterationParkState !== "none") return;
+        // Issue #5162: the permanent-failure hook can latch a refused unjournaled terminal while this preparation is
+        // already awaiting (reportGenericFailure calls it before its own install). A latched flight keeps its guarded
+        // inventory open, so this closure checks at entry, after the quiesce (before it clears
+        // `keepGuardedInventoryOpen`) and after the transfer; settleGuardedInventory checks again before its freeze
+        // and before its capture.
+        if (this.terminalCustodyWithheld(flight)) { this.retainUnresolvedTerminal(flight, "inventory_prepare"); return; }
         if (pending?.status === "cancelled") this.observeCancellation(flight);
         if (!MaintenanceBudget.current() && flight.cancellationBudget) {
           return this.runCancellationMaintenance(flight, () => flight.prepareTerminalInventory(pending)).catch(() => undefined);
@@ -15288,11 +15640,13 @@ export class RunRunner {
         try {
           const q = await this.quiesceRun(flight, flight.executor, { mode: "own", site: "terminal_retire" });
           if (q.blocked) { flight.preserveRecoveryClone = true; return; }
+          if (this.terminalCustodyWithheld(flight)) { this.retainUnresolvedTerminal(flight, "inventory_prepare"); return; }
           flight.terminalInventoryQuiesced = true;
           // This terminal boundary ends a continuing switch generation; until here its
           // unresolved pins and hold must stay open for further executor work.
           flight.keepGuardedInventoryOpen = false;
           const source = await this.transferRestorePointToTrustedBare(flight, runLog, runId, claimGeneration);
+          if (this.terminalCustodyWithheld(flight)) { this.retainUnresolvedTerminal(flight, "inventory_prepare"); return; }
           if (!source) {
             flight.preserveRecoveryClone = true;
             flight.keepGuardedInventoryOpen = true;
@@ -15325,6 +15679,9 @@ export class RunRunner {
       observedSessionId: undefined,
       latestContractRevision: undefined,
       reportState: async (body, signal, checked = false) => {
+        // Issue #5162: the identity of the body as the caller handed it over, before the redaction below replaces it.
+        // A reserve-exhausted unjournaled terminal send registers its probe on exactly this object.
+        const entryBody = body;
         if (claim.eval_trial && body.status !== undefined &&
             body.status !== "running" && body.status !== "failed") {
           if (body.status === "awaiting_input") throw new EvalTrialError("needs_human: question");
@@ -15405,6 +15762,10 @@ export class RunRunner {
         // A control/receipt fence may have ended the flight while this report waited.
         // It permits no resume or competing terminal outcome through the stopped claim.
         if (steering.claimFence() !== undefined) throw new StaleClaimError();
+        // Issue #5162 (I1): no state report once an unjournaled terminal report latched unresolved. This follows the
+        // last await above, so a latch set while this report waited is seen here; the client dispatch guard below
+        // covers the window between this check and the transport call.
+        this.assertTerminalOpen(flight);
         // Issue #1830: the choke point that closes the stop-then-wait race. A hard disk stop is only
         // ever requested while the server has ACKed `running` for a send newer than any non-running
         // send and any declined or unreadable ACK (a same-status running send in flight keeps it); if the run then
@@ -15453,25 +15814,68 @@ export class RunRunner {
         // chained reports), so a retried or reordered report never replays a stale fact.
         const publication = !checked && !handoffReport && body.status === "running" && body !== flight.iterationCancellationReport
           ? this.buildCheckpointPublication(flight) : undefined;
+        // Issue #5162 (I1c): the client runs this synchronously right before every transport call of the report (each
+        // transient retry, strict-decode resend and deferred dispatch included), so a latch set after the I1 check above
+        // still stops the request. The guard also rides the gate-state variants, so a gate report already in a transient
+        // retry cannot post after a latch.
+        const dispatchGuard = (): void => this.assertTerminalOpen(flight);
         const transport = () => checked === "semantic"
-          ? this.client.reportSemanticPlanGateState(runId, stamped, signal)
-          : checked ? this.client.reportPlanCrossCheckGateState(runId, stamped, signal)
+          ? this.client.reportSemanticPlanGateState(runId, stamped, signal, { dispatchGuard })
+          : checked ? this.client.reportPlanCrossCheckGateState(runId, stamped, signal, { dispatchGuard })
           : body === flight.iterationCancellationReport
-            ? this.client.reportState(runId, stamped, signal, { iterationCancellation: true })
+            ? this.client.reportState(runId, stamped, signal, { iterationCancellation: true, dispatchGuard })
             : handoffReport
-              ? this.client.reportState(runId, stamped, signal, handoffSessionId === undefined ? undefined : { retainedHandoffSessionId: handoffSessionId })
-            : this.client.reportState(runId, stamped, signal, witnessEpoch === undefined && publication === undefined ? undefined : {
+              ? this.client.reportState(runId, stamped, signal, {
+                ...(handoffSessionId === undefined ? {} : { retainedHandoffSessionId: handoffSessionId }), dispatchGuard })
+            : this.client.reportState(runId, stamped, signal, {
               ...(witnessEpoch === undefined ? {} : { registrationEpoch: witnessEpoch }),
               ...(publication === undefined ? {} : { checkpointPublication: publication.input }),
+              dispatchGuard,
             });
         // Preservation expiry cannot prevent the honest terminal report. FINAL stays budgeted.
         const sending = body.status === "failed" || body.status === "completed"
           ? MaintenanceBudget.withoutAttempt(transport) : transport();
         const senders = flight.stateSenders ??= new Set();
         senders.add(sending);
+        // Issue #5162 (C2): an unjournaled terminal send (the reserve-exhausted path) registered a probe on its exact
+        // body. The api's received answer is classified HERE, at the boundary, before any consumer below acts on it:
+        // an unconfirmed reply must not settle a disk status, a checkpoint publication, a credential switch, a wall
+        // park, a cancellation, a ledger, a settlement or a held terminal.
+        const probe = flight.unjournaledProbes?.get(entryBody);
+        const probedStatus = typeof body.status === "string" ? body.status : undefined;
         let ack: Awaited<ReturnType<WorkerClient["reportState"]>>;
         try { ack = await sending; }
+        catch (e) {
+          // A thrown received refusal. Unresolved: latch and rethrow `e` unchanged, so the caller's own marker
+          // bookkeeping (clearFreshUnappliedAttempt) still sees it. A thrown stale claim takes the returned-stale
+          // signal wrappedSend converts. Every other throw (transport loss, a timeout) keeps today's path.
+          const refused = probe === undefined ? undefined : classifyThrownTerminalRefusal(e, runId);
+          if (probe !== undefined && refused !== undefined) {
+            probe.outcome = refused;
+            if (!unjournaledCustodyAllowed(refused, probedStatus ?? "")) flight.unjournaledCustodyIneligible = true;
+            if (refused.kind === "unresolved") this.latchTerminalUnresolved(flight, refused.refusal, probedStatus);
+            else if (refused.kind === "stale_claim") throw new StaleClaimError();
+          }
+          throw e;
+        }
         finally { senders.delete(sending); }
+        // Issue #5162: the custody view of the ACK. A resolved-but-unconfirmed answer reads unapplied to the custody
+        // consumers below; `ack` itself stays the real answer (the fresh-resume fence reads it).
+        let custodyAck = ack;
+        if (probe !== undefined) {
+          const outcome = classifyUnjournaledTerminalAck(ack, runId, probedStatus ?? "");
+          probe.outcome = outcome;
+          if (!unjournaledCustodyAllowed(outcome, probedStatus ?? "")) flight.unjournaledCustodyIneligible = true;
+          custodyAck = unconfirmedAckView(ack, outcome);
+          if (outcome.kind === "unresolved") {
+            this.latchTerminalUnresolved(flight, outcome.refusal, probedStatus);
+            // Issue #4628: before the fresh resume receipt a refused park or fail report abandons the transfer and stops
+            // nonterminally; it is never read as "the run moved on".
+            if (flight.freshResume?.stage === "pre_receipt" && body.status !== undefined && body.status !== "running")
+              throw await this.freshPreReceiptRefused(flight, isFreshPreSeedAck(ack) ? "fresh_resume_pre_seed" : "report_not_applied");
+            throw new TerminalReportUnresolvedError(outcome.refusal);
+          }
+        }
         if (diskSeq !== undefined) this.diskGovernor?.statusAcked(runId, diskSeq, ack.status);
         if (publication !== undefined && ack.checkpointPublication !== undefined)
           this.settleCheckpointPublication(flight, publication.sent, ack.checkpointPublication);
@@ -15551,7 +15955,7 @@ export class RunRunner {
         // Issue #4201: the ledger is cleaned up only at a terminal state (and keeps any entry still
         // sending or ambiguous for this generation); never while a switch could still be applying.
         if (this.credentialSwitchLedger && (body.status === "completed" || body.status === "failed") &&
-            ack.applied !== false && flight.steering.pendingCredentialSwitchOp() === undefined) {
+            custodyAck.applied !== false && flight.steering.pendingCredentialSwitchOp() === undefined) {
           void this.credentialSwitchLedger.cleanup(runId, flight.claimGeneration).catch((err: unknown) => {
             runLog.warn("credential switch ledger cleanup failed", { run_id: runId, error: errMessage(err) });
           });
@@ -15609,11 +16013,16 @@ export class RunRunner {
         // write-ahead `pushed` head on a completed outcome, else stop the records). Here, inside the
         // send, so it lands BEFORE the terminal resolve retires the outbox journal.
         if (body.status === "completed" || body.status === "failed") {
-          await this.observeSettlementTerminalAck(runId, flight.claimGeneration, body, ack);
+          // Issue #5162: a custody-ineligible answer only records that a publication terminal was attempted; the
+          // settlement records stay untouched (no promotion of a `pushed` head, no stop).
+          if (probe !== undefined && probe.outcome !== undefined && !unjournaledCustodyAllowed(probe.outcome, probedStatus ?? ""))
+            this.markPublicationTerminalAttempt(runId, flight.claimGeneration, body);
+          else await this.observeSettlementTerminalAck(runId, flight.claimGeneration, body, custodyAck);
         }
         // The non-stale terminal ACK supplies authoritative status. Cancellation can stamp
         // a failed request cancelled; StateRequest itself has no cancelled status.
-        if ((body.status === "failed" || body.status === "completed") &&
+        if (flight.unjournaledCustodyIneligible !== true &&
+            (body.status === "failed" || body.status === "completed") &&
             (ack.status === "failed" || (this.client.hasHeldPublicationV2() &&
               (ack.status === "cancelled" || ack.status === "completed")))) {
           flight.heldTerminal = { status: ack.status, ...(body.fail_origin ? { fail_origin: body.fail_origin } : {}) };
@@ -20455,7 +20864,12 @@ export class RunRunner {
           if (supported && parkContinuation === "attempt") {
             let requested: StateAck;
             try {
-              requested = await this.client.requestWorkerPause(runId, flight.claimGeneration!, steering.lifecycleSignal());
+              // Issue #5162: a latched flight (an unjournaled terminal the api refused) requests no pause; the guard
+              // runs again at the client's real dispatch. The typed refusal takes the catch below like any
+              // transport failure: a retained recovery stop, never ownership loss.
+              this.assertTerminalOpen(flight);
+              requested = await this.client.requestWorkerPause(runId, flight.claimGeneration!, steering.lifecycleSignal(),
+                { dispatchGuard: () => this.assertTerminalOpen(flight) });
             } catch (error) {
               checkLifecycle();
               if (isRunOwnershipLost(error, runId)) throw new StaleClaimError();
@@ -21811,16 +22225,24 @@ export class RunRunner {
           flight.runLog.warn("recovery: refusal release gate ineligible; no freeze, custody retained", { reason: gate.reason });
           return;
         }
+        const defaultBranch = claim.repo.default_branch?.trim() || await this.git.defaultBranchName(barePath) || "main";
+        // Issue #5162: a refusal can latch `terminalUnresolved` at any await above (the permanent-failure hook's answer
+        // arrives while this settle is running), so a latched flight freezes nothing; no await sits between this check
+        // and the freeze call.
+        if (this.terminalCustodyWithheld(flight)) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
         const record = await this.recovery.freezeInventory({
           context, currentSha, originalSourceSha, locallyQuiescent, repoId: claim.repo.id,
           heldPolicy: this.frozenHeldPolicy(flight),
           onCancellationObserved: () => this.observeCancellation(flight),
-          defaultBranch: claim.repo.default_branch?.trim() || await this.git.defaultBranchName(barePath) || "main",
+          defaultBranch,
           ...(publication && retained.kind === "updated" && !flight.preserveRecoveryClone && !candidates.length
             ? { settledEvidence: "publication" as const } : {}),
         });
         MaintenanceBudget.current()?.check();
         if (!record) { flight.preserveRecoveryClone = true; return; }
+        // Issue #5162: the same check after the freeze (the latch can land while it runs). The frozen record stays
+        // uncaptured and unremembered, and the clone is retained.
+        if (this.terminalCustodyWithheld(flight)) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
         if (opts.deferCapture === true) {
           flight.heldDeferredCapture = record.captureId;
           flight.runLog.info("recovery: archive capture deferred for held publication", {
@@ -21854,6 +22276,9 @@ export class RunRunner {
     MaintenanceBudget.current()?.check();
     await this.bootstrapRemediationRestrictions(flight, undefined, undefined, signal);
     MaintenanceBudget.current()?.check();
+    // Issue #5162: a refusal can latch `terminalUnresolved` during the bootstrap await above, so a latched flight neither
+    // captures nor operates the frozen record; no await sits between this check and the capture/operate call below.
+    if (this.terminalCustodyWithheld(flight)) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
     const barePath = flight.barePath!;
     const input = {
       onArchiveAccepted: (accepted: RecoveryRecord) => this.archiveAccepted(flight, accepted),
@@ -26273,6 +26698,7 @@ export class RunRunner {
     const gen = claim.claim_generation;
     const guardedV2 = claim.inventory_guarded === true && this.client.hasHeldPublicationV2();
     const fenced = () => flight.steering.claimFence() !== undefined;
+    const withheld = () => this.terminalCustodyWithheld(flight);
     if (!Number.isSafeInteger(gen) || gen === undefined || gen <= 0 ||
         gen !== flight.claimGeneration || fenced() ||
         (!guardedV2 && !this.client.protocolFeatures.includes("recovery_release_exact_echo"))) return "retained";
@@ -26297,14 +26723,18 @@ export class RunRunner {
         // ADR1783: every Docker state is observed and logged before restore inspection;
         // neither an unconfirmed teardown nor a Docker error blocks a process/Git proof.
         flight.runLog.info("owner cancel Docker teardown", { ...initial.outcome.docker });
+        // Issue #5162: a withheld terminal (latched, or answered without confirming custody) keeps the clone, the
+        // inventory and custody: this dispose stops after its process/Docker quiesce.
+        if (withheld()) return "retained" as const;
         if (initial.blocked ||
             (process.platform === "linux" && initial.outcome.process?.state !== "quiescent")) return "retained" as const;
         if (guardedV2) {
           // Includes tracked/untracked WIP and all earlier owed roots, even with no checkpoint.
+          if (withheld()) return "retained" as const;
           const source = await this.transferRestorePointToTrustedBare(flight, flight.runLog, flight.runId, gen, held);
           MaintenanceBudget.current()?.check();
           this.assertHeldFreeCapture(flight, held);
-          if (!source || residueQuarantine() !== undefined || fenced()) return "retained" as const;
+          if (!source || residueQuarantine() !== undefined || fenced() || withheld()) return "retained" as const;
           const final = await this.quiesceRun(flight, executor, {
             mode: "own", site: "owner_cancel_after_inspection", processOnly: true, forceProcessScan: true,
           });
@@ -26314,6 +26744,7 @@ export class RunRunner {
               (process.platform === "linux" && final.outcome.process?.state !== "quiescent") ||
               (final.outcome.process?.killed.length ?? 0) > 0 || fenced()) return "retained" as const;
           // Freeze only. A later authenticated terminal observation authorizes preservation.
+          if (withheld()) return "retained" as const;
           await this.settleGuardedInventory(claim, flight, source, undefined, held.signal, true, { deferCapture: true });
           return "retained" as const;
         }
@@ -26335,7 +26766,7 @@ export class RunRunner {
         MaintenanceBudget.current()?.check();
         this.assertHeldFreeCapture(flight, held);
         if (residueQuarantine() !== undefined) return "retained" as const;
-        if (head !== trusted || present !== trusted || final.blocked ||
+        if (withheld() || head !== trusted || present !== trusted || final.blocked ||
             (process.platform === "linux" && final.outcome.process?.state !== "quiescent") ||
             (final.outcome.process?.killed.length ?? 0) > 0 || fenced()) return "retained" as const;
         // ADR1783 accepts Docker's late-create race. No code-capable Git runs between this
@@ -26343,24 +26774,42 @@ export class RunRunner {
         MaintenanceBudget.current()?.check();
         this.assertHeldFreeCapture(flight, held);
         if (residueQuarantine() !== undefined) return "retained" as const;
-        const ack = await this.client.releaseRecoveryCustody(flight.runId, gen);
+        if (withheld()) return "retained" as const;
+        // The dispatch guard re-reads the latch at the transport boundary: under the cancellation budget the real send
+        // can be deferred past the check above, and a concurrent terminal ACK may have withheld custody meanwhile.
+        let ack: Awaited<ReturnType<WorkerClient["releaseRecoveryCustody"]>>;
+        try {
+          ack = await withReleaseDispatchGuard(
+            () => { if (withheld()) throw new UnjournaledSelectionVeto(); },
+            () => this.client.releaseRecoveryCustody(flight.runId, gen));
+        } catch (e) {
+          if (e instanceof UnjournaledSelectionVeto) return "retained" as const;
+          throw e;
+        }
         MaintenanceBudget.current()?.check();
         this.assertHeldFreeCapture(flight, held);
-        if (residueQuarantine() !== undefined) return "retained" as const;
+        if (residueQuarantine() !== undefined || withheld()) return "retained" as const;
         if (fenced() || ack.run_id !== flight.runId || ack.generation !== gen ||
             ack.released !== true || ack.holds_released !== 1 || ack.retained === true) return "retained" as const;
+        if (withheld()) return "retained" as const;
         await this.recovery.forgetGeneration(flight.runId, gen);
         MaintenanceBudget.current()?.check();
         this.assertHeldFreeCapture(flight, held);
-        if (residueQuarantine() !== undefined) return "retained" as const;
+        if (residueQuarantine() !== undefined || withheld()) return "retained" as const;
         // The flight is cancelled here by definition; wait for A on the independent cancellation budget.
-        await this.inAuthority(() => this.git.deleteRecoveryPin(flight.barePath!, flight.runId, gen), this.cleanupAuthorityWait());
+        // The wait for A can outlast a concurrent terminal ACK: re-read the latch once the lock is held, before the delete.
+        const pinned = await this.inAuthority(async () => {
+          if (withheld()) return false;
+          await this.git.deleteRecoveryPin(flight.barePath!, flight.runId, gen);
+          return true;
+        }, this.cleanupAuthorityWait());
+        if (!pinned) return "retained" as const;
         MaintenanceBudget.current()?.check();
         this.assertHeldFreeCapture(flight, held);
         if (residueQuarantine() !== undefined) return "retained" as const;
         return "released" as const;
       }, "cancel");
-      if (result.kind !== "observed_empty" || result.value !== "released") return "retained";
+      if (result.kind !== "observed_empty" || result.value !== "released" || withheld()) return "retained";
       flight.preserveRecoveryClone = false;
       flight.preserveSession = false;
       return "released";
@@ -26394,6 +26843,12 @@ export class RunRunner {
     signal?: AbortSignal,
   ): Promise<void> {
     if (flight.policyHold || flight.iterationParkState !== "none") return;
+    // Issue #5162 (I3): a flight latched unresolved settles no custody. The api never confirmed its terminal outcome,
+    // so releasing or capturing the generation's hold would act on an answer that was never received.
+    if (this.terminalCustodyWithheld(flight)) {
+      this.retainUnresolvedTerminal(flight, "custody_settle");
+      return;
+    }
     if (flight.cancellationBudget && this.cancellationExpired(flight)) return;
     if (!MaintenanceBudget.current() && flight.cancellationBudget) {
       const budget = flight.cancellationBudget;
@@ -26483,6 +26938,10 @@ export class RunRunner {
         (await this.git.defaultBranchName(barePath)) ||
         "main";
       await this.bootstrapRemediationRestrictions(flight, undefined, undefined, signal);
+      // Issue #5162: a refusal latched during the awaits above (transfer, pin, bootstrap) must not reach capture and
+      // upload; retain the clone and the hold, exactly as the entry check does. This is a check at this point only:
+      // captureAndUpload's own internal awaits are not re-checked against a latch that lands during them.
+      if (this.terminalCustodyWithheld(flight)) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
       const outcome = await this.recovery.captureAndUpload({
         onArchiveAccepted: record => this.archiveAccepted(flight, record),
         onCancellationObserved: () => this.observeCancellation(flight),
@@ -27238,6 +27697,9 @@ export class RunRunner {
     const settleCloneRelease = async (): Promise<void> => {
       const pending = pendingRelease;
       pendingRelease = undefined;
+      // Issue #5162: a latched flight (an unjournaled terminal the api refused) never releases a clone at cleanup
+      // time, whichever exit queued the release: the clone stays kept.
+      if (this.terminalCustodyWithheld(flight)) { flight.preserveRecoveryClone = true; return; }
       // A flag cleared by another disposition (an owner-authorized release) is theirs to decide.
       if (this.cancellationExpired(flight) || !pending || !flight.preserveRecoveryClone || flight.predecessorCapture) return;
       if (executor.safety && pending.reason === "recovery_park_keep") {
@@ -27502,6 +27964,14 @@ export class RunRunner {
               return false;
             }
           } catch (cancelError) {
+            if (cancelError instanceof TerminalReportUnresolvedError) {
+              // Issue #5162: the flight's unjournaled terminal report was refused; the cancel report is never sent
+              // behind it and never retried. The clone and custody stay retained.
+              this.retainUnresolvedTerminal(flight, "recovery_cancel");
+              keepClone();
+              await batcher.close().catch(() => undefined);
+              return false;
+            }
             runLog.warn("could not report recovery cancellation; retaining work and retrying", {
               error: errMessage(cancelError),
             });
@@ -27990,6 +28460,14 @@ export class RunRunner {
           // Issue #3767: a throw out of the spend-limit shutdown routine (run from an ACK arm inside
           // this try) propagates; it is never retried into a second shutdown routine.
           if (shutdownExitRan) throw reportError;
+          if (reportError instanceof TerminalReportUnresolvedError) {
+            // Issue #5162: the flight's unjournaled terminal report was refused; the park report is never sent behind
+            // it, retried, or turned into a failure. The clone and custody stay retained.
+            this.retainUnresolvedTerminal(flight, "park_send");
+            keepClone();
+            await batcher.close().catch(() => undefined);
+            return false;
+          }
           if (cause.kind === "publication_forge_unreachable" && reportError instanceof RequestError && reportError.status === 409) {
             let reason: string | undefined;
             try { reason = publicationParkRefusal(JSON.parse(reportError.body) as { reason?: string }); } catch { /* not a refusal body */ }
@@ -29296,14 +29774,26 @@ export class RunRunner {
     try {
       options.signal?.throwIfAborted();
       if (progress) progress.dispositionStarted = true;
+      // Issue #5162: a latched flight (an unjournaled terminal the api refused) requests no hold; the client re-runs
+      // the guard at its real dispatch.
+      this.assertTerminalOpen(flight);
       const ack = await this.client.requestCompletionHold(flight.runId, {
         head,
         claimGeneration: flight.claimGeneration,
-      }, options.signal);
+      }, options.signal, { dispatchGuard: () => this.assertTerminalOpen(flight) });
       status = ack?.status;
       if (status === "cancelled") this.observeCancellation(flight);
     } catch (holdError) {
       options.signal?.throwIfAborted();
+      if (holdError instanceof TerminalReportUnresolvedError) {
+        // Nothing was requested and nothing is reconciled: the clone and custody stay retained and the flight ends
+        // non-terminal, the existing "completion hold unresolved" ending.
+        this.retainUnresolvedTerminal(flight, "hold_dispatch");
+        runLog.warn("completion hold not requested; terminal report unresolved, ending nonterminal with artifacts retained", {
+          run_id: flight.runId,
+        });
+        return true;
+      }
       runLog.warn("completion hold request ambiguous; retaining artifacts for ownership reconciliation", {
         run_id: flight.runId,
         error: errMessage(holdError),
@@ -29397,7 +29887,8 @@ export class RunRunner {
     const identity = { head: flight.runnerClone?.adoptedSource ?? "", claimGeneration: flight.claimGeneration };
     await this.enterPreflightHold(claim, flight, runLog, {
       reason: BASE_ATTESTATION_HOLD_REASON,
-      request: (signal) => this.client.requestBaseAttestationHold(runId, identity, signal),
+      request: (signal) => this.client.requestBaseAttestationHold(runId, identity, signal,
+        { dispatchGuard: () => this.assertTerminalOpen(flight) }),
       heldText: `${refusal.message}. The agent did not start and this worker keeps the work. ` +
         `Inspect it with \`uzi run recovery ${runId}\`, recover it with ` +
         `\`uzi run export ${runId} --output <path>\`, or start a successor run.`,
@@ -29417,7 +29908,8 @@ export class RunRunner {
     const identity = { commit: refusal.commit, claimGeneration: flight.claimGeneration };
     await this.enterPreflightHold(claim, flight, runLog, {
       reason: REPO_AGENT_SOURCE_HOLD_REASON,
-      request: (signal) => this.client.requestRepoAgentSourceHold(runId, identity, signal),
+      request: (signal) => this.client.requestRepoAgentSourceHold(runId, identity, signal,
+        { dispatchGuard: () => this.assertTerminalOpen(flight) }),
       heldText: `${refusal.message}. The agent did not start and this worker keeps the work. ` +
         `Resume the run once the repository can be fetched again, or cancel it.`,
       unconfirmedText: "the repo-agent source revision could not be read, so the agent did not start. " +
@@ -29450,10 +29942,17 @@ export class RunRunner {
     const remaining = () => deadline - Date.now();
     // The client classifies every answer and never throws; the catch keeps a defect there from
     // escaping into the dispatcher, which would skip the retain-and-stop below.
-    const request = () => hold.request(AbortSignal.timeout(Math.max(1, remaining())))
-      .catch((e: unknown): BaseAttestationHoldOutcome => ({ outcome: "unknown", detail: errMessage(e) }));
+    // Issue #5162: a latched flight (an unjournaled terminal the api refused) dispatches no hold: the request
+    // answers `unknown` without a call, and the loop below stops on the latch itself (never on the detail text), so
+    // no ownership read or backoff follows. The not-confirmed ending below retains the clone and custody.
+    const request = (): Promise<BaseAttestationHoldOutcome> => {
+      if (flight.terminalUnresolved !== undefined) return Promise.resolve({ outcome: "unknown", detail: "terminal report unresolved" });
+      return hold.request(AbortSignal.timeout(Math.max(1, remaining())))
+        .catch((e: unknown): BaseAttestationHoldOutcome => ({ outcome: "unknown", detail: errMessage(e) }));
+    };
     let ack = await request();
     for (let attempt = 1; ack.outcome === "unknown" && attempt < BASE_ATTESTATION_HOLD_ATTEMPTS; attempt++) {
+      if (flight.terminalUnresolved !== undefined) break;
       if (remaining() <= 0) break;
       const proof = await this.observeBaseAttestationHold(flight, deadline, runLog, hold.reason);
       if (proof) {
@@ -29464,7 +29963,7 @@ export class RunRunner {
       await this.waitRecoveryRetry(flight, false);
       ack = await request();
     }
-    if (ack.outcome === "unknown" && remaining() > 0)
+    if (ack.outcome === "unknown" && remaining() > 0 && flight.terminalUnresolved === undefined)
       ack = (await this.observeBaseAttestationHold(flight, deadline, runLog, hold.reason)) ?? ack;
     if (ack.outcome === "held") {
       flight.parked = true;
@@ -29476,6 +29975,7 @@ export class RunRunner {
       });
       runLog.info("run held before the agent started; clone, HOME and custody retained", { run_id: runId, hold_reason: hold.reason });
     } else {
+      this.retainUnresolvedTerminal(flight, "hold_dispatch");
       batcher.emit({
         kind: "status",
         agent: "worker",
@@ -29578,12 +30078,14 @@ export class RunRunner {
     const deadline = Date.now() + this.phaseSwitchHoldDeadlineMs;
     const perRequest = (): AbortSignal =>
       AbortSignal.timeout(Math.max(1, Math.min(this.completionHoldReconcileTimeoutMs, deadline - Date.now())));
+    // Issue #5162: the dispatch guard makes a latched flight's post answer `unknown` with no transport call.
     const post = (at: "plan" | "implement"): Promise<PhaseSwitchHoldOutcome> =>
-      this.client.requestPhaseSwitchHold(runId, { ...(head !== undefined ? { head } : {}), claimGeneration: flight.claimGeneration, phase: at }, perRequest())
+      this.client.requestPhaseSwitchHold(runId, { ...(head !== undefined ? { head } : {}), claimGeneration: flight.claimGeneration, phase: at }, perRequest(),
+        { dispatchGuard: () => this.assertTerminalOpen(flight) })
         .catch((e: unknown): PhaseSwitchHoldOutcome => ({ outcome: "unknown", detail: errMessage(e) }));
     const stopped = (): boolean =>
       flight.active?.shuttingDown === true || this.shuttingDownGlobal || flight.steering.isCancelled() ||
-      flight.steering.claimFence() !== undefined || Date.now() >= deadline;
+      flight.steering.claimFence() !== undefined || flight.terminalUnresolved !== undefined || Date.now() >= deadline;
     let postPhase = phase;
     let planRepostSpent = false;
     let backoff = this.recoveryRetryMs;
@@ -29630,8 +30132,10 @@ export class RunRunner {
     }
     // A cancel observed in the loop (either signal) wins over every unconfirmed outcome; a confirmed
     // hold or resume stands, since the server already owns that row's state.
+    // Issue #5162: a latched flight never takes the cancel arm (which releases the provisional retention): the
+    // hold is reported not confirmed, with the clone and custody retained.
     const cancelled = outcome !== "held" && outcome !== "resumed" && outcome !== "server_parked" &&
-      flight.steering.isCancelled() && flight.steering.claimFence() === undefined;
+      flight.steering.isCancelled() && flight.steering.claimFence() === undefined && flight.terminalUnresolved === undefined;
     if (outcome === "held") {
       flight.parked = true;
       flight.holdOrWallParkConfirmed = true;
@@ -29660,6 +30164,7 @@ export class RunRunner {
       });
       return true;
     } else {
+      this.retainUnresolvedTerminal(flight, "hold_dispatch");
       if (outcome === "nonlive") {
         runLog.info("phase switch hold: this claim is no longer live; ending the flight", { run_id: runId, phase, cause });
       } else {
@@ -29868,7 +30373,11 @@ export class RunRunner {
       check();
       progress.dispositionStarted = true;
       progress.iterationReportCount = (progress.iterationReportCount ?? 0) + 1;
-      const ack = await this.client.reportIterationPark(flight.runId, report, options.signal);
+      // Issue #5162: a latched flight dispatches no park (the throw ends the sink as "retained-stop", local work
+      // retained); the client re-runs the guard at its real dispatch, and a guard refusal there answers `unknown`.
+      this.assertTerminalOpen(flight);
+      const ack = await this.client.reportIterationPark(flight.runId, report, options.signal,
+        { dispatchGuard: () => this.assertTerminalOpen(flight) });
       // WorkerClient validates the matching generation and hold reason. Preserve this
       // evidence before authority checks can observe a racing deadline or stop.
       if (ack.outcome === "parked") progress.iterationOutcome = "parked";
@@ -30046,9 +30555,16 @@ export class RunRunner {
       try {
         options.signal?.throwIfAborted();
         if (progress) progress.dispositionStarted = true;
-        ack = await this.client.reportWallPark(flight.runId, report, options.signal);
+        // Issue #5162: a latched flight (an unjournaled terminal the api refused) dispatches no park; the same guard
+        // runs again at the client's real dispatch, so no deferred attempt is sent behind the latch either.
+        this.assertTerminalOpen(flight);
+        ack = await this.client.reportWallPark(flight.runId, report, options.signal,
+          { dispatchGuard: () => this.assertTerminalOpen(flight) });
         break;
       } catch (err) {
+        // The typed refusal is never retried or reconciled as an uncertain response; dispatchFailure retains at
+        // `dispatch_entry`.
+        if (err instanceof TerminalReportUnresolvedError) throw err;
         runLog.warn("wall park report response uncertain", { run_id: flight.runId, error: errMessage(err) });
       }
     }
@@ -31416,7 +31932,9 @@ export class RunRunner {
   }
 
   private terminalReleaseAllowed(flight: RunFlight, request: DeferredTerminalRelease): boolean {
-    return flight.iterationParkState === "none" && this.terminalProcessProof(flight) && this.terminalSourceCurrent(flight, request) &&
+    // Issue #5162: a latched flight (`terminalUnresolved`) never releases its clone behind a refused terminal.
+    return flight.iterationParkState === "none" && !this.terminalCustodyWithheld(flight) &&
+      this.terminalProcessProof(flight) && this.terminalSourceCurrent(flight, request) &&
       !flight.terminalReleaseOwner?.veto && !flight.parked && !flight.active?.shuttingDown &&
       !this.shuttingDownGlobal &&
       flight.steering.claimFence() === undefined && !this.cancellationExpired(flight) &&
@@ -31653,7 +32171,8 @@ export class RunRunner {
       if (outbox.isTerminalResolveHeld(flight.runId, flight.claimGeneration)) return false;
       if (flight.policyHold || flight.iterationParkState !== "none" || flight.workerMemory?.hold ||
           flight.completionHoldOutcome === "unresolved") return false;
-      if (flight.terminalResolved || flight.completionSendAttempted) return false;
+      // Issue #5162: a latched flight has an unresolved terminal outcome; a held-seam cancel report never races it.
+      if (flight.terminalResolved || flight.completionSendAttempted || flight.terminalUnresolved !== undefined) return false;
       return true;
     } catch { return false; }
   }

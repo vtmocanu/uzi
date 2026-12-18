@@ -18,6 +18,7 @@ import { RequestError, WorkerClient } from "../src/client.js";
 import { FakeApi } from "./fake-api.js";
 import type { MessageGapsResponse, OutgoingMessage, StateAck, StateRequest } from "../src/protocol.js";
 import { nullLogger, recordingLogger } from "./helpers.js";
+import { makeScratchRoot } from "./fixture-repo.js";
 
 // PRD #1391 Run B M3b — the write-ahead terminal-report SEND path. Every test drives the real
 // Outbox store (a fresh mkdtemp root) plus a fake client + a scripted `send`, so the classification,
@@ -951,5 +952,144 @@ describe("run_not_owned via the real client (issue #2950)", () => {
     assert.ok(err instanceof RequestError);
     assert.equal(err.body, "x".repeat(4094));
     assert.equal(err.bodyEvidence?.complete, false);
+  });
+});
+
+// ── issue #5162, 17e: the unjournaled selection through the install and the direct helper ─────────────────────
+// A store whose key is unavailable answers every terminal install `reserve_exhausted`, the path that sends the
+// outcome unjournaled. The selection an opted-in install records is released when the install defers (a pending
+// policy outcome found after the lock, or a throwing probe), so a later outcome of the same run and generation is
+// not held out by a selection nobody owns; an install that did not opt in records nothing.
+async function withKeyUnavailable<T>(outbox: Outbox, body: () => Promise<T>): Promise<T> {
+  const keyed = outbox as unknown as { key: Buffer | undefined };
+  const key = keyed.key;
+  keyed.key = undefined;
+  try { return await body(); } finally { keyed.key = key; }
+}
+const install5162 = { runId: "r1", claimGeneration: GEN, phase: "running", messagesThroughSeq: FENCE, body: { status: "completed" } as StateRequest };
+
+describe("issue #5162 17e: the unjournaled selection through installTerminalWriteAhead", () => {
+  it("an opted-in reserve_exhausted install records the selection and returns its token", async () => {
+    const { outbox } = await mkOutbox();
+    const deps = depsFor(outbox, new FakeClient());
+    const installed = await withKeyUnavailable(outbox, () => installTerminalWriteAhead(deps, { ...install5162, selectUnjournaled: true }));
+    assert.equal(installed.journaled, false);
+    assert.ok("canonical" in installed && typeof installed.selection === "symbol", "the token rides the result");
+    assert.equal(outbox.hasUnjournaledSelection("r1", GEN), true);
+    const competing = await withKeyUnavailable(outbox, () => installTerminalWriteAhead(deps, { ...install5162, selectUnjournaled: true }));
+    assert.deepEqual(competing, { journaled: false, deferred: true, outstanding: true });
+  });
+
+  it("an install that did not opt in records no selection and returns no token", async () => {
+    const { outbox } = await mkOutbox();
+    const deps = depsFor(outbox, new FakeClient());
+    const installed = await withKeyUnavailable(outbox, () => installTerminalWriteAhead(deps, install5162));
+    assert.equal(installed.journaled, false);
+    assert.ok("canonical" in installed);
+    assert.equal("selection" in installed, false);
+    assert.equal(outbox.hasUnjournaledSelection("r1", GEN), false);
+  });
+
+  // The store state is the one r1-owned-rejection.test.ts uses for a terminal `reserve_exhausted` whose run also has a
+  // pending policy outcome: a journaled terminal, 1024 policy flights of another run, and the terminal file replaced
+  // by a symlink. With every flight held the install defers (`winner_unavailable`); once one flight is released the
+  // outbox answers `reserve_exhausted` (and, opted in, records the selection) while `hasPendingPolicyOutcome` is true.
+  async function reserveExhaustedWithPolicyOutcome() {
+    const dir = makeScratchRoot("r1-17e-", await fs.realpath(os.tmpdir()));
+    tmpRoots.push(dir);
+    const root = path.join(dir, "outbox");
+    const box = new Outbox({ root, log: nullLogger(), maxBytes: 1e6, runMaxBytes: 1e6, retentionMs: 1 });
+    await box.init();
+    const run = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const other = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    assert.equal((await box.journalTerminal(run, GEN, "running", 0, { status: "failed" })).journaled, true);
+    const tokens = Array.from({ length: 1024 }, (_, i) => box.reservePolicyFlight(other, i + 1));
+    assert.ok(tokens.every((token) => token !== undefined));
+    const file = path.join(root, run, `terminal-${GEN}.json`);
+    const target = path.join(root, "untouched");
+    await fs.writeFile(target, "untouched");
+    await fs.unlink(file);
+    await fs.symlink(target, file);
+    box.releasePolicyFlight(tokens[0]!);
+    const args = { runId: run, claimGeneration: GEN, phase: "running", messagesThroughSeq: 0, body: { status: "completed" } as StateRequest, selectUnjournaled: true as const };
+    return { box, run, args, deps: depsFor(box, new FakeClient()), cleanup: () => { for (const token of tokens.slice(1)) box.releasePolicyFlight(token!); } };
+  }
+
+  it("a pending policy outcome found after the lock defers and releases the selection it just recorded", async () => {
+    const { box, run, args, deps, cleanup } = await reserveExhaustedWithPolicyOutcome();
+    try {
+      // Watch the install's own journalTerminal call: it must answer reserve_exhausted AND hold the selection the
+      // moment it returns, with the run's policy outcome already pending, so the deferral below is the post-lock one.
+      const inner = box.journalTerminal.bind(box);
+      const seen: Array<{ reason: unknown; held: boolean }> = [];
+      box.journalTerminal = (async (...a: Parameters<Outbox["journalTerminal"]>) => {
+        const r = await inner(...a);
+        seen.push({ reason: r.journaled ? "journaled" : r.reason, held: box.hasUnjournaledSelection(run, GEN) });
+        return r;
+      }) as Outbox["journalTerminal"];
+      const { logger, lines } = recordingLogger();
+      const deferred = await installTerminalWriteAhead({ ...deps, log: logger }, args);
+      assert.deepEqual(seen, [{ reason: "reserve_exhausted", held: true }], "the outbox recorded the selection before the install deferred");
+      assert.equal(await box.hasPendingPolicyOutcome(run), true, "and the run has a pending policy outcome");
+      assert.deepEqual(deferred, { journaled: false, deferred: true }, "a post-lock deferral is not an outstanding unjournaled terminal");
+      assert.equal(box.hasUnjournaledSelection(run, GEN), false, "the selection the install recorded was released");
+      assert.ok(lines.some((l) => (l as Record<string, unknown>).msg === "outbox: selected terminal winner unavailable; deferring outcome"));
+      const later = await box.journalTerminal(run, GEN, "running", 0, { status: "failed" }, "terminal", { selectUnjournaled: true });
+      assert.notEqual(later.journaled === false && later.reason, "unjournaled_selection",
+        "a later outcome of the same run and generation is not held out by a selection nobody owns");
+    } finally { cleanup(); }
+  });
+
+  it("a throwing policy probe after the lock propagates and leaves no selection behind", async t => {
+    const { box, run, args, deps, cleanup } = await reserveExhaustedWithPolicyOutcome();
+    try {
+      const inner = box.journalTerminal.bind(box);
+      const realProbe = box.hasPendingPolicyOutcome.bind(box);
+      let armed = false;
+      box.journalTerminal = (async (...a: Parameters<Outbox["journalTerminal"]>) => { const r = await inner(...a); armed = true; return r; }) as Outbox["journalTerminal"];
+      t.mock.method(box, "hasPendingPolicyOutcome", async (id?: string) => { if (armed) throw new Error("probe failed"); return realProbe(id); });
+      await assert.rejects(installTerminalWriteAhead(deps, args), /probe failed/);
+      assert.equal(box.hasUnjournaledSelection(run, GEN), false, "the selection was released before the throw left");
+    } finally { cleanup(); }
+  });
+});
+
+describe("issue #5162: journalAndResolveTerminal as a direct caller on the unjournaled path", () => {
+  const direct = { runId: "r1", claimGeneration: GEN, phase: "running", messagesThroughSeq: FENCE };
+
+  it("an ACK without the run id is unresolved malformed_ack, warned once, and holds the selection", async () => {
+    const { outbox } = await mkOutbox();
+    const { logger, lines } = recordingLogger();
+    const deps = { ...depsFor(outbox, new FakeClient()), log: logger };
+    const { send, bodies } = scriptedSend([{ applied: true, status: "completed" }]);
+    const first = await withKeyUnavailable(outbox, () => journalAndResolveTerminal(deps, { ...direct, body: { status: "completed" }, send }));
+    assert.deepEqual(first, { kind: "unresolved", refusal: "malformed_ack" });
+    assert.equal(lines.filter((l) => (l as Record<string, unknown>).level === "warn").length, 1);
+    assert.equal(outbox.hasUnjournaledSelection("r1", GEN), true);
+    // A follow-up of the same run and generation is held out rather than sent.
+    const second = await withKeyUnavailable(outbox, () => journalAndResolveTerminal(deps, { ...direct, body: { status: "failed" }, send }));
+    assert.deepEqual(second, { kind: "outstanding" });
+    assert.deepEqual(bodies, [{ status: "completed" }], "only the first outcome reached the send");
+  });
+
+  it("an ACK naming the run is handled and releases the selection, so a follow-up sends", async () => {
+    const { outbox } = await mkOutbox();
+    const deps = depsFor(outbox, new FakeClient());
+    const { send, bodies } = scriptedSend([{ applied: true, status: "completed", runId: "r1" }, { applied: true, status: "failed", runId: "r1" }]);
+    assert.deepEqual(await withKeyUnavailable(outbox, () => journalAndResolveTerminal(deps, { ...direct, body: { status: "completed" }, send })), { kind: "handled", disposition: "applied" });
+    assert.equal(outbox.hasUnjournaledSelection("r1", GEN), false);
+    assert.deepEqual(await withKeyUnavailable(outbox, () => journalAndResolveTerminal(deps, { ...direct, body: { status: "failed" }, send })), { kind: "handled", disposition: "applied" });
+    assert.equal(bodies.length, 2);
+  });
+
+  it("a send that throws an unclassified error releases the selection so the caller's failed fallback can send", async () => {
+    const { outbox } = await mkOutbox();
+    const deps = depsFor(outbox, new FakeClient());
+    const { send } = scriptedSend([new Error("api unreachable"), { applied: true, status: "failed", runId: "r1" }]);
+    await assert.rejects(
+      withKeyUnavailable(outbox, () => journalAndResolveTerminal(deps, { ...direct, body: { status: "completed" }, send })),
+      /api unreachable/);
+    assert.equal(outbox.hasUnjournaledSelection("r1", GEN), false);
+    assert.deepEqual(await withKeyUnavailable(outbox, () => journalAndResolveTerminal(deps, { ...direct, body: { status: "failed" }, send })), { kind: "handled", disposition: "applied" });
   });
 });

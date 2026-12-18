@@ -557,6 +557,9 @@ export class CrossCheckRunner {
         checkProviderVerdictDeadline();
         await this.client.reportCodeCrossCheckVerdict(runId, generation, body, cancel.signal);
         verdictDelivered = true;
+        // Issue #5162: the result is not read. Nothing follows this report, and a refused (`unresolved`) or deferred
+        // (`outstanding`, `winner_unavailable`) completion does not throw, so the catch below (which would send a
+        // `failed`) is not entered; terminal-resolve has already logged it.
         await postTerminalState(this.terminalDeps, this.client, {
           runId, claimGeneration: generation, phase: "running", messagesThroughSeq: fence(),
           body: { status: "completed", claim_generation: claim.claim_generation },
@@ -580,6 +583,7 @@ export class CrossCheckRunner {
       checkProviderVerdictDeadline();
       await this.client.reportCrossCheckVerdict(runId, generation, body, cancel.signal);
       verdictDelivered = true;
+      // Issue #5162: as at the code-stage report above, the result is not read and nothing follows it.
       await postTerminalState(this.terminalDeps, this.client, {
         runId, claimGeneration: generation, phase: "running", messagesThroughSeq: fence(),
         body: { status: "completed", claim_generation: claim.claim_generation },
@@ -651,6 +655,8 @@ export class CrossCheckRunner {
       const failureReason = reason === "checker_unavailable" && err instanceof CrossCheckCheckerUnavailableError
         ? "plan cross-check: checker unavailable" : "The cross-check did not complete.";
       try {
+        // Issue #5162: the final step, so the result is not read: a refused or deferred `failed` has been logged by
+        // terminal-resolve and nothing further is sent.
         await postTerminalState(this.terminalDeps, this.client, {
           runId, claimGeneration: generation, phase: "running", messagesThroughSeq: fence(),
           body: { status: "failed", failure_reason: failureReason, claim_generation: claim.claim_generation },

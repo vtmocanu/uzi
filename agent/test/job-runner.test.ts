@@ -26,7 +26,7 @@ import {
 import { createLogger } from "../src/log.js";
 import { ISOLATED_TOOLS } from "../src/isolated-executor.js";
 import { JobInputError } from "../src/job-workspace.js";
-import type { ClaimResponse, JobResultRequest, OutgoingMessage, StateRequest, UserInput } from "../src/protocol.js";
+import type { ClaimResponse, JobResultRequest, OutgoingMessage, StateAck, StateRequest, UserInput } from "../src/protocol.js";
 import type { SdkQueryFn } from "../src/sdk-executor.js";
 import { stubJobQueryFn } from "../src/job-runner-stub.js";
 import { nullLogger, recordingLogger } from "./helpers.js";
@@ -2221,5 +2221,137 @@ for (const mode of r1Modes) it("R1 disabled job-runner cached empty then " + mod
   await actual.execute(jobClaim({ run_id: current, claim_generation: 8 }));
   assert.equal(calls.states.filter(s => s.body.status === "completed" || s.body.status === "failed").length, expected);
 
+  } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+});
+
+// ── issue #5162: a refused unjournaled terminal report is not a completed job run ───────────────────────────
+// With the store failed closed the job's `completed` goes out unjournaled. A received refusal is logged once,
+// leaves no `job run completed` line and triggers no `failed` fallback (the result POST already happened and stays
+// the single one); a stale claim or source and a dropped connection keep their old paths; a later report of the
+// same run and generation sends nothing while a refused one is held; a pending policy outcome defers with no wire.
+const REFUSAL_WARN = "outbox: unjournaled terminal report unresolved; holding the outcome and sending no competing one";
+const OUTSTANDING_INFO = "outbox: unjournaled terminal outstanding; deferring competing outcome";
+const WINNER_UNAVAILABLE_INFO = "outbox: selected terminal winner unavailable; deferring outcome";
+const REFUSAL_SENTINEL = "leak-marker-" + "7f3a9c" + "-body-text";
+type RefusalLine = Record<string, unknown>;
+type TerminalAnswer = (runId: string) => StateAck | Error;
+
+function refusalLines(lines: unknown[], msg: string): RefusalLine[] {
+  return (lines as RefusalLine[]).filter((l) => l.msg === msg);
+}
+
+function refusalJobRunner(answer: TerminalAnswer, outbox: Outbox, root: string) {
+  const fake = fakeClient({
+    reportState: (id, body) => {
+      if (body.status !== "completed" && body.status !== "failed") return { applied: true, status: "running" };
+      const reply = answer(id);
+      if (reply instanceof Error) throw reply;
+      return reply;
+    },
+  });
+  const { logger, lines } = recordingLogger();
+  const query = scripted(async function* ({ options }) {
+    yield INIT_OK;
+    assert.equal((await callSubmit(options, GOOD_RESULT)).isError, undefined);
+    yield RESULT_OK;
+  });
+  const runner = new JobRunner(fake.client, logger, { queryFn: query, jobsRoot: r1path.join(root, "jobs"), batchMs: 5, cancelPollMs: 10,
+    outputRetryDelaysMs: [1, 1], outbox, outboxTerminalMaxBytes: 1 << 20, gapFillMax: 100 });
+  const terminals = () => fake.calls.states.filter((s) => s.body.status === "completed" || s.body.status === "failed");
+  return { ...fake, runner, lines, terminals };
+}
+
+const refusedAcks: Array<[string, TerminalAnswer, string]> = [
+  ["409 messages_pending", (id) => ({ applied: false, status: "running", runId: id, reason: "messages_pending" }), "messages_pending"],
+  ["409 gap_unrecoverable", (id) => ({ applied: false, status: "running", runId: id, reason: "gap_unrecoverable" }), "gap_unrecoverable"],
+  ["a thrown 422 whose body carries server text", (id) => new RequestError("POST", `/api/worker/runs/${id}/state`, 422, "refused " + REFUSAL_SENTINEL), "not_applied"],
+];
+
+for (const [name, answer, refusal] of refusedAcks) {
+  it("issue #5162 job: a refused unjournaled completion (" + name + ") is logged once and is not a completed run", async () => {
+    const { root, outbox } = await r1DisabledStore("empty");
+    try {
+      const { runner, lines, terminals, calls } = refusalJobRunner(answer, outbox, root);
+      const claim = jobClaim({ claim_generation: 8 });
+      await runner.execute(claim);
+      assert.deepEqual(terminals().map((s) => s.body.status), ["completed"], "one terminal send and no `failed` fallback");
+      assert.equal(calls.results.length, 1, "the result POST happened once and is never replayed");
+      const warned = refusalLines(lines, REFUSAL_WARN);
+      assert.equal(warned.length, 1);
+      assert.deepEqual(
+        [warned[0]!.level, warned[0]!.run_id, warned[0]!.claim_generation, warned[0]!.status, warned[0]!.refusal],
+        ["warn", claim.run_id, 8, "completed", refusal],
+      );
+      assert.equal(refusalLines(lines, "job run completed").length, 0, "no success line for an undelivered completion");
+      assert.equal(refusalLines(lines, "job completed report failed").length, 0, "the refusal is not the failure catch");
+      assert.equal(JSON.stringify(lines).includes(REFUSAL_SENTINEL), false, "no log record carries response text");
+      assert.equal(outbox.hasUnjournaledSelection(claim.run_id, 8), true, "the refused outcome keeps the selection");
+    } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+  });
+}
+
+for (const [name, make, confirmed] of [
+  ["a stale claim", (id: string): StateAck => ({ applied: false, status: "running", runId: id, staleClaim: true }), false],
+  ["a stale revision source", (id: string): StateAck => ({ applied: false, status: "running", runId: id, staleRevisionSource: true }), false],
+  ["an already-terminal run", (id: string): StateAck => ({ applied: false, status: "completed", runId: id }), false],
+  ["an applied report", (id: string): StateAck => ({ applied: true, status: "completed", runId: id }), true],
+  ["a 200 naming the run in another terminal status", (id: string): StateAck => ({ applied: true, status: "failed", runId: id }), false],
+] as Array<[string, (id: string) => StateAck, boolean]>) {
+  it("issue #5162 job control: " + name + " is resolved, releases the selection and is logged as completed only when applied", async () => {
+    const { root, outbox } = await r1DisabledStore("empty");
+    try {
+      const { runner, lines, terminals } = refusalJobRunner(make, outbox, root);
+      const claim = jobClaim({ claim_generation: 8 });
+      await runner.execute(claim);
+      assert.deepEqual(terminals().map((s) => s.body.status), ["completed"]);
+      assert.equal(refusalLines(lines, REFUSAL_WARN).length, 0);
+      assert.equal(refusalLines(lines, "job run completed").length, confirmed ? 1 : 0, "the success line is for an applied completion only");
+      const unconfirmed = refusalLines(lines, "job run completion report resolved without confirmation");
+      assert.equal(unconfirmed.length, confirmed ? 0 : 1, "an unconfirmed completion logs the one unconfirmed line");
+      if (!confirmed) assert.equal(unconfirmed[0]!.disposition, name.includes("stale claim") ? "stale_claim" : name.includes("stale revision") ? "stale_source" : "already_terminal");
+      assert.equal(outbox.hasUnjournaledSelection(claim.run_id, 8), false);
+    } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+  });
+}
+
+it("issue #5162 job control: a dropped connection still reaches the failed fallback", async () => {
+  const { root, outbox } = await r1DisabledStore("empty");
+  try {
+    const { runner, lines, terminals } = refusalJobRunner(() => new Error("api unreachable"), outbox, root);
+    await runner.execute(jobClaim({ claim_generation: 8 }));
+    assert.deepEqual(terminals().map((s) => s.body.status), ["completed", "failed"], "the fallback `failed` is attempted");
+    assert.equal(refusalLines(lines, REFUSAL_WARN).length, 0);
+    assert.equal(refusalLines(lines, "job completed report failed").length, 1);
+    assert.equal(refusalLines(lines, "job run completed").length, 0);
+  } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+});
+
+it("issue #5162 job: a later report of the same run and generation is outstanding while a refused one is held", async () => {
+  const { root, outbox } = await r1DisabledStore("empty");
+  try {
+    const { runner, lines, terminals } = refusalJobRunner(
+      (id) => ({ applied: false, status: "running", runId: id, reason: "messages_pending" }), outbox, root);
+    const claim = jobClaim({ claim_generation: 8 });
+    await runner.execute(claim);
+    await runner.execute(claim);
+    assert.equal(terminals().length, 1, "the second report neither installs nor sends");
+    assert.equal(refusalLines(lines, OUTSTANDING_INFO).length, 1);
+    assert.equal(refusalLines(lines, REFUSAL_WARN).length, 1, "the deferral warns nothing further");
+    assert.equal(refusalLines(lines, "job run completed").length, 0);
+  } finally { await r1fs.rm(root, { recursive: true, force: true }); }
+});
+
+it("issue #5162 job: a pending policy outcome defers the completion with no wire, no success line and no failed", async () => {
+  const { root, outbox } = await r1DisabledStore("empty");
+  try {
+    const current = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    await r1LateEvidence(outbox, "same-policy", current);
+    const { runner, lines, terminals } = refusalJobRunner((id) => ({ applied: true, status: "completed", runId: id }), outbox, root);
+    await runner.execute(jobClaim({ run_id: current, claim_generation: 8 }));
+    assert.equal(terminals().length, 0, "nothing is sent");
+    assert.equal(refusalLines(lines, WINNER_UNAVAILABLE_INFO).length, 1);
+    assert.equal(refusalLines(lines, REFUSAL_WARN).length, 0);
+    assert.equal(refusalLines(lines, "job run completed").length, 0);
+    assert.equal(refusalLines(lines, "job completed report failed").length, 0);
   } finally { await r1fs.rm(root, { recursive: true, force: true }); }
 });

@@ -374,13 +374,23 @@ export class ReviewRunner {
       // PRD #1391 Run B M3b (D6): journal the terminal STATE write-ahead (never the postTaskReview
       // above), then resolve it. Fence 0 — a review's own trace gates no api sub-work. The completion
       // still carries the claim generation (#1247 M2 fix round) so it is fenced not 409'd.
-      await postTerminalState(this.terminalDeps, this.client, {
+      const reported = await postTerminalState(this.terminalDeps, this.client, {
         runId: reviewRunId,
         claimGeneration: claim.claim_generation ?? 0,
         phase: "running",
         messagesThroughSeq: 0,
         body: { status: "completed", claim_generation: claim.claim_generation },
       });
+      // Issue #5162: a refused (`unresolved`) or deferred (`outstanding`, `winner_unavailable`) completion was not
+      // delivered. terminal-resolve already logged it; return before the success line, so no `failed` follows
+      // (the catch below is reached only by a throw, such as a transport failure).
+      if (reported.kind !== "handled") return;
+      // Issue #5162: a stale claim or source, or a run the api already ended in another status, answered for this run
+      // without applying this completion: say so instead of claiming it. Typed fields only, no api text.
+      if (reported.disposition !== "applied" && reported.disposition !== "journaled") {
+        this.log.info("review run completion report resolved without confirmation", { run_id: reviewRunId, disposition: reported.disposition });
+        return;
+      }
       this.log.info("review run completed", {
         run_id: reviewRunId,
         target: targetId,

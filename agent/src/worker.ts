@@ -334,10 +334,13 @@ export class Worker {
   }
 
   private async hasFinalizeAuthority(entry: PendingFinalize, identity: Readonly<object>, registrationLower: boolean,
-    step: (operation: string) => void): Promise<boolean> {
+    step: (operation: string) => void, outbox?: Outbox): Promise<"cached" | "fresh" | false> {
     step("recovery-inventory pending");
     if (await this.runner.recoveryInventoryPending(entry.run_id, entry.claim_generation) !== false) return false;
-    if (registrationLower || this.acceptedFinalizes.get(finalizeKey(entry)) === identity) return true;
+    // Issue #5162: a held unjournaled selection for this generation makes the cached acceptance insufficient;
+    // only a fresh terminal ownership read can settle it.
+    const selectionHeld = outbox?.hasUnjournaledSelection?.(entry.run_id, entry.claim_generation) === true;
+    if (!selectionHeld && (registrationLower || this.acceptedFinalizes.get(finalizeKey(entry)) === identity)) return "cached";
     step("ownership lookup");
     const ownership: unknown = await this.client.getRunOwnership(entry.run_id);
     if (!ownership || typeof ownership !== "object") return false;
@@ -345,7 +348,7 @@ export class Worker {
     return (proof.status === "completed" || proof.status === "failed" || proof.status === "cancelled") &&
       typeof proof.claim_generation === "number" && Number.isSafeInteger(proof.claim_generation) &&
       proof.claim_generation >= 0 && proof.claim_generation >= entry.claim_generation &&
-      (proof.inventory_guarded === undefined || typeof proof.inventory_guarded === "boolean");
+      (proof.inventory_guarded === undefined || typeof proof.inventory_guarded === "boolean") ? "fresh" : false;
   }
 
   private async retryPendingFinalize(
@@ -381,12 +384,16 @@ export class Worker {
         const retireWithExistingAuthority = async (): Promise<boolean> => {
           if (outbox.finalizeRecordIdentity(entry.run_id, entry.claim_generation) !== identity ||
               !reportEligible()) return false;
-          if (await this.hasFinalizeAuthority(entry, identity, registrationLower, step) !== true) return false;
+          const provenance = await this.hasFinalizeAuthority(entry, identity, registrationLower, step, outbox);
+          if (provenance === false) return false;
           const eligible = () => reportEligible() && !this.isFinalizeRunLive(entry.run_id);
           if (!eligible()) return false;
           step("queued conditional deletion");
+          // Issue #5162: a selection installed after a cached check is refused at the unlink; only a fresh
+          // terminal ownership read settles it.
           const retired = await outbox.retireFinalizeIfEligible(
-            entry.run_id, entry.claim_generation, eligible, authorityWait.signal, identity);
+            entry.run_id, entry.claim_generation, eligible, authorityWait.signal, identity, false, undefined,
+            { selectionSettled: () => provenance === "fresh" });
           if (retired === true && incarnation && eligible()) {
             step("completion notification");
             await this.runner.notifyPublicationCompletionRetired(entry.run_id, entry.claim_generation, incarnation);

@@ -3,8 +3,11 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { FakeApi } from "./fake-api.js";
-import { makeClaim, nullLogger } from "./helpers.js";
-import { WorkerClient, RequestError, isTransient, isTransientStatus, codexDeferralReason, CodexRequestFailure, codexRefreshFailure } from "../src/client.js";
+import { makeClaim, nullLogger, recordingLogger } from "./helpers.js";
+import { WorkerClient, RequestError, isTransient, isTransientStatus, codexDeferralReason, CodexRequestFailure, codexRefreshFailure,
+  TerminalReportUnresolvedError, UnjournaledSelectionVeto, withReleaseDispatchGuard, stateAckEvidence, isResponseBodyOverflow, type PlanCrossCheckStateRequest } from "../src/client.js";
+import { MaintenanceBudget } from "../src/maintenance-budget.js";
+import { MaintenanceResources } from "../src/recovery-maintenance.js";
 import { MessageBatcher } from "../src/batcher.js";
 
 const TOKEN = "worker-join-token-0123456789";
@@ -1683,4 +1686,562 @@ it("3282 raw wall refusal preserves negative numeric used time", async () => {
   api.setWallParkResponse("running", 409, { total: 100, used: -1 });
   const refusal = await newClient().reportWallPark("run-1", { head: "", published: false });
   assert.equal(refusal.budgetUsedSeconds, -1);
+});
+
+// ── Issue #5162: the typed unresolved-terminal error, the ACK evidence and the dispatch guard ─────────
+//
+// A fake transport answers every request and counts the ones that reach it, so "zero transport calls"
+// is the transport's own count, never an inference. Registration is answered by the same fake so each
+// send branch sees the negotiated features it gates on.
+
+const GUARD_RUN = "0a1b2c3d-1111-4222-8333-444455556666";
+const GUARD_WORKER = "9f8e7d6c-1111-4222-8333-444455556666";
+const GUARD_NONCE = "guard-nonce-1";
+const GUARD_SHA = "a".repeat(40);
+/** Every protocol feature a `reportState` send branch gates on, so one registration reaches all of them. */
+const GUARD_FEATURES: readonly string[] = [
+  "claim_generation_fence", "credential_switch_apply_v1", "codex_credential_switch_apply_v1", "credential_switch_hold",
+  "refresh_publication_context_v1", "recovery_cause_codex_idle_stall_v1", "recovery_cause_retained_recovery_exhausted",
+  "recovery_cause_anthropic_spend_limit", "worker_memory_pressure_v1", "clarification_revision_settlement_v1",
+  "followup_finalize_admission_v1", "plan_approval_expiry_v1", "plan_revision_retry_v1",
+];
+
+interface GuardHarness {
+  client: WorkerClient;
+  calls: Array<{ path: string; body: Record<string, unknown> | null }>;
+  sleeps: number[];
+  lines: Array<{ level: string; msg: string }>;
+}
+
+async function guardHarness(opts: {
+  answer?: (call: number, path: string) => Response | Promise<Response>;
+  capabilities?: string[];
+  features?: readonly string[];
+  onSleep?: () => void;
+} = {}): Promise<GuardHarness> {
+  const calls: GuardHarness["calls"] = [];
+  const sleeps: number[] = [];
+  const { logger, lines } = recordingLogger();
+  const client = new WorkerClient("http://guard.test", TOKEN, "0.1.0-test", logger, {
+    fetch: (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+      const apiPath = new URL(String(input)).pathname;
+      if (apiPath === "/api/worker/register")
+        return Response.json({ worker_id: GUARD_WORKER, register_nonce: GUARD_NONCE, protocol_features: opts.features ?? GUARD_FEATURES });
+      calls.push({ path: apiPath, body: init?.body === undefined ? null : JSON.parse(String(init.body)) as Record<string, unknown> });
+      return opts.answer ? opts.answer(calls.length, apiPath) : Response.json({ run: { id: GUARD_RUN, status: "running" } });
+    }) as typeof fetch,
+    sleep: async (ms) => { sleeps.push(ms); opts.onSleep?.(); },
+    terminalRetrySchedule: [1, 1, 1],
+  });
+  await client.register("guard-worker", undefined, 1, undefined, opts.capabilities);
+  return { client, calls, sleeps, lines: lines as GuardHarness["lines"] };
+}
+
+const settleResult = <T>(pending: Promise<T>) =>
+  pending.then((value): { value: T } => ({ value }), (error: unknown): { error: unknown } => ({ error }));
+
+describe("issue #5162: the typed unresolved-terminal error", () => {
+  it("carries fixed text and a typed code, is not a RequestError, and is never transient", () => {
+    const err = new TerminalReportUnresolvedError("messages_pending");
+    assert.equal(err.message, "terminal report refused; outcome unresolved");
+    assert.equal(err.name, "TerminalReportUnresolvedError");
+    assert.equal(err.refusal, "messages_pending");
+    assert.equal(new TerminalReportUnresolvedError().refusal, undefined);
+    assert.equal(err instanceof RequestError, false);
+    assert.equal(isTransient(err), false, "a refused terminal is final: never retried or slept on");
+  });
+});
+
+describe("issue #5162: what stateAckEvidence exposes about a /state acknowledgement", () => {
+  const body = (extra: Record<string, unknown>) => ({ run: { id: GUARD_RUN, status: "completed" }, ...extra });
+  for (const [name, answer, expected] of [
+    ["a plain 200", () => Response.json(body({})), { applied: true, runId: GUARD_RUN, explicitUnapplied: false, malformedApplied: false }],
+    ["a 200 carrying applied:false (ack.applied stays true: it is the HTTP status)",
+      () => Response.json(body({ applied: false })), { applied: true, runId: GUARD_RUN, explicitUnapplied: true, malformedApplied: false }],
+    ["a 200 whose applied is not a boolean", () => Response.json(body({ applied: "false" })),
+      { applied: true, runId: GUARD_RUN, explicitUnapplied: false, malformedApplied: true }],
+    ["a 200 whose applied is null", () => Response.json(body({ applied: null })),
+      { applied: true, runId: GUARD_RUN, explicitUnapplied: false, malformedApplied: true }],
+    ["a 409", () => Response.json(body({ applied: false }), { status: 409 }),
+      { applied: false, runId: GUARD_RUN, explicitUnapplied: false, malformedApplied: false }],
+    ["the unmodelled 2xx, which carries no run id", () => new Response(null, { status: 204 }),
+      { applied: true, runId: undefined, explicitUnapplied: false, malformedApplied: false }],
+  ] as const) {
+    it(name, async () => {
+      const h = await guardHarness({ answer: answer });
+      const ack = await h.client.reportState(GUARD_RUN, { status: "completed", claim_generation: 3 });
+      assert.deepEqual({ applied: ack.applied, runId: ack.runId, ...stateAckEvidence(ack) }, expected);
+    });
+  }
+
+  it("isResponseBodyOverflow recognizes an overflowing acknowledgement and nothing else", async () => {
+    const h = await guardHarness({ answer: () => Response.json({ run: { id: GUARD_RUN, status: "completed", issue_description: "x".repeat(6 * 1024 * 1024) } }) });
+    const failure = await settleResult(h.client.reportState(GUARD_RUN, { status: "completed", claim_generation: 3 }));
+    assert.ok("error" in failure);
+    assert.equal(isResponseBodyOverflow(failure.error), true);
+    assert.equal(isTransient(failure.error), false);
+    assert.equal(isResponseBodyOverflow(new Error("response body exceeds 1 bytes")), false);
+    assert.equal(isResponseBodyOverflow(new RequestError("POST", "/x", 500, "")), false);
+    assert.equal(isResponseBodyOverflow(undefined), false);
+  });
+});
+
+describe("issue #5162: a 4xx whose text says terminal", () => {
+  it("is logged as an unapplied acknowledgement and still returned as {applied:false, status:undefined}", async () => {
+    const h = await guardHarness({ answer: () => Response.json({ error: "run is already terminal" }, { status: 422 }) });
+    const ack = await h.client.reportState(GUARD_RUN, { status: "failed", claim_generation: 3 });
+    assert.deepEqual(ack, { applied: false, status: undefined });
+    assert.equal(h.calls.length, 1, "free text is never retried");
+    const messages = h.lines.map(l => l.msg);
+    assert.ok(messages.includes("state report refused with terminal text; returning an unapplied acknowledgement"), messages.join(" | "));
+    assert.equal(messages.some(m => m.includes("treating as success")), false, "free text never reads as success");
+  });
+});
+
+describe("issue #5162: the recovery release dispatch guard", () => {
+  it("UnjournaledSelectionVeto is never transient", () => {
+    assert.equal(isTransient(new UnjournaledSelectionVeto()), false);
+  });
+
+  it("a guard that flips after its entry call stops a budgeted release before the deferred raceIO transport call", async (t) => {
+    const h = await guardHarness();
+    const budget = new MaintenanceBudget(600_000);
+    t.after(() => budget.dispose());
+    let invocations = 0;
+    // The first (entry) call passes; the latch lands before the deferred raceIO callback runs its own call.
+    const guard = (): void => { if (invocations++ >= 1) throw new UnjournaledSelectionVeto(); };
+    const outcome = await MaintenanceBudget.run(budget, () =>
+      settleResult(withReleaseDispatchGuard(guard, () => h.client.releaseRecoveryCustody(GUARD_RUN, 3))));
+    assert.ok("error" in outcome && outcome.error instanceof UnjournaledSelectionVeto, JSON.stringify(outcome));
+    assert.equal(invocations, 2, "the guard ran at entry and again in the deferred callback");
+    assert.equal(h.calls.length, 0, "no transport call after the latch");
+  });
+
+  it("a guard that never flips lets the budgeted release through once", async (t) => {
+    const h = await guardHarness({ answer: () => Response.json({ run_id: GUARD_RUN, generation: 3, released: true, holds_released: 1 }) });
+    const budget = new MaintenanceBudget(600_000);
+    t.after(() => budget.dispose());
+    await MaintenanceBudget.run(budget, () =>
+      withReleaseDispatchGuard(() => {}, () => h.client.releaseRecoveryCustody(GUARD_RUN, 3)));
+    assert.equal(h.calls.length, 1);
+  });
+});
+
+describe("issue #5162: the /state dispatch guard", () => {
+  const failedBody = { status: "failed", claim_generation: 3 } as PlanCrossCheckStateRequest;
+
+  it("a guard that flips after the call starts stops a budgeted send before the deferred raceIO transport call", async (t) => {
+    const h = await guardHarness();
+    const budget = new MaintenanceBudget(600_000);
+    t.after(() => budget.dispose());
+    const error = new TerminalReportUnresolvedError("not_applied");
+    let latched = false;
+    const outcome = await MaintenanceBudget.run(budget, async () => {
+      const sending = h.client.reportState(GUARD_RUN, failedBody, undefined, { dispatchGuard: () => { if (latched) throw error; } });
+      // The call has started and `raceIO` has only scheduled its action; the latch lands in that interval.
+      latched = true;
+      return settleResult(sending);
+    });
+    assert.ok("error" in outcome && outcome.error === error, "the typed error, unchanged");
+    assert.equal(h.calls.length, 0, "no transport call after the latch");
+  });
+
+  it("the same guard that never flips lets the budgeted send through once", async (t) => {
+    const h = await guardHarness();
+    const budget = new MaintenanceBudget(600_000);
+    t.after(() => budget.dispose());
+    await MaintenanceBudget.run(budget, () => h.client.reportState(GUARD_RUN, failedBody, undefined, { dispatchGuard: () => {} }));
+    assert.equal(h.calls.length, 1);
+  });
+
+  it("a guard that already refuses stops a send with no budget before any transport call", async () => {
+    const h = await guardHarness();
+    const error = new TerminalReportUnresolvedError("messages_pending");
+    const outcome = await settleResult(h.client.reportState(GUARD_RUN, failedBody, undefined, { dispatchGuard: () => { throw error; } }));
+    assert.ok("error" in outcome && outcome.error === error);
+    assert.equal(h.calls.length, 0);
+  });
+
+  it("a guard that stays open changes nothing on the wire without a budget", async () => {
+    const guarded = await guardHarness();
+    const plain = await guardHarness();
+    await guarded.client.reportState(GUARD_RUN, failedBody, undefined, { dispatchGuard: () => {} });
+    await plain.client.reportState(GUARD_RUN, failedBody);
+    assert.equal(plain.calls.length, 1);
+    assert.deepEqual(guarded.calls, plain.calls);
+  });
+
+  const SEND_BRANCHES: Array<{ name: string; body: Record<string, unknown>; options?: Record<string, unknown>; capabilities?: string[] }> = [
+    { name: "iteration cancellation", body: { status: "failed", failure_reason: "run cancelled", claim_generation: 3 }, options: { iterationCancellation: true } },
+    { name: "credential switch uncertain", body: { status: "credential_switch_uncertain", claim_generation: 3, op_id: "op-1" } },
+    { name: "Codex credential switch failed", body: { status: "credential_switch_failed", claim_generation: 3, op_id: "op-1" },
+      capabilities: ["credential_switch_v1", "codex_credential_switch_v1"] },
+    { name: "retained handoff", body: { status: "running", claim_generation: 3, require_no_switch_pending: true } },
+    { name: "source publication", body: { status: "completed", claim_generation: 3, branch: "agent/issue-1", mr_iid: 7,
+      source_publication: { version: 1, published_head: GUARD_SHA, non_closing: false } } },
+    { name: "Codex idle park", body: { status: "recovery_wait", recovery_cause: "codex_idle_stall", claim_generation: 3, provider_progress_turns: 1 } },
+    { name: "publication park", body: { status: "recovery_wait", recovery_cause: "forge_unreachable", recovery_phase: "publication",
+      publication_surface: "git", publication_step: "push", claim_generation: 3 } },
+    { name: "retained recovery park", body: { status: "recovery_wait", recovery_cause: "retained_recovery_exhausted", claim_generation: 3 } },
+    { name: "spend limit park", body: { status: "recovery_wait", recovery_cause: "anthropic_spend_limit", claim_generation: 3 } },
+    { name: "memory pressure park", body: { status: "recovery_wait", recovery_cause: "worker_memory_pressure", register_nonce: GUARD_NONCE,
+      claim_generation: 3, memory_episode: 1 } },
+    { name: "credential switch hold", body: { status: "credential_switch_held", claim_generation: 3 } },
+    { name: "clarification settlement", body: { status: "clarification_settled", claim_generation: 3,
+      clarification_settlement: { question_id: "q-1", revision_input_id: 2, gate_revision: 4 } } },
+    { name: "follow-up finalize", body: { status: "followup_finalize", claim_generation: 3, followup_park_seq: 5 } },
+    { name: "plan approval expiry", body: { status: "plan_approval_expired", claim_generation: 3, plan_approval_expiry: { gate_revision: 4 },
+      messages_through_seq: 0 } },
+    { name: "revision source", body: { status: "awaiting_approval", claim_generation: 3, expected_gate_revision: 4 } },
+    { name: "guarded question", body: { status: "awaiting_input", claim_generation: 3, require_running: true, open_question_id: "q-1" } },
+    { name: "default send", body: { status: "failed", claim_generation: 3 } },
+  ];
+  for (const branch of SEND_BRANCHES) {
+    const send = (h: GuardHarness, dispatchGuard?: () => void) => h.client.reportState(GUARD_RUN, branch.body as unknown as PlanCrossCheckStateRequest,
+      undefined, { ...branch.options, ...(dispatchGuard ? { dispatchGuard } : {}) });
+
+    it(`${branch.name}: a refusing guard sends nothing and surfaces the typed error unchanged`, async () => {
+      const h = await guardHarness({ capabilities: branch.capabilities });
+      const error = new TerminalReportUnresolvedError("not_applied");
+      let consulted = 0;
+      const outcome = await settleResult(send(h, () => { consulted++; throw error; }));
+      assert.ok("error" in outcome && outcome.error === error, "not rewrapped, retried or replaced");
+      assert.ok(consulted >= 1);
+      assert.equal(h.calls.length, 0);
+    });
+
+    it(`${branch.name}: without a refusing guard the same call reaches the transport once, byte-identical with or without a guard`, async () => {
+      const plain = await guardHarness({ capabilities: branch.capabilities });
+      const guarded = await guardHarness({ capabilities: branch.capabilities });
+      await send(plain).catch(() => undefined);
+      await send(guarded, () => {}).catch(() => undefined);
+      assert.equal(plain.calls.length, 1, "the branch was entered and sent (a zero above is not vacuous)");
+      assert.equal(plain.calls[0]?.body?.status, branch.body.status);
+      assert.deepEqual(guarded.calls, plain.calls);
+    });
+  }
+
+  it("every send variant of one report is guarded: a latch set after the strict-decode refusal stops the resend", async () => {
+    let latched = false;
+    const error = new TerminalReportUnresolvedError("not_applied");
+    const h = await guardHarness({ capabilities: [], answer: () => { latched = true; return Response.json({ error: "invalid request body" }, { status: 400 }); } });
+    const outcome = await settleResult(h.client.reportState(GUARD_RUN, failedBody, undefined, { dispatchGuard: () => { if (latched) throw error; } }));
+    assert.ok("error" in outcome && outcome.error === error, "the typed error, not the refusal");
+    assert.equal(h.calls.length, 1, "the generation-stripped resend never reaches the transport");
+  });
+
+  it("without a guard the strict-decode fallback still sends twice, the second without claim_generation", async () => {
+    const h = await guardHarness({ capabilities: [], answer: (n) => n === 1
+      ? Response.json({ error: "invalid request body" }, { status: 400 }) : Response.json({ run: { id: GUARD_RUN, status: "failed" } }) });
+    await h.client.reportState(GUARD_RUN, failedBody);
+    assert.equal(h.calls.length, 2);
+    assert.equal(h.calls[0]?.body?.claim_generation, 3);
+    assert.equal(h.calls[1]?.body?.claim_generation, undefined);
+  });
+
+  it("the evidence-free resend of an advisory-evidence report is guarded too", async () => {
+    let latched = false;
+    const error = new TerminalReportUnresolvedError("not_applied");
+    const h = await guardHarness({ features: [...GUARD_FEATURES, "capability_inference_evidence_v1"],
+      answer: () => { latched = true; return Response.json({ error: "invalid request body" }, { status: 400 }); } });
+    const body = { status: "running", claim_generation: 3,
+      capability_inference_evidence: { jvm: { triggers: [{ path: "pom.xml", reason: "jvm_manifest" }], truncated: false } } } as PlanCrossCheckStateRequest;
+    const outcome = await settleResult(h.client.reportState(GUARD_RUN, body, undefined, { dispatchGuard: () => { if (latched) throw error; } }));
+    assert.ok("error" in outcome && outcome.error === error);
+    assert.equal(h.calls.length, 1, "the compatibility variant never reaches the transport");
+    assert.ok(h.calls[0]?.body && "capability_inference_evidence" in h.calls[0].body, "the first send carried the evidence");
+  });
+
+  it("the evidence-stripped resend of a retained recovery park is guarded too (control: unguarded, it resends once)", async () => {
+    const body = { status: "recovery_wait", recovery_cause: "retained_recovery_exhausted", claim_generation: 3,
+      recovery_detail_reason: "proof_unavailable" } as PlanCrossCheckStateRequest;
+    const strict = () => Response.json({ error: "invalid request body" }, { status: 400 });
+
+    let latched = false;
+    const error = new TerminalReportUnresolvedError("not_applied");
+    const h = await guardHarness({ answer: () => { latched = true; return strict(); } });
+    const outcome = await settleResult(h.client.reportState(GUARD_RUN, body, undefined, { dispatchGuard: () => { if (latched) throw error; } }));
+    assert.ok("error" in outcome && outcome.error === error, "the typed error, not the decode refusal");
+    assert.equal(h.calls.length, 1, "the evidence-stripped resend never reaches the transport");
+    assert.equal(h.calls[0]?.body?.recovery_detail_reason, "proof_unavailable", "the first send carried the evidence");
+
+    const control = await guardHarness({ answer: (n) => n === 1 ? strict() : Response.json({ run: { id: GUARD_RUN, status: "recovery_wait" } }) });
+    await control.client.reportState(GUARD_RUN, body);
+    assert.equal(control.calls.length, 2, "the resend is real, so the zero above is not vacuous");
+    assert.equal(control.calls[1]?.body?.recovery_detail_reason, undefined);
+  });
+
+  it("a guard throw is not retried: no sleep and no retry log (control: a transient answer is retried without a guard)", async () => {
+    const error = new TerminalReportUnresolvedError("not_applied");
+    const refused = await guardHarness();
+    const outcome = await settleResult(refused.client.reportState(GUARD_RUN, failedBody, undefined, { dispatchGuard: () => { throw error; } }));
+    assert.ok("error" in outcome && outcome.error === error);
+    assert.deepEqual(refused.sleeps, []);
+    assert.equal(refused.lines.some(l => l.msg === "state report failed, retrying"), false);
+    assert.equal(refused.calls.length, 0);
+
+    const control = await guardHarness({ answer: (n) => n === 1 ? Response.json({ error: "down" }, { status: 503 }) : Response.json({ run: { id: GUARD_RUN, status: "failed" } }) });
+    await control.client.reportState(GUARD_RUN, failedBody);
+    assert.equal(control.calls.length, 2);
+    assert.deepEqual(control.sleeps, [1]);
+  });
+
+  it("a latch set during the retry sleep of a transient answer stops the retry: one sleep, one retry log, one send", async () => {
+    let latched = false;
+    const error = new TerminalReportUnresolvedError("not_applied");
+    const h = await guardHarness({ answer: () => Response.json({ error: "down" }, { status: 503 }), onSleep: () => { latched = true; } });
+    const outcome = await settleResult(h.client.reportState(GUARD_RUN, failedBody, undefined, { dispatchGuard: () => { if (latched) throw error; } }));
+    assert.ok("error" in outcome && outcome.error === error);
+    assert.equal(h.calls.length, 1);
+    assert.deepEqual(h.sleeps, [1], "the sleep before the guarded attempt is the only one");
+    assert.equal(h.lines.filter(l => l.msg === "state report failed, retrying").length, 1, "no retry log follows the guard throw");
+  });
+
+  // An earlier attempt of the same call may have reached the api, so several branches rewrap a LATER definite
+  // refusal as "outcome uncertain". The latch is not an api answer: it must surface as the typed error, and the
+  // only wire is what was sent before it. Each control drops the guard to show the rewrap is real for that branch.
+  const asBody = (body: Record<string, unknown>) => body as unknown as PlanCrossCheckStateRequest;
+  const down = () => Response.json({ error: "down" }, { status: 503 });
+  const strict = () => Response.json({ error: "invalid request body" }, { status: 400 });
+  const advisory = { jvm: { triggers: [{ path: "pom.xml", reason: "jvm_manifest" }], truncated: false } };
+  const withAdvisory = [...GUARD_FEATURES, "capability_inference_evidence_v1"];
+
+  const AFTER_TRANSIENT_ANSWERS: Array<{ name: string; body: Record<string, unknown>; uncertain: RegExp }> = [
+    { name: "spend limit park", body: { status: "recovery_wait", recovery_cause: "anthropic_spend_limit", claim_generation: 3 },
+      uncertain: /^spend-limit park outcome uncertain$/ },
+    { name: "plan approval expiry", body: { status: "plan_approval_expired", claim_generation: 3, plan_approval_expiry: { gate_revision: 4 }, messages_through_seq: 0 },
+      uncertain: /^plan approval expiry outcome uncertain$/ },
+  ];
+  for (const branch of AFTER_TRANSIENT_ANSWERS) {
+    it(`${branch.name}: a latch during the second retry sleep after two transient answers surfaces the typed error, not "outcome uncertain"`, async () => {
+      const error = new TerminalReportUnresolvedError("not_applied");
+      let latched = false;
+      let sleeping = 0;
+      const h = await guardHarness({ answer: down, onSleep: () => { if (++sleeping === 2) latched = true; } });
+      const outcome = await settleResult(h.client.reportState(GUARD_RUN, asBody(branch.body), undefined, { dispatchGuard: () => { if (latched) throw error; } }));
+      assert.ok("error" in outcome && outcome.error instanceof TerminalReportUnresolvedError && outcome.error === error, "the typed error, unchanged");
+      assert.equal(h.calls.length, 2, "no wire after the latch");
+      assert.deepEqual(h.sleeps, [1, 1]);
+    });
+
+    it(`${branch.name}: control: without a guard the same transient answers still end as "outcome uncertain" after the whole schedule`, async () => {
+      const h = await guardHarness({ answer: down });
+      const outcome = await settleResult(h.client.reportState(GUARD_RUN, asBody(branch.body)));
+      assert.ok("error" in outcome && outcome.error instanceof Error && !(outcome.error instanceof TerminalReportUnresolvedError) &&
+        branch.uncertain.test(outcome.error.message), "error" in outcome ? String(outcome.error) : "resolved");
+      assert.ok("error" in outcome && (outcome.error as Error).cause instanceof RequestError);
+      assert.equal(h.calls.length, 4);
+    });
+  }
+
+  // One transient answer, then a strict-decode refusal (ambiguity plus a definite refusal), then the resend that
+  // the refusal selects is stopped by a latch that landed when the refusal was answered.
+  const REFUSED_THEN_RESEND: Array<{ name: string; body: Record<string, unknown>; uncertain: RegExp }> = [
+    { name: "retained recovery park", body: { status: "recovery_wait", recovery_cause: "retained_recovery_exhausted", claim_generation: 3, recovery_detail_reason: "proof_unavailable" },
+      uncertain: /^retained recovery park outcome uncertain$/ },
+    { name: "Codex idle park", body: { status: "recovery_wait", recovery_cause: "codex_idle_stall", claim_generation: 3, provider_progress_turns: 1, capability_inference_evidence: advisory },
+      uncertain: /^Codex idle park outcome uncertain$/ },
+    { name: "publication park", body: { status: "recovery_wait", recovery_cause: "forge_unreachable", recovery_phase: "publication", publication_surface: "git",
+      publication_step: "push", claim_generation: 3, capability_inference_evidence: advisory },
+      uncertain: /^publication park outcome uncertain$/ },
+  ];
+  for (const branch of REFUSED_THEN_RESEND) {
+    it(`${branch.name}: a latch landing with the strict-decode refusal that follows a transient answer surfaces the typed error, not "outcome uncertain"`, async () => {
+      const error = new TerminalReportUnresolvedError("not_applied");
+      let latched = false;
+      const h = await guardHarness({ features: withAdvisory, answer: (n) => {
+        if (n === 1) return down();
+        latched = true;
+        return strict();
+      } });
+      const outcome = await settleResult(h.client.reportState(GUARD_RUN, asBody(branch.body), undefined, { dispatchGuard: () => { if (latched) throw error; } }));
+      assert.ok("error" in outcome && outcome.error instanceof TerminalReportUnresolvedError && outcome.error === error, "the typed error, unchanged");
+      assert.equal(h.calls.length, 2, "the resend the refusal selects never reaches the transport");
+      assert.deepEqual(h.sleeps, [1]);
+    });
+
+    it(`${branch.name}: control: without a guard the same answers still end as "outcome uncertain" after the resend`, async () => {
+      const h = await guardHarness({ features: withAdvisory, answer: (n) => n === 1 ? down() : strict() });
+      const outcome = await settleResult(h.client.reportState(GUARD_RUN, asBody(branch.body)));
+      assert.ok("error" in outcome && outcome.error instanceof Error && !(outcome.error instanceof TerminalReportUnresolvedError) &&
+        branch.uncertain.test(outcome.error.message), "error" in outcome ? String(outcome.error) : "resolved");
+      assert.ok("error" in outcome && (outcome.error as Error).cause instanceof RequestError);
+      assert.equal(h.calls.length, 3, "the resend is real, so the guarded run's two calls are not vacuous");
+    });
+  }
+
+  it("a guard that already refuses is consulted before the rpcAttempts charge; one that flips later pays the charged unit and still sends nothing", async (t) => {
+    const charged: string[] = [];
+    const original = MaintenanceResources.consumeIfActive.bind(MaintenanceResources);
+    t.mock.method(MaintenanceResources, "consumeIfActive", (resource: Parameters<typeof original>[0], amount: number) => {
+      charged.push(resource);
+      original(resource, amount);
+    });
+    const error = new TerminalReportUnresolvedError("not_applied");
+
+    const refused = await guardHarness();
+    charged.length = 0;
+    const early = await settleResult(refused.client.reportState(GUARD_RUN, failedBody, undefined, { dispatchGuard: () => { throw error; } }));
+    assert.ok("error" in early && early.error === error);
+    assert.equal(refused.calls.length, 0);
+    assert.deepEqual(charged.filter(r => r === "rpcAttempts"), [], "a refusal at entry charges nothing");
+
+    const flipped = await guardHarness();
+    const budget = new MaintenanceBudget(600_000);
+    t.after(() => budget.dispose());
+    charged.length = 0;
+    let latched = false;
+    const late = await MaintenanceBudget.run(budget, async () => {
+      const pending = flipped.client.reportState(GUARD_RUN, failedBody, undefined, { dispatchGuard: () => { if (latched) throw error; } });
+      latched = true;
+      return settleResult(pending);
+    });
+    assert.ok("error" in late && late.error === error, "the deferred dispatch is refused with the typed error");
+    assert.equal(flipped.calls.length, 0);
+    assert.equal(charged.filter(r => r === "rpcAttempts").length, 1, "the unit charged before the latch is consumed, nothing more");
+  });
+
+  it("a latch that lands between the entry check and the unbudgeted dispatch still stops the send", async (t) => {
+    const h = await guardHarness();
+    const error = new TerminalReportUnresolvedError("not_applied");
+    let latched = false;
+    const original = MaintenanceResources.consumeIfActive.bind(MaintenanceResources);
+    // The rpcAttempts charge is the only code that runs between the entry check and the transport call.
+    t.mock.method(MaintenanceResources, "consumeIfActive", (resource: Parameters<typeof original>[0], amount: number) => {
+      if (resource === "rpcAttempts") latched = true;
+      original(resource, amount);
+    });
+    const outcome = await settleResult(h.client.reportState(GUARD_RUN, failedBody, undefined, { dispatchGuard: () => { if (latched) throw error; } }));
+    assert.ok("error" in outcome && outcome.error === error);
+    assert.equal(h.calls.length, 0);
+  });
+
+  it("the same latch is honoured on the pass-owned dispatch", async (t) => {
+    const h = await guardHarness();
+    const error = new TerminalReportUnresolvedError("not_applied");
+    let latched = false;
+    const original = MaintenanceResources.consumeIfActive.bind(MaintenanceResources);
+    t.mock.method(MaintenanceResources, "consumeIfActive", (resource: Parameters<typeof original>[0], amount: number) => {
+      if (resource === "rpcAttempts") latched = true;
+      original(resource, amount);
+    });
+    const outcome = await MaintenanceBudget.runOwned(new AbortController().signal, () =>
+      settleResult(h.client.reportState(GUARD_RUN, failedBody, undefined, { dispatchGuard: () => { if (latched) throw error; } })));
+    assert.ok("error" in outcome && outcome.error === error);
+    assert.equal(h.calls.length, 0);
+  });
+});
+
+describe("issue #5162: the dispatch guard on the gate-state variants", () => {
+  const GATE_FEATURES = [...GUARD_FEATURES, "gate_revision_v1"];
+  const DIGEST = "b".repeat(64);
+  const GATES: Array<{ name: string; call: (c: WorkerClient, opts: { dispatchGuard?: () => void }) => Promise<unknown> }> = [
+    { name: "checked plan state", call: (c, o) =>
+      c.reportPlanCrossCheckGateState(GUARD_RUN, { status: "running", claim_generation: 3 } as PlanCrossCheckStateRequest, undefined, o) },
+    { name: "semantic plan state", call: (c, o) =>
+      c.reportSemanticPlanGateState(GUARD_RUN,
+        { status: "running", claim_generation: 3, candidate_digest: DIGEST } as PlanCrossCheckStateRequest, undefined, o) },
+  ];
+
+  for (const g of GATES) {
+    it(`${g.name}: a latch set during the transient-retry backoff stops the retry: the typed error, one request`, async () => {
+      let latched = false;
+      const error = new TerminalReportUnresolvedError("not_applied");
+      const h = await guardHarness({
+        features: GATE_FEATURES,
+        answer: () => Response.json({ error: "down" }, { status: 503 }),
+        onSleep: () => { latched = true; },
+      });
+      const outcome = await settleResult(g.call(h.client, { dispatchGuard: () => { if (latched) throw error; } }));
+      assert.ok("error" in outcome && outcome.error === error, "the typed error, unchanged");
+      assert.equal(h.calls.length, 1, "exactly one request reached the wire");
+      assert.ok(h.sleeps.length >= 1, "the latch landed during a real backoff");
+    });
+
+    it(`${g.name}: a guard that already refuses dispatches nothing`, async () => {
+      const error = new TerminalReportUnresolvedError("not_applied");
+      const h = await guardHarness({ features: GATE_FEATURES });
+      const outcome = await settleResult(g.call(h.client, { dispatchGuard: () => { throw error; } }));
+      assert.ok("error" in outcome && outcome.error === error);
+      assert.equal(h.calls.length, 0);
+    });
+  }
+});
+
+describe("issue #5162: the park and hold dispatch guard", () => {
+  const STALE_FREE = { head: "abc123", claimGeneration: 3 };
+  const HOLD_UNRESOLVED = { outcome: "unknown", detail: "terminal report refused; outcome unresolved" };
+  type Opts = { dispatchGuard?: () => void };
+  const CASES: Array<{
+    name: string;
+    call: (c: WorkerClient, opts: Opts) => Promise<unknown>;
+    expect: (outcome: { value: unknown } | { error: unknown }, error: Error) => void;
+    /** A VALID success body for this endpoint, and the exact result the client must decode from it. */
+    answer: () => Response;
+    success: unknown;
+  }> = [
+    { name: "wall park", call: (c, o) => c.reportWallPark(GUARD_RUN, { ...STALE_FREE, published: false }, undefined, o),
+      expect: (r, e) => assert.ok("error" in r && r.error === e, "the typed error propagates"),
+      answer: () => Response.json({ run: { id: GUARD_RUN, status: "running" } }), success: { applied: true, status: "running" } },
+    { name: "completion hold", call: (c, o) => c.requestCompletionHold(GUARD_RUN, STALE_FREE, undefined, o),
+      expect: (r, e) => assert.ok("error" in r && r.error === e, "the typed error propagates"),
+      answer: () => Response.json({ run: { id: GUARD_RUN, status: "running" } }), success: { status: "running" } },
+    { name: "iteration park", call: (c, o) => c.reportIterationPark(GUARD_RUN, { claim_generation: 3, iteration_count: 5, max_iterations: 5, head: "abc123", published: false }, undefined, o),
+      expect: r => assert.deepEqual("value" in r ? r.value : r, { outcome: "unknown" }),
+      answer: () => Response.json({ applied: true, status: "paused", hold_reason: "iteration_budget_exhausted", claim_generation: 3 }),
+      success: { outcome: "parked" } },
+    { name: "worker pause", call: (c, o) => c.requestWorkerPause(GUARD_RUN, 3, undefined, o),
+      expect: r => assert.ok("error" in r && r.error instanceof RequestError && r.error.status === 0 && r.error.body === "worker pause transport failed"),
+      answer: () => Response.json({ applied: true, run: { id: GUARD_RUN, status: "running" } }), success: { status: "running", applied: true } },
+    { name: "phase-switch hold", call: (c, o) => c.requestPhaseSwitchHold(GUARD_RUN, { ...STALE_FREE, phase: "plan" }, undefined, o),
+      expect: r => assert.deepEqual("value" in r ? r.value : r, HOLD_UNRESOLVED),
+      answer: () => Response.json({ run: { id: GUARD_RUN, status: "paused", hold_reason: "phase_switch_unavailable" } }), success: { outcome: "held", status: "paused" } },
+    { name: "base-attestation hold", call: (c, o) => c.requestBaseAttestationHold(GUARD_RUN, STALE_FREE, undefined, o),
+      expect: r => assert.deepEqual("value" in r ? r.value : r, HOLD_UNRESOLVED),
+      answer: () => Response.json({ run: { id: GUARD_RUN, status: "paused", hold_reason: "base_attestation_missing" } }), success: { outcome: "held", status: "paused" } },
+    { name: "repo-agent-source hold", call: (c, o) => c.requestRepoAgentSourceHold(GUARD_RUN, { commit: "abc123", claimGeneration: 3 }, undefined, o),
+      expect: r => assert.deepEqual("value" in r ? r.value : r, HOLD_UNRESOLVED),
+      answer: () => Response.json({ run: { id: GUARD_RUN, status: "paused", hold_reason: "repo_agent_source_unavailable" } }), success: { outcome: "held", status: "paused" } },
+  ];
+
+  for (const c of CASES) {
+    it(`${c.name}: a guard that flips after the call starts stops the deferred dispatch, with the method's own refusal shape`, async (t) => {
+      const h = await guardHarness();
+      const budget = new MaintenanceBudget(600_000);
+      t.after(() => budget.dispose());
+      const error = new TerminalReportUnresolvedError("not_applied");
+      let latched = false;
+      const outcome = await MaintenanceBudget.run(budget, async () => {
+        const pending = c.call(h.client, { dispatchGuard: () => { if (latched) throw error; } });
+        // `raceIO` has scheduled its action and nothing earlier awaits: the latch lands before it runs.
+        latched = true;
+        return settleResult(pending);
+      });
+      assert.equal(h.calls.length, 0, "zero transport calls");
+      c.expect(outcome, error);
+    });
+
+    it(`${c.name}: without a latch the same budgeted call makes exactly one transport call`, async (t) => {
+      const h = await guardHarness({ answer: c.answer });
+      const budget = new MaintenanceBudget(600_000);
+      t.after(() => budget.dispose());
+      const outcome = await MaintenanceBudget.run(budget, () => settleResult(c.call(h.client, { dispatchGuard: () => {} })));
+      assert.deepEqual(outcome, { value: c.success }, "the endpoint's exact success result");
+      assert.equal(h.calls.length, 1);
+    });
+
+    it(`${c.name}: a guard that already refuses dispatches nothing without a budget`, async () => {
+      const h = await guardHarness();
+      const error = new TerminalReportUnresolvedError("not_applied");
+      c.expect(await settleResult(c.call(h.client, { dispatchGuard: () => { throw error; } })), error);
+      assert.equal(h.calls.length, 0);
+    });
+
+    it(`${c.name}: with no options the wire is the same single call`, async () => {
+      const h = await guardHarness({ answer: c.answer });
+      const outcome = await settleResult(c.call(h.client, {}));
+      assert.deepEqual(outcome, { value: c.success }, "the endpoint's exact success result");
+      assert.equal(h.calls.length, 1);
+    });
+  }
 });
