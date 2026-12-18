@@ -796,23 +796,33 @@ describe("a completion that neither installed nor sent delivers nothing (issue #
       const r = await buildRig({ recovery: "own", iid: 1221, executor: exec });
       const runId = r.claim.run_id;
       const failedHeld = api.holdStateAnswer(runId, failedAnswer);
+      // The hook is not awaited by the deferred closure, so the test owns its promise: the selection is released by
+      // the hook's own tail, which may still be running when `execute` returns.
+      let hook: Promise<void> | undefined;
       const obs = observeCompletion(r, async (flight) => {
-        void privOf(r.run).handlePermanentFailure(r.claim, flight, "message persistence failed permanently");
+        hook = privOf(r.run).handlePermanentFailure(r.claim, flight, "message persistence failed permanently");
         await failedHeld.entered;
       });
       const done = r.run.execute(r.claim);
       try {
-        await until(() => obs.completionResult() !== undefined, "the deferred completion call to return");
-        assert.equal(obs.completionResult(), "outstanding");
-        assertNoCompletionEffects(r, obs);
+        try {
+          await until(() => obs.completionResult() !== undefined, "the deferred completion call to return");
+          assert.equal(obs.completionResult(), "outstanding");
+          assertNoCompletionEffects(r, obs);
+        } finally {
+          if (variant === "dropped") api.dropStatesWhen(runId, failedAnswer);
+          failedHeld.release("continue");
+        }
+        await done;
+        await hook;
+        assert.equal(r.wires("completed").length, 0, "the completion is never sent afterwards");
+        assert.equal(r.lines.some(l => l["msg"] === "run completed"), false);
+        assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), false, "the selection is released");
       } finally {
-        if (variant === "dropped") api.dropStatesWhen(runId, failedAnswer);
+        // A failed assertion above must not strand the run or the hook past this test's teardown.
         failedHeld.release("continue");
+        await Promise.allSettled([done, hook]);
       }
-      await done;
-      assert.equal(r.wires("completed").length, 0, "the completion is never sent afterwards");
-      assert.equal(r.lines.some(l => l["msg"] === "run completed"), false);
-      assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), false, "the selection is released");
     });
   }
 

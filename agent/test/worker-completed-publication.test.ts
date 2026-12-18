@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, describe, it, mock } from "node:test";
-import { WorkerClient } from "../src/client.js";
+import { StateReportUnappliedError, WorkerClient } from "../src/client.js";
 import { RunRunner, StaleClaimError } from "../src/runner.js";
 import { Worker } from "../src/worker.js";
 import type { Config } from "../src/config.js";
@@ -158,11 +158,25 @@ function barrier() {
   return { wait, release };
 }
 
-async function assertOverlapRetained(f: CompletionFixture) {
+/** Settles a send the test expects to be refused, keeping what it settled with instead of discarding it. */
+const settleSend = (pending: Promise<unknown>) =>
+  pending.then((value): { value: unknown } => ({ value }), (error: unknown): { error: unknown } => ({ error }));
+
+/** The api's strict-decode refusal (HTTP 400 "invalid request body", the scripted "decode" reply) as the client types it. */
+function assertDecodeRefusal(outcome: { value: unknown } | { error: unknown }) {
+  assert.ok("error" in outcome, "the holder's send was refused, not delivered");
+  assert.ok(outcome.error instanceof StateReportUnappliedError, "the typed unapplied refusal");
+  assert.equal(outcome.error.status, 400);
+  assert.match(outcome.error.message, /invalid request body/);
+}
+
+/** `wire` is the exact status sequence that reached the transport; it must be the same after the failure path ran. */
+async function assertOverlapRetained(f: CompletionFixture, wire: string[]) {
   assert.equal(f.flight.completionSendAttempted, true);
   assertAttempted(f.run, f);
+  assert.deepEqual(f.sent.map(b => b.status), wire, "the wire sequence before the failure path");
   await unit2Failure(f);
-  assert.equal(f.sent.every(b => b.status === "completed"), true, "no competing failed report");
+  assert.deepEqual(f.sent.map(b => b.status), wire, "the failure path put nothing on the wire: no competing failed report");
   assert.equal(await f.run.recoveryInventoryPending(f.receipt.run_id, 1), true);
   assert.equal((await f.client.listRecoveryHolds(f.receipt.run_id)).holds
     .some(h => h.generation === 1 && h.inventory_guarded === true), true, "current hold retained");
@@ -180,10 +194,10 @@ function latchLikeC2(f: CompletionFixture) {
   Reflect.set(f.flight, "terminalUnresolved", { refusal: "not_applied" });
 }
 
-async function assertLatchedRetained(f: CompletionFixture) {
-  assert.equal(f.sent.every(b => b.status === "completed"), true, "no competing failed report");
+async function assertLatchedRetained(f: CompletionFixture, wire: string[]) {
+  assert.deepEqual(f.sent.map(b => b.status), wire, "the wire sequence before the failure path");
   await unit2Failure(f);
-  assert.equal(f.sent.every(b => b.status === "completed"), true, "latched flight sends no failed report");
+  assert.deepEqual(f.sent.map(b => b.status), wire, "a latched flight puts nothing further on the wire: no failed report");
   assert.equal(await f.run.recoveryInventoryPending(f.receipt.run_id, 1), true);
   assert.equal((await f.client.listRecoveryHolds(f.receipt.run_id)).holds
     .some(h => h.generation === 1 && h.inventory_guarded === true), true, "current hold retained");
@@ -214,7 +228,7 @@ for (const firstToSend of [0, 1]) {
       gate.release();
       await holder;
       assert.deepEqual(f.sent.map(b => b.status), ["completed", "completed"], "only the holder reached the wire");
-      await assertOverlapRetained(f);
+      await assertOverlapRetained(f, ["completed", "completed"]);
     } finally {
       gate.release();
       await Promise.allSettled([holder]);
@@ -232,7 +246,7 @@ for (const refusalFirst of [false, true]) {
     const entered = barrier(), gate = barrier();
     const rawReport = f.client.reportState.bind(f.client);
     let calls = 0;
-    let holder: Promise<void> | undefined;
+    let holder: Promise<{ value: unknown } | { error: unknown }> | undefined;
     try {
       t.mock.method(f.client, "reportState", async (...args: Parameters<WorkerClient["reportState"]>) => {
         calls++;
@@ -240,7 +254,7 @@ for (const refusalFirst of [false, true]) {
         await gate.wait;
         return rawReport(...args);
       });
-      holder = assert.rejects(f.terminal());
+      holder = settleSend(f.terminal());
       await entered.wait;
       const second = await f.terminal();
       assert.equal(second, "outstanding");
@@ -248,13 +262,16 @@ for (const refusalFirst of [false, true]) {
       assert.equal(f.flight.completionSendAttempted, true, "the holder's attempt marker stands while its send is in flight");
       f.replies(...(refusalFirst ? ["decode", "decode"] as const : ["lost", "lost"] as const));
       gate.release();
-      await holder;
+      const holderOutcome = await holder;
       assert.equal(calls, 1);
       if (refusalFirst) {
+        assertDecodeRefusal(holderOutcome);
         latchLikeC2(f);
-        await assertLatchedRetained(f);
+        await assertLatchedRetained(f, ["completed", "completed"]);
       } else {
-        await assertOverlapRetained(f);
+        assert.ok("error" in holderOutcome && holderOutcome.error instanceof Error && holderOutcome.error.message === "lost ACK",
+          "the holder's ACK was lost");
+        await assertOverlapRetained(f, ["completed", "completed"]);
       }
     } finally {
       gate.release();
@@ -285,7 +302,7 @@ for (const mode of ["none"] as const) {
         f.replies("decode", "decode");
         gates[1 - firstToSend]!.release();
         await attempts[1 - firstToSend];
-        await assertOverlapRetained(f);
+        await assertOverlapRetained(f, ["completed", "completed", "completed", "completed"]);
       } finally {
         gates.forEach(g => g.release());
         await Promise.allSettled(attempts);
@@ -321,7 +338,7 @@ for (const mode of ["none"] as const) {
         f.replies(...(refusalFirst ? ["lost", "lost"] as const : ["decode", "decode"] as const));
         gates[1 - first]!.release();
         await attempts[1 - first];
-        await assertOverlapRetained(f);
+        await assertOverlapRetained(f, ["completed", "completed", "completed", "completed"]);
       } finally {
         gates.forEach(g => g.release());
         await Promise.allSettled(attempts);
@@ -345,7 +362,8 @@ it("Unit 2: reserve absence await cannot clear another send's marker", async t =
       return true;
     });
     f.replies("decode", "decode");
-    attempts.push(assert.rejects(f.terminal()));
+    const holderSettled = settleSend(f.terminal());
+    attempts.push(holderSettled.then(() => {}));
     await entered.wait;
     assert.equal(f.client.hasFeature(feature), false, "decode refusal clears client features before overlap");
     const wires = f.sent.length;
@@ -354,9 +372,9 @@ it("Unit 2: reserve absence await cannot clear another send's marker", async t =
     assert.equal(second, "outstanding");
     assert.equal(f.sent.length, wires, "the outstanding call sent nothing during the absence await");
     gate.release();
-    await attempts[0];
+    assertDecodeRefusal(await holderSettled);
     latchLikeC2(f);
-    await assertLatchedRetained(f);
+    await assertLatchedRetained(f, ["completed", "completed"]);
   } finally {
     gate.release();
     await Promise.allSettled(attempts);

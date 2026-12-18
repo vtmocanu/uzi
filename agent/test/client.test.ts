@@ -2147,21 +2147,32 @@ describe("issue #5162: the park and hold dispatch guard", () => {
     name: string;
     call: (c: WorkerClient, opts: Opts) => Promise<unknown>;
     expect: (outcome: { value: unknown } | { error: unknown }, error: Error) => void;
+    /** A VALID success body for this endpoint, and the exact result the client must decode from it. */
+    answer: () => Response;
+    success: unknown;
   }> = [
     { name: "wall park", call: (c, o) => c.reportWallPark(GUARD_RUN, { ...STALE_FREE, published: false }, undefined, o),
-      expect: (r, e) => assert.ok("error" in r && r.error === e, "the typed error propagates") },
+      expect: (r, e) => assert.ok("error" in r && r.error === e, "the typed error propagates"),
+      answer: () => Response.json({ run: { id: GUARD_RUN, status: "running" } }), success: { applied: true, status: "running" } },
     { name: "completion hold", call: (c, o) => c.requestCompletionHold(GUARD_RUN, STALE_FREE, undefined, o),
-      expect: (r, e) => assert.ok("error" in r && r.error === e, "the typed error propagates") },
+      expect: (r, e) => assert.ok("error" in r && r.error === e, "the typed error propagates"),
+      answer: () => Response.json({ run: { id: GUARD_RUN, status: "running" } }), success: { status: "running" } },
     { name: "iteration park", call: (c, o) => c.reportIterationPark(GUARD_RUN, { claim_generation: 3, iteration_count: 5, max_iterations: 5, head: "abc123", published: false }, undefined, o),
-      expect: r => assert.deepEqual("value" in r ? r.value : r, { outcome: "unknown" }) },
+      expect: r => assert.deepEqual("value" in r ? r.value : r, { outcome: "unknown" }),
+      answer: () => Response.json({ applied: true, status: "paused", hold_reason: "iteration_budget_exhausted", claim_generation: 3 }),
+      success: { outcome: "parked" } },
     { name: "worker pause", call: (c, o) => c.requestWorkerPause(GUARD_RUN, 3, undefined, o),
-      expect: r => assert.ok("error" in r && r.error instanceof RequestError && r.error.status === 0 && r.error.body === "worker pause transport failed") },
+      expect: r => assert.ok("error" in r && r.error instanceof RequestError && r.error.status === 0 && r.error.body === "worker pause transport failed"),
+      answer: () => Response.json({ applied: true, run: { id: GUARD_RUN, status: "running" } }), success: { status: "running", applied: true } },
     { name: "phase-switch hold", call: (c, o) => c.requestPhaseSwitchHold(GUARD_RUN, { ...STALE_FREE, phase: "plan" }, undefined, o),
-      expect: r => assert.deepEqual("value" in r ? r.value : r, HOLD_UNRESOLVED) },
+      expect: r => assert.deepEqual("value" in r ? r.value : r, HOLD_UNRESOLVED),
+      answer: () => Response.json({ run: { id: GUARD_RUN, status: "paused", hold_reason: "phase_switch_unavailable" } }), success: { outcome: "held", status: "paused" } },
     { name: "base-attestation hold", call: (c, o) => c.requestBaseAttestationHold(GUARD_RUN, STALE_FREE, undefined, o),
-      expect: r => assert.deepEqual("value" in r ? r.value : r, HOLD_UNRESOLVED) },
+      expect: r => assert.deepEqual("value" in r ? r.value : r, HOLD_UNRESOLVED),
+      answer: () => Response.json({ run: { id: GUARD_RUN, status: "paused", hold_reason: "base_attestation_missing" } }), success: { outcome: "held", status: "paused" } },
     { name: "repo-agent-source hold", call: (c, o) => c.requestRepoAgentSourceHold(GUARD_RUN, { commit: "abc123", claimGeneration: 3 }, undefined, o),
-      expect: r => assert.deepEqual("value" in r ? r.value : r, HOLD_UNRESOLVED) },
+      expect: r => assert.deepEqual("value" in r ? r.value : r, HOLD_UNRESOLVED),
+      answer: () => Response.json({ run: { id: GUARD_RUN, status: "paused", hold_reason: "repo_agent_source_unavailable" } }), success: { outcome: "held", status: "paused" } },
   ];
 
   for (const c of CASES) {
@@ -2182,10 +2193,11 @@ describe("issue #5162: the park and hold dispatch guard", () => {
     });
 
     it(`${c.name}: without a latch the same budgeted call makes exactly one transport call`, async (t) => {
-      const h = await guardHarness();
+      const h = await guardHarness({ answer: c.answer });
       const budget = new MaintenanceBudget(600_000);
       t.after(() => budget.dispose());
-      await MaintenanceBudget.run(budget, () => settleResult(c.call(h.client, { dispatchGuard: () => {} })));
+      const outcome = await MaintenanceBudget.run(budget, () => settleResult(c.call(h.client, { dispatchGuard: () => {} })));
+      assert.deepEqual(outcome, { value: c.success }, "the endpoint's exact success result");
       assert.equal(h.calls.length, 1);
     });
 
@@ -2197,8 +2209,9 @@ describe("issue #5162: the park and hold dispatch guard", () => {
     });
 
     it(`${c.name}: with no options the wire is the same single call`, async () => {
-      const h = await guardHarness();
-      await settleResult(c.call(h.client, {}));
+      const h = await guardHarness({ answer: c.answer });
+      const outcome = await settleResult(c.call(h.client, {}));
+      assert.deepEqual(outcome, { value: c.success }, "the endpoint's exact success result");
       assert.equal(h.calls.length, 1);
     });
   }

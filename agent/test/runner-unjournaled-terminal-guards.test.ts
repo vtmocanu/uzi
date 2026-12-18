@@ -1093,6 +1093,8 @@ async function prepareInventory(latchAt: LatchAt | undefined): Promise<PrepareOb
   let armed = false;
   let flightOf!: () => LiveFlight;
   let observed: Omit<PrepareObservation, "retentionLines"> | undefined;
+  // Set by the executor, read by the outer body: a throw inside the executor would be swallowed by the runner.
+  let seamFailure: Error | undefined;
   const s = await scene({
     log: rec.logger,
     runner: { checkpointIntervalMs: 0 },
@@ -1107,9 +1109,15 @@ async function prepareInventory(latchAt: LatchAt | undefined): Promise<PrepareOb
         const preparing = f.prepareTerminalInventory({ status: "failed", fail_origin: "agent_failure" });
         if (latchAt === "quiesce" || latchAt === "transfer") {
           const held = gates[latchAt];
-          await held.entered;
-          f.terminalUnresolved = latch();
-          held.release();
+          try {
+            // A preparation that settles without entering the seam would leave `held.entered` pending forever.
+            const won = await Promise.race([held.entered.then(() => "seam" as const), preparing.then(() => "prepared" as const, () => "prepared" as const)]);
+            if (won === "seam") f.terminalUnresolved = latch();
+            else seamFailure = new Error(`prepareTerminalInventory settled before the ${latchAt} seam`);
+          } finally {
+            held.release();
+            await preparing.catch(() => undefined);
+          }
         }
         await preparing;
         armed = false;
@@ -1148,6 +1156,7 @@ async function prepareInventory(latchAt: LatchAt | undefined): Promise<PrepareOb
     return undefined;
   });
   await s.run.execute(s.claim);
+  assert.equal(seamFailure, undefined, seamFailure?.message);
   assert.ok(observed, "the executor ran the preparation");
   const retentionLines = (rec.lines as Array<Record<string, unknown>>)
     .filter(l => l["level"] === "info" && l["msg"] === "terminal report unresolved; retaining the clone and custody" && l["site"] === "inventory_prepare").length;
@@ -1239,6 +1248,8 @@ async function settleInventory(
   let armed = false;
   let flightOf!: () => LiveFlight;
   let observed: Omit<SettleObservation, "retentionLines"> | undefined;
+  // Set by the executor, read by the outer body: a throw inside the executor would be swallowed by the runner.
+  let seamFailure: Error | undefined;
   const s = await scene({
     log: rec.logger,
     runner: { checkpointIntervalMs: 0 },
@@ -1255,9 +1266,15 @@ async function settleInventory(
         armed = true;
         const preparing = f.prepareTerminalInventory();
         if (latchAt !== undefined) {
-          await gate.entered;
-          f.terminalUnresolved = latch();
-          gate.release();
+          try {
+            // A preparation that settles without entering the seam would leave `gate.entered` pending forever.
+            const won = await Promise.race([gate.entered.then(() => "seam" as const), preparing.then(() => "prepared" as const, () => "prepared" as const)]);
+            if (won === "seam") f.terminalUnresolved = latch();
+            else seamFailure = new Error(`prepareTerminalInventory settled before the ${latchAt} seam`);
+          } finally {
+            gate.release();
+            await preparing.catch(() => undefined);
+          }
         }
         await preparing;
         armed = false;
@@ -1316,6 +1333,7 @@ async function settleInventory(
     mock.method(inner.recovery, "operateFrozenInventory", async () => { archive.operateFrozenInventory++; return outcome(); });
   } else mock.method(m, "captureFrozenInventory", async () => { calls.capture++; });
   await s.run.execute(s.claim);
+  assert.equal(seamFailure, undefined, seamFailure?.message);
   assert.ok(observed, "the executor ran the preparation");
   const retentionLines = (rec.lines as Array<Record<string, unknown>>)
     .filter(l => l["level"] === "info" && l["msg"] === "terminal report unresolved; retaining the clone and custody" && l["site"] === "custody_settle").length;
