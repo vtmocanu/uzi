@@ -448,13 +448,17 @@ describe("the recovery park, cancel and custody exits behind the latch (issue #5
 });
 
 describe("C6d: a latched flight never consumes the deferred Codex terminal release (issue #5162)", () => {
-  for (const latched of [true, false]) {
-    it(`16: a latch ${latched ? "that lands during the held Codex disposal keeps the clone" : "never set releases the covered clone (control)"}`, async () => {
+  // `ineligible`: the unjournaled terminal was RESOLVED but fails the custody gate (a `failed` answered `completed`, a
+  // stale claim), so the latch stays clear and `unjournaledCustodyIneligible` alone withholds the release.
+  for (const mode of ["latched", "ineligible", "none"] as const) {
+    const latched = mode !== "none";
+    it(`16: ${mode === "latched" ? "a latch that lands during the held Codex disposal keeps the clone" : mode === "ineligible" ? "a custody-ineligible answer that lands during the held Codex disposal keeps the clone" : "a latch never set releases the covered clone (control)"}`, async () => {
       const rig = codexRig();
-      const claim = gitlabClaim(285700 + (latched ? 1 : 0), { claim_generation: 3 });
+      const claim = gitlabClaim(285700 + (mode === "latched" ? 1 : mode === "ineligible" ? 2 : 0), { claim_generation: 3 });
       simulateCommittedWork();
       const entered = deferredPromise(), release = deferredPromise();
-      let flight: { worktreePath: string; terminalUnresolved?: { refusal: string; retainedAt?: string }; preserveRecoveryClone?: boolean } | undefined;
+      let flight: { worktreePath: string; terminalUnresolved?: { refusal: string; retainedAt?: string }; unjournaledCustodyIneligible?: boolean;
+        preserveRecoveryClone?: boolean } | undefined;
       const behavior: Executor["run"] = async ctx => {
         fs.writeFileSync(path.join(ctx.worktreePath, "TERMINAL.txt"), "captured bytes\n");
         api.overrideStateStatus(claim.run_id, "failed");
@@ -481,10 +485,12 @@ describe("C6d: a latched flight never consumes the deferred Codex terminal relea
       try {
         assert.ok(flight, "the handler supplied the flight at its release request");
         assert.deepEqual(verdicts, ["retained_local"], "the handler entry deferred the release (one call so far)");
-        if (latched) flight.terminalUnresolved = latch();
+        if (mode === "latched") flight.terminalUnresolved = latch();
+        if (mode === "ineligible") flight.unjournaledCustodyIneligible = true;
       } finally { release.resolve(); }
       await done;
       assert.ok(flight);
+      if (mode === "ineligible") assert.equal(flight.terminalUnresolved, undefined, "the ineligible answer never latches");
       if (latched) {
         assert.deepEqual(verdicts, ["retained_local"], "retainStoppedSource was not called again after the disposal");
         assert.equal(flight.preserveRecoveryClone, true);

@@ -3416,6 +3416,13 @@ interface RunFlight {
    *  retirement and custody settle of the flight and keeps its clone; `retainedAt` is the first retention exit that
    *  recorded it. Only an unjournaled refusal sets it, and nothing persists it. */
   terminalUnresolved?: { refusal: TerminalRefusalCode; retainedAt?: TerminalRetentionSite };
+  /** Issue #5162: set when an unjournaled terminal report was RESOLVED by the api (a returned ACK or a thrown stale
+   *  claim) but the outcome fails `unjournaledCustodyAllowed` for the submitted status: it did not apply what the
+   *  flight submitted and did not prove custody. It withholds custody (see {@link RunRunner.terminalCustodyWithheld})
+   *  without latching `terminalUnresolved`, so dispatch reads stay unchanged. Never persisted. */
+  unjournaledCustodyIneligible?: boolean;
+  /** Issue #5162: the one-shot log guard of the custody-ineligible retention line. */
+  custodyIneligibleLogged?: boolean;
   /** #1539: the outcome of the permanent-failure hook's pre-settle reap, or undefined when the
    *  hook never ran (every ordinary path). true iff the reap confirmed while the run was still
    *  actively-claimed; false on a guard miss or a blocked/failed reap. reportGenericFailure reads it
@@ -4880,14 +4887,19 @@ export class RunRunner {
       typeof body.completion_final_head === "string" && /^[0-9a-f]{40}$/.test(body.completion_final_head);
   }
 
+  /** Issue #5162: record that a completed publication terminal was sent for this generation, whatever the answer. */
+  private markPublicationTerminalAttempt(runId: string, claimGeneration: number, body: StateRequest): void {
+    if (body.status === "completed" && body.completion_final_head)
+      this.attemptedPublicationTerminals.set(this.completionKey(runId, claimGeneration), {});
+  }
+
   async observeSettlementTerminalAck(
     runId: string,
     claimGeneration: number,
     body: StateRequest,
     ack: StateAck,
   ): Promise<void> {
-    if (body.status === "completed" && body.completion_final_head)
-      this.attemptedPublicationTerminals.set(this.completionKey(runId, claimGeneration), {});
+    this.markPublicationTerminalAttempt(runId, claimGeneration, body);
     const receipt = ack.completedPublicationReceipt;
     if (receipt && body.status === "completed" && receipt.run_id === runId &&
         receipt.generation === claimGeneration && receipt.final_head === body.completion_final_head) {
@@ -6866,7 +6878,7 @@ export class RunRunner {
     // terminal whose outcome is unresolved.
     const evidenceReady = !!flight && flight.archiveAccepted === true && flight.evidenceJoinsConfirmed === true &&
       !flight.sourceJoinFailed && !flight.evidenceJoinFailed &&
-      flight.terminalResolved === true && flight.terminalUnresolved === undefined && !flight.parked &&
+      flight.terminalResolved === true && !this.terminalCustodyWithheld(flight) && !flight.parked &&
       !flight.active?.shuttingDown && !this.shuttingDownGlobal && residueQuarantine() === undefined;
     evidenceSettled?.(evidenceReady);
     return observation;
@@ -8671,7 +8683,7 @@ export class RunRunner {
       // half-removed clone. The Docker half never blocks the retire; it is logged.
       // Issue #5162: an unresolved unjournaled terminal report keeps the clone, the session and the guarded
       // inventory whatever path ended the flight, so no teardown retire or settle below acts on a refused outcome.
-      if (flight.terminalUnresolved !== undefined) this.retainUnresolvedTerminal(flight, "teardown");
+      if (this.terminalCustodyWithheld(flight)) this.retainUnresolvedTerminal(flight, "teardown");
       if (flight.retainedLocalCustody || flight.completedRetainedSuccessor) {
         flight.preserveRecoveryClone = true;
         flight.preserveSession = true;
@@ -8765,6 +8777,16 @@ export class RunRunner {
           await this.settleGuardedInventory(claim, flight, undefined, undefined, undefined, true);
         }
       }
+      // Issue #5162: a withheld terminal keeps the clone, so the terminal_retire quiesce above is skipped
+      // (preserveRecoveryClone). Its run-owned processes and Docker residue still end with the flight: reap them
+      // before the attempt leaves the live ledger. No custody action and no clone mutation.
+      if (!flight.policyHold && !this.cancellationExpired(flight) && flight.worktreePath && this.terminalCustodyWithheld(flight)) {
+        try {
+          await this.quiesceRun(flight, executor, { mode: "own", site: "terminal_withheld", forceProcessScan: true });
+        } catch (e) {
+          runLog.warn("terminal withheld: run-owned quiesce failed; the clone and custody stay retained", { error: errMessage(e) });
+        }
+      }
       if (residueQuarantine() !== undefined) flight.preserveRecoveryClone = true;
       if (!flight.policyHold && !this.cancellationExpired(flight) && flight.worktreePath && !flight.predecessorCapture && !flight.preserveRecoveryClone && !retireBlocked) {
         try {
@@ -8808,14 +8830,14 @@ export class RunRunner {
       // earlier applied send set `terminalResolved`; the latch is rechecked in `acknowledged()` and through the
       // `open` callback at every mutation boundary of `retireRunnerClone`.
       if (!flight.policyHold && !this.cancellationExpired(flight) && flight.completedRetainedSuccessor && flight.terminalResolved && !flight.parked && !flight.stoppedSourceKept &&
-          flight.terminalUnresolved === undefined &&
+          !this.terminalCustodyWithheld(flight) &&
           claim.inventory_guarded === true && !terminalDisposeUnproven && flight.barePath && flight.branch && flight.worktreePath &&
           flight.attemptId && !flight.retainedLocalCustody) {
         const acknowledged = async () => {
-          if (flight.policyHold || flight.terminalUnresolved !== undefined || (terminalCodex && !successorProcessProof()) || flight.active?.shuttingDown || this.shuttingDownGlobal || flight.steering.claimFence() !== undefined ||
+          if (flight.policyHold || this.terminalCustodyWithheld(flight) || (terminalCodex && !successorProcessProof()) || flight.active?.shuttingDown || this.shuttingDownGlobal || flight.steering.claimFence() !== undefined ||
               residueQuarantine() !== undefined) return false;
           const state = await this.recovery.inventoryCleanupState(runId, flight.claimGeneration);
-          if (flight.policyHold || flight.terminalUnresolved !== undefined || (terminalCodex && !successorProcessProof()) || flight.active?.shuttingDown || this.shuttingDownGlobal || flight.steering.claimFence() !== undefined ||
+          if (flight.policyHold || this.terminalCustodyWithheld(flight) || (terminalCodex && !successorProcessProof()) || flight.active?.shuttingDown || this.shuttingDownGlobal || flight.steering.claimFence() !== undefined ||
               residueQuarantine() !== undefined) return false;
           return state === "acknowledged";
         };
@@ -8827,7 +8849,7 @@ export class RunRunner {
                 discard: true, attemptId: flight.attemptId, dispositionClass: "verified_successor",
                 ...(terminalCodex ? { processProof: successorProcessProof } : {}),
                 verifiedSuccessor: { key: this.cloneCoordinates(claim).key, generation: flight.claimGeneration,
-                  expected: flight.completedRetainedSuccessor!, acknowledged, open: () => flight.terminalUnresolved === undefined },
+                  expected: flight.completedRetainedSuccessor!, acknowledged, open: () => !this.terminalCustodyWithheld(flight) },
               }));
               flight.preserveRecoveryClone = false;
               ownAttemptRetired = true;
@@ -9558,13 +9580,31 @@ export class RunRunner {
    */
   private retainUnresolvedTerminal(flight: RunFlight, site: TerminalRetentionSite): void {
     const latch = flight.terminalUnresolved;
-    if (latch === undefined) return;
+    if (latch === undefined) {
+      if (flight.unjournaledCustodyIneligible !== true) return;
+      flight.preserveRecoveryClone = true;
+      flight.preserveSession = true;
+      flight.keepGuardedInventoryOpen = true;
+      flight.recoveryRetentionCause ??= "an unjournaled terminal report was answered without confirming custody";
+      if (!flight.custodyIneligibleLogged) {
+        flight.custodyIneligibleLogged = true;
+        flight.runLog.info("terminal answered without confirming custody; retaining the clone and custody", { run_id: flight.runId, site });
+      }
+      return;
+    }
     flight.preserveRecoveryClone = true;
     flight.preserveSession = true;
     flight.keepGuardedInventoryOpen = true;
     flight.recoveryRetentionCause ??= "an unjournaled terminal report was refused; its outcome is unresolved";
     latch.retainedAt ??= site;
     flight.runLog.info("terminal report unresolved; retaining the clone and custody", { run_id: flight.runId, site });
+  }
+
+  /** Issue #5162: true when custody (settle, release, retirement, fallback) must not proceed for the flight: its
+   *  unjournaled terminal latched unresolved, or was answered without applying what it submitted. Dispatch reads
+   *  stay on the latch alone. */
+  private terminalCustodyWithheld(flight: RunFlight): boolean {
+    return flight.terminalUnresolved !== undefined || flight.unjournaledCustodyIneligible === true;
   }
 
   /**
@@ -9787,7 +9827,7 @@ export class RunRunner {
           // The completion fallback prepares the inventory for a `failed` the latch forbids: the guarded inventory
           // stays open for the retention exit instead.
           if (deferred && !this.completionReceipts.has(this.completionKey(flight.runId, flight.claimGeneration)) &&
-              flight.terminalUnresolved === undefined) await this.prepareCompletionFallback(flight);
+              !this.terminalCustodyWithheld(flight)) await this.prepareCompletionFallback(flight);
         }
         // Issue #1742 retirement site (b): no journal could be installed and the unjournaled terminal
         // send resolved, so the api holds G's outcome.
@@ -10133,6 +10173,15 @@ export class RunRunner {
       await batcher.close().catch(() => undefined);
       return;
     }
+    // Issue #5162: an unjournaled terminal the api answered without confirming custody (a `failed` answered
+    // `completed`, a stale claim) retains exactly like a latched one, after the owner-cancel dispose's own quiesce
+    // (which now stops there). No second `failed`, no custody settle.
+    if (flight.unjournaledCustodyIneligible === true) {
+      this.retainUnresolvedTerminal(flight, "generic_failure");
+      if (this.isCredentialFreeOwnerCancel(claim, flight)) await this.disposeCredentialFreeOwnerCancel(claim, flight);
+      await batcher.close().catch(() => undefined);
+      return;
+    }
     const ownerCancel = this.isCredentialFreeOwnerCancel(claim, flight);
     if (ownerCancel) await this.disposeCredentialFreeOwnerCancel(claim, flight);
     // PRD #1391 Run B M3 (fact 2, D5, N2): suppress a SECOND `failed` when a terminal outcome
@@ -10268,7 +10317,7 @@ export class RunRunner {
       });
       return undefined;
     }) : undefined;
-    if (flight.terminalUnresolved !== undefined) {
+    if (this.terminalCustodyWithheld(flight)) {
       this.retainUnresolvedTerminal(flight, "generic_failure_send");
       return; // an unresolved terminal grants neither a competing outcome nor custody settlement
     }
@@ -10315,6 +10364,8 @@ export class RunRunner {
    * it never throws and never changes the run's honest report.
    */
   private async settleUnadoptedGuardedClaim(claim: ClaimResponse, flight: RunFlight, runLog: Logger, fetchedOnly = false): Promise<void> {
+    // Issue #5162: an unadopted hold is custody too; a withheld terminal settles none of it.
+    if (this.terminalCustodyWithheld(flight)) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
     if (flight.cancellationBudget && this.cancellationExpired(flight)) return;
     if (!MaintenanceBudget.current() && flight.cancellationBudget) {
       return this.runCancellationMaintenance(flight, () => this.settleUnadoptedGuardedClaim(claim, flight, runLog, fetchedOnly)).catch(() => undefined);
@@ -12118,7 +12169,7 @@ export class RunRunner {
       unjournaledCustodyBlocked = false;
       const sent = await this.journalAndSendTerminal(flight, TERMINAL_JOURNAL_PHASE, body, reportState);
       if (sent !== undefined && sent !== "resolved_unconfirmed") return sent;
-      if (!unjournaledCustodyBlocked) await this.settleAfterCompletion(claim, flight, body);
+      if (!unjournaledCustodyBlocked && flight.unjournaledCustodyIneligible !== true) await this.settleAfterCompletion(claim, flight, body);
       // `resolved_unconfirmed` settles exactly like `undefined` (custody is governed by `unjournaledCustodyBlocked`) but
       // is returned so no caller logs a completion success the api never confirmed.
       return sent;
@@ -12156,7 +12207,7 @@ export class RunRunner {
           });
           // Issue #5162: a competing call that neither installed nor sent logs no success and settles nothing.
           if (sent !== undefined && sent !== "resolved_unconfirmed") return;
-          if (!unjournaledCustodyBlocked) await this.settleAfterCompletion(claim, flight, body);
+          if (!unjournaledCustodyBlocked && flight.unjournaledCustodyIneligible !== true) await this.settleAfterCompletion(claim, flight, body);
           // `resolved_unconfirmed` already logged its one unconfirmed line in journalAndSendTerminal.
           if (sent === undefined) runLog.info(logMessage, fields);
         });
@@ -15554,7 +15605,7 @@ export class RunRunner {
         // inventory open, so this closure checks at entry, after the quiesce (before it clears
         // `keepGuardedInventoryOpen`) and after the transfer; settleGuardedInventory checks again before its freeze
         // and before its capture.
-        if (flight.terminalUnresolved !== undefined) { this.retainUnresolvedTerminal(flight, "inventory_prepare"); return; }
+        if (this.terminalCustodyWithheld(flight)) { this.retainUnresolvedTerminal(flight, "inventory_prepare"); return; }
         if (pending?.status === "cancelled") this.observeCancellation(flight);
         if (!MaintenanceBudget.current() && flight.cancellationBudget) {
           return this.runCancellationMaintenance(flight, () => flight.prepareTerminalInventory(pending)).catch(() => undefined);
@@ -15579,13 +15630,13 @@ export class RunRunner {
         try {
           const q = await this.quiesceRun(flight, flight.executor, { mode: "own", site: "terminal_retire" });
           if (q.blocked) { flight.preserveRecoveryClone = true; return; }
-          if (flight.terminalUnresolved !== undefined) { this.retainUnresolvedTerminal(flight, "inventory_prepare"); return; }
+          if (this.terminalCustodyWithheld(flight)) { this.retainUnresolvedTerminal(flight, "inventory_prepare"); return; }
           flight.terminalInventoryQuiesced = true;
           // This terminal boundary ends a continuing switch generation; until here its
           // unresolved pins and hold must stay open for further executor work.
           flight.keepGuardedInventoryOpen = false;
           const source = await this.transferRestorePointToTrustedBare(flight, runLog, runId, claimGeneration);
-          if (flight.terminalUnresolved !== undefined) { this.retainUnresolvedTerminal(flight, "inventory_prepare"); return; }
+          if (this.terminalCustodyWithheld(flight)) { this.retainUnresolvedTerminal(flight, "inventory_prepare"); return; }
           if (!source) {
             flight.preserveRecoveryClone = true;
             flight.keepGuardedInventoryOpen = true;
@@ -15791,6 +15842,7 @@ export class RunRunner {
           const refused = probe === undefined ? undefined : classifyThrownTerminalRefusal(e, runId);
           if (probe !== undefined && refused !== undefined) {
             probe.outcome = refused;
+            if (!unjournaledCustodyAllowed(refused, probedStatus ?? "")) flight.unjournaledCustodyIneligible = true;
             if (refused.kind === "unresolved") this.latchTerminalUnresolved(flight, refused.refusal, probedStatus);
             else if (refused.kind === "stale_claim") throw new StaleClaimError();
           }
@@ -15803,6 +15855,7 @@ export class RunRunner {
         if (probe !== undefined) {
           const outcome = classifyUnjournaledTerminalAck(ack, runId, probedStatus ?? "");
           probe.outcome = outcome;
+          if (!unjournaledCustodyAllowed(outcome, probedStatus ?? "")) flight.unjournaledCustodyIneligible = true;
           custodyAck = unconfirmedAckView(ack, outcome);
           if (outcome.kind === "unresolved") {
             this.latchTerminalUnresolved(flight, outcome.refusal, probedStatus);
@@ -15950,11 +16003,16 @@ export class RunRunner {
         // write-ahead `pushed` head on a completed outcome, else stop the records). Here, inside the
         // send, so it lands BEFORE the terminal resolve retires the outbox journal.
         if (body.status === "completed" || body.status === "failed") {
-          await this.observeSettlementTerminalAck(runId, flight.claimGeneration, body, custodyAck);
+          // Issue #5162: a custody-ineligible answer only records that a publication terminal was attempted; the
+          // settlement records stay untouched (no promotion of a `pushed` head, no stop).
+          if (probe !== undefined && probe.outcome !== undefined && !unjournaledCustodyAllowed(probe.outcome, probedStatus ?? ""))
+            this.markPublicationTerminalAttempt(runId, flight.claimGeneration, body);
+          else await this.observeSettlementTerminalAck(runId, flight.claimGeneration, body, custodyAck);
         }
         // The non-stale terminal ACK supplies authoritative status. Cancellation can stamp
         // a failed request cancelled; StateRequest itself has no cancelled status.
-        if ((body.status === "failed" || body.status === "completed") &&
+        if (flight.unjournaledCustodyIneligible !== true &&
+            (body.status === "failed" || body.status === "completed") &&
             (ack.status === "failed" || (this.client.hasHeldPublicationV2() &&
               (ack.status === "cancelled" || ack.status === "completed")))) {
           flight.heldTerminal = { status: ack.status, ...(body.fail_origin ? { fail_origin: body.fail_origin } : {}) };
@@ -22126,7 +22184,7 @@ export class RunRunner {
         // Issue #5162: a refusal can latch `terminalUnresolved` at any await above (the permanent-failure hook's answer
         // arrives while this settle is running), so a latched flight freezes nothing; no await sits between this check
         // and the freeze call.
-        if (flight.terminalUnresolved !== undefined) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
+        if (this.terminalCustodyWithheld(flight)) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
         const record = await this.recovery.freezeInventory({
           context, currentSha, originalSourceSha, locallyQuiescent, repoId: claim.repo.id,
           heldPolicy: this.frozenHeldPolicy(flight),
@@ -22139,7 +22197,7 @@ export class RunRunner {
         if (!record) { flight.preserveRecoveryClone = true; return; }
         // Issue #5162: the same check after the freeze (the latch can land while it runs). The frozen record stays
         // uncaptured and unremembered, and the clone is retained.
-        if (flight.terminalUnresolved !== undefined) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
+        if (this.terminalCustodyWithheld(flight)) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
         if (opts.deferCapture === true) {
           flight.heldDeferredCapture = record.captureId;
           flight.runLog.info("recovery: archive capture deferred for held publication", {
@@ -22175,7 +22233,7 @@ export class RunRunner {
     MaintenanceBudget.current()?.check();
     // Issue #5162: a refusal can latch `terminalUnresolved` during the bootstrap await above, so a latched flight neither
     // captures nor operates the frozen record; no await sits between this check and the capture/operate call below.
-    if (flight.terminalUnresolved !== undefined) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
+    if (this.terminalCustodyWithheld(flight)) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
     const barePath = flight.barePath!;
     const input = {
       onArchiveAccepted: (accepted: RecoveryRecord) => this.archiveAccepted(flight, accepted),
@@ -26598,6 +26656,7 @@ export class RunRunner {
     const gen = claim.claim_generation;
     const guardedV2 = claim.inventory_guarded === true && this.client.hasHeldPublicationV2();
     const fenced = () => flight.steering.claimFence() !== undefined;
+    const withheld = () => this.terminalCustodyWithheld(flight);
     if (!Number.isSafeInteger(gen) || gen === undefined || gen <= 0 ||
         gen !== flight.claimGeneration || fenced() ||
         (!guardedV2 && !this.client.protocolFeatures.includes("recovery_release_exact_echo"))) return "retained";
@@ -26622,14 +26681,18 @@ export class RunRunner {
         // ADR1783: every Docker state is observed and logged before restore inspection;
         // neither an unconfirmed teardown nor a Docker error blocks a process/Git proof.
         flight.runLog.info("owner cancel Docker teardown", { ...initial.outcome.docker });
+        // Issue #5162: a withheld terminal (latched, or answered without confirming custody) keeps the clone, the
+        // inventory and custody: this dispose stops after its process/Docker quiesce.
+        if (withheld()) return "retained" as const;
         if (initial.blocked ||
             (process.platform === "linux" && initial.outcome.process?.state !== "quiescent")) return "retained" as const;
         if (guardedV2) {
           // Includes tracked/untracked WIP and all earlier owed roots, even with no checkpoint.
+          if (withheld()) return "retained" as const;
           const source = await this.transferRestorePointToTrustedBare(flight, flight.runLog, flight.runId, gen, held);
           MaintenanceBudget.current()?.check();
           this.assertHeldFreeCapture(flight, held);
-          if (!source || residueQuarantine() !== undefined || fenced()) return "retained" as const;
+          if (!source || residueQuarantine() !== undefined || fenced() || withheld()) return "retained" as const;
           const final = await this.quiesceRun(flight, executor, {
             mode: "own", site: "owner_cancel_after_inspection", processOnly: true, forceProcessScan: true,
           });
@@ -26639,6 +26702,7 @@ export class RunRunner {
               (process.platform === "linux" && final.outcome.process?.state !== "quiescent") ||
               (final.outcome.process?.killed.length ?? 0) > 0 || fenced()) return "retained" as const;
           // Freeze only. A later authenticated terminal observation authorizes preservation.
+          if (withheld()) return "retained" as const;
           await this.settleGuardedInventory(claim, flight, source, undefined, held.signal, true, { deferCapture: true });
           return "retained" as const;
         }
@@ -26660,7 +26724,7 @@ export class RunRunner {
         MaintenanceBudget.current()?.check();
         this.assertHeldFreeCapture(flight, held);
         if (residueQuarantine() !== undefined) return "retained" as const;
-        if (head !== trusted || present !== trusted || final.blocked ||
+        if (withheld() || head !== trusted || present !== trusted || final.blocked ||
             (process.platform === "linux" && final.outcome.process?.state !== "quiescent") ||
             (final.outcome.process?.killed.length ?? 0) > 0 || fenced()) return "retained" as const;
         // ADR1783 accepts Docker's late-create race. No code-capable Git runs between this
@@ -26668,16 +26732,18 @@ export class RunRunner {
         MaintenanceBudget.current()?.check();
         this.assertHeldFreeCapture(flight, held);
         if (residueQuarantine() !== undefined) return "retained" as const;
+        if (withheld()) return "retained" as const;
         const ack = await this.client.releaseRecoveryCustody(flight.runId, gen);
         MaintenanceBudget.current()?.check();
         this.assertHeldFreeCapture(flight, held);
-        if (residueQuarantine() !== undefined) return "retained" as const;
+        if (residueQuarantine() !== undefined || withheld()) return "retained" as const;
         if (fenced() || ack.run_id !== flight.runId || ack.generation !== gen ||
             ack.released !== true || ack.holds_released !== 1 || ack.retained === true) return "retained" as const;
+        if (withheld()) return "retained" as const;
         await this.recovery.forgetGeneration(flight.runId, gen);
         MaintenanceBudget.current()?.check();
         this.assertHeldFreeCapture(flight, held);
-        if (residueQuarantine() !== undefined) return "retained" as const;
+        if (residueQuarantine() !== undefined || withheld()) return "retained" as const;
         // The flight is cancelled here by definition; wait for A on the independent cancellation budget.
         await this.inAuthority(() => this.git.deleteRecoveryPin(flight.barePath!, flight.runId, gen), this.cleanupAuthorityWait());
         MaintenanceBudget.current()?.check();
@@ -26685,7 +26751,7 @@ export class RunRunner {
         if (residueQuarantine() !== undefined) return "retained" as const;
         return "released" as const;
       }, "cancel");
-      if (result.kind !== "observed_empty" || result.value !== "released") return "retained";
+      if (result.kind !== "observed_empty" || result.value !== "released" || withheld()) return "retained";
       flight.preserveRecoveryClone = false;
       flight.preserveSession = false;
       return "released";
@@ -26721,7 +26787,7 @@ export class RunRunner {
     if (flight.policyHold || flight.iterationParkState !== "none") return;
     // Issue #5162 (I3): a flight latched unresolved settles no custody. The api never confirmed its terminal outcome,
     // so releasing or capturing the generation's hold would act on an answer that was never received.
-    if (flight.terminalUnresolved !== undefined) {
+    if (this.terminalCustodyWithheld(flight)) {
       this.retainUnresolvedTerminal(flight, "custody_settle");
       return;
     }
@@ -26817,7 +26883,7 @@ export class RunRunner {
       // Issue #5162: a refusal latched during the awaits above (transfer, pin, bootstrap) must not reach capture and
       // upload; retain the clone and the hold, exactly as the entry check does. This is a check at this point only:
       // captureAndUpload's own internal awaits are not re-checked against a latch that lands during them.
-      if (flight.terminalUnresolved !== undefined) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
+      if (this.terminalCustodyWithheld(flight)) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
       const outcome = await this.recovery.captureAndUpload({
         onArchiveAccepted: record => this.archiveAccepted(flight, record),
         onCancellationObserved: () => this.observeCancellation(flight),
@@ -27553,7 +27619,7 @@ export class RunRunner {
       pendingRelease = undefined;
       // Issue #5162: a latched flight (an unjournaled terminal the api refused) never releases a clone at cleanup
       // time, whichever exit queued the release: the clone stays kept.
-      if (flight.terminalUnresolved !== undefined) { flight.preserveRecoveryClone = true; return; }
+      if (this.terminalCustodyWithheld(flight)) { flight.preserveRecoveryClone = true; return; }
       // A flag cleared by another disposition (an owner-authorized release) is theirs to decide.
       if (this.cancellationExpired(flight) || !pending || !flight.preserveRecoveryClone || flight.predecessorCapture) return;
       if (executor.safety && pending.reason === "recovery_park_keep") {
@@ -31784,7 +31850,7 @@ export class RunRunner {
 
   private terminalReleaseAllowed(flight: RunFlight, request: DeferredTerminalRelease): boolean {
     // Issue #5162: a latched flight (`terminalUnresolved`) never releases its clone behind a refused terminal.
-    return flight.iterationParkState === "none" && flight.terminalUnresolved === undefined &&
+    return flight.iterationParkState === "none" && !this.terminalCustodyWithheld(flight) &&
       this.terminalProcessProof(flight) && this.terminalSourceCurrent(flight, request) &&
       !flight.terminalReleaseOwner?.veto && !flight.parked && !flight.active?.shuttingDown &&
       !this.shuttingDownGlobal &&
