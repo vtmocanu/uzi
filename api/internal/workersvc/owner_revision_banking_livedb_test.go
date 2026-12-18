@@ -392,90 +392,94 @@ type obDriveResult struct {
 	finalCredit int32
 }
 
+func (f *gateFix) obDrive(t *testing.T, gen int64) obDriveResult {
+	t.Helper()
+	id := f.obNewRun(t, "plain")
+	start := f.obRead(t, id)
+	if start.status != "running" || start.paused != obInitialPaused {
+		t.Fatalf("fixture: status %q paused %d", start.status, start.paused)
+	}
+	m := newObModel(start)
+	pidA, pidB, pidC := uuid.New(), uuid.New(), uuid.New()
+
+	// 1-2. Planning at running, then the first presentation: 400 s elapsed, nothing banked.
+	_, after, credit := f.obWrite(t, id, "present from running", 400, func() {
+		f.obReport(t, id, obGateReq(gen, pidA, "# Plan A\n\nFirst."))
+	})
+	if credit != 0 || after.status != "awaiting_approval" || after.gate != 1 {
+		t.Fatalf("first presentation: credit %d status %q gate %d, want 0/awaiting_approval/1: planning time must bank nothing", credit, after.status, after.gate)
+	}
+	m.add(credit)
+
+	// 3. Owner revise 1.
+	var revise1 int64
+	f.obQuiet(t, id, "owner revise 1", func() { revise1 = f.obRevise(t, id, gen, 1) })
+
+	// 4. The lead re-presents the revised plan: the owner's think time is banked.
+	before, after, credit := f.obWrite(t, id, "re-present revise 1", 100, func() {
+		f.obReport(t, id, obRevision(obGateReq(gen, pidB, "# Plan B\n\nRevised once."), 1, revise1))
+	})
+	if credit < 100 || after.gate != 2 {
+		t.Fatalf("re-present: credit %d gate %d, want a credit of at least the 100 s backdate and gate 2", credit, after.gate)
+	}
+	m.add(credit)
+
+	// 5. An identical repeated re-presentation that really writes: banked again from its own boundary.
+	before, after, credit = f.obWrite(t, id, "identical repeated re-present", 200, func() {
+		f.obReport(t, id, obGateReq(gen, pidB, "# Plan B\n\nRevised once."))
+	})
+	if credit < 200 || !after.updated.After(before.updated) || after.gate != 2 {
+		t.Fatalf("repeated re-present: credit %d, wrote %v, gate %d, want a credit of at least 200 s and a real write at gate 2",
+			credit, after.updated.After(before.updated), after.gate)
+	}
+	m.add(credit)
+
+	// 6. Owner revise 2, then the lead asks a clarification.
+	var revise2 int64
+	f.obQuiet(t, id, "owner revise 2", func() { revise2 = f.obRevise(t, id, gen, 2) })
+	before, after, credit = f.obWrite(t, id, "clarification park", 300, func() { f.crsPark(id, gen, obQuestion) })
+	if credit < 300 || after.status != "awaiting_input" {
+		t.Fatalf("clarification park: credit %d status %q, want at least 300 and awaiting_input", credit, after.status)
+	}
+	m.add(credit)
+
+	// 7. The owner answers.
+	f.obQuiet(t, id, "owner answer", func() { f.crsAnswer(id, gen, obQuestion, true) })
+
+	// 8. The lead re-presents straight from the park.
+	before, after, credit = f.obWrite(t, id, "re-present from awaiting_input", 500, func() {
+		f.obReport(t, id, obRevision(obGateReq(gen, pidC, "# Plan C\n\nRevised twice."), 2, revise2))
+	})
+	if credit < 500 || after.status != "awaiting_approval" || after.question != nil || after.gate != 3 {
+		t.Fatalf("re-present from the park: credit %d status %q question %v gate %d", credit, after.status, after.question, after.gate)
+	}
+	m.add(credit)
+
+	// 9. The owner approves, and the run starts: the final stretch is banked by SetRunRunning.
+	f.obQuiet(t, id, "owner approval", func() { f.obApprove(t, id, gen, 3) })
+	before, after, finalCredit := f.obWrite(t, id, "approval running", 600, func() {
+		f.obReport(t, id, StateRequest{State: "running", ClaimGeneration: i64(gen)})
+	})
+	if finalCredit < 600 || after.status != "running" {
+		t.Fatalf("approval: credit %d status %q, want at least 600 and running", finalCredit, after.status)
+	}
+	m.add(finalCredit)
+	// The total is B_0 plus the five gate credits; planning contributed nothing.
+	if want := obInitialPaused + m.banked; after.paused != want || m.banked < 100+200+300+500+600 {
+		t.Fatalf("budget_paused_seconds = %d, model total %d (banked %d)", after.paused, want, m.banked)
+	}
+	return obDriveResult{id: id, model: m, finalCredit: finalCredit}
+}
+
 // TestOwnerRevisionBankingLiveDB drives a run through planning, an owner revision, a repeated
 // re-presentation, a second revision with a clarification and the approval, and checks each
 // status-writing statement's exact credit, then the controls and the server deadline.
 func TestOwnerRevisionBankingLiveDB(t *testing.T) {
 	f := newGateFix(t, 3)
 	const gen = 1
-	var drive *obDriveResult
 
 	t.Run("nine-step drive", func(t *testing.T) {
-		id := f.obNewRun(t, "plain")
-		start := f.obRead(t, id)
-		if start.status != "running" || start.paused != obInitialPaused {
-			t.Fatalf("fixture: status %q paused %d", start.status, start.paused)
-		}
-		m := newObModel(start)
-		pidA, pidB, pidC := uuid.New(), uuid.New(), uuid.New()
-
-		// 1-2. Planning at running, then the first presentation: 400 s elapsed, nothing banked.
-		_, after, credit := f.obWrite(t, id, "present from running", 400, func() {
-			f.obReport(t, id, obGateReq(gen, pidA, "# Plan A\n\nFirst."))
-		})
-		if credit != 0 || after.status != "awaiting_approval" || after.gate != 1 {
-			t.Fatalf("first presentation: credit %d status %q gate %d, want 0/awaiting_approval/1: planning time must bank nothing", credit, after.status, after.gate)
-		}
-		m.add(credit)
-
-		// 3. Owner revise 1.
-		var revise1 int64
-		f.obQuiet(t, id, "owner revise 1", func() { revise1 = f.obRevise(t, id, gen, 1) })
-
-		// 4. The lead re-presents the revised plan: the owner's think time is banked.
-		before, after, credit := f.obWrite(t, id, "re-present revise 1", 100, func() {
-			f.obReport(t, id, obRevision(obGateReq(gen, pidB, "# Plan B\n\nRevised once."), 1, revise1))
-		})
-		if credit < 100 || after.gate != 2 {
-			t.Fatalf("re-present: credit %d gate %d, want a credit of at least the 100 s backdate and gate 2", credit, after.gate)
-		}
-		m.add(credit)
-
-		// 5. An identical repeated re-presentation that really writes: banked again from its own boundary.
-		before, after, credit = f.obWrite(t, id, "identical repeated re-present", 200, func() {
-			f.obReport(t, id, obGateReq(gen, pidB, "# Plan B\n\nRevised once."))
-		})
-		if credit < 200 || !after.updated.After(before.updated) || after.gate != 2 {
-			t.Fatalf("repeated re-present: credit %d, wrote %v, gate %d, want a credit of at least 200 s and a real write at gate 2",
-				credit, after.updated.After(before.updated), after.gate)
-		}
-		m.add(credit)
-
-		// 6. Owner revise 2, then the lead asks a clarification.
-		var revise2 int64
-		f.obQuiet(t, id, "owner revise 2", func() { revise2 = f.obRevise(t, id, gen, 2) })
-		before, after, credit = f.obWrite(t, id, "clarification park", 300, func() { f.crsPark(id, gen, obQuestion) })
-		if credit < 300 || after.status != "awaiting_input" {
-			t.Fatalf("clarification park: credit %d status %q, want at least 300 and awaiting_input", credit, after.status)
-		}
-		m.add(credit)
-
-		// 7. The owner answers.
-		f.obQuiet(t, id, "owner answer", func() { f.crsAnswer(id, gen, obQuestion, true) })
-
-		// 8. The lead re-presents straight from the park.
-		before, after, credit = f.obWrite(t, id, "re-present from awaiting_input", 500, func() {
-			f.obReport(t, id, obRevision(obGateReq(gen, pidC, "# Plan C\n\nRevised twice."), 2, revise2))
-		})
-		if credit < 500 || after.status != "awaiting_approval" || after.question != nil || after.gate != 3 {
-			t.Fatalf("re-present from the park: credit %d status %q question %v gate %d", credit, after.status, after.question, after.gate)
-		}
-		m.add(credit)
-
-		// 9. The owner approves, and the run starts: the final stretch is banked by SetRunRunning.
-		f.obQuiet(t, id, "owner approval", func() { f.obApprove(t, id, gen, 3) })
-		before, after, finalCredit := f.obWrite(t, id, "approval running", 600, func() {
-			f.obReport(t, id, StateRequest{State: "running", ClaimGeneration: i64(gen)})
-		})
-		if finalCredit < 600 || after.status != "running" {
-			t.Fatalf("approval: credit %d status %q, want at least 600 and running", finalCredit, after.status)
-		}
-		m.add(finalCredit)
-		// The total is B_0 plus the five gate credits; planning contributed nothing.
-		if want := obInitialPaused + m.banked; after.paused != want || m.banked < 100+200+300+500+600 {
-			t.Fatalf("budget_paused_seconds = %d, model total %d (banked %d)", after.paused, want, m.banked)
-		}
-		drive = &obDriveResult{id: id, model: m, finalCredit: finalCredit}
+		f.obDrive(t, gen)
 	})
 
 	t.Run("cross-check settle path banks the awaiting_input interval exactly", func(t *testing.T) {
@@ -622,9 +626,7 @@ func TestOwnerRevisionBankingLiveDB(t *testing.T) {
 	})
 
 	t.Run("server deadline: refused between the unbanked and banked deadlines, parks after the banked one", func(t *testing.T) {
-		if drive == nil {
-			t.Fatal("the nine-step drive did not complete, so there is no approved run to probe")
-		}
+		drive := f.obDrive(t, gen)
 		f.obAssertDeadline(t, drive.id, gen, drive.model, drive.finalCredit)
 	})
 }
