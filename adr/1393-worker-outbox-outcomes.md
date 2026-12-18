@@ -106,6 +106,16 @@ reserve the outcome is still sent unjournaled, but the answer is no longer taken
   is persisted or replayed: a restart starts with no selections, and the deferred competitor
   wrote nothing for boot replay to find. If the holder's send fails at the transport layer, the
   deferred competitor is not re-sent (the first selection wins).
+- **Retention versus cleanup (review rework).** While a selection is held, no finalize record of
+  that run and generation is retired and the run's outbox directory is not removed. Two exceptions
+  apply: the holder's own retirement, and a fresh terminal ownership answer for that exact
+  generation or a later one. A cached authority does not count. Guarded-source cleanup is a
+  separate decision. An exact released or discarded hold, read with its binding during an
+  accepted operator resolve, or a predecessor settlement's `released` answer for the same hold,
+  authorizes that one cleanup operation. That evidence is passed as an argument and kept nowhere
+  else. It does not confirm the terminal report, release the selection or permit a competing
+  send. The live recovery pass has no such evidence, so it keeps treating the generation as
+  pending until a restart clears the selection.
 - **A losing generic failure fails closed.** The permanent-failure hook, tripped by
   `reportGenericFailure`'s own batcher close, can hold the selection. The losing generic
   failure then skips both post-send custody settles, keeps the clone and guarded inventory, and
