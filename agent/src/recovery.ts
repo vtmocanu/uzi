@@ -1003,7 +1003,9 @@ function acceptedReceiptMatchesSaved(response: RecoveryReconcileResponse, saved:
 /** Issue #5162: operation-scoped authority to clean up ONE generation whose custody hold is exactly, binding-checked
  *  closed (an accepted operator resolve verdict, or a predecessor settlement that matched the hold it released). It
  *  travels only as an explicit argument and lets that one operation set a held unjournaled selection aside; it is
- *  never stored, never process-wide, and a bindingless read or a persisted settlement never constructs it. */
+ *  never stored, never process-wide, and a bindingless read or a persisted settlement never constructs it. The veto
+ *  check compares only `runId` and `generation`: exactness rests on the two construction sites, and `holdId` is
+ *  carried for diagnostics only. */
 export interface ExactCleanupAuthority { runId: string; generation: number; holdId: string }
 
 export interface RecoveryCoordinatorOptions {
@@ -7288,8 +7290,6 @@ export class RecoveryCoordinator {
     if (exact.state === "open") return no("hold_open");
     if (exact.state !== "released" && exact.state !== "discarded") return no("exact_evidence_unavailable");
     if (!OPERATOR_TERMINAL_STATUSES.has(exact.run_status)) return no("run_state_not_terminal");
-    // Issue #5162: the selection refusal sits after the exact-hold checks above and no longer refuses: a verified
-    // exact closed hold is the authority the resolve path hands to its cleanup, so the verdict holds no selection read.
     const matching = request !== undefined && receiptMatches(exact, request);
     if (track === "a1" && !matching) return no("ack_evidence_inconsistent");
     if (track === "a2" && !matching) {
