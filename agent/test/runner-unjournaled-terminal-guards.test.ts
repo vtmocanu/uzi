@@ -1190,3 +1190,162 @@ describe("inventory_prepare: a latched flight's terminal inventory preparation k
     assert.equal(seen.retentionLines, 0, "no retention line without a latch");
   });
 });
+
+// ---------------------------------------------------------------------------------------------------------------------
+// custody_settle: the guarded settle of a flight whose latch lands after the preparation's own checks (C5).
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** The step of the real settleGuardedInventory a latch lands in. `undefined` is the no-latch control. */
+type SettleLatchAt = "enumerate" | "default_branch" | "gate" | "freeze";
+
+interface SettleObservation {
+  calls: { freeze: number; capture: number };
+  keep: boolean | undefined;
+  preserve: boolean | undefined;
+  retainedAt: string | undefined;
+  retentionLines: number;
+  heldDeferredCapture: string | undefined;
+}
+
+const FROZEN = { captureId: "cap-5162" };
+
+/**
+ * One real `execute(claim)` whose executor runs the flight's own `prepareTerminalInventory`, whose quiesce and transfer
+ * are stubbed (armed calls only) so it reaches the REAL `settleGuardedInventory` and its `settleRemaining` body. Only the
+ * settle's collaborators are touched: the owed-candidate enumeration, the default-branch lookup and the refusal gate hold
+ * on a gate (then pass through to the real call), and `freezeInventory` and the archive capture are counted stubs. The
+ * step named by `latchAt` holds while the latch lands, as the permanent-failure hook's refused answer does while
+ * reportGenericFailure's preparation is awaiting. `latchAt` undefined is the no-latch control; `deferCapture` makes the
+ * terminal held-eligible, so the settle freezes and remembers the record instead of capturing it.
+ */
+async function settleInventory(latchAt: SettleLatchAt | undefined, opts: { deferCapture?: boolean } = {}): Promise<SettleObservation> {
+  const rec = recordingLogger();
+  const calls = { freeze: 0, capture: 0 };
+  const gate = stepGate();
+  let armed = false;
+  let flightOf!: () => LiveFlight;
+  let observed: Omit<SettleObservation, "retentionLines"> | undefined;
+  const s = await scene({
+    log: rec.logger,
+    runner: { checkpointIntervalMs: 0 },
+    executor: {
+      run: async ctx => {
+        const f = flightOf() as PrepareFlight & { heldDeferredCapture?: string; owedDefaultBranch?: string };
+        // A continuing switch generation: the terminal boundary closes the flag, so a close is observable.
+        s.claim.inventory_guarded = true;
+        f.keepGuardedInventoryOpen = true;
+        // The default-branch lookup only runs inside the settle when the claim names no default branch; the flight's
+        // own memoized owed default branch keeps the earlier owed-context setup off that lookup.
+        f.owedDefaultBranch = "main";
+        s.claim.repo.default_branch = latchAt === "default_branch" ? "" : "main";
+        armed = true;
+        const preparing = f.prepareTerminalInventory();
+        if (latchAt !== undefined) {
+          await gate.entered;
+          f.terminalUnresolved = latch();
+          gate.release();
+        }
+        await preparing;
+        armed = false;
+        observed = { calls: { ...calls }, keep: f.keepGuardedInventoryOpen, preserve: f.preserveRecoveryClone,
+          retainedAt: f.terminalUnresolved?.retainedAt, heldDeferredCapture: f.heldDeferredCapture };
+        // Hand the rest of the run back to an ordinary unlatched, unguarded flight.
+        f.terminalUnresolved = undefined;
+        f.keepGuardedInventoryOpen = false;
+        f.preserveRecoveryClone = false;
+        f.preserveSession = false;
+        f.heldDeferredCapture = undefined;
+        s.claim.inventory_guarded = false;
+        return new StubExecutor(nullLogger()).run(ctx);
+      },
+    },
+  });
+  flightOf = trackFlight(s.run);
+  const m = methods(s.run);
+  const quiesce = m["quiesceRun"]!.bind(s.run);
+  mock.method(m, "quiesceRun", async (...a: unknown[]) => {
+    if (!armed || (a[2] as { site?: string }).site !== "terminal_retire") return quiesce(...a);
+    return { outcome: QUIESCED, blocked: false };
+  });
+  const transfer = m["transferRestorePointToTrustedBare"]!.bind(s.run);
+  mock.method(m, "transferRestorePointToTrustedBare", async (...a: unknown[]) => armed ? "a".repeat(40) : transfer(...a));
+  if (opts.deferCapture === true) mock.method(m, "heldEligibleTerminal", () => true);
+  // Hold the named step, then run the real collaborator.
+  const holding = (target: Record<string, (...a: unknown[]) => unknown>, name: string, step: SettleLatchAt): void => {
+    const real = target[name]!.bind(target);
+    mock.method(target, name, async (...a: unknown[]) => {
+      if (armed && latchAt === step) await gate.pass();
+      return real(...a);
+    });
+  };
+  const inner = s.run as unknown as { git: Record<string, (...a: unknown[]) => unknown>; recovery: Record<string, (...a: unknown[]) => unknown> };
+  holding(inner.git, "enumerateOwedCandidates", "enumerate");
+  holding(inner.git, "defaultBranchName", "default_branch");
+  holding(m, "refusalGateInAuthority", "gate");
+  mock.method(inner.recovery, "freezeInventory", async () => {
+    calls.freeze++;
+    if (latchAt === "freeze") await gate.pass();
+    return FROZEN;
+  });
+  mock.method(m, "captureFrozenInventory", async () => { calls.capture++; });
+  await s.run.execute(s.claim);
+  assert.ok(observed, "the executor ran the preparation");
+  const retentionLines = (rec.lines as Array<Record<string, unknown>>)
+    .filter(l => l["level"] === "info" && l["msg"] === "terminal report unresolved; retaining the clone and custody" && l["site"] === "custody_settle").length;
+  return { ...observed, retentionLines };
+}
+
+describe("custody_settle: a latch that lands inside the guarded settle freezes and captures nothing (issue #5162, C5)", () => {
+  // The preparation's own checks (entry, after the quiesce, after the transfer) end before the guarded settle. The settle
+  // awaits the owed-candidate enumeration, the exact-generation inspection, the default-branch lookup and the refusal gate
+  // before its freeze, so a refusal that lands in that window is caught by the check just before the freeze; one that lands
+  // during the freeze itself is caught by the check just before the capture.
+  const HELD: Record<"enumerate" | "default_branch" | "gate", string> = {
+    enumerate: "owed-candidate enumeration",
+    default_branch: "default-branch lookup",
+    gate: "refusal gate",
+  };
+  for (const latchAt of ["enumerate", "default_branch", "gate"] as const) {
+    it(`custody_settle (freeze): a latch that lands while the ${HELD[latchAt]} is held never freezes or captures, keeps the guarded inventory open and retains at custody_settle`, async () => {
+      const seen = await settleInventory(latchAt);
+      assert.deepEqual(seen.calls, { freeze: 0, capture: 0 }, "neither the freeze nor the capture ran behind the latch");
+      assert.equal(seen.keep, true, "the guarded inventory stays open");
+      assert.equal(seen.preserve, true, "the clone is preserved");
+      assert.equal(seen.retainedAt, "custody_settle");
+      assert.equal(seen.retentionLines, 1, "one info line names the custody_settle site");
+    });
+  }
+
+  it("custody_settle (freeze): a latch that lands while freezeInventory is held leaves the frozen record uncaptured, keeps the guarded inventory open and retains at custody_settle", async () => {
+    const seen = await settleInventory("freeze");
+    assert.deepEqual(seen.calls, { freeze: 1, capture: 0 }, "the freeze was already in flight; the capture never ran");
+    assert.equal(seen.keep, true, "the guarded inventory stays open");
+    assert.equal(seen.preserve, true, "the clone is preserved");
+    assert.equal(seen.retainedAt, "custody_settle");
+    assert.equal(seen.retentionLines, 1, "one info line names the custody_settle site");
+  });
+
+  it("custody_settle (freeze): a latch that lands while freezeInventory is held does not remember the frozen record for a deferred capture", async () => {
+    const seen = await settleInventory("freeze", { deferCapture: true });
+    assert.deepEqual(seen.calls, { freeze: 1, capture: 0 });
+    assert.equal(seen.heldDeferredCapture, undefined, "the record is not remembered for the held-publication capture");
+    assert.equal(seen.keep, true);
+    assert.equal(seen.preserve, true);
+    assert.equal(seen.retainedAt, "custody_settle");
+  });
+
+  it("custody_settle (freeze): without the latch the settle freezes, captures and leaves the guarded inventory flag closed (control)", async () => {
+    const seen = await settleInventory(undefined);
+    assert.deepEqual(seen.calls, { freeze: 1, capture: 1 }, "the unlatched settle reached the freeze and the capture");
+    assert.equal(seen.keep, false, "the terminal boundary closed the flag");
+    assert.equal(seen.retainedAt, undefined);
+    assert.equal(seen.retentionLines, 0, "no retention line without a latch");
+  });
+
+  it("custody_settle (freeze): without the latch a held-eligible terminal freezes and remembers the record for the deferred capture (control)", async () => {
+    const seen = await settleInventory(undefined, { deferCapture: true });
+    assert.deepEqual(seen.calls, { freeze: 1, capture: 0 }, "the capture is deferred, not run");
+    assert.equal(seen.heldDeferredCapture, FROZEN.captureId, "the frozen record is remembered for the held-publication capture");
+    assert.equal(seen.retainedAt, undefined);
+  });
+});

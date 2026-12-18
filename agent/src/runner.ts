@@ -15514,8 +15514,9 @@ export class RunRunner {
         if (flight.iterationParkState !== "none") return;
         // Issue #5162: the permanent-failure hook can latch a refused unjournaled terminal while this preparation is
         // already awaiting (reportGenericFailure calls it before its own install). A latched flight keeps its guarded
-        // inventory open, so the check repeats after each await that can span the latch: at entry, after the quiesce
-        // (before it clears `keepGuardedInventoryOpen`) and after the transfer (before the freeze).
+        // inventory open, so this closure checks at entry, after the quiesce (before it clears
+        // `keepGuardedInventoryOpen`) and after the transfer; settleGuardedInventory checks again before its freeze
+        // and before its capture.
         if (flight.terminalUnresolved !== undefined) { this.retainUnresolvedTerminal(flight, "inventory_prepare"); return; }
         if (pending?.status === "cancelled") this.observeCancellation(flight);
         if (!MaintenanceBudget.current() && flight.cancellationBudget) {
@@ -22079,16 +22080,24 @@ export class RunRunner {
           flight.runLog.warn("recovery: refusal release gate ineligible; no freeze, custody retained", { reason: gate.reason });
           return;
         }
+        const defaultBranch = claim.repo.default_branch?.trim() || await this.git.defaultBranchName(barePath) || "main";
+        // Issue #5162: a refusal can latch `terminalUnresolved` at any await above (the permanent-failure hook's answer
+        // arrives while this settle is running), so a latched flight freezes nothing; no await sits between this check
+        // and the freeze call.
+        if (flight.terminalUnresolved !== undefined) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
         const record = await this.recovery.freezeInventory({
           context, currentSha, originalSourceSha, locallyQuiescent, repoId: claim.repo.id,
           heldPolicy: this.frozenHeldPolicy(flight),
           onCancellationObserved: () => this.observeCancellation(flight),
-          defaultBranch: claim.repo.default_branch?.trim() || await this.git.defaultBranchName(barePath) || "main",
+          defaultBranch,
           ...(publication && retained.kind === "updated" && !flight.preserveRecoveryClone && !candidates.length
             ? { settledEvidence: "publication" as const } : {}),
         });
         MaintenanceBudget.current()?.check();
         if (!record) { flight.preserveRecoveryClone = true; return; }
+        // Issue #5162: the same check after the freeze (the latch can land while it runs). The frozen record stays
+        // uncaptured and unremembered, and the clone is retained.
+        if (flight.terminalUnresolved !== undefined) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
         if (opts.deferCapture === true) {
           flight.heldDeferredCapture = record.captureId;
           flight.runLog.info("recovery: archive capture deferred for held publication", {
