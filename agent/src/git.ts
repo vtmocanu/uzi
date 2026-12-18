@@ -8257,9 +8257,9 @@ export class GitCache {
    * `claim.run_id`; nothing here knows about sessions. `runId` undefined ⇒ never owned ⇒
    * today's behaviour, which keeps the no-runId test call sites compiling.
    *
-   * PRD #1030 M3 — `resume` is a SEPARATE additional signal the runner threads from
-   * `claim.session_id != null` (a resume, not a fresh first attempt). It is NOT the runId
-   * ownership anchor and does not affect the ownedHere legs. It relaxes ONLY the
+   * PRD #1030 M3 — `resume` is the runner's continuation hint, including claims
+   * restarting after a planning wall park. Checkpoint ownership is verified separately,
+   * and the hint does not affect the ownedHere legs. It relaxes ONLY the
    * cross-worker checkpoint-adoption rule on the not-ownedHere leg: on a resume with NO
    * `origin/<branch>` (an unpushed branch), a mirrored checkpoint that shares history with
    * the default is adopted with no strict-descendant test against the current default, which

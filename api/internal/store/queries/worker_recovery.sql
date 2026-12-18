@@ -140,6 +140,7 @@ WITH candidates AS MATERIALIZED (
   -- Issue #4838: nor may it revive a publication_forge_auth_rejected hold the owner Resumed (queued,
   -- same worker and generation): the fence holds until the next claim moves claim_generation.
   AND NOT (r.publication_auth_hold_generation IS NOT NULL AND r.publication_auth_hold_generation = r.claim_generation)
+  AND NOT (r.planning_wall_generation IS NOT NULL AND r.planning_wall_generation = r.claim_generation)
   AND (r.policy_outcome_id IS NULL OR r.policy_resolved_at IS NOT NULL)
   AND r.worker_id = @worker_id
   AND r.status = 'queued'
@@ -280,6 +281,7 @@ WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AN
   -- Issue #4838: nor may it revive a publication_forge_auth_rejected hold the owner Resumed (queued,
   -- same worker and generation): the fence holds until the next claim moves claim_generation.
   AND NOT (r.publication_auth_hold_generation IS NOT NULL AND r.publication_auth_hold_generation = r.claim_generation)
+  AND NOT (r.planning_wall_generation IS NOT NULL AND r.planning_wall_generation = r.claim_generation)
   AND (r.policy_outcome_id IS NULL OR r.policy_resolved_at IS NOT NULL)
   AND r.worker_id = @worker_id
   AND r.status = 'queued'

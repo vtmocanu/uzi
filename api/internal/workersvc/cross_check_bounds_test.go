@@ -271,9 +271,15 @@ func TestMarshalCrossCheckClaimLeadKindEnvelopeEdges(t *testing.T) {
 			if tc.comments {
 				p.IssueComments = issueCommentsFixture()
 			}
-			raw, err := MarshalCrossCheckClaim(p)
+			raw, omitted, err := MarshalCrossCheckClaimReport(p)
 			if err != nil {
 				t.Fatalf("admitted claim refused: %v", err)
+			}
+			if omitted == tc.wantKey {
+				t.Fatalf("size omission reported=%v with lead_kind delivered=%v", omitted, tc.wantKey)
+			}
+			if plain, err := MarshalCrossCheckClaim(p); err != nil || string(plain) != string(raw) {
+				t.Fatalf("wrapper bytes differ from the reporting marshal: %v", err)
 			}
 			s := string(raw)
 			if has := strings.Contains(s, `"lead_kind":"self_improve"`); has != tc.wantKey {
@@ -314,9 +320,12 @@ func TestMarshalCrossCheckClaimLeadKindWithOwnerSteering(t *testing.T) {
 			if err != nil {
 				t.Fatalf("steered claim without lead_kind refused: %v", err)
 			}
-			got, err := MarshalCrossCheckClaim(tagged)
+			got, omitted, err := MarshalCrossCheckClaimReport(tagged)
 			if err != nil {
 				t.Fatalf("steered claim with lead_kind refused: %v", err)
+			}
+			if !omitted {
+				t.Fatal("a size-dropped lead_kind under accepted steering was not reported")
 			}
 			s := string(got)
 			if !strings.Contains(s, "cross_check_owner_steering") || strings.Contains(s, `"lead_kind"`) {
@@ -335,9 +344,12 @@ func TestMarshalCrossCheckClaimLeadKindWithOwnerSteering(t *testing.T) {
 		p := leadKindPlan(t, n)
 		p.CrossCheck.LeadKind = runkind.SelfImprove
 		p.CrossCheckOwnerSteering = steeringFor(snapshot)
-		raw, err := MarshalCrossCheckClaim(p)
+		raw, omitted, err := MarshalCrossCheckClaimReport(p)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if omitted {
+			t.Fatal("an attached lead_kind was reported as omitted")
 		}
 		s := string(raw)
 		if !strings.Contains(s, `"lead_kind":"self_improve"`) || !strings.Contains(s, "cross_check_owner_steering") {
@@ -376,15 +388,29 @@ func TestMarshalCrossCheckClaimLeadKindSemanticOverTwoMiB(t *testing.T) {
 	p := semanticEnvelopeFixture(t)
 	padEnvelopeTo(t, p, 3<<20)
 	p.CrossCheck.LeadKind = runkind.SelfImprove
-	raw, err := MarshalCrossCheckClaim(p)
+	raw, omitted, err := MarshalCrossCheckClaimReport(p)
 	if err != nil {
 		t.Fatalf("semantic claim over 2 MiB refused: %v", err)
+	}
+	if omitted {
+		t.Fatal("an attached semantic lead_kind was reported as omitted")
 	}
 	if !strings.Contains(string(raw), `"lead_kind":"self_improve"`) {
 		t.Fatal("semantic claim lost lead_kind")
 	}
 	if want := 3<<20 + leadKindWireBytes + 1; len(raw) != want {
 		t.Fatalf("semantic claim is %d bytes, want %d", len(raw), want)
+	}
+	// At the semantic limit the field is dropped for size like any other claim, and reported.
+	q := semanticEnvelopeFixture(t)
+	padEnvelopeTo(t, q, (64<<20)-leadKindWireBytes)
+	q.CrossCheck.LeadKind = runkind.SelfImprove
+	raw, omitted, err = MarshalCrossCheckClaimReport(q)
+	if err != nil {
+		t.Fatalf("semantic claim at the limit edge refused: %v", err)
+	}
+	if !omitted || strings.Contains(string(raw), `"lead_kind"`) {
+		t.Fatalf("semantic size omission: reported=%v", omitted)
 	}
 }
 
@@ -398,19 +424,27 @@ func TestMarshalCrossCheckClaimLeadKindLeavesCallerPayloadUnchanged(t *testing.T
 		leadKind string
 		wantErr  bool
 		wantKey  bool
+		omitted  bool
 	}{
-		{"delivered", 100000, runkind.SelfImprove, false, true},
-		{"dropped", limit - leadKindWireBytes, runkind.SelfImprove, false, false},
-		{"refused over the limit", limit, runkind.SelfImprove, true, false},
-		{"refused by the field guard", 100000, runkind.Issue, true, false},
+		{"delivered", 100000, runkind.SelfImprove, false, true, false},
+		{"dropped", limit - leadKindWireBytes, runkind.SelfImprove, false, false, true},
+		{"absent", limit - leadKindWireBytes, "", false, false, false},
+		{"refused over the limit", limit, runkind.SelfImprove, true, false, false},
+		{"refused by the field guard", 100000, runkind.Issue, true, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := leadKindPlan(t, tc.n)
 			p.CrossCheck.LeadKind = tc.leadKind
 			input, want := p.CrossCheck, *p.CrossCheck
-			raw, err := MarshalCrossCheckClaim(p)
+			raw, omitted, err := MarshalCrossCheckClaimReport(p)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err=%v, wantErr=%v", err, tc.wantErr)
+			}
+			if omitted != tc.omitted {
+				t.Fatalf("size omission reported=%v, want %v", omitted, tc.omitted)
+			}
+			if err != nil && (raw != nil || !errors.Is(err, ErrCrossCheckRefused)) {
+				t.Fatalf("refusal leaked bytes or changed class: %v", err)
 			}
 			if err == nil && strings.Contains(string(raw), `"lead_kind"`) != tc.wantKey {
 				t.Fatalf("lead_kind in output = %v, want %v", !tc.wantKey, tc.wantKey)
@@ -419,5 +453,29 @@ func TestMarshalCrossCheckClaimLeadKindLeavesCallerPayloadUnchanged(t *testing.T
 				t.Fatal("marshal changed the caller's CrossCheck")
 			}
 		})
+	}
+}
+
+// The claim is marshalled for validation (claim assembly and the cross-check claim guard) as well
+// as for the response, so the marshal itself must never log, even when it drops lead_kind for
+// size (#5184). Each call is captured on its own and every record, at any level, counts.
+func TestMarshalCrossCheckClaimLeadKindOmissionEmitsNoDiagnostic(t *testing.T) {
+	p := leadKindPlan(t, crossCheckEnvelopeBytes-leadKindWireBytes)
+	p.CrossCheck.LeadKind = runkind.SelfImprove
+	capture := installCapture(t)
+	raw, err := MarshalCrossCheckClaim(p)
+	if recs := capture.snapshot(); len(recs) != 0 {
+		t.Fatalf("validation marshal logged %d record(s), first %q", len(recs), recs[0].msg)
+	}
+	if err != nil || strings.Contains(string(raw), `"lead_kind"`) {
+		t.Fatalf("fixture must drop lead_kind for size: %v", err)
+	}
+	capture = installCapture(t)
+	_, omitted, err := MarshalCrossCheckClaimReport(p)
+	if recs := capture.snapshot(); len(recs) != 0 {
+		t.Fatalf("reporting marshal logged %d record(s), first %q", len(recs), recs[0].msg)
+	}
+	if err != nil || !omitted {
+		t.Fatalf("size omission not reported: omitted=%v err=%v", omitted, err)
 	}
 }

@@ -449,9 +449,9 @@ export interface RunContext {
   /** issue #222: this run was picked up again (a resume), so the runner clone was rebuilt
    *  on this claim (wiped and re-seeded; on a Docker-wired worker, issue #1783 M2, seeded at a
    *  fresh attempt path with the predecessor retained out of reach), so any uncaptured
-   *  local-only work an earlier attempt left in its tree is not here. Set by the RUNNER from the raw `claim.session_id` (a run that executed before
-   *  reported one) — the same discriminator the reseed feed-status uses, read raw so a
-   *  dropped-transcript resume still counts. Forwarded to the FIRST implement prompt so the
+   *  local-only work an earlier attempt left in its tree is not here. The runner uses
+   *  the same prior-execution evidence as the reseed notice: the raw claim's session
+   *  id or its planning-wall restart flag. Forwarded to the FIRST implement prompt so the
    *  lead is warned before a queued follow-up written against the destroyed tree arrives.
    *  Optional; absent ⇒ false (the stub executor and older callers ignore it). */
   resumed?: boolean;
@@ -484,6 +484,8 @@ export interface RunContext {
    *  by the existing open_question_id re-park, and "awaiting_followup" collapses to "implementing"
    *  server-side. Absent/other ⇒ today's behaviour. */
   resumePhase?: string;
+  /** The claim dropped the planning conversation and the runner reported why. */
+  planningWallFresh?: boolean;
   /** PRD #209 (D4 row 2): this run's plan was supplied EXTERNALLY by the user at create
    *  time (claim plan_source='seeded'), not produced by a Phase-1 planning turn. Set by
    *  the runner. Two effects: it relaxes the pre-approved skip so it fires with NO SDK
@@ -821,7 +823,7 @@ export interface RunContext {
    * Absent on the stub/test executors ⇒ a wall trip has no seam and the executor falls back to the
    * legacy behaviour (the caller treats the absent seam as "no park").
    */
-  parkForWall?(at: { completedCount: number; total?: number }): Promise<WallParkOutcome>;
+  parkForWall?(at: { completedCount: number; total?: number; laneUnsettled?: boolean }): Promise<WallParkOutcome>;
   /** Iteration exhaustion sink: every outcome stops the flight, including refusals and unknown ACKs. */
   parkForIteration?(at: { iterationCount: number; maxIterations: number }): Promise<IterationParkOutcome>;
   /**
@@ -839,6 +841,14 @@ export interface RunContext {
    * executors ⇒ inert.
    */
   clearWallMode?(): void;
+  /**
+   * Issue #5155: true when a held-state credential switch is pending for this claim (steering's
+   * pendingCredentialSwitchOp for the flight's own generation). The Claude planning turn reads it after a
+   * REFUSED wall park, before re-driving, so a switch that landed during the park round-trip is served
+   * first instead of re-driving a turn on the old credential. Absent on the stub/test executors => no
+   * pending switch is ever reported.
+   */
+  credentialSwitchPending?(): boolean;
   /**
    * PRD #1190 rework (N2): register a RE-ARMABLE interrupt (steering.onPauseNow) the steering
    * channel invokes on EVERY `now` pause, so a second `now` after a declined park still drops the
@@ -970,7 +980,7 @@ export interface RunContext {
    *  live refusals retain clone and HOME because they prove no covering handoff. Other callers
    *  retain their legacy routing. The runner's proof and custody guards determine cleanup,
    *  so a declined hold must not be described as a confirmed park. */
-  enterCompletionHold?(reason: string, options?: { allowDegradedCapture?: boolean }): Promise<boolean>;
+  enterCompletionHold?(reason: string, options?: { allowDegradedCapture?: boolean; laneUnsettled?: boolean }): Promise<boolean>;
   /** PRD #1226 M5 (D6): the completion-question LIVE window. Called at the completion-STALL point
    *  or on an eligible lead request with authoritative unmet milestones, instead of routing straight to the
    *  hold. Authors a completion-interlock question (reports `awaiting_input` marked
@@ -1133,6 +1143,12 @@ export interface ExecutorResult {
    *  retires the clone while preserving the HOME. Absent on every normal completion and on a give-up
    *  (which CONTINUES the run). StubExecutor never sets it. */
   switchReleased?: boolean;
+  /** Issue #5155: set together with `walled` or `completionHeld` when the run-end join of the guarded
+   *  command lane failed after a PLANNING stop. The stop is kept (the result is returned instead of the
+   *  join failure being rethrown) and the runner then treats the lane's commands as unsettled: it records
+   *  the settlement receipt as failed and keeps the guarded inventory open, so the retained clone and
+   *  session are never declared quiescent on the strength of this flight. Claude only; Codex never sets it. */
+  laneUnsettled?: boolean;
 }
 
 /**

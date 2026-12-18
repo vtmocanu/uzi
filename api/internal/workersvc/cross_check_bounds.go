@@ -116,9 +116,19 @@ func ValidateCrossCheckClaim(payload *ClaimPayload) error {
 // bytes. The checker limit counts HTML escaping and applies without a marker. For a
 // checker claim, the optional issue comments and lead_kind ride along only when the result
 // still fits under the limit, and the owner steering only within its own growth bound.
+// The validation callers use this form; only the response path needs the omission report.
 func MarshalCrossCheckClaim(payload *ClaimPayload) ([]byte, error) {
+	raw, _, err := MarshalCrossCheckClaimReport(payload)
+	return raw, err
+}
+
+// MarshalCrossCheckClaimReport is MarshalCrossCheckClaim plus whether a requested lead_kind was
+// left off because the claim carrying it encoded at or above the envelope limit. It never logs:
+// the claim is marshalled for validation as well as for the response, so only the response
+// path reports the omission (#5184). Every error return carries false.
+func MarshalCrossCheckClaimReport(payload *ClaimPayload) ([]byte, bool, error) {
 	if err := ValidateCrossCheckClaim(payload); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// For a checker claim the envelope limit is evaluated on the payload WITHOUT the steering
 	// field, the issue comments or lead_kind, so a claim's accept/refuse decision never depends on
@@ -136,6 +146,7 @@ func MarshalCrossCheckClaim(payload *ClaimPayload) ([]byte, error) {
 	cp.CrossCheckOwnerSteering = nil
 	var checkerInput *ClaimPlanCrossCheck
 	leadKind := ""
+	leadKindOmitted := false
 	if payload.Kind == runkind.CrossCheck {
 		// Only a checker claim decides whether its comments fit; ordinary claims keep them as before.
 		cp.IssueComments = nil
@@ -148,9 +159,9 @@ func MarshalCrossCheckClaim(payload *ClaimPayload) ([]byte, error) {
 	raw, err := json.Marshal(&cp)
 	if err != nil {
 		if payload.Kind == runkind.CrossCheck {
-			return nil, ErrCrossCheckRefused
+			return nil, false, ErrCrossCheckRefused
 		}
-		return nil, err
+		return nil, false, err
 	}
 	if payload.Kind == runkind.CrossCheck {
 		limit := crossCheckEnvelopeBytes
@@ -159,7 +170,7 @@ func MarshalCrossCheckClaim(payload *ClaimPayload) ([]byte, error) {
 			limit = 64 << 20
 		}
 		if len(raw) >= limit {
-			return nil, ErrCrossCheckRefused
+			return nil, false, ErrCrossCheckRefused
 		}
 		withComments := false
 		if comments != nil {
@@ -174,10 +185,18 @@ func MarshalCrossCheckClaim(payload *ClaimPayload) ([]byte, error) {
 			if withComments {
 				cp.IssueComments = comments
 			}
-			if wl, err := json.Marshal(&cp); err == nil && len(wl) < limit {
+			wl, err := json.Marshal(&cp)
+			switch {
+			case err == nil && len(wl) < limit:
 				raw = wl
-			} else {
-				// Not attached: clear it again so the steering marshal below stays without it.
+			case err == nil:
+				// Too large: not attached. Clear it again so the steering marshal below stays
+				// without it, and report the size omission to the caller.
+				checkerInput.LeadKind = ""
+				leadKindOmitted = true
+			default:
+				// Not attached on an encode error either (unreachable: the same struct already
+				// encoded without this plain string field). Same fallback, but not a size omission.
 				checkerInput.LeadKind = ""
 			}
 			cp.IssueComments = nil
@@ -191,12 +210,12 @@ func MarshalCrossCheckClaim(payload *ClaimPayload) ([]byte, error) {
 			}
 			with, err := json.Marshal(&cp)
 			if err != nil || len(with)-len(raw) > ownerSteeringWireMaxBytes {
-				return nil, ErrCrossCheckRefused
+				return nil, false, ErrCrossCheckRefused
 			}
 			raw = with
 		}
 	}
-	return append(raw, '\n'), nil
+	return append(raw, '\n'), leadKindOmitted, nil
 }
 
 // Preserve a successful mint's identity when a later checker guard refuses the

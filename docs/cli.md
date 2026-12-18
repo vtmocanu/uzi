@@ -483,12 +483,15 @@ A few worth knowing:
   (`-m`/`--message`, or piped on stdin). Revisions are capped by the run's
   revision limit, and an exhausted limit — or a run that has already finished —
   is a 409 (exit 5).
+  Both workers suspend the local run wall for owner revisions. See
+  [Wall time for owner plan revisions](./run-health.md#wall-time-for-owner-plan-revisions)
+  for server accounting and Codex deadlines.
 - **When plan-revision provider retries expire**, the original plan stays at
   the gate and feedback remains pending. Use ordinary `run revise` bound with
-  `--expected-gate-revision` for a new, normally charged revision if the cap
-  permits. At the cap, use `run cancel` or source-bound `run reject`, then
-  dispatch a new run for further changes. Approval and follow-up cannot resume
-  the expired wait. See [plan-revision recovery](./run-recovery.md#when-plan-revision-retries-expire)
+  `--expected-gate-revision` for a new revision if the cap permits. It uses
+  one revision from the cap. At the cap, use `run cancel` or source-bound
+  `run reject`, then dispatch a new run for further changes. Approval and
+  follow-up cannot resume the expired wait. See [plan-revision recovery](./run-recovery.md#when-plan-revision-retries-expire)
   for retry and reclaim limits.
 - **`run approve|reject|revise` bind to a plan-gate revision.** Every plan
   presented at the gate has a revision number, exposed as `gate_revision`
@@ -620,6 +623,9 @@ A few worth knowing:
   that uses it up (`paused`, `hold_reason: budget_exhausted`), and extend adds
   the time to such a parked task and resumes it. No server deadline is
   reported for an interactive run, so none is printed.
+  After a confirmed Claude planning wall park, extending an unapproved run
+  starts a fresh conversation on the next claim. See
+  [Claude planning at the time limit](./run-health.md#claude-planning-at-the-time-limit).
   `--by` is limited per request by the admin's maximum per extension
   (default 16h), not per run: you may extend the same run repeatedly, and
   each extension is an audited action. A request above that maximum, a
@@ -659,7 +665,11 @@ A few worth knowing:
   remaining budget (the clock stopped while paused, so resuming does not
   reset it). The claim then continues the same SDK session if that worker
   is still alive, or recovers the branch from the checkpoint and re-plans
-  the remaining milestones if it's gone. It also resumes an owner-held
+  the remaining milestones if it's gone. If a Claude planning wall park is
+  confirmed and the run has time left and no approved plan, `run resume`
+  starts a fresh conversation on the next claim. See
+  [Claude planning at the time limit](./run-health.md#claude-planning-at-the-time-limit).
+  It also resumes an owner-held
   `recovery_wait` / `forge_unreachable` run whose retry is explicitly NULL:
   `uzi run resume <id>` queues one bounded ordinary attempt, preserving the
   saturated lifetime forge count, custody, cooldown, unrelated grants and
