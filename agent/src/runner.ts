@@ -22131,6 +22131,9 @@ export class RunRunner {
     MaintenanceBudget.current()?.check();
     await this.bootstrapRemediationRestrictions(flight, undefined, undefined, signal);
     MaintenanceBudget.current()?.check();
+    // Issue #5162: a refusal can latch `terminalUnresolved` during the bootstrap await above, so a latched flight neither
+    // captures nor operates the frozen record; no await sits between this check and the capture/operate call below.
+    if (flight.terminalUnresolved !== undefined) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
     const barePath = flight.barePath!;
     const input = {
       onArchiveAccepted: (accepted: RecoveryRecord) => this.archiveAccepted(flight, accepted),

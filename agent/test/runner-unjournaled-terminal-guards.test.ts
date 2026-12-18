@@ -1195,11 +1195,17 @@ describe("inventory_prepare: a latched flight's terminal inventory preparation k
 // custody_settle: the guarded settle of a flight whose latch lands after the preparation's own checks (C5).
 // ---------------------------------------------------------------------------------------------------------------------
 
-/** The step of the real settleGuardedInventory a latch lands in. `undefined` is the no-latch control. */
-type SettleLatchAt = "enumerate" | "default_branch" | "gate" | "freeze";
+/**
+ * The step of the real settleGuardedInventory a latch lands in. `undefined` is the no-latch control. `capture_bootstrap`
+ * is the bootstrapRemediationRestrictions await inside the real captureFrozenInventory (it needs `realCapture`).
+ */
+type SettleLatchAt = "enumerate" | "default_branch" | "gate" | "freeze" | "capture_bootstrap";
 
 interface SettleObservation {
+  /** `capture` counts entries into captureFrozenInventory, whether it is a stub or the real method. */
   calls: { freeze: number; capture: number };
+  /** The archive entry points the real captureFrozenInventory reaches; always zero while it is stubbed whole. */
+  archive: { captureAndUpload: number; operateFrozenInventory: number };
   keep: boolean | undefined;
   preserve: boolean | undefined;
   retainedAt: string | undefined;
@@ -1216,11 +1222,19 @@ const FROZEN = { captureId: "cap-5162" };
  * on a gate (then pass through to the real call), and `freezeInventory` and the archive capture are counted stubs. The
  * step named by `latchAt` holds while the latch lands, as the permanent-failure hook's refused answer does while
  * reportGenericFailure's preparation is awaiting. `latchAt` undefined is the no-latch control; `deferCapture` makes the
- * terminal held-eligible, so the settle freezes and remembers the record instead of capturing it.
+ * terminal held-eligible, so the settle freezes and remembers the record instead of capturing it. `realCapture` lets the
+ * REAL captureFrozenInventory run on the frozen record (entries still counted) and stubs only the two archive entry points
+ * it can reach, `recovery.captureAndUpload` and `recovery.operateFrozenInventory`, as counted stubs; the
+ * `capture_bootstrap` step then holds the capture's OWN bootstrapRemediationRestrictions call (the settle's earlier call,
+ * made before the freeze, passes through), so the latch lands inside the capture.
  */
-async function settleInventory(latchAt: SettleLatchAt | undefined, opts: { deferCapture?: boolean } = {}): Promise<SettleObservation> {
+async function settleInventory(
+  latchAt: SettleLatchAt | undefined, opts: { deferCapture?: boolean; realCapture?: boolean } = {},
+): Promise<SettleObservation> {
+  assert.ok(latchAt !== "capture_bootstrap" || opts.realCapture === true, "capture_bootstrap needs the real capture");
   const rec = recordingLogger();
   const calls = { freeze: 0, capture: 0 };
+  const archive = { captureAndUpload: 0, operateFrozenInventory: 0 };
   const gate = stepGate();
   let armed = false;
   let flightOf!: () => LiveFlight;
@@ -1247,7 +1261,7 @@ async function settleInventory(latchAt: SettleLatchAt | undefined, opts: { defer
         }
         await preparing;
         armed = false;
-        observed = { calls: { ...calls }, keep: f.keepGuardedInventoryOpen, preserve: f.preserveRecoveryClone,
+        observed = { calls: { ...calls }, archive: { ...archive }, keep: f.keepGuardedInventoryOpen, preserve: f.preserveRecoveryClone,
           retainedAt: f.terminalUnresolved?.retainedAt, heldDeferredCapture: f.heldDeferredCapture };
         // Hand the rest of the run back to an ordinary unlatched, unguarded flight.
         f.terminalUnresolved = undefined;
@@ -1287,7 +1301,20 @@ async function settleInventory(latchAt: SettleLatchAt | undefined, opts: { defer
     if (latchAt === "freeze") await gate.pass();
     return FROZEN;
   });
-  mock.method(m, "captureFrozenInventory", async () => { calls.capture++; });
+  if (opts.realCapture === true) {
+    const capture = m["captureFrozenInventory"]!.bind(s.run);
+    mock.method(m, "captureFrozenInventory", (...a: unknown[]) => { calls.capture++; return capture(...a); });
+    // The settle's own bootstrap (before the freeze) passes through; the one made inside the entered capture is held.
+    const bootstrap = m["bootstrapRemediationRestrictions"]!.bind(s.run);
+    mock.method(m, "bootstrapRemediationRestrictions", async (...a: unknown[]) => {
+      if (armed && latchAt === "capture_bootstrap" && calls.freeze > 0 && calls.capture > 0) await gate.pass();
+      return bootstrap(...a);
+    });
+    // A benign non-uploaded outcome: the capture tail only marks the clone preserved, with no cleanup or notice side effect.
+    const outcome = (): unknown => ({ state: "needs_action", captureId: FROZEN.captureId, reason: "guard fixture" });
+    mock.method(inner.recovery, "captureAndUpload", async () => { archive.captureAndUpload++; return outcome(); });
+    mock.method(inner.recovery, "operateFrozenInventory", async () => { archive.operateFrozenInventory++; return outcome(); });
+  } else mock.method(m, "captureFrozenInventory", async () => { calls.capture++; });
   await s.run.execute(s.claim);
   assert.ok(observed, "the executor ran the preparation");
   const retentionLines = (rec.lines as Array<Record<string, unknown>>)
@@ -1296,10 +1323,12 @@ async function settleInventory(latchAt: SettleLatchAt | undefined, opts: { defer
 }
 
 describe("custody_settle: a latch that lands inside the guarded settle freezes and captures nothing (issue #5162, C5)", () => {
-  // The preparation's own checks (entry, after the quiesce, after the transfer) end before the guarded settle. The settle
-  // awaits the owed-candidate enumeration, the exact-generation inspection, the default-branch lookup and the refusal gate
-  // before its freeze, so a refusal that lands in that window is caught by the check just before the freeze; one that lands
-  // during the freeze itself is caught by the check just before the capture.
+  // The preparation's own checks (entry, after the quiesce, after the transfer) end before the guarded settle. In code order
+  // the settle awaits the owed-candidate enumeration, the exact-generation recovery inspection, the committed tracking
+  // ownership read, the refusal gate and the default-branch lookup before its freeze, so a refusal that lands in that window
+  // is caught by the check just before the freeze; one that lands during the freeze itself is caught by the check just
+  // before the capture; one that lands while the real capture awaits its own remediation-restriction bootstrap is caught by
+  // the check inside the capture, before its archive upload or frozen-inventory operation.
   const HELD: Record<"enumerate" | "default_branch" | "gate", string> = {
     enumerate: "owed-candidate enumeration",
     default_branch: "default-branch lookup",
@@ -1332,6 +1361,25 @@ describe("custody_settle: a latch that lands inside the guarded settle freezes a
     assert.equal(seen.keep, true);
     assert.equal(seen.preserve, true);
     assert.equal(seen.retainedAt, "custody_settle");
+  });
+
+  it("custody_settle (capture): a latch that lands while the capture's own bootstrapRemediationRestrictions is held never reaches the archive upload or the frozen-inventory operation, keeps the guarded inventory open and retains at custody_settle", async () => {
+    const seen = await settleInventory("capture_bootstrap", { realCapture: true });
+    assert.deepEqual(seen.calls, { freeze: 1, capture: 1 }, "the freeze ran and the real capture was entered, then stopped inside it");
+    assert.deepEqual(seen.archive, { captureAndUpload: 0, operateFrozenInventory: 0 }, "neither archive entry point ran behind the latch");
+    assert.equal(seen.keep, true, "the guarded inventory stays open");
+    assert.equal(seen.preserve, true, "the clone is preserved");
+    assert.equal(seen.retainedAt, "custody_settle");
+    assert.equal(seen.retentionLines, 1, "one info line names the custody_settle site");
+  });
+
+  it("custody_settle (capture): without the latch the real capture reaches the archive upload once and leaves the guarded inventory flag closed (control)", async () => {
+    const seen = await settleInventory(undefined, { realCapture: true });
+    assert.deepEqual(seen.calls, { freeze: 1, capture: 1 }, "the unlatched settle reached the freeze and entered the capture");
+    assert.equal(seen.archive.captureAndUpload + seen.archive.operateFrozenInventory, 1, "exactly one archive entry point ran");
+    assert.equal(seen.keep, false, "the terminal boundary closed the flag");
+    assert.equal(seen.retainedAt, undefined);
+    assert.equal(seen.retentionLines, 0, "no retention line without a latch");
   });
 
   it("custody_settle (freeze): without the latch the settle freezes, captures and leaves the guarded inventory flag closed (control)", async () => {
