@@ -79,11 +79,13 @@ reserve the outcome is still sent unjournaled, but the answer is no longer taken
   `TerminalAckUnreadableError` around the body read, before its retry loop and
   maintenance-budget check, so the terminal is never re-POSTed. A caller abort or a
   maintenance-budget expiry mid-body is not a server answer: it keeps the transport path, an
-  unclassified throw that releases the selection (the runner sends completed/failed outside any
-  maintenance budget, and the api's already-terminal 409 stays authoritative). The journaled path
-  and every other report are unchanged: an interrupted body there is still retried. Network
-  loss, timeouts, aborts and 5xx/408/429 after the retries keep the existing transport path,
-  including the fallback `failed`.
+  unclassified throw that releases the selection (the runner sends completed/failed under a
+  maintenance budget only once an owner cancel was observed, and the api's already-terminal 409
+  stays authoritative). The request's own HTTP timeout firing mid-body is a failed body read like
+  any other. The journaled path and every other report are unchanged: an interrupted body there
+  is still retried. Network loss, timeouts and aborts before an answer's headers, and
+  5xx/408/429 after the retries, keep the existing transport path, including the fallback
+  `failed`.
 - **Classification.** Only a confirming 200 is applied: `{"run": RunDTO}` whose `run.id` names
   the requested run (ignoring case), whose `run.status` is a known run status, whose `applied`
   is `true` or absent, and which carries no stale or refusal marker, and whose `run.status`
@@ -130,8 +132,9 @@ reserve the outcome is still sent unjournaled, but the answer is no longer taken
   its recheck (`agent/src/recovery.ts`, `unjournaled_selection_held`) and at the transport, where
   a dispatch guard (`UnjournaledSelectionVeto`) re-checks the selection at the release POST's
   real dispatch, so a release admitted before the selection was taken never goes out. A resolved
-  but custody-ineligible unjournaled answer (an already-terminal run in a status other than the
-  one submitted, or a stale claim) withholds custody for the flight without latching it: no
+  but custody-ineligible unjournaled answer (any resolved answer other than applied or
+  already-terminal in the submitted status: another terminal status, a stale claim or a stale
+  revision source) withholds custody for the flight without latching it: no
   custody release, no finalize settlement and no successor retirement through
   `terminalReleaseAllowed`, owner-cancel dispose and teardown. Process and Docker cleanup still
   run, and recovery follows the existing evidence-based paths.

@@ -4200,8 +4200,9 @@ export class WorkerClient {
             // classified (malformed_ack) and a caller abort is not a server answer: neither becomes the unreadable
             // error. The overflow error is rethrown as is. For a budget abort the error that finally escapes
             // reportState is the outer catch's budget-check error, not this read error. Accepted boundary: a budget
-            // expiry mid-body releases the selection. The runner sends completed/failed outside any MaintenanceBudget,
-            // and the api's already-terminal 409 stays authoritative.
+            // expiry mid-body releases the selection. The runner sends completed/failed under a MaintenanceBudget only
+            // once an owner cancel was observed, and the api's already-terminal 409 stays authoritative. The request's
+            // own HTTP timeout is not part of `signal`, so a timeout mid-body is classified like any failed body read.
             const scope = currentUnjournaledTerminalAckScope();
             if (scope === undefined || scope.runId !== runId || scope.status !== body.status ||
                 isResponseBodyOverflow(readErr) || signal?.aborted) throw readErr;
