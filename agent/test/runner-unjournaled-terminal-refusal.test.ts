@@ -148,11 +148,15 @@ async function buildRig(opts: RigOptions = {}): Promise<Rig> {
     mock.method(priv, name, (...a: unknown[]) => { calls[name]++; return real(...a); });
   }
   const sites: string[] = [];
-  const retain = priv["retainUnresolvedTerminal"]!.bind(run);
-  mock.method(priv, "retainUnresolvedTerminal", (f: FlightView, site: string) => {
-    if (f.terminalUnresolved !== undefined) sites.push(site);
-    return retain(f, site);
-  });
+  // The retention seam exists only where the latch does: on a tree without it the file still loads, so every refusal case
+  // fails by assertion there rather than at setup, and `sites` simply stays empty.
+  const retain = priv["retainUnresolvedTerminal"]?.bind(run);
+  if (retain !== undefined) {
+    mock.method(priv, "retainUnresolvedTerminal", (f: FlightView, site: string) => {
+      if (f.terminalUnresolved !== undefined) sites.push(site);
+      return retain(f, site);
+    });
+  }
   const settleRun = priv.settler["settleRun"]!.bind(priv.settler);
   mock.method(priv.settler, "settleRun", (...a: unknown[]) => { calls.settleRun++; return settleRun(...a); });
   const coord = (injected?.coord ?? (priv as unknown as { recovery: RecoveryCoordinator }).recovery);
@@ -253,6 +257,29 @@ describe("a refused unjournaled completed report is never delivered (issue #5162
     assert.equal(r.calls.settleAfterCompletion, 1, "the post-completion settlement ran");
     assert.equal(r.outbox.listPendingFinalizes().some(p => p.run_id === r.claim.run_id), false, "the finalize record is retired");
   });
+
+  for (const refused of [true, false]) {
+    // The deferred (publication) completion: a guarded claim, the completed-publication feature and a final head make the
+    // send eligible, so the reserve branch's `finally` would prepare the completion fallback unless the latch forbids it.
+    it(`1 (deferred${refused ? "" : ", applied control"}): a guarded publication completed ${refused ? "that is refused prepares no completion fallback" : "that is applied prepares the completion fallback once"}`, async () => {
+      const r = await buildRig({ claim: { inventory_guarded: true } });
+      client.protocolFeatures = ["claim_generation_fence", "recovery_completed_publication_v1"];
+      const fallbacks = mock.method(methods(r.run), "prepareCompletionFallback");
+      if (refused) api.answerStateOnce(r.claim.run_id, completedAnswer, { httpStatus: 409, runStatus: "running", gateRevision: 0, reason: "messages_pending" });
+      await r.run.execute(r.claim);
+      const sent = r.wires("completed");
+      assert.ok(sent.length >= 1, "the completed report reached the wire");
+      assert.match(String((sent[0] as { completion_final_head?: unknown }).completion_final_head), /^[0-9a-f]{40}$/,
+        "the send carried a final head, so it was the publication completion");
+      if (refused) {
+        await assertRetainedRefusal(r, "messages_pending");
+        assert.equal(fallbacks.mock.callCount(), 0, "no completion fallback behind the latch");
+      } else {
+        assertResolved(r);
+        assert.equal(fallbacks.mock.callCount(), 1, "the unlatched deferred send prepares the completion fallback");
+      }
+    });
+  }
 
   it("1b: a thrown 422 whose text carries a sentinel is retained and the sentinel appears in no record", async () => {
     const r = await buildRig();
@@ -364,6 +391,33 @@ describe("a refused unjournaled completed report is never delivered (issue #5162
     assert.equal(r.flight().heldTerminal, undefined);
   });
 
+  for (const answered of ["cancelled", "applied"] as const) {
+    // The deferred publish closure of a Codex run settles through its own gate, apart from the inline one above.
+    it(`5 (deferred${answered === "applied" ? ", applied control" : ""}): a Codex completed ${answered === "cancelled" ? "answered by a 409 cancelled settles nothing" : "applied settles"}`, async () => {
+      const rig = codexRig();
+      const exec = new FakeCodexExecutor(rig.safety, async (ctx) => {
+        commitInTree(ctx.worktreePath, "DEFERRED.txt", "work for the deferred publish\n");
+        return { branch: ctx.branch };
+      }, undefined, rig.capture);
+      const r = await buildRig({ recovery: "own", iid: 1221, executor: exec });
+      if (answered === "cancelled") {
+        mock.method(client, "hasHeldPublicationV2", () => true);
+        api.failStateWhen(r.claim.run_id, completedAnswer, { httpStatus: 409, runStatus: "cancelled" });
+      }
+      await r.run.execute(r.claim);
+      assert.ok(r.wires("completed").length >= 1, "the deferred completed reached the wire");
+      assert.equal(r.flight().terminalUnresolved, undefined, "an answer naming this run's terminal status is resolved, not unresolved");
+      if (answered === "cancelled") {
+        assert.equal(r.calls.settleAfterCompletion, 0, "a completed answered by cancelled grants no completion custody");
+        assert.equal(r.calls.settleRun, 0);
+        assert.deepEqual(r.flight().heldTerminal, { status: "cancelled" });
+      } else {
+        assert.equal(r.calls.settleAfterCompletion, 1, "an applied deferred completed settles");
+      }
+      assert.equal(r.wires("failed").length, 0);
+    });
+  }
+
   it("6: a stale claim ends without a latch, a warning or a failed report", async () => {
     const r = await buildRig();
     api.failStateWhen(r.claim.run_id, completedAnswer, { httpStatus: 409, runStatus: "running", disposition: "stale_claim" });
@@ -464,13 +518,42 @@ describe("the unjournaled selection is the single authority for the generation's
     assert.equal(sends, 0, "no resolver sends the refused outcome");
   });
 
+  it("17a (selection alone): with the finalize record retired, the held selection alone makes the generation read as pending", async () => {
+    const r = await buildRig({ recovery: "own" });
+    const runId = r.claim.run_id;
+    const held = api.holdStateAnswer(runId, completedAnswer);
+    const done = r.run.execute(r.claim);
+    try {
+      await held.entered;
+      assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), true, "the selection is held while the answer is outstanding");
+      assert.equal(await r.outbox.retireFinalize(runId, GEN), true, "the finalize record was retired for the case");
+      assert.equal(r.outbox.listPendingFinalizes().some(p => p.run_id === runId && p.claim_generation === GEN), false);
+      assert.equal(r.outbox.hasPendingTerminal(runId, GEN), false, "no journal records the held outcome");
+      assert.equal(privOf(r.run).recovery.pendingGenerationReport?.(runId, GEN), true, "the held selection alone reads the generation as pending");
+    } finally { held.release("continue"); }
+    await done;
+    assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), false, "the applied answer released the selection");
+    assert.equal(privOf(r.run).recovery.pendingGenerationReport?.(runId, GEN), false, "control: with the selection released the generation reads as settled");
+  });
+
+  it("17b (held): the unjournaled completed holds the selection while its answer is outstanding", async () => {
+    const r = await buildRig({ recovery: "own" });
+    const runId = r.claim.run_id;
+    const held = api.holdStateAnswer(runId, completedAnswer);
+    const done = r.run.execute(r.claim);
+    try {
+      await held.entered;
+      assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), true, "held while the answer is outstanding");
+    } finally { held.release("continue"); }
+    await done;
+  });
+
   it("17b (control): an applied answer releases the selection and resolves the flight", async () => {
     const r = await buildRig({ recovery: "own" });
     const runId = r.claim.run_id;
     const held = api.holdStateAnswer(runId, completedAnswer);
     const done = r.run.execute(r.claim);
     await held.entered;
-    assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), true, "held while the answer is outstanding");
     held.release("continue");
     await done;
     assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), false);
@@ -652,11 +735,29 @@ describe("a completion that neither installed nor sent delivers nothing (issue #
     });
   }
 
+  it("17g (winner_unavailable): the deferred publish closure of a Codex run meeting a pending policy outcome logs no success and settles nothing", async () => {
+    const rig = codexRig();
+    const exec = new FakeCodexExecutor(rig.safety, async (ctx) => {
+      commitInTree(ctx.worktreePath, "DEFERRED.txt", "work for the deferred publish\n");
+      return { branch: ctx.branch };
+    }, undefined, rig.capture);
+    const r = await buildRig({ recovery: "own", iid: 1221, executor: exec });
+    const runId = r.claim.run_id;
+    const obs = observeCompletion(r, async () => { await r.outbox.journalPolicyHold(runId, { ...POLICY_OUTCOME }); });
+    await r.run.execute(r.claim);
+    assert.equal(obs.completionResult(), "winner_unavailable", "the deferred completion was deferred for the pending policy outcome");
+    assertNoCompletionEffects(r, obs);
+  });
+
   for (const variant of ["refused", "applied"] as const) {
     it(`17h: a generic failure that trips the hook meets outstanding and settles nothing while the hook's failed is held (${variant})`, async () => {
       const r = await buildRig({ recovery: "own" });
       const runId = r.claim.run_id;
       const m = methods(r.run);
+      // The rig's runner-owned coordinator holds no recovery key, so the real reap answers false at its recovery-enabled
+      // guard and neither the hook's nor the loser's `reaped` would be true. The scenario needs a confirmed reap (the
+      // hook records it on the flight, and the loser reuses it or reaps itself), so the reap seam answers true.
+      mock.method(m, "reapRecoveryProviderForSettle", async () => true);
       // A finalize-bound failure: the finalize record is journaled before phasePublish, which then throws.
       mock.method(m, "phasePublish", async () => { throw new Error("finalize boom"); });
       // One permanent 403 for the next message send, armed right after the diagnostic frame is queued: the generic
@@ -682,7 +783,9 @@ describe("a completion that neither installed nor sent delivers nothing (issue #
         assert.equal(r.wires("failed").length, 1, "exactly one failed wire, the hook's");
         assert.equal(r.calls.settleRecoveryGeneration, 0, "no generation settlement while held");
         assert.equal(r.calls.settleUnadoptedGuardedClaim, 0, "no unadopted-claim settlement while held");
-        assert.ok(r.calls.prepare >= 1, "the loser reached its terminal inventory preparation, so its reap confirmed");
+        // Two preparations, one each: the hook's own, before its held send, and the loser's, which only a confirmed reap
+        // reaches. A single one would be the hook's alone, so the loser's `reaped` would not be proved.
+        assert.equal(r.calls.prepare, 2, "the loser reached its terminal inventory preparation after the hook's, so its reap confirmed");
         assert.equal(flight.preserveRecoveryClone, true);
         assert.equal(r.outbox.listPendingFinalizes().some(p => p.run_id === runId && p.claim_generation === GEN), true, "the finalize record is kept");
         assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), true);
@@ -864,11 +967,18 @@ async function successorRig(opts: {
 }
 
 describe("the retained-successor retirement behind the latch (issue #5162, C7)", () => {
-  it("18 (control): an applied completed retires the verified successor and hands git a live open callback", async () => {
+  it("18 (control): an applied completed retires the verified successor", async () => {
     const s = await successorRig();
     await s.r.run.execute(s.r.claim);
     assert.equal(s.installed(), true, "the successor fixture reached the teardown");
     assert.equal(s.r.flight().terminalResolved, true);
+    assert.equal(s.successorRetires().length, 1, "the retained successor is retired");
+  });
+
+  it("18 (open callback): the retirement hands git a live open callback that closes once the flight latches", async () => {
+    const s = await successorRig();
+    await s.r.run.execute(s.r.claim);
+    assert.equal(s.installed(), true, "the successor fixture reached the teardown");
     assert.equal(s.successorRetires().length, 1, "the retained successor is retired");
     const open = s.successorRetires()[0]![4]!.verifiedSuccessor!.open;
     assert.equal(typeof open, "function", "the runner forwards its latch to git");

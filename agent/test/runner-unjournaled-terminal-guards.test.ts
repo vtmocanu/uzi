@@ -151,6 +151,38 @@ describe("the latch guards, each in isolation (issue #5162)", () => {
     assert.deepEqual(seen, { latchedWire: 0, controlWire: 1 }, "no wire behind the latch; the control report reaches the wire");
   });
 
+  for (const latched of [true, false]) {
+    // The client's dispatch guard would stop the wire of a latched report on its own, so the wire count cannot tell the
+    // runner's own I1 check from the guard. The registration witness the report consumes before it is sent can.
+    it(`8b: ${latched ? "a latched flight's running report throws before it consumes the registration witness" : "an unlatched running report consumes the registration witness (control)"}`, async () => {
+      let seen: { epochAfter: unknown; wires: number } | undefined;
+      let flight: { terminalUnresolved?: { refusal: string }; registrationEpoch?: number; reportState(b: StateRequest): Promise<unknown> } | undefined;
+      const s = await scene({
+        executor: {
+          run: async (ctx) => {
+            const f = flight!;
+            const before = api.stateWire.filter(x => x.runId === ctx.runId).length;
+            f.registrationEpoch = 7;
+            if (latched) {
+              f.terminalUnresolved = { ...LATCH };
+              await assert.rejects(f.reportState({ status: "running" }), TerminalReportUnresolvedError);
+            } else {
+              await f.reportState({ status: "running" });
+            }
+            seen = { epochAfter: f.registrationEpoch, wires: api.stateWire.filter(x => x.runId === ctx.runId).length - before };
+            f.terminalUnresolved = undefined;
+            return new StubExecutor(nullLogger()).run(ctx);
+          },
+        },
+      });
+      const register = methods(s.run)["registerEvidenceExecutor"]!.bind(s.run);
+      mock.method(methods(s.run), "registerEvidenceExecutor", (f: unknown) => { flight ??= f as typeof flight; return register(f); });
+      await s.run.execute(s.claim);
+      assert.deepEqual(seen, latched ? { epochAfter: 7, wires: 0 } : { epochAfter: undefined, wires: 1 },
+        latched ? "no wire, and the registration witness is untouched" : "the witness rode the report and was consumed");
+    });
+  }
+
   for (const latchedDuring of [true, false]) {
     it(`9: an unjournaled send that ${latchedDuring ? "latches while it resolves keeps" : "leaves the flight unlatched retires"} the finalize record`, async () => {
       const s = await scene();
@@ -257,6 +289,8 @@ interface LiveFlight {
   keepGuardedInventoryOpen?: boolean;
   iterationParkState?: string;
   parked?: boolean;
+  iterationCancellationReport?: StateRequest;
+  freshResume?: { claim: { id: string }; stage: "pre_receipt" | "receipted" | "abandoned" };
   reportState(body: StateRequest): Promise<unknown>;
   steering: Record<string, (...a: unknown[]) => unknown>;
   batcher: { flush(...a: unknown[]): Promise<unknown> };
@@ -721,6 +755,37 @@ describe("I1b: a latched flight dispatches no park or hold (issue #5162)", () =>
     assert.equal(s.flight().parked, true, "the ownership read proves the hold");
   });
 
+  for (const latched of [true, false]) {
+    // The hold's own cancel arm reports "run cancelled" through the generic terminal arm and releases the provisional
+    // retention; a latched flight must never take it, whatever else the steering reports.
+    it(`19e (cancelled): a phase-switch hold whose run is also cancelled ${latched ? "and latched takes the not-confirmed arm, never the cancel arm" : "without a latch takes the cancel arm (control)"}`, async () => {
+      const s = siteScene("phase", { latch: latched });
+      const enter = methods(s.run)["enterPhaseSwitchHold"]!.bind(s.run);
+      mock.method(methods(s.run), "enterPhaseSwitchHold", (...a: unknown[]) => {
+        (a[0] as LiveFlight).steering["isCancelled"] = () => true;
+        return enter(...a);
+      });
+      const wire = wireCount(WIRE.phase);
+      await s.run.execute(s.claim);
+      const flight = s.flight();
+      const runId = s.claim.run_id;
+      assert.equal(wire(), 0, "the first post is skipped for a cancelled run and a latched flight sends none");
+      const cancelArm = hasLog(s.rec, "the run was cancelled while the hold was unconfirmed");
+      if (latched) {
+        assert.equal(cancelArm, false, "never the cancel arm");
+        assert.equal(hasLog(s.rec, "phase switch hold not confirmed"), true, "the not-confirmed ending");
+        assert.equal(flight.terminalUnresolved?.retainedAt, "hold_dispatch", "the hold's own retention exit, not the later dispatch entry");
+        assert.equal(wiresOf(runId, "failed"), 0, "no cancel report behind the latch");
+        assert.equal(fs.existsSync(worktreeDirFor(51624)), true, "the clone is retained");
+      } else {
+        assert.equal(cancelArm, true, "the cancel arm");
+        assert.equal(hasLog(s.rec, "phase switch hold not confirmed"), false);
+        assert.equal(flight.terminalUnresolved, undefined);
+        assert.equal(wiresOf(runId, "failed"), 1, "the generic terminal arm reports the cancellation");
+      }
+    });
+  }
+
   for (const site of ["base", "repo"] as const) {
     it(`19f: the ${site === "base" ? "base-attestation" : "repo-agent-source"} hold behind a preset latch sends no wire, reads no ownership and waits for no backoff`, async () => {
       const s = siteScene(site, { latch: true });
@@ -863,5 +928,118 @@ describe("19i: every park and hold site threads its dispatch guard to the client
         assert.notEqual(f.parked, true, "no hold or park was confirmed");
       });
     }
+  }
+});
+
+describe("19i (reportState): each client branch of flight.reportState threads its dispatch guard (issue #5162)", () => {
+  type ReportBranch = {
+    name: string;
+    body: StateRequest;
+    /** Marks the report on the flight as the branch needs it. */
+    arm?: (flight: LiveFlight, body: StateRequest) => void;
+    /** Recognises this branch's call among the client's other `reportState` calls. */
+    matches: (body: StateRequest) => boolean;
+    /** What the branch hands the client besides the guard, to prove the report took this branch. */
+    marker: (options: Record<string, unknown>) => boolean;
+  };
+  const branches: ReportBranch[] = [
+    {
+      name: "retained handoff", body: { status: "running", require_no_switch_pending: true },
+      matches: b => b.require_no_switch_pending === true,
+      marker: o => o["iterationCancellation"] === undefined && o["registrationEpoch"] === undefined && o["checkpointPublication"] === undefined,
+    },
+    {
+      name: "iteration cancellation", body: { status: "failed", failure_reason: "run cancelled" },
+      arm: (flight, body) => { flight.iterationCancellationReport = body; },
+      matches: b => b.status === "failed" && b.failure_reason === "run cancelled",
+      marker: o => o["iterationCancellation"] === true,
+    },
+  ];
+
+  for (const branch of branches) {
+    for (const latched of [true, false]) {
+      it(`19i: the ${branch.name} report ${latched ? "latched between the runner check and the dispatch sends no transport call" : "unlatched reaches the transport (control)"}`, async () => {
+        let flightOf!: () => LiveFlight;
+        const guards: unknown[] = [];
+        const markers: boolean[] = [];
+        let transport = 0;
+        let thrown: unknown;
+        let reported = false;
+        const real = client.reportState.bind(client) as (...a: unknown[]) => Promise<unknown>;
+        mock.method(client, "reportState", async (...a: unknown[]) => {
+          const options = (a.at(-1) ?? {}) as Record<string, unknown> & { dispatchGuard?: () => void };
+          if (!branch.matches(a[1] as StateRequest)) return real(...a);
+          guards.push(options.dispatchGuard);
+          markers.push(branch.marker(options));
+          // The deferred dispatch window: the latch lands after the runner's own check, before the transport.
+          if (latched) latchFlight(flightOf());
+          options.dispatchGuard?.();
+          transport++;
+          return { applied: false, status: "running" };
+        });
+        const s = await scene({
+          executor: {
+            run: async (ctx) => {
+              const f = flightOf();
+              const body = { ...branch.body };
+              branch.arm?.(f, body);
+              try { await f.reportState(body); } catch (e) { thrown = e; }
+              reported = true;
+              f.iterationCancellationReport = undefined;
+              f.terminalUnresolved = undefined;
+              return new StubExecutor(nullLogger()).run(ctx);
+            },
+          },
+        });
+        flightOf = trackFlight(s.run);
+        await s.run.execute(s.claim);
+        assert.equal(reported, true, "the executor reached the report");
+        assert.equal(guards.length, 1, "the client was asked exactly once");
+        assert.equal(typeof guards[0], "function", "the runner passed a dispatchGuard");
+        assert.deepEqual(markers, [true], "the report took the branch under test");
+        if (latched) {
+          assert.equal(transport, 0, "latched, no transport call");
+          assert.ok(thrown instanceof TerminalReportUnresolvedError, `the typed error ends the report, got ${String(thrown)}`);
+        } else {
+          assert.equal(transport, 1, "unlatched, the transport is reached");
+          assert.equal(thrown, undefined);
+        }
+      });
+    }
+  }
+});
+
+describe("dispatch_entry: the first latch check precedes every terminal-dispatch effect (issue #5162, C5)", () => {
+  for (const latched of [true, false]) {
+    // A flight that fails before the fresh-resume receipt abandons its transfer first (one POST), whatever else is
+    // pending. A latched flight takes its retention exit before that, so no transfer is given back behind the latch.
+    it(`C5: a failing flight at the fresh pre-receipt stage ${latched ? "latched abandons no transfer and retains at dispatch_entry" : "unlatched abandons its transfer (control)"}`, async () => {
+      const abandons = mock.method(client, "abandonFreshResume", async () => undefined);
+      let flightOf!: () => LiveFlight;
+      const s = await scene({
+        executor: {
+          run: async () => {
+            const f = flightOf();
+            f.freshResume = { claim: { id: "fresh-5162" }, stage: "pre_receipt" };
+            if (latched) f.terminalUnresolved = latch();
+            throw new Error("executor failure at the pre-receipt stage");
+          },
+        },
+      });
+      flightOf = trackFlight(s.run);
+      await s.run.execute(s.claim);
+      const flight = flightOf();
+      if (latched) {
+        assert.equal(abandons.mock.callCount(), 0, "no abandon POST behind the latch");
+        assert.equal(flight.freshResume?.stage, "pre_receipt", "the transfer was not touched");
+        assert.equal(flight.terminalUnresolved?.retainedAt, "dispatch_entry");
+        assert.equal(wiresOf(s.claim.run_id, "failed"), 0, "no failed report");
+        assert.equal(flight.preserveRecoveryClone, true);
+        assert.equal(fs.existsSync(worktreeDirFor(9)), true, "the clone is retained");
+      } else {
+        assert.equal(abandons.mock.callCount(), 1, "the unlatched flight gives its transfer back");
+        assert.equal(flight.freshResume?.stage, "abandoned");
+      }
+    });
   }
 });
