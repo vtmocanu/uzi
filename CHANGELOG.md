@@ -29,7 +29,14 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 ## [Unreleased]
 
-## [0.87.1] - 2026-12-15
+## [0.88.0] - 2026-12-18
+
+### Fixed
+
+- **Plan cross-check judges a self-improvement plan against its chosen candidate ([#5168](https://github.com/vtmocanu/uzi/pull/5168), [#5182](https://github.com/vtmocanu/uzi/pull/5182)).**
+  The plan checker is now instructed not to report unchosen candidates as requirement gaps, while a safety, security or data-integrity constraint on code the plan touches stays an error defect.
+
+## [0.87.1] - 2026-12-18
 
 ### Added
 
@@ -7931,7 +7938,8 @@ Re-ships the PRD #87 browser prebake + `web-ux` builtin (v0.11.0, rolled back to
 
 - Worker-side redaction now covers the `agent` and `kind` message fields, not just the payload and `agent_instance`/`agent_label`, closing a gap where a secret placed in either field reached the API, the WebSocket frame, the browser, and `uzi run logs` unscrubbed (PRD #108).
 
-[Unreleased]: https://github.com/vtmocanu/uzi/compare/v0.87.1...HEAD
+[Unreleased]: https://github.com/vtmocanu/uzi/compare/v0.88.0...HEAD
+[0.88.0]: https://github.com/vtmocanu/uzi/compare/v0.87.1...v0.88.0
 [0.87.1]: https://github.com/vtmocanu/uzi/compare/v0.87.0...v0.87.1
 [0.87.0]: https://github.com/vtmocanu/uzi/compare/v0.86.1...v0.87.0
 [0.86.1]: https://github.com/vtmocanu/uzi/compare/v0.86.0...v0.86.1
