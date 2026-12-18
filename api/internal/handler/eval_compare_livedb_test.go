@@ -133,9 +133,8 @@ func testEvalWeightsRoute(t *testing.T, router http.Handler, pool *pgxpool.Pool,
 	const custom = `{"quality":33.33,"cost":50,"active_time":16.67}`
 	const other = `{"quality":5,"cost":0,"active_time":0}`
 	comparePath := "/api/evals/compare?ids=" + eval.String()
-	// Use a user-shaped token with a read-only stored scope to exercise the stored authority.
-	readOnly, readOnlyID := cliInsertToken(t, pool, owner, clitoken.ScopeUser, nil, false)
-	cliMustExec(t, pool, "UPDATE cli_tokens SET scope=$1 WHERE id=$2", clitoken.ScopeAdminRO, readOnlyID)
+	// The owner is an admin, so this admin_ro token carries the owner's identity and may write the owner's weights.
+	adminRO := cliMintToken(t, pool, owner, clitoken.ScopeAdminRO)
 	jwt := cliMintJWT(t, pool, owner)
 	assertCode := func(rec *httptest.ResponseRecorder, want int) {
 		t.Helper()
@@ -163,10 +162,15 @@ func testEvalWeightsRoute(t *testing.T, router http.Handler, pool *pgxpool.Pool,
 	if afterOther.Composite.WeightSource != saved.Composite.WeightSource || afterOther.Composite.Weights != saved.Composite.Weights {
 		t.Fatalf("another owner's write changed the saved weights: %+v", afterOther.Composite)
 	}
+	assertCode(put(adminRO, `{"quality":2,"cost":3,"active_time":4}`), http.StatusNoContent)
+	byAdminRO := decodeEvalWeightsComparison(t, bearerReq(router, http.MethodGet, comparePath, token))
+	if byAdminRO.Composite.WeightSource != "saved" || byAdminRO.Composite.Weights.Quality != 2 || byAdminRO.Composite.Weights.Cost != 3 ||
+		byAdminRO.Composite.Weights.ActiveTime != 4 {
+		t.Fatalf("the owner's read-only token did not save the weights: %+v", byAdminRO.Composite)
+	}
 	assertCode(cookieReq(t, router, http.MethodPut, updatePath, jwt, custom), http.StatusNoContent)
 	baseline := bearerReq(router, http.MethodGet, comparePath, token)
 	assertCode(baseline, http.StatusOK)
-	assertCode(put(readOnly, equal), http.StatusForbidden)
 	req := httptest.NewRequest(http.MethodPut, updatePath, strings.NewReader(equal))
 	req.AddCookie(&http.Cookie{Name: auth.AuthCookieName, Value: jwt}) //nolint:gosec // Test request to the in-process router.
 	rec := httptest.NewRecorder()
