@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import { FakeApi } from "./fake-api.js";
 import { makeClaim, nullLogger, recordingLogger } from "./helpers.js";
 import { WorkerClient, RequestError, isTransient, isTransientStatus, codexDeferralReason, CodexRequestFailure, codexRefreshFailure,
-  TerminalReportUnresolvedError, stateAckEvidence, isResponseBodyOverflow, type PlanCrossCheckStateRequest } from "../src/client.js";
+  TerminalReportUnresolvedError, UnjournaledSelectionVeto, withReleaseDispatchGuard, stateAckEvidence, isResponseBodyOverflow, type PlanCrossCheckStateRequest } from "../src/client.js";
 import { MaintenanceBudget } from "../src/maintenance-budget.js";
 import { MaintenanceResources } from "../src/recovery-maintenance.js";
 import { MessageBatcher } from "../src/batcher.js";
@@ -1795,6 +1795,35 @@ describe("issue #5162: a 4xx whose text says terminal", () => {
     const messages = h.lines.map(l => l.msg);
     assert.ok(messages.includes("state report refused with terminal text; returning an unapplied acknowledgement"), messages.join(" | "));
     assert.equal(messages.some(m => m.includes("treating as success")), false, "free text never reads as success");
+  });
+});
+
+describe("issue #5162: the recovery release dispatch guard", () => {
+  it("UnjournaledSelectionVeto is never transient", () => {
+    assert.equal(isTransient(new UnjournaledSelectionVeto()), false);
+  });
+
+  it("a guard that flips after its entry call stops a budgeted release before the deferred raceIO transport call", async (t) => {
+    const h = await guardHarness();
+    const budget = new MaintenanceBudget(600_000);
+    t.after(() => budget.dispose());
+    let invocations = 0;
+    // The first (entry) call passes; the latch lands before the deferred raceIO callback runs its own call.
+    const guard = (): void => { if (invocations++ >= 1) throw new UnjournaledSelectionVeto(); };
+    const outcome = await MaintenanceBudget.run(budget, () =>
+      settleResult(withReleaseDispatchGuard(guard, () => h.client.releaseRecoveryCustody(GUARD_RUN, 3))));
+    assert.ok("error" in outcome && outcome.error instanceof UnjournaledSelectionVeto, JSON.stringify(outcome));
+    assert.equal(invocations, 2, "the guard ran at entry and again in the deferred callback");
+    assert.equal(h.calls.length, 0, "no transport call after the latch");
+  });
+
+  it("a guard that never flips lets the budgeted release through once", async (t) => {
+    const h = await guardHarness({ answer: () => Response.json({ run_id: GUARD_RUN, generation: 3, released: true, holds_released: 1 }) });
+    const budget = new MaintenanceBudget(600_000);
+    t.after(() => budget.dispose());
+    await MaintenanceBudget.run(budget, () =>
+      withReleaseDispatchGuard(() => {}, () => h.client.releaseRecoveryCustody(GUARD_RUN, 3)));
+    assert.equal(h.calls.length, 1);
   });
 });
 

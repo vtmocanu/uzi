@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, test } from "node:test";
+import { UnjournaledSelectionVeto, currentReleaseDispatchGuard } from "../src/client.js";
 import { canonicalizeTerminalBody } from "../src/outbox.js";
 import type { RecoveryRecord } from "../src/recovery.js";
 import type { SettlementRecord } from "../src/recovery-settlement.js";
@@ -173,6 +174,105 @@ test("predecessor settlement: a `released` answer for the same hold cleans the h
   assert.deepEqual(filesOf(w, g), [], "the predecessor's journal is removed");
   assert.ok(!(await journal.get(RUN, g.holdId)), "the settlement record goes last");
   await liveCompetingInstallDefers(w, 7);
+});
+
+/** Every "re-drive exit" reason the coordinator logs from here on. */
+function captureExits(w: World): string[] {
+  const reasons: string[] = [];
+  w.coordinator["log"].info = (message, fields) => {
+    if (message === "recovery: re-drive exit") reasons.push(String((fields as Record<string, unknown>).reason));
+  };
+  return reasons;
+}
+const liveNow = (w: World) => w.coordinator.resumeLive({ isExecuting: () => false, authenticatedAtMs: Date.now() });
+
+test("a guarded record WITHOUT a FINAL ACK stays pending while a selection is held: no release POST; with no selection the same setup releases once", linuxOnly, async () => {
+  const control = await world([{ generation: 8, kind: "replay" }]);
+  assert.equal(control.gens.get(8)!.record.finalAcknowledged, undefined, "the fixture record has no FINAL ACK");
+  await liveNow(control);
+  assert.equal(control.client.posts.length, 1, "control: exactly one release POST without a selection");
+
+  const w = await world([{ generation: 8, kind: "replay" }]);
+  const g = w.gens.get(8)!;
+  assert.equal(g.record.finalAcknowledged, undefined);
+  const exits = captureExits(w);
+  await select(w, 8);
+  await liveNow(w);
+  assert.equal(w.client.posts.length, 0, "the live pass makes no release call");
+  assert.ok(exits.includes("pending_generation_report"), JSON.stringify(exits));
+  const after = (await w.coordinator.inspect(RUN)).find(r => r.generation === 8)!;
+  assert.equal(after.finalAcknowledged, undefined);
+  assert.deepEqual(after.finalRequest, g.record.finalRequest, "the saved FINAL is untouched");
+});
+
+test("a selection that becomes held after the early check is refused at the dispatch guard: no POST, no retainFinal, no attempt charge", linuxOnly, async () => {
+  const w = await world([{ generation: 8, kind: "replay" }]);
+  const g = w.gens.get(8)!;
+  let held = false;
+  Object.assign(w.coordinator, { unjournaledSelectionHeld: () => held });
+  let received: (() => void) | undefined, thrown: unknown, beforeFlip: unknown = "unset";
+  w.client.releaseRecoveryCustody = async () => {
+    // Reaching the client means the coordinator's synchronous pre-check passed.
+    received = currentReleaseDispatchGuard();
+    try { received?.(); beforeFlip = undefined; } catch (err) { beforeFlip = err; }
+    held = true; // the selection lands after every awaited proof
+    try { received?.(); } catch (err) { thrown = err; throw err; }
+    w.client.posts.push({ runId: RUN, generation: 8, evidence: undefined, disposition: undefined });
+    return { run_id: RUN, generation: 8, released: true, holds_released: 1 };
+  };
+  await liveNow(w);
+  assert.equal(typeof received, "function", "the release runs inside a dispatch guard scope");
+  assert.equal(beforeFlip, undefined, "the guard passes while no selection is held");
+  assert.equal((thrown as Error | undefined)?.name, "UnjournaledSelectionVeto");
+  assert.ok(thrown instanceof UnjournaledSelectionVeto);
+  assert.equal(w.client.posts.length, 0, "no POST");
+  const after = (await w.coordinator.inspect(RUN)).find(r => r.generation === 8)!;
+  assert.deepEqual(after.finalRequest, g.record.finalRequest, "the saved FINAL is unchanged");
+  assert.equal(after.reason, g.record.reason, "no retry or failure reason is written");
+  assert.equal(after.finalAcknowledged, undefined);
+  assert.equal(w.coordinator["finalRetry"].size, 0, "no attempt is charged");
+});
+
+test("the unadopted-generation settle returns retained with no hold read, release or retry sleep while a selection is held", linuxOnly, async () => {
+  const w = await world([{ generation: 7, kind: "ack" }]);
+  const gen = 99;
+  const barePath = path.join(w.dir, "no-such-bare");
+  const open = { runId: RUN, generation: gen, holdId: id(990), open: true } as unknown as GenInfo;
+  w.client.gens.set(w.client.key(RUN, gen), open);
+  Object.assign(w.coordinator, { unadoptedSettleRetryDelaysMs: [60_000] });
+  let reads = 0;
+  const listHolds = w.client.listRecoveryHolds.bind(w.client);
+  w.client.listRecoveryHolds = async runId => { reads++; return listHolds(runId); };
+
+  await select(w, gen);
+  const started = Date.now();
+  assert.equal(await w.coordinator.settleUnadoptedGuardedGeneration({ runId: RUN, generation: gen, barePath }), "retained");
+  assert.equal(reads, 0, "no hold read");
+  assert.equal(w.client.posts.length, 0, "no release call");
+  assert.ok(Date.now() - started < 30_000, "no retry sleep");
+});
+
+test("the unadopted-generation settle: a selection that lands after the hold read vetoes at the dispatch guard, retained with no retry", linuxOnly, async () => {
+  const w = await world([{ generation: 7, kind: "ack" }]);
+  const gen = 99;
+  w.client.gens.set(w.client.key(RUN, gen), { runId: RUN, generation: gen, holdId: id(990), open: true } as unknown as GenInfo);
+  Object.assign(w.coordinator, { unadoptedSettleRetryDelaysMs: [60_000] });
+  let held = false;
+  Object.assign(w.coordinator, { unjournaledSelectionHeld: () => held });
+  let releases = 0, guardSeen: unknown;
+  w.client.releaseRecoveryCustody = async () => {
+    releases++;
+    held = true;
+    try { currentReleaseDispatchGuard()?.(); } catch (err) { guardSeen = err; throw err; }
+    w.client.posts.push({ runId: RUN, generation: gen, evidence: undefined, disposition: undefined });
+    return { run_id: RUN, generation: gen, released: true, holds_released: 1 };
+  };
+  const started = Date.now();
+  assert.equal(await w.coordinator.settleUnadoptedGuardedGeneration({ runId: RUN, generation: gen, barePath: path.join(w.dir, "no-such-bare") }), "retained");
+  assert.ok(guardSeen instanceof UnjournaledSelectionVeto);
+  assert.equal(releases, 1, "no retry");
+  assert.equal(w.client.posts.length, 0);
+  assert.ok(Date.now() - started < 30_000, "no retry sleep");
 });
 
 test("combined: the finalize record retires on a settled observation while the selection is held, then the Case A cleanup runs and a competing install still defers", linuxOnly, async () => {

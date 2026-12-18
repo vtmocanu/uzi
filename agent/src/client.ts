@@ -24,6 +24,7 @@ import { decodeRunEnvClaim, decodeRunEnvRedactResponse } from "./run-env-claim.j
 import { SEMANTIC_GATE_ACK_MAX_BYTES, semanticGateAckSchema } from "./semantic-gate-wire.js";
 import { decodeInterruptedCalls, interruptedRegistration, type InterruptedRegistration, type InterruptedCalls } from "./interrupted-calls.js";
 import { Readable } from "node:stream";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { checkpointPublishDispatcher } from "./checkpoint-publish-transport.js";
 import type { ReadableStreamReadResult } from "node:stream/web";
 import { MaintenanceResources } from "./recovery-maintenance.js";
@@ -591,6 +592,25 @@ export class TerminalReportUnresolvedError extends Error {
     super("terminal report refused; outcome unresolved");
     this.name = "TerminalReportUnresolvedError";
   }
+}
+
+/** Issue #5162: thrown by a recovery release dispatch guard when an unjournaled selection became held after the
+ *  caller's last check. No POST was sent; never transient ({@link isTransient}). */
+export class UnjournaledSelectionVeto extends Error {
+  constructor() {
+    super("unjournaled selection held; release not dispatched");
+    this.name = "UnjournaledSelectionVeto";
+  }
+}
+
+/** Issue #5162: the release dispatch guard travels in async scope, not as a release argument, so the release call
+ *  keeps its original arity (a real runner's fakes deep-compare it). */
+const releaseDispatchGuard = new AsyncLocalStorage<() => void>();
+export function withReleaseDispatchGuard<T>(guard: () => void, fn: () => Promise<T>): Promise<T> {
+  return releaseDispatchGuard.run(guard, fn);
+}
+export function currentReleaseDispatchGuard(): (() => void) | undefined {
+  return releaseDispatchGuard.getStore();
 }
 
 /** A source-bearing request must never degrade into an ordinary unfenced write. */
@@ -4796,6 +4816,7 @@ export class WorkerClient {
       true,
       undefined,
       { runId, targetGeneration: generation },
+      currentReleaseDispatchGuard(),
     )) as RecoveryReleaseResponse;
   }
 
@@ -6601,8 +6622,9 @@ export class WorkerClient {
     fenceResponseAbort = false,
     semanticContext?: { generation: number; round: number },
     custody?: CustodyDescriptor,
+    dispatchGuard?: () => void,
   ): Promise<unknown> {
-    const res = await this.fetchRaw("POST", path, body, timeoutMs, callerSignal, undefined, custody);
+    const res = await this.fetchRaw("POST", path, body, timeoutMs, callerSignal, undefined, custody, dispatchGuard);
     if (res.status >= 400) throw await this.toError("POST", path, res);
     MaintenanceBudget.current()?.check();
     if (res.status === 204) {
@@ -7675,7 +7697,7 @@ export function isTransient(err: unknown): boolean {
   // Issue #5162: a refused terminal report is final, and it is what a dispatch guard throws to stop a send.
   if (err instanceof PrDescriptionMalformedResponse || err instanceof ResponseBodyOverflowError ||
       err instanceof MemorySettlementResponseError || err instanceof EvalOutputGuardError ||
-      err instanceof TerminalReportUnresolvedError) return false;
+      err instanceof TerminalReportUnresolvedError || err instanceof UnjournaledSelectionVeto) return false;
   if (err instanceof RequestError) {
     return isTransientStatus(err.status);
   }
