@@ -415,7 +415,16 @@ describe("runner.ts: which sites use the cleanup wait", () => {
   };
 
   it("exactly the two flight recovery-pin deletions use cleanupAuthorityWait", () => {
-    const deletions = starts("this.inAuthority(() => this.git.deleteRecoveryPin(").map(statement);
+    // The whole `this.inAuthority(...)` call (balanced parentheses): a deletion may sit inside a block callback.
+    const call = (index: number): string => {
+      let depth = 0;
+      for (let i = source.indexOf("(", index); i < source.length; i++) {
+        if (source[i] === "(") depth++;
+        else if (source[i] === ")" && --depth === 0) return source.slice(index, i + 1);
+      }
+      return source.slice(index);
+    };
+    const deletions = starts("this.inAuthority(").map(call).filter(c => c.includes("this.git.deleteRecoveryPin("));
     assert.equal(deletions.length, 2);
     assert.ok(deletions.every(s => s.includes("this.cleanupAuthorityWait(")), deletions.join("\n"));
     const endSource = source.slice(source.indexOf("private async endFlightSourceUse("), source.indexOf("private async endFlightSourceUse(") + 4000);

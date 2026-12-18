@@ -81,8 +81,8 @@ reserve the outcome is still sent unjournaled, but the answer is no longer taken
   `TerminalAckUnreadableError` around the body read, before its retry loop, maintenance-budget
   check and abort rethrow, so the terminal is never re-POSTed. The journaled path and every
   other report are unchanged: an interrupted body there is still retried. Failures before
-  `fetchRaw` returns the response (network loss, timeouts and aborts before the headers), and
-  5xx/408/429 after the retries, keep the existing transport path, including the fallback
+  `fetchRaw` returns the response (network loss, timeouts, and aborts, including one just after
+  the headers), and 5xx/408/429 after the retries, keep the existing transport path, including the fallback
   `failed`.
 - **Classification.** Only a confirming 200 is applied: `{"run": RunDTO}` whose `run.id` names
   the requested run (ignoring case), whose `run.status` is a known run status, whose `applied`
