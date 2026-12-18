@@ -1,4 +1,4 @@
-import { afterEach, describe, it, mock } from "node:test";
+import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -12,6 +12,7 @@ import type { RunRunner, RunnerOptions } from "../src/runner.js";
 import type { ClaimResponse, StateRequest } from "../src/protocol.js";
 import { nullLogger, recordingLogger } from "./helpers.js";
 import { DataVolumeGuard } from "../src/disk-full.js";
+import type { DiskGovernor } from "../src/cache-cap.js";
 import { FakeRecoveryClient, FakeRecoveryGit, makeRecoveryCoordinator } from "./codex-reap-fixture.js";
 import { RequestError } from "../src/client.js";
 import { resolvePendingTerminal } from "../src/terminal-resolve.js";
@@ -30,6 +31,20 @@ installRecoveryRootCleanup();
 
 const GEN = 4;
 const tmpRoots: string[] = [];
+
+/** Every park or hold POST the client put on the wire, below every runner and client seam, in arrival order. */
+const PARK_WIRE = /\/runs\/([^/]+)\/(wall-park|iteration-park|pause|completion\/hold|phase-switch-hold|base-attestation-hold|repo-agent-source-hold)$/;
+let parkPosts: Array<{ runId: string; endpoint: string }> = [];
+beforeEach(() => {
+  parkPosts = [];
+  const real = globalThis.fetch;
+  mock.method(globalThis, "fetch", (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : (input as Request).url;
+    const match = (init?.method ?? "GET") === "POST" ? PARK_WIRE.exec(new URL(url).pathname) : null;
+    if (match) parkPosts.push({ runId: decodeURIComponent(match[1]!), endpoint: match[2]! });
+    return real(input, init);
+  });
+});
 afterEach(async () => {
   mock.restoreAll();
   for (const r of tmpRoots.splice(0)) await fsp.rm(r, { recursive: true, force: true }).catch(() => undefined);
@@ -85,6 +100,10 @@ interface Rig {
     release: number; prepare: number; prepareWhileLatched: number; tripCredentialSwitch: number };
   /** The `completed` / `failed` reports as they hit the wire (applied or refused). */
   wires: (status: string) => StateRequest[];
+  /** The status of every /state wire of the run in arrival order, refused ones included. */
+  stateSequence: () => Array<string | undefined>;
+  /** The endpoint of every park or hold wire of the run in arrival order. */
+  parkWires: () => string[];
   warnings: () => Array<Record<string, unknown>>;
   /** Every retention exit that was entered, in order (the flight records only the first in `retainedAt`). */
   sites: string[];
@@ -166,6 +185,8 @@ async function buildRig(opts: RigOptions = {}): Promise<Rig> {
     run, outbox, outboxRoot: root, outboxOptions, claim, coord, lines, calls, sites,
     flight: () => { assert.ok(captured, "the run created a flight"); return captured; },
     wires: (status) => api.stateWire.filter(s => s.runId === claim.run_id && s.body.status === status).map(s => s.body),
+    stateSequence: () => api.stateWire.filter(s => s.runId === claim.run_id).map(s => s.body.status),
+    parkWires: () => parkPosts.filter(p => p.runId === claim.run_id).map(p => p.endpoint),
     warnings: () => lines.filter(l => l["msg"] === WARNING),
   };
 }
@@ -193,11 +214,21 @@ function assertNoSentinel(r: Rig, sentinel = SENTINEL): void {
   assert.equal(JSON.stringify(api.messages(r.claim.run_id)).includes(sentinel), false, "no emitted message carries the api's text");
 }
 
-/** The shared refusal expectations of a `completed` the api received and left unresolved. */
-async function assertRetainedRefusal(r: Rig, refusal: string): Promise<void> {
+/**
+ * The shared refusal expectations of a `completed` the api received and left unresolved. `completedWires` is the exact
+ * number of `completed` reports that reached the wire (the client's strip-and-retry of a strict-decode 400 sends two).
+ * The wire sequence is pinned: no /state wire of any status and no park or hold wire follows the last refused
+ * `completed`, so a re-sent `completed`, a `failed`, a `running` or a park after the refusal is red.
+ */
+async function assertRetainedRefusal(r: Rig, refusal: string, completedWires = 1): Promise<void> {
   const flight = r.flight();
   assert.equal(r.wires("failed").length, 0, "no competing failed");
-  assert.ok(r.wires("completed").length >= 1, "the completed report reached the wire");
+  const sequence = r.stateSequence();
+  assert.equal(sequence.filter(status => status === "completed").length, completedWires,
+    `exactly ${completedWires} completed report(s) reached the wire`);
+  assert.deepEqual(sequence.slice(sequence.lastIndexOf("completed") + 1), [],
+    "no /state wire of any status follows the last refused completed");
+  assert.deepEqual(r.parkWires(), [], "no park or hold wire");
   assert.equal(flight.terminalResolved, false, "an unresolved refusal never latches the flight resolved");
   assert.equal(flight.terminalUnresolved?.refusal, refusal);
   assert.ok(flight.terminalUnresolved?.retainedAt !== undefined, "a retention exit recorded its site");
@@ -218,6 +249,31 @@ async function assertRetainedRefusal(r: Rig, refusal: string): Promise<void> {
 }
 
 const completedAnswer = (b: StateRequest): boolean => b.status === "completed";
+
+/**
+ * A disk governor that numbers every status report the flight sends and records the ACK the flight hands back for it.
+ * `flight.reportState` calls `statusRequested` before the send and `statusAcked` only after it has classified the
+ * answer, so the ACK of a send that is in `acked` was accepted as an answer. A plain object rather than a `DiskGovernor`:
+ * the real one numbers a send only for a registered run, so its numbers could not tell two sends apart here. It carries
+ * the members the runner calls on an enabled governor.
+ */
+function spyDiskGovernor(): {
+  governor: DiskGovernor;
+  requested: Array<{ status: string; seq: number }>;
+  acked: Array<{ seq: number; status: string | undefined }>;
+} {
+  const requested: Array<{ status: string; seq: number }> = [];
+  const acked: Array<{ seq: number; status: string | undefined }> = [];
+  let seq = 0;
+  const governor = {
+    enabled: true,
+    statusRequested: (_runId: string, status: string): number => { requested.push({ status, seq: ++seq }); return seq; },
+    statusAcked: (_runId: string, sent: number, status: string | undefined): void => { acked.push({ seq: sent, status }); },
+    register: () => undefined, unregister: () => undefined, enterRun: () => undefined, leftLoop: () => undefined,
+    boundary: async () => undefined, effectiveHardThreshold: () => Number.NaN,
+  } as unknown as DiskGovernor;
+  return { governor, requested, acked };
+}
 
 /** One-shot raw answers for the next matching /state reports, in order (the first request is answered with the first). */
 function answerSequence(runId: string, matches: (b: StateRequest) => boolean, answers: Array<{ status: number; body: string }>): void {
@@ -309,8 +365,7 @@ describe("a refused unjournaled completed report is never delivered (issue #5162
     const decode = raw(400, { error: "invalid request body" });
     answerSequence(r.claim.run_id, completedAnswer, [decode, decode]);
     await r.run.execute(r.claim);
-    await assertRetainedRefusal(r, "not_applied");
-    assert.equal(r.wires("completed").length, 2, "the client's strip-and-retry sent the report twice");
+    await assertRetainedRefusal(r, "not_applied", 2);
   });
 
   it("1f: sentinels in reason, error, disposition and run.status appear in no record", async () => {
@@ -323,8 +378,9 @@ describe("a refused unjournaled completed report is never delivered (issue #5162
     assertNoSentinel(r);
   });
 
-  it("1g: a 200 applied:false carrying stale_claim, cancelled and a credential switch drives no stale teardown, switch or cancellation", async () => {
-    const r = await buildRig();
+  it("1g: a 200 applied:false carrying stale_claim, cancelled and a credential switch drives no stale teardown, switch, cancellation or disk status ACK", async () => {
+    const disk = spyDiskGovernor();
+    const r = await buildRig({ runner: { diskGovernor: disk.governor } });
     answerSequence(r.claim.run_id, completedAnswer, [raw(200, {
       applied: false, disposition: "stale_claim", run: { id: r.claim.run_id, status: "cancelled" },
       credential_switch: { generation: GEN + 1, op_id: "op-5162" },
@@ -334,6 +390,24 @@ describe("a refused unjournaled completed report is never delivered (issue #5162
     assert.equal(r.calls.tripCredentialSwitch, 0, "the unconfirmed credential switch signal is not acted on");
     assert.equal(r.flight().steering.isCancelled(), false, "the unconfirmed cancelled status is not observed as a cancellation");
     assert.equal(r.lines.some(l => String(l["msg"]).includes("(stale_claim); stopping this flight")), false, "no stale-claim teardown");
+    // The unapplied answer is classified before any consumer: the disk governor's statusAcked, which runs after the
+    // classification, never sees the completed send. The earlier reports' ACKs prove the spy is live in this run.
+    const completed = disk.requested.filter(q => q.status === "completed").map(q => q.seq);
+    assert.equal(completed.length, 1, "the completed send passed the governor's request side");
+    assert.deepEqual(disk.acked.filter(a => completed.includes(a.seq)), [], "the unapplied answer never reached statusAcked");
+    assert.ok(disk.acked.some(a => a.status === "running"), "the running reports' ACKs reached statusAcked");
+  });
+
+  it("1g (control): an applied completed reaches the disk governor's statusAcked with its own send number", async () => {
+    const disk = spyDiskGovernor();
+    const r = await buildRig({ runner: { diskGovernor: disk.governor } });
+    await r.run.execute(r.claim);
+    assertResolved(r);
+    const completed = disk.requested.filter(q => q.status === "completed").map(q => q.seq);
+    assert.equal(completed.length, 1, "the completed send passed the governor's request side");
+    const acks = disk.acked.filter(a => completed.includes(a.seq));
+    assert.equal(acks.length, 1, "the applied answer reached statusAcked once");
+    assert.equal(acks[0]!.status, "completed");
   });
 
   for (const [name, answer] of [

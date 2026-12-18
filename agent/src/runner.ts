@@ -3050,7 +3050,7 @@ type ClaimCheckpointEvidence = Readonly<{ tip?: string; attestedSource?: string;
  *  first kept its clone, session and custody. One fixed code per retention exit, never response text. */
 type TerminalRetentionSite =
   | "dispatch_entry" | "dispatch_generic" | "generic_failure" | "generic_failure_send" | "permanent_failure"
-  | "teardown" | "custody_settle" | "hold_dispatch" | "park_send" | "recovery_cancel";
+  | "teardown" | "custody_settle" | "hold_dispatch" | "park_send" | "recovery_cancel" | "inventory_prepare";
 
 /** Issue #5162: a write-ahead terminal call that neither installed nor sent: a competing outcome deferred while an
  *  unjournaled terminal of the same run and generation is outstanding or refused (`outstanding`), or while a selected
@@ -15512,6 +15512,11 @@ export class RunRunner {
       inventoryGuarded: claim.inventory_guarded === true,
       prepareTerminalInventory: async (pending?: PendingTerminal) => {
         if (flight.iterationParkState !== "none") return;
+        // Issue #5162: the permanent-failure hook can latch a refused unjournaled terminal while this preparation is
+        // already awaiting (reportGenericFailure calls it before its own install). A latched flight keeps its guarded
+        // inventory open, so the check repeats after each await that can span the latch: at entry, after the quiesce
+        // (before it clears `keepGuardedInventoryOpen`) and after the transfer (before the freeze).
+        if (flight.terminalUnresolved !== undefined) { this.retainUnresolvedTerminal(flight, "inventory_prepare"); return; }
         if (pending?.status === "cancelled") this.observeCancellation(flight);
         if (!MaintenanceBudget.current() && flight.cancellationBudget) {
           return this.runCancellationMaintenance(flight, () => flight.prepareTerminalInventory(pending)).catch(() => undefined);
@@ -15536,11 +15541,13 @@ export class RunRunner {
         try {
           const q = await this.quiesceRun(flight, flight.executor, { mode: "own", site: "terminal_retire" });
           if (q.blocked) { flight.preserveRecoveryClone = true; return; }
+          if (flight.terminalUnresolved !== undefined) { this.retainUnresolvedTerminal(flight, "inventory_prepare"); return; }
           flight.terminalInventoryQuiesced = true;
           // This terminal boundary ends a continuing switch generation; until here its
           // unresolved pins and hold must stay open for further executor work.
           flight.keepGuardedInventoryOpen = false;
           const source = await this.transferRestorePointToTrustedBare(flight, runLog, runId, claimGeneration);
+          if (flight.terminalUnresolved !== undefined) { this.retainUnresolvedTerminal(flight, "inventory_prepare"); return; }
           if (!source) {
             flight.preserveRecoveryClone = true;
             flight.keepGuardedInventoryOpen = true;

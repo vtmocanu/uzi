@@ -12,6 +12,7 @@ import { StubExecutor, type Executor, type ExecutorResult, type IterationParkOut
 import { Outbox, type RawWriteSeam } from "../src/outbox.js";
 import { RetainedRecoveryStop, StaleClaimError, type RunnerOptions, type RunRunner } from "../src/runner.js";
 import { TransientRecoveryError } from "../src/sdk-executor.js";
+import type { QuiesceRunOutcome } from "../src/run-quiescence.js";
 import type { Logger } from "../src/log.js";
 import {
   BASE_ATTESTATION_HOLD_REASON, PHASE_SWITCH_HOLD_REASON, REPO_AGENT_SOURCE_HOLD_REASON,
@@ -1042,4 +1043,150 @@ describe("dispatch_entry: the first latch check precedes every terminal-dispatch
       }
     });
   }
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// inventory_prepare: the terminal inventory preparation of a latched flight (C5).
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** The flight members the preparation reads and writes, through private access. */
+interface PrepareFlight extends LiveFlight {
+  terminalInventoryQuiesced: boolean;
+  preserveSession?: boolean;
+  prepareTerminalInventory(pending?: unknown): Promise<void>;
+}
+
+const QUIESCED: QuiesceRunOutcome = {
+  process: { state: "quiescent", processes: [], killed: [], detail: "guard fixture positively quiescent" },
+  docker: { state: "not_wired", removed: [], detail: "not wired" },
+};
+
+/** A step the test can hold: `pass` marks the step entered and waits for `release`. */
+function stepGate(): { entered: Promise<void>; release: () => void; pass: () => Promise<void> } {
+  const entered = deferredPromise();
+  const released = deferredPromise();
+  return { entered: entered.promise, release: released.resolve, pass: async () => { entered.resolve(); await released.promise; } };
+}
+
+type LatchAt = "entry" | "quiesce" | "transfer";
+
+interface PrepareObservation {
+  calls: { quiesce: number; transfer: number; settle: number };
+  keep: boolean | undefined;
+  preserve: boolean | undefined;
+  quiesced: boolean;
+  retainedAt: string | undefined;
+  retentionLines: number;
+}
+
+/**
+ * One real `execute(claim)` whose executor drives the flight's own `prepareTerminalInventory`, the call
+ * `reportGenericFailure` makes before its own terminal install. The preparation's quiesce, transfer and guarded settle
+ * are stubbed only while the call is armed (every other call passes through), and the step named by `latchAt` holds on
+ * a gate while the latch lands, so the latch arrives while the preparation is awaiting, as the permanent-failure hook's
+ * refused answer does. `latchAt` undefined is the no-latch control.
+ */
+async function prepareInventory(latchAt: LatchAt | undefined): Promise<PrepareObservation> {
+  const rec = recordingLogger();
+  const calls = { quiesce: 0, transfer: 0, settle: 0 };
+  const gates = { quiesce: stepGate(), transfer: stepGate() };
+  let armed = false;
+  let flightOf!: () => LiveFlight;
+  let observed: Omit<PrepareObservation, "retentionLines"> | undefined;
+  const s = await scene({
+    log: rec.logger,
+    runner: { checkpointIntervalMs: 0 },
+    executor: {
+      run: async ctx => {
+        const f = flightOf() as PrepareFlight;
+        // A continuing switch generation: the terminal boundary closes the flag, so a close is observable.
+        s.claim.inventory_guarded = true;
+        f.keepGuardedInventoryOpen = true;
+        if (latchAt === "entry") f.terminalUnresolved = latch();
+        armed = true;
+        const preparing = f.prepareTerminalInventory({ status: "failed", fail_origin: "agent_failure" });
+        if (latchAt === "quiesce" || latchAt === "transfer") {
+          const held = gates[latchAt];
+          await held.entered;
+          f.terminalUnresolved = latch();
+          held.release();
+        }
+        await preparing;
+        armed = false;
+        observed = { calls: { ...calls }, keep: f.keepGuardedInventoryOpen, preserve: f.preserveRecoveryClone,
+          quiesced: f.terminalInventoryQuiesced, retainedAt: f.terminalUnresolved?.retainedAt };
+        // Hand the rest of the run back to an ordinary unlatched, unguarded flight.
+        f.terminalUnresolved = undefined;
+        f.keepGuardedInventoryOpen = false;
+        f.preserveRecoveryClone = false;
+        f.preserveSession = false;
+        s.claim.inventory_guarded = false;
+        return new StubExecutor(nullLogger()).run(ctx);
+      },
+    },
+  });
+  flightOf = trackFlight(s.run);
+  const m = methods(s.run);
+  const quiesce = m["quiesceRun"]!.bind(s.run);
+  mock.method(m, "quiesceRun", async (...a: unknown[]) => {
+    if (!armed || (a[2] as { site?: string }).site !== "terminal_retire") return quiesce(...a);
+    calls.quiesce++;
+    if (latchAt === "quiesce") await gates.quiesce.pass();
+    return { outcome: QUIESCED, blocked: false };
+  });
+  const transfer = m["transferRestorePointToTrustedBare"]!.bind(s.run);
+  mock.method(m, "transferRestorePointToTrustedBare", async (...a: unknown[]) => {
+    if (!armed) return transfer(...a);
+    calls.transfer++;
+    if (latchAt === "transfer") await gates.transfer.pass();
+    return "a".repeat(40);
+  });
+  const settle = m["settleGuardedInventory"]!.bind(s.run);
+  mock.method(m, "settleGuardedInventory", async (...a: unknown[]) => {
+    if (!armed) return settle(...a);
+    calls.settle++;
+    return undefined;
+  });
+  await s.run.execute(s.claim);
+  assert.ok(observed, "the executor ran the preparation");
+  const retentionLines = (rec.lines as Array<Record<string, unknown>>)
+    .filter(l => l["level"] === "info" && l["msg"] === "terminal report unresolved; retaining the clone and custody" && l["site"] === "inventory_prepare").length;
+  return { ...observed, retentionLines };
+}
+
+describe("inventory_prepare: a latched flight's terminal inventory preparation keeps its guarded inventory open (issue #5162, C5)", () => {
+  // The permanent-failure hook can latch a refused unjournaled terminal while reportGenericFailure's own preparation is
+  // awaiting. Each check keeps the preparation from clearing keepGuardedInventoryOpen, transferring or freezing the
+  // guarded inventory behind the latch.
+  const EXPECTED: Record<LatchAt, { quiesce: number; transfer: number; quiesced: boolean }> = {
+    entry: { quiesce: 0, transfer: 0, quiesced: false },
+    quiesce: { quiesce: 1, transfer: 0, quiesced: false },
+    transfer: { quiesce: 1, transfer: 1, quiesced: true },
+  };
+  const WHEN: Record<LatchAt, string> = {
+    entry: "is set before the call",
+    quiesce: "lands while the quiesce is held",
+    transfer: "lands while the transfer is held",
+  };
+  for (const latchAt of ["entry", "quiesce", "transfer"] as const) {
+    it(`inventory_prepare: a latch that ${WHEN[latchAt]} freezes no guarded inventory, keeps it open and retains at inventory_prepare`, async () => {
+      const seen = await prepareInventory(latchAt);
+      const want = EXPECTED[latchAt];
+      assert.deepEqual(seen.calls, { quiesce: want.quiesce, transfer: want.transfer, settle: 0 }, "no step past the latch ran, and no guarded settle");
+      assert.equal(seen.keep, true, "the guarded inventory stays open");
+      assert.equal(seen.preserve, true, "the clone is preserved");
+      assert.equal(seen.quiesced, want.quiesced, "the preparation was not marked quiesced behind the latch");
+      assert.equal(seen.retainedAt, "inventory_prepare");
+      assert.equal(seen.retentionLines, 1, "one info line names the inventory_prepare site");
+    });
+  }
+
+  it("inventory_prepare: without the latch the preparation quiesces, transfers, freezes and closes the guarded inventory flag (control)", async () => {
+    const seen = await prepareInventory(undefined);
+    assert.deepEqual(seen.calls, { quiesce: 1, transfer: 1, settle: 1 }, "the unlatched preparation reached the guarded settle");
+    assert.equal(seen.keep, false, "the terminal boundary closed the flag");
+    assert.equal(seen.quiesced, true);
+    assert.equal(seen.retainedAt, undefined);
+    assert.equal(seen.retentionLines, 0, "no retention line without a latch");
+  });
 });
