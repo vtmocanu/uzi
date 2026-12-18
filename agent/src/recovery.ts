@@ -1000,6 +1000,12 @@ function acceptedReceiptMatchesSaved(response: RecoveryReconcileResponse, saved:
   return true;
 }
 
+/** Issue #5162: operation-scoped authority to clean up ONE generation whose custody hold is exactly, binding-checked
+ *  closed (an accepted operator resolve verdict, or a predecessor settlement that matched the hold it released). It
+ *  travels only as an explicit argument and lets that one operation set a held unjournaled selection aside; it is
+ *  never stored, never process-wide, and a bindingless read or a persisted settlement never constructs it. */
+export interface ExactCleanupAuthority { runId: string; generation: number; holdId: string }
+
 export interface RecoveryCoordinatorOptions {
   /** TEST-ONLY, constructor-only (#4007 slice B): turns the production-dark terminal-preservation gate on for this
    *  instance. Never passed by main.ts or worker.ts; see terminal-preservation.ts. */
@@ -1060,6 +1066,9 @@ export interface RecoveryCoordinatorOptions {
   /** Exact reports still need their authenticated generation evidence after FINAL.
    * Read synchronously so cleanup rechecks it at every destructive boundary. */
   pendingGenerationReport?: (runId: string, generation: number) => boolean;
+  /** Issue #5162: a process-local unjournaled terminal selection is held for the generation. Read apart from
+   *  pendingGenerationReport: it vetoes every cleanup read except one that carries an {@link ExactCleanupAuthority}. */
+  unjournaledSelectionHeld?: (runId: string, generation: number) => boolean;
   onAuthoritativeGenerationReleased?: (runId: string, generation: number) => void;
   client: RecoveryArchiveClient;
   git: RecoveryBundleProducer;
@@ -2035,6 +2044,7 @@ export class RecoveryCoordinator {
   private readonly terminalRecordProtection: RecoveryCoordinatorOptions["terminalRecordProtection"];
   private readonly scanNeedlesFor: RecoveryCoordinatorOptions["scanNeedlesFor"];
   private readonly pendingGenerationReport: RecoveryCoordinatorOptions["pendingGenerationReport"];
+  private readonly unjournaledSelectionHeld: RecoveryCoordinatorOptions["unjournaledSelectionHeld"];
   private readonly onAuthoritativeGenerationReleased: RecoveryCoordinatorOptions["onAuthoritativeGenerationReleased"];
   private readonly withTerminalSourceBoundary: RecoveryCoordinatorOptions["withTerminalSourceBoundary"];
   private readonly writerExclusion: RecoveryCoordinatorOptions["writerExclusion"];
@@ -2202,13 +2212,20 @@ export class RecoveryCoordinator {
     try { this.redriveExitLogged.delete(this.redriveExitKey(record)); } catch { /* diagnostics only */ }
   }
 
+  /** Issue #5162: whether a held unjournaled selection vetoes cleanup of (runId, gen). Only an operation that carries
+   *  an {@link ExactCleanupAuthority} for exactly this run and generation sets it aside. */
+  private selectionVetoes(runId: string, gen: number, authority?: ExactCleanupAuthority): boolean {
+    return this.unjournaledSelectionHeld?.(runId, gen) === true &&
+      !(authority !== undefined && authority.runId === runId && authority.generation === gen);
+  }
+
   /** First failing clause of the live-pass candidate filter, in its original short-circuit order. */
   private liveFilterDisqualifier(r: RecoveryRecord, opts: ResumeLiveOptions, credentialsBlocked: boolean): string | undefined {
     if (!isLiveCandidate(r)) return "not_live_candidate";
     if (!this.finalRetryReady(r)) return "final_retry_backoff";
     if (opts.isExecuting(r.runId)) return "executing";
     if (r.inventoryGuarded && r.finalAcknowledged && typeof r.generation === "number" &&
-        this.pendingGenerationReport?.(r.runId, r.generation)) return "pending_generation_report";
+        (this.pendingGenerationReport?.(r.runId, r.generation) || this.selectionVetoes(r.runId, r.generation))) return "pending_generation_report";
     if (credentialsBlocked && !(r.inventoryGuarded && (r.finalAcknowledged || r.completionReceipt))) return "credentials_blocked";
     return undefined;
   }
@@ -2260,6 +2277,7 @@ export class RecoveryCoordinator {
     this.terminalRecordProtection = opts.terminalRecordProtection;
     this.scanNeedlesFor = opts.scanNeedlesFor;
     this.pendingGenerationReport = opts.pendingGenerationReport;
+    this.unjournaledSelectionHeld = opts.unjournaledSelectionHeld;
     this.onAuthoritativeGenerationReleased = opts.onAuthoritativeGenerationReleased;
     this.client = opts.client;
     this.git = opts.git;
@@ -6424,10 +6442,10 @@ export class RecoveryCoordinator {
    * completed-run release(). Guarded cleanup additionally requires a covering authenticated FINAL
    * ACK; a server release or owner discard alone grants no source-deletion authority.
    */
-  async forgetGeneration(runId: string, generation: number): Promise<void> {
+  async forgetGeneration(runId: string, generation: number, authority?: ExactCleanupAuthority): Promise<void> {
     if (!this.enabled) return;
     await this.inAuthority(async () => runCaptureCycle(await this.cycleKey({ runId, captureId: "", generation, inventoryGuarded: true }), "wait",
-      () => this.forgetGenerationWithinCycle(runId, generation)));
+      () => this.forgetGenerationWithinCycle(runId, generation, this.isExecuting, undefined, undefined, undefined, authority)));
   }
 
   /**
@@ -6916,7 +6934,8 @@ export class RecoveryCoordinator {
    * step, excluding delayed journal writers. One pass, no internal retries; failure keeps the
    * covering ACK and the bounded boot/live passes retry it independently of upload eligibility. */
   private async forgetGenerationWithinCycle(runId: string, generation: number, isExecuting = this.isExecuting,
-    signal?: AbortSignal, operator?: OperatorForget, diagnostic?: (reason: CleanupPendingReason) => void): Promise<ForgetOutcome> {
+    signal?: AbortSignal, operator?: OperatorForget, diagnostic?: (reason: CleanupPendingReason) => void,
+    authority?: ExactCleanupAuthority): Promise<ForgetOutcome> {
     // Issue #2625: claims are built under the journal lock and submitted after it, as in forgetCompletedGeneration.
     let claims: PendingRedundancyClaim[] = [];
     const budget = this.startRedundancyBudget(signal);
@@ -6990,7 +7009,7 @@ export class RecoveryCoordinator {
       // The uploaded byte identity is already authenticated. Retirement needs the ACK
       // journal and pinned Git objects for ancestry, but never reads the local bundle.
       // Release those bytes on FINAL's existing schedule even if the report cannot retire.
-      if (this.pendingGenerationReport?.(runId, generation)) {
+      if (this.pendingGenerationReport?.(runId, generation) || this.selectionVetoes(runId, generation, authority)) {
         if (!this.pendingReportLogged.has(ack.captureId)) {
           this.pendingReportLogged.add(ack.captureId);
           this.log.debug("recovery cleanup deferred: pending report", { run_id: runId, generation });
@@ -7003,7 +7022,8 @@ export class RecoveryCoordinator {
         }
         return "pending_generation_report";
       }
-      const cleanupOpen = (): boolean => open() && !this.pendingGenerationReport?.(runId, generation);
+      const cleanupOpen = (): boolean => open() && !this.pendingGenerationReport?.(runId, generation) &&
+        !this.selectionVetoes(runId, generation, authority);
       this.pendingReportLogged.delete(ack.captureId);
       claims = await this.buildRedundancyClaims(selected, generation, bare, budget);
       const coveragePins = selected.filter(r => r.coverageDigest).map(r => ({
@@ -7250,6 +7270,10 @@ export class RecoveryCoordinator {
       ? "run_hold_open" : observed.runOpenHolds === undefined ? "holds_unknown" : undefined;
     if (track === "b") { const refusal = runHolds(); if (refusal) return no(refusal); }
     else if (observed.holds.has(generation)) return no("hold_open");
+    // Finalize and terminal-pending evidence refuse here. A held unjournaled selection (issue #5162) is deliberately
+    // NOT read here: the verdict stays read-only and, once the exact hold checks below pass, a verified closed hold is
+    // exactly the authority that sets the selection aside (see ExactCleanupAuthority); describeLocalRecords never
+    // constructs it, so the live pass keeps vetoing the generation.
     if (this.pendingGenerationReport?.(runId, generation)) return no("pending_generation_report");
     if (!this.client.getExactRecoveryHold) return no("exact_evidence_unavailable");
     if (io.budget.signal.aborted || io.budget.remainingMs() <= 0) return no("evidence_deadline");
@@ -7264,6 +7288,8 @@ export class RecoveryCoordinator {
     if (exact.state === "open") return no("hold_open");
     if (exact.state !== "released" && exact.state !== "discarded") return no("exact_evidence_unavailable");
     if (!OPERATOR_TERMINAL_STATUSES.has(exact.run_status)) return no("run_state_not_terminal");
+    // Issue #5162: the selection refusal sits after the exact-hold checks above and no longer refuses: a verified
+    // exact closed hold is the authority the resolve path hands to its cleanup, so the verdict holds no selection read.
     const matching = request !== undefined && receiptMatches(exact, request);
     if (track === "a1" && !matching) return no("ack_evidence_inconsistent");
     if (track === "a2" && !matching) {
@@ -7546,8 +7572,11 @@ export class RecoveryCoordinator {
     const caseB = verdict.case === "case_b_owner_discard" || verdict.case === "case_b_released_mismatch";
     if (caseB && action !== "case_b") return refused("case_b_disposition_required");
     if (!caseB && action === "case_b") return refused("case_b_action_mismatch");
-    if (caseB) return this.operatorDisposeInCycle(io, runId, generation, confirm, verdict, markCrossed);
-    if (verdict.case === "case_a_replay") return this.operatorReplayInCycle(io, runId, generation, confirm, verdict, markCrossed);
+    // Issue #5162: the accepted verdict (digest, case, exact hold, receipt consistency) is the exact closed hold's
+    // authority, built only here and passed down as an argument, immediately before the mutation.
+    const authority: ExactCleanupAuthority = { runId, generation, holdId: verdict.exact.hold_id };
+    if (caseB) return this.operatorDisposeInCycle(io, runId, generation, confirm, verdict, markCrossed, authority);
+    if (verdict.case === "case_a_replay") return this.operatorReplayInCycle(io, runId, generation, confirm, verdict, markCrossed, authority);
     this.operatorCheckpoint(io);
     let refusal: string | undefined;
     const expect = this.operatorExpectation(io, runId, generation, confirm, false, reason => { refusal = reason; });
@@ -7560,7 +7589,7 @@ export class RecoveryCoordinator {
         crossed = true;
         markCrossed();
       },
-    });
+    }, undefined, authority);
     if (outcome === "operator_refused") return refused(refusal ?? "operator_refused");
     if (outcome === "forgotten") return { kind: "retired", generation, remaining: await this.operatorRemaining(runId) };
     return crossed ? { kind: "partial", reason: outcome } : refused(outcome);
@@ -7579,7 +7608,7 @@ export class RecoveryCoordinator {
    * last (so a binding stays on disk until the end), then the run directory if it is empty.
    */
   private async operatorDisposeInCycle(io: OperatorIO, runId: string, generation: number, confirm: string,
-    verdict: Extract<OperatorVerdict, { ok: true }>, markCrossed: () => void): Promise<ResolveLocalRecordResult> {
+    verdict: Extract<OperatorVerdict, { ok: true }>, markCrossed: () => void, authority: ExactCleanupAuthority): Promise<ResolveLocalRecordResult> {
     const refused = (reason: string): ResolveLocalRecordResult => ({ kind: "refused", reason });
     const partial = (reason: string): ResolveLocalRecordResult => ({ kind: "partial", reason });
     if (verdict.expectedClones === undefined) return refused("source_evidence_incomplete");
@@ -7605,7 +7634,7 @@ export class RecoveryCoordinator {
     const openRefusal = async (): Promise<string | undefined> => {
       const live = this.operatorLiveGate(runId);
       if (live) return live;
-      if (this.pendingGenerationReport?.(runId, generation)) return "pending_generation_report";
+      if (this.pendingGenerationReport?.(runId, generation) || this.selectionVetoes(runId, generation, authority)) return "pending_generation_report";
       if (this.terminalRecordProtection && await ownedRecoveryIO(() => this.terminalRecordProtection!(runId))) return "terminal_protection";
       return undefined;
     };
@@ -7733,7 +7762,7 @@ export class RecoveryCoordinator {
    * The client is consulted before the POST only.
    */
   private async operatorReplayInCycle(io: OperatorIO, runId: string, generation: number, confirm: string,
-    verdict: Extract<OperatorVerdict, { ok: true }>, markCrossed: () => void): Promise<ResolveLocalRecordResult> {
+    verdict: Extract<OperatorVerdict, { ok: true }>, markCrossed: () => void, authority: ExactCleanupAuthority): Promise<ResolveLocalRecordResult> {
     const refused = (reason: string): ResolveLocalRecordResult => ({ kind: "refused", reason });
     const partial = (reason: string): ResolveLocalRecordResult => ({ kind: "partial", reason });
     // issue #4158: while the run's custody is protected the operator replay is refused at entry (it would
@@ -7795,7 +7824,7 @@ export class RecoveryCoordinator {
     const outcome = await this.forgetGenerationWithinCycle(runId, generation, this.isExecuting, undefined, {
       budget: io.journal, beforeFirstMutation: () => undefined,
       expect: this.operatorExpectation(post, runId, generation, confirm, true, reason => { refusal = reason; }),
-    });
+    }, undefined, authority);
     if (outcome === "forgotten") return { kind: "retired", generation, remaining: await this.operatorRemaining(runId) };
     return partial("acknowledged_cleanup_refused:" + (outcome === "operator_refused" ? refusal ?? outcome : outcome));
   }

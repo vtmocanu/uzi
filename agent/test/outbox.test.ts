@@ -2455,4 +2455,98 @@ describe("Outbox unjournaled terminal selection and retireFinalize eligibility (
       assert.ok(again.journaled || again.reason !== "unjournaled_selection", "released: the next install is attempted, not deferred");
     });
   }
+
+  // Finalize-record retention while a selection is held (issue #5162 review: item 4).
+  const finalizeFile = (root: string) => path.join(root, "r1", "finalize-1.json");
+  /** A finalize record for r1 gen 1 plus a held selection for the same generation (the temp write is out of space). */
+  async function heldWithFinalize(): Promise<{ root: string; o: Outbox; token: symbol }> {
+    const root = await mkRoot();
+    const o = makeOutbox(root, { rawWrite: async (write, ctx) => { if (tempOf(1, ctx)) throw enospc(); await write(); } });
+    await o.init();
+    await o.journalFinalize("r1", 1);
+    const token = tokenOf(await o.journalTerminal("r1", 1, "reviewing", 0, completedBody("mine"), "terminal", OPT));
+    assert.equal(o.hasUnjournaledSelection("r1", 1), true);
+    return { root, o, token };
+  }
+
+  it("retireFinalize keeps the record while a selection is held, unless the holder's own token or a settled observation is passed; neither releases it", async () => {
+    const { root, o, token } = await heldWithFinalize();
+    assert.equal(await o.retireFinalize("r1", 1), false, "a held selection retains the finalize record");
+    assert.equal(await o.retireFinalize("r1", 1, () => true), false);
+    assert.equal(await o.retireFinalize("r1", 1, () => true, { holderSelection: Symbol("foreign") }), false, "a foreign token is no holder");
+    assert.equal(await o.retireFinalize("r1", 1, () => true, { selectionSettled: () => false }), false);
+    assert.equal(existsSync(finalizeFile(root)), true);
+    assert.notEqual(o.finalizeRecordIdentity("r1", 1), undefined);
+
+    assert.equal(await o.retireFinalize("r1", 1, () => true, { holderSelection: token }), true, "the holder's token retires it");
+    assert.equal(existsSync(finalizeFile(root)), false);
+    assert.equal(o.hasUnjournaledSelection("r1", 1), true, "the holder exception does not release the selection");
+    assert.deepEqual(await o.journalTerminal("r1", 1, "reviewing", 0, failedBody()), { journaled: false, reason: "unjournaled_selection" },
+      "a competing install still defers after the retirement");
+  });
+
+  it("retireFinalize with a settled observation retires the record and leaves the selection held", async () => {
+    const { root, o } = await heldWithFinalize();
+    assert.equal(await o.retireFinalize("r1", 1, () => true, { selectionSettled: () => true }), true);
+    assert.equal(existsSync(finalizeFile(root)), false);
+    assert.equal(o.hasUnjournaledSelection("r1", 1), true);
+    assert.deepEqual(await o.journalTerminal("r1", 1, "reviewing", 0, failedBody()), { journaled: false, reason: "unjournaled_selection" });
+  });
+
+  for (const reauthenticate of [false, true]) {
+    it(`retireFinalizeIfEligible (reauthenticate=${reauthenticate}) keeps the record under a held selection and retires on a settled observation`, async () => {
+      const { root, o } = await heldWithFinalize();
+      const identity = o.finalizeRecordIdentity("r1", 1)!;
+      const signal = new AbortController().signal;
+      assert.equal(await o.retireFinalizeIfEligible("r1", 1, () => true, signal, identity, reauthenticate), false);
+      assert.equal(await o.retireFinalizeIfEligible("r1", 1, () => true, signal, identity, reauthenticate, undefined,
+        { selectionSettled: () => false }), false);
+      assert.equal(existsSync(finalizeFile(root)), true);
+      assert.equal(await o.retireFinalizeIfEligible("r1", 1, () => true, signal, identity, reauthenticate, undefined,
+        { selectionSettled: () => true }), true);
+      assert.equal(existsSync(finalizeFile(root)), false);
+      assert.equal(o.hasUnjournaledSelection("r1", 1), true, "the settled exception does not release the selection");
+    });
+  }
+
+  it("a selection recorded after the caller queued is refused at the unlink (the check is the last one under the lock)", async () => {
+    const root = await mkRoot();
+    const holder = lockHolder(9, async (write, ctx) => { if (tempOf(1, ctx)) throw enospc(); await write(); });
+    const o = makeOutbox(root, { rawWrite: holder.rawWrite });
+    await o.init();
+    await o.journalFinalize("r1", 1);
+    const identity = o.finalizeRecordIdentity("r1", 1)!;
+    const installing = o.journalTerminal("r1", 9, "reviewing", 0, completedBody("holder"));
+    await holder.paused;
+    // Queue order behind the holder: the selecting install first, then the retirement that was decided before it.
+    const selecting = o.journalTerminal("r1", 1, "reviewing", 0, completedBody("mine"), "terminal", OPT);
+    const retiring = o.retireFinalizeIfEligible("r1", 1, () => true, new AbortController().signal, identity);
+    assert.equal(o.hasUnjournaledSelection("r1", 1), false, "no selection yet when the retirement was requested");
+    holder.release();
+    await installing;
+    tokenOf(await selecting);
+    assert.equal(await retiring, false, "the selection recorded meanwhile retains the record");
+    assert.equal(existsSync(finalizeFile(root)), true);
+  });
+
+  it("retireRun keeps the run directory and its finalize record while a selection is held; without one it deletes", async () => {
+    const { root, o, token } = await heldWithFinalize();
+    await o.retireRun("r1");
+    assert.equal(existsSync(finalizeFile(root)), true, "the held selection keeps the finalize record");
+    assert.notEqual(o.finalizeRecordIdentity("r1", 1), undefined);
+    assert.equal(o.hasUnjournaledSelection("r1", 1), true);
+
+    o.releaseUnjournaledSelection("r1", 1, token);
+    await o.retireRun("r1");
+    assert.equal(existsSync(path.join(root, "r1")), false, "control: with the selection released the run is removed");
+    assert.equal(o.finalizeRecordIdentity("r1", 1), undefined);
+  });
+
+  it("retireRun for a run whose selection belongs to another run is unaffected", async () => {
+    const { root, o } = await heldWithFinalize();
+    await o.journalFinalize("r2", 1);
+    await o.retireRun("r2");
+    assert.equal(existsSync(path.join(root, "r2")), false);
+    assert.equal(existsSync(finalizeFile(root)), true);
+  });
 });

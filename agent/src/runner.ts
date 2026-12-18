@@ -4538,12 +4538,13 @@ export class RunRunner {
           e1: await this.git.readInventoryCloneHeads(bare, runId, { cloneIdentity: true }),
           e2: await this.git.inspectRetainedSources({ isLivePath: p => this.liveAttempts.isLivePath(p), ...(signal ? { signal } : {}) }),
         }),
-        // Issue #5162: a held unjournaled selection is an unresolved terminal outcome no journal records, so the
-        // coordinator's cleanup gates read the generation as pending while it is held.
         pendingGenerationReport: (runId, generation) => !!this.outbox &&
           (this.outbox.isDisabled() || this.outbox.hasPendingTerminal(runId, generation) ||
-            !!this.outbox.finalizeRecordIdentity(runId, generation) ||
-            this.outbox.hasUnjournaledSelection(runId, generation)),
+            !!this.outbox.finalizeRecordIdentity(runId, generation)),
+        // Issue #5162: a held unjournaled selection is an unresolved terminal outcome no journal records. It is a
+        // separate read from pendingGenerationReport so the coordinator can set it aside only for an operation that
+        // carries exact, binding-checked closed-hold cleanup authority (ExactCleanupAuthority).
+        unjournaledSelectionHeld: (runId, generation) => !!this.outbox && this.outbox.hasUnjournaledSelection(runId, generation),
         isExecuting: (runId) => this.isExecuting(runId) && !this.inventoryReservations.has(runId),
         writerExclusion: opts.maintenanceExclusion,
         // The terminal boundary retains its execution tail only when settlement stayed unconfirmed.
@@ -4602,7 +4603,7 @@ export class RunRunner {
         deleteSettlementRefs: (bare, runId, holdId) => gitCache.deleteSettlementRefs(bare, runId, holdId),
         deleteRecoveryPin: (bare, runId, gen) => this.inAuthority(() => gitCache.deleteRecoveryPin(bare, runId, gen),
           { signal: this.shutdownSignal.signal, timeoutMs: SETTLER_AUTHORITY_WAIT_MS }),
-        forgetGeneration: (runId, gen) => recovery.forgetGeneration(runId, gen),
+        forgetGeneration: (runId, gen, authority) => recovery.forgetGeneration(runId, gen, authority),
         onAuthoritativeGenerationReleased: opts.queueTerminalRejectionReconciliation,
       },
       // issue #1751 M2: the live leg's local checks + `published` pin, in the trusted bare.
@@ -9048,7 +9049,7 @@ export class RunRunner {
    * The graceful-shutdown branch deliberately never calls this, so the record survives a SIGTERM.
    * Never throws.
    */
-  private async retireFinalizeRecord(flight: RunFlight, site: string): Promise<void> {
+  private async retireFinalizeRecord(flight: RunFlight, site: string, holderSelection?: symbol): Promise<void> {
     if (flight.policyHold || (flight.iterationParkState !== "none" && flight.iterationParkState !== "confirmed") ||
         flight.completionHoldOutcome === "unresolved" || !this.outbox) return;
     const incarnation = this.client.capturePublicationCompletionRetirement?.();
@@ -9059,7 +9060,7 @@ export class RunRunner {
       // evaluates this predicate under the run lock, right before the unlink, so a latch that lands while the
       // retirement waited (or while the inventory read above awaited) still keeps the record.
       const retired = await this.outbox.retireFinalize(flight.runId, flight.claimGeneration,
-        () => flight.terminalUnresolved === undefined);
+        () => flight.terminalUnresolved === undefined, holderSelection !== undefined ? { holderSelection } : undefined);
       if (retired === true && incarnation)
         await this.notifyPublicationCompletionRetired(flight.runId, flight.claimGeneration, incarnation);
     } catch (err) {
@@ -9206,7 +9207,12 @@ export class RunRunner {
                 !outbox.hasUndrainedMessages(runId) && !outbox.isTerminalResolveHeld(runId, generation);
               if (kind === "terminal") retired = await outbox.retireTerminalIfEligible(runId, generation,
                 { ...context, ...budget, eligible });
-              else retired = await outbox.retireFinalizeIfEligible(runId, generation, eligible, budget.signal, context.expectedIdentity!, true, budget);
+              // Issue #5162: this callback runs only after recovery.ts's retireAcknowledgedFinalReport /
+              // retireArchivedReport observed this run's EXACT generation terminal at the api
+              // (getRunOwnership status terminal and claim_generation === generation), so a held unjournaled
+              // selection for it is settled server-side and must not retain the finalize record.
+              else retired = await outbox.retireFinalizeIfEligible(runId, generation, eligible, budget.signal, context.expectedIdentity!, true, budget,
+                { selectionSettled: () => true });
               if (retired) authority = mode;
             });
         } catch (err) {
@@ -9771,7 +9777,7 @@ export class RunRunner {
         } finally {
           if (sentBody !== undefined) flight.unjournaledProbes?.delete(sentBody);
           // Only a `completed` body reports it: a `failed` send keeps today's log lines and return value. The status
-          // read is the one of the body actually sent (the canonicalised body actually sent).
+          // read is that of `installed.canonical`, the body actually sent, not the caller's.
           resolvedUnconfirmed = (installed.canonical as { status?: unknown }).status === "completed" && probe.outcome !== undefined &&
             probe.outcome.kind !== "unresolved" && probe.outcome.kind !== "applied";
           if (resolvedUnconfirmed && probe.outcome !== undefined)
@@ -9785,7 +9791,8 @@ export class RunRunner {
         }
         // Issue #1742 retirement site (b): no journal could be installed and the unjournaled terminal
         // send resolved, so the api holds G's outcome.
-        await this.retireFinalizeRecord(flight, "unjournaled_terminal_sent");
+        // This call still holds its own selection (released in the trailing finally), so it passes its token.
+        await this.retireFinalizeRecord(flight, "unjournaled_terminal_sent", selection);
       } else {
         await resolvePendingTerminal(deps, {
           runId: flight.runId,
@@ -26808,7 +26815,8 @@ export class RunRunner {
         "main";
       await this.bootstrapRemediationRestrictions(flight, undefined, undefined, signal);
       // Issue #5162: a refusal latched during the awaits above (transfer, pin, bootstrap) must not reach capture and
-      // upload; retain the clone and the hold, exactly as the entry check does.
+      // upload; retain the clone and the hold, exactly as the entry check does. This is a check at this point only:
+      // captureAndUpload's own internal awaits are not re-checked against a latch that lands during them.
       if (flight.terminalUnresolved !== undefined) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
       const outcome = await this.recovery.captureAndUpload({
         onArchiveAccepted: record => this.archiveAccepted(flight, record),

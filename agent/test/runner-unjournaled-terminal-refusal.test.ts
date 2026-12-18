@@ -538,7 +538,10 @@ interface Priv {
   handlePermanentFailure(claim: ClaimResponse, flight: FlightView, reason: string): Promise<void>;
   reportGenericFailure(claim: ClaimResponse, flight: FlightView, err: unknown, opts: { keepCustody: boolean }): Promise<void>;
   gateQueuedDuplicate(claim: ClaimResponse): Promise<boolean>;
-  recovery: { pendingGenerationReport?: (runId: string, generation: number) => boolean };
+  recovery: {
+    pendingGenerationReport?: (runId: string, generation: number) => boolean;
+    unjournaledSelectionHeld?: (runId: string, generation: number) => boolean;
+  };
 }
 const privOf = (run: RunRunner): Priv => run as unknown as Priv;
 const methods = (run: RunRunner): Record<string, AnyFn> => run as unknown as Record<string, AnyFn>;
@@ -574,7 +577,8 @@ describe("the unjournaled selection is the single authority for the generation's
       assert.equal(flight.cancel.signal.aborted, false, "the held send was not aborted by the competing hook");
       assert.equal(reaps.length, 0, "the competing hook reaped nothing");
       assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), true);
-      assert.equal(privOf(r.run).recovery.pendingGenerationReport?.(runId, GEN), true, "the generation reads as pending while held");
+      assert.equal(privOf(r.run).recovery.unjournaledSelectionHeld?.(runId, GEN), true, "the coordinator reads the held selection");
+      assert.equal(privOf(r.run).recovery.pendingGenerationReport?.(runId, GEN), true, "the generation reads as pending while its finalize record is kept");
     } finally { held.release(messagesPending(runId)); }
     await done;
     const flight = r.flight();
@@ -592,7 +596,7 @@ describe("the unjournaled selection is the single authority for the generation's
     assert.equal(sends, 0, "no resolver sends the refused outcome");
   });
 
-  it("17a (selection alone): with the finalize record retired, the held selection alone makes the generation read as pending", async () => {
+  it("17a (selection alone): with the finalize record retired only by a settled observation, the held selection alone is the separate unjournaledSelectionHeld read", async () => {
     const r = await buildRig({ recovery: "own" });
     const runId = r.claim.run_id;
     const held = api.holdStateAnswer(runId, completedAnswer);
@@ -600,14 +604,17 @@ describe("the unjournaled selection is the single authority for the generation's
     try {
       await held.entered;
       assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), true, "the selection is held while the answer is outstanding");
-      assert.equal(await r.outbox.retireFinalize(runId, GEN), true, "the finalize record was retired for the case");
+      assert.equal(await r.outbox.retireFinalize(runId, GEN), false, "a held selection retains the finalize record on a plain retirement");
+      assert.equal(await r.outbox.retireFinalize(runId, GEN, undefined, { selectionSettled: () => true }), true, "a settled observation retires it for the case");
       assert.equal(r.outbox.listPendingFinalizes().some(p => p.run_id === runId && p.claim_generation === GEN), false);
       assert.equal(r.outbox.hasPendingTerminal(runId, GEN), false, "no journal records the held outcome");
-      assert.equal(privOf(r.run).recovery.pendingGenerationReport?.(runId, GEN), true, "the held selection alone reads the generation as pending");
+      assert.equal(privOf(r.run).recovery.pendingGenerationReport?.(runId, GEN), false, "the selection is no longer folded into pendingGenerationReport");
+      assert.equal(privOf(r.run).recovery.unjournaledSelectionHeld?.(runId, GEN), true, "the held selection alone reads through unjournaledSelectionHeld");
     } finally { held.release("continue"); }
     await done;
     assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), false, "the applied answer released the selection");
-    assert.equal(privOf(r.run).recovery.pendingGenerationReport?.(runId, GEN), false, "control: with the selection released the generation reads as settled");
+    assert.equal(privOf(r.run).recovery.unjournaledSelectionHeld?.(runId, GEN), false, "control: with the selection released it reads as settled");
+    assert.equal(privOf(r.run).recovery.pendingGenerationReport?.(runId, GEN), false);
   });
 
   it("17b (held): the unjournaled completed holds the selection while its answer is outstanding", async () => {
@@ -863,7 +870,8 @@ describe("a completion that neither installed nor sent delivers nothing (issue #
         assert.equal(flight.preserveRecoveryClone, true);
         assert.equal(r.outbox.listPendingFinalizes().some(p => p.run_id === runId && p.claim_generation === GEN), true, "the finalize record is kept");
         assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), true);
-        assert.equal(privOf(r.run).recovery.pendingGenerationReport?.(runId, GEN), true);
+        assert.equal(privOf(r.run).recovery.unjournaledSelectionHeld?.(runId, GEN), true);
+        assert.equal(privOf(r.run).recovery.pendingGenerationReport?.(runId, GEN), true, "the kept finalize record reads as pending");
         assert.equal(executed, false, "execute is still joined on the hook");
       } finally {
         failedHeld.release(variant === "refused" ? messagesPending(runId) : "continue");
@@ -880,6 +888,7 @@ describe("a completion that neither installed nor sent delivers nothing (issue #
       } else {
         assert.equal(r.outbox.hasUnjournaledSelection(runId, GEN), false, "the selection is released");
         assert.equal(r.flight().terminalResolved, true, "the holder resolved the flight");
+        assert.equal(privOf(r.run).recovery.unjournaledSelectionHeld?.(runId, GEN), false);
         assert.equal(privOf(r.run).recovery.pendingGenerationReport?.(runId, GEN), false);
       }
     });

@@ -1984,6 +1984,8 @@ export class Outbox {
     // this check from publishing the deletion fence; reservation/selection are synchronous.
     if ([...this.policyInspections.values()].some(scope => scope.runId.toLowerCase() === key) || this.deletingRuns.size >= this.policyCatalogLimit || this.deletingRuns.has(key) ||
         [...this.policyFlights.values()].some(flight => flight.runId.toLowerCase() === key)) return;
+    // Issue #5162: a held unjournaled selection for this run keeps the run's subtree (finalize record included).
+    if ([...this.unjournaledSelections.keys()].some(k => k.slice(0, k.lastIndexOf("\u0000")).toLowerCase() === key)) return;
     if ([...this.runs.values()].some(rs => rs.runId.toLowerCase() === key &&
         [...rs.terminals.values()].some(meta => meta.outcomeKind === "policy_hold" || meta.outcomeKind === "unknown"))) return;
     this.deletingRuns.add(key);
@@ -2921,6 +2923,7 @@ export class Outbox {
     expectedIdentity: Readonly<object>,
     reauthenticate = false,
     proofBudget?: { signal: AbortSignal; deadline: number },
+    opts?: { holderSelection?: symbol; selectionSettled?: () => boolean },
   ): Promise<boolean> {
     if (this.disabled) return false;
     return this.withRunLock(runId, async () => {
@@ -2943,22 +2946,42 @@ export class Outbox {
             meta !== expectedIdentity || signal.aborted || proofBudget?.signal.aborted ||
             (proofBudget && Date.now() >= proofBudget.deadline) || !eligible()) return false;
         if (!await this.installedLifetimeMatches(file, meta.lifetime, proofBudget, this.authenticatedFileVersions.get(parsed!)) || signal.aborted || !eligible()) return false;
+        if (this.selectionRetainsFinalize(runId, claimGeneration, opts)) return false;
         await fs.unlink(file);
-      } else await fs.unlink(file);
+      } else {
+        if (this.selectionRetainsFinalize(runId, claimGeneration, opts)) return false;
+        await fs.unlink(file);
+      }
       rs.finalizes.delete(claimGeneration);
       return true;
     }, signal);
+  }
+
+  /** Issue #5162: a held unjournaled selection retains the finalize record (the last check before an unlink, under
+   *  the run lock). Exceptions, neither of which releases the selection: the holder's own token, or a caller whose
+   *  `selectionSettled` observation says the outcome is settled server-side. */
+  private selectionRetainsFinalize(runId: string, gen: number, opts?: { holderSelection?: symbol; selectionSettled?: () => boolean }): boolean {
+    const held = this.unjournaledSelections.get(Outbox.holdKey(runId, gen));
+    if (held === undefined) return false;
+    if (opts?.holderSelection === held) return false;
+    return opts?.selectionSettled?.() !== true;
   }
 
   /** Issue #1742: retire one finalize record (unlink the file, drop it from the pending set).
    *  Issue #5162: a caller-supplied synchronous `eligible` is evaluated under the run lock, immediately before
    *  the unlink, so a flag that flips while this call waits for the lock keeps the record (returns false).
    *  Without it the behaviour is unchanged. */
-  async retireFinalize(runId: string, claimGeneration: number, eligible?: () => boolean): Promise<boolean> {
+  async retireFinalize(
+    runId: string,
+    claimGeneration: number,
+    eligible?: () => boolean,
+    opts?: { holderSelection?: symbol; selectionSettled?: () => boolean },
+  ): Promise<boolean> {
     if (this.disabled) return false;
     return this.withRunLock(runId, async () => {
       if (!this.validRunId(runId) || this.scopeProtected(runId) || !this.runs.get(runId)?.finalizes.has(claimGeneration)) return false;
       if (eligible !== undefined && !eligible()) return false;
+      if (this.selectionRetainsFinalize(runId, claimGeneration, opts)) return false;
       try {
         await fs.unlink(path.join(this.runDir(runId), finalizeFileName(claimGeneration)));
       } catch { return false; }

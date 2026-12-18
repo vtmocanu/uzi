@@ -29,7 +29,7 @@ import { RequestError } from "./client.js";
 import type { Logger } from "./log.js";
 import { CustodyFenceRefusal, type CustodyAuthority } from "./custody-authority.js";
 import type { RecoveryExactHold, RecoveryLiveSettleRequest, RecoverySettleRequest, RecoverySettleResponse } from "./protocol.js";
-import { canonicalJson } from "./recovery.js";
+import { canonicalJson, type ExactCleanupAuthority } from "./recovery.js";
 import { residueQuarantine } from "./residue-quarantine.js";
 
 /** Local settlement lifecycle.
@@ -154,7 +154,7 @@ export interface SettlementCleanup {
   onAuthoritativeGenerationReleased?: (runId: string, generation: number) => void;
   deleteSettlementRefs(barePath: string, runId: string, holdId: string): Promise<void>;
   deleteRecoveryPin(barePath: string, runId: string, generation: number): Promise<void>;
-  forgetGeneration(runId: string, generation: number): Promise<void>;
+  forgetGeneration(runId: string, generation: number, authority?: ExactCleanupAuthority): Promise<void>;
 }
 
 /** The local git access the live leg needs (issue #1751 M2) — GitCache satisfies it through the
@@ -762,7 +762,11 @@ export class PredecessorSettler {
   ): Promise<void> {
     await this.cleanup.deleteSettlementRefs(rec.barePath, rec.runId, rec.holdId);
     await this.cleanup.deleteRecoveryPin(rec.barePath, rec.runId, sent.predecessorGeneration);
-    await this.cleanup.forgetGeneration(rec.runId, sent.predecessorGeneration);
+    // Issue #5162: both callers reach here only on a `released` answer whose run id and hold id equal this record's
+    // (`sameHold`), so the hold id below is the exact hold the api just released for this run and predecessor
+    // generation. That answer, not a persisted record, is the operation-scoped cleanup authority.
+    await this.cleanup.forgetGeneration(rec.runId, sent.predecessorGeneration,
+      { runId: rec.runId, generation: sent.predecessorGeneration, holdId: rec.holdId });
     await this.journal.remove(rec.runId, rec.holdId);
     this.pendingReleaseHints.set(`${rec.runId}/${rec.holdId}`, sent.predecessorGeneration);
     this.log.info("recovery settlement: predecessor hold released by server-proven ancestry", {
