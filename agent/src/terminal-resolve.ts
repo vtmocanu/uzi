@@ -157,7 +157,8 @@ export async function postTerminalState(
 
 /** Issue #5162: how a `handled` terminal call was settled. Only `applied` is an api-confirmed transition by this
  *  send; `journaled` keeps today's semantics (a journaled outcome, or the un-wired `!deps` send); `stale_claim`,
- *  `stale_source` and `already_terminal` mean the api answered for this run without applying the submitted status. */
+ *  `stale_source` and `already_terminal` mean the api answered this run in another state, so this send's submitted
+ *  transition is not confirmed (the api may have mapped it). */
 export type TerminalDisposition = "applied" | "journaled" | "stale_claim" | "stale_source" | "already_terminal";
 
 /** Issue #5162: what a write-ahead terminal call settled (see {@link postTerminalState}). */
@@ -189,8 +190,9 @@ const unresolved = (refusal: TerminalRefusalCode): UnjournaledTerminalOutcome =>
  *  2. a 200 (or the unmodelled 2xx, which carries no run id) must confirm the run: `run.id` equal, ignoring case, to
  *     `runId` and `run.status` in {@link KNOWN_RUN_STATUSES}, else `malformed_ack`; one that also carries a stale or
  *     `messages_pending` / `gap_unrecoverable` marker contradicts itself (`malformed_ack`); otherwise the status is
- *     compared with `submitted`: equal is `applied`, another terminal status is `already_terminal` (the run ended
- *     differently from what this report asked for), and a non-terminal status is `not_applied`.
+ *     compared with `submitted`: equal is `applied` (as is `cancelled` for a submitted `failed`, the api's mapping of
+ *     an applied failed report on a stopped run), another terminal status is `already_terminal` (the run ended
+ *     differently, so this send's transition is unconfirmed), and a non-terminal status is `not_applied`.
  *  3. a non-200 naming a foreign run is `malformed_ack`; `staleClaim` / `staleRevisionSource` resolve as
  *     `stale_claim` / `stale_source`; `messages_pending` / `gap_unrecoverable` stay unresolved with that code; a
  *     terminal status resolves as `already_terminal` only with this run's id (no id: `malformed_ack`); anything
@@ -207,8 +209,13 @@ export function classifyUnjournaledTerminalAck(ack: StateAck, runId: string, sub
     if (ack.staleClaim || ack.staleRevisionSource || ack.reason === "messages_pending" || ack.reason === "gap_unrecoverable")
       return unresolved("malformed_ack");
     if (ack.status === submitted) return { kind: "applied" };
+    // The api applies a worker's `failed` as `cancelled` on a run whose stop_kind is cancelled or stopped
+    // (workersvc Service.ReportState, the stop_kind switch before the agent_failure default: CancelRunByWorker and
+    // CancelRunByWorkerSettlingCancel) and answers 200 with the re-read run, so that answer is an applied `failed`.
+    if (submitted === "failed" && ack.status === "cancelled") return { kind: "applied" };
     // A 200 naming this run in another terminal status (the api answers a job `completed` with 200 `failed` when it
-    // fails the run without a result) is an answer for this run that did not apply what was submitted.
+    // fails the run without a result) answers this run, but this send's submitted transition is not confirmed (the
+    // api may have mapped it).
     if (TERMINAL_STATUSES.has(ack.status)) return { kind: "already_terminal", status: ack.status };
     return unresolved("not_applied");
   }

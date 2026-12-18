@@ -162,6 +162,15 @@ describe("issue #5162 D-d: classifying the ACK of an unjournaled terminal report
     });
   }
 
+  it("a same-run 200 cancelled is an applied failed (the api maps a stopped run's failed to cancelled) but not an applied completed", async () => {
+    const failedCancelled = classifyUnjournaledTerminalAck(await ackOf(200, confirming("cancelled")), RUN, "failed");
+    assert.deepEqual(failedCancelled, { kind: "applied" });
+    assert.equal(unjournaledCustodyAllowed(failedCancelled, "failed"), true, "the applied mapping keeps custody settlement");
+    assert.deepEqual(classifyUnjournaledTerminalAck(await ackOf(200, confirming("cancelled")), RUN, "completed"), { kind: "already_terminal", status: "cancelled" });
+    assert.deepEqual(classifyUnjournaledTerminalAck(await ackOf(409, confirming("cancelled")), RUN, "failed"), { kind: "already_terminal", status: "cancelled" },
+      "the 409 branch is unchanged");
+  });
+
   it("a same-run 200 is read against the submitted status: equal applies, another terminal status is already_terminal, a non-terminal one is not applied", async () => {
     for (const status of KNOWN_RUN_STATUSES) {
       const expected = status === "completed" ? { kind: "applied" }

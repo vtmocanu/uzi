@@ -77,7 +77,12 @@ reserve the outcome is still sent unjournaled, but the answer is no longer taken
   keep the existing transport path, including the fallback `failed`.
 - **Classification.** Only a confirming 200 is applied: `{"run": RunDTO}` whose `run.id` names
   the requested run (ignoring case), whose `run.status` is a known run status, whose `applied`
-  is `true` or absent, and which carries no stale or refusal marker. A non-200 resolves only as
+  is `true` or absent, and which carries no stale or refusal marker, and whose `run.status`
+  equals the submitted status (or is `cancelled` for a submitted `failed`, the api's applied
+  mapping on a stopped run). Another terminal status resolves as already-terminal: resolved but
+  unconfirmed, with no custody, no success log and no replacement `failed`. A non-terminal
+  status stays unresolved `not_applied`. Runners log a completion only for an applied (or
+  journaled) report and log "resolved without confirmation" otherwise. A non-200 resolves only as
   a stale claim, a stale revision source, or a terminal status carrying the requested run's id.
   Every other answer is unresolved: `messages_pending`, `gap_unrecoverable`, `not_applied`
   (including `applied:false` and a refusal whose text only says "terminal") or `malformed_ack`.

@@ -9770,8 +9770,9 @@ export class RunRunner {
           throw e;
         } finally {
           if (sentBody !== undefined) flight.unjournaledProbes?.delete(sentBody);
-          // Only a `completed` body reports it: a `failed` send keeps today's log lines and return value.
-          resolvedUnconfirmed = body.status === "completed" && probe.outcome !== undefined &&
+          // Only a `completed` body reports it: a `failed` send keeps today's log lines and return value. The status
+          // read is the one of the body actually sent (the install's canonical winner), not the caller's.
+          resolvedUnconfirmed = (installed.canonical as { status?: unknown }).status === "completed" && probe.outcome !== undefined &&
             probe.outcome.kind !== "unresolved" && probe.outcome.kind !== "applied";
           if (resolvedUnconfirmed && probe.outcome !== undefined)
             flight.runLog.info("run completion report resolved without confirmation", {
@@ -12097,8 +12098,9 @@ export class RunRunner {
     // completion ACK, and the settle itself runs only AFTER the terminal outcome resolved (the
     // outbox journal retired / terminalResolved latched), off the terminal send path.
     // Issue #5162: it returns the non-delivery kind of a competing call that neither installed nor sent
-    // (`outstanding`, `winner_unavailable`), else `undefined`. A caller logs no success for a non-delivery kind, and
-    // no post-completion settle runs for it or for an unjournaled outcome that grants no custody.
+    // (`outstanding`, `winner_unavailable`), `resolved_unconfirmed` for a completed the api answered without applying
+    // it (settles like `undefined`, but the caller logs no success), else `undefined`. No post-completion settle runs
+    // for a non-delivery kind or for an unjournaled outcome that grants no custody.
     const journalTerminalReport = async (body: Parameters<RunFlight["reportState"]>[0]): Promise<TerminalNonDelivery | TerminalUnconfirmed | undefined> => {
       // Issue #5162: the preservation and the settlement head below act before journalAndSendTerminal's own guard.
       this.assertTerminalOpen(flight);

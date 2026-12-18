@@ -1259,4 +1259,60 @@ describe("a completed report answered for this run without applying it logs no s
     assert.deepEqual(unconfirmedLines(r).map(l => l["disposition"]), ["stale_claim"]);
     assert.equal(r.lines.some(l => l["msg"] === "run completed report-only (no MR)"), false, "no report-only success log");
   });
+
+  it("m1g: a ci_fix not_code completion answered by a stale-claim 409 logs the unconfirmed line and not the not_code success", async () => {
+    const r = await buildRig({
+      claim: { kind: "ci_fix" },
+      executor: { run: async (ctx: { branch: string }) => ({ branch: ctx.branch, fixVerdict: "not_code" }) } as unknown as Executor,
+    });
+    api.failStateWhen(r.claim.run_id, completedAnswer, { httpStatus: 409, runStatus: "running", disposition: "stale_claim" });
+    await r.run.execute(r.claim);
+    const completed = r.wires("completed");
+    assert.equal(completed.length, 1);
+    assert.equal((completed[0] as { fix_verdict?: string }).fix_verdict, "not_code", "the not_code branch ran");
+    assert.equal(r.wires("failed").length, 0);
+    assert.deepEqual(unconfirmedLines(r).map(l => l["disposition"]), ["stale_claim"]);
+    assert.equal(r.lines.some(l => l["msg"] === "ci_fix run completed with not_code verdict"), false, "no not_code success log");
+  });
+
+  it("m1h: the committed-completion closure of a Codex run answered by an already-terminal 409 completed logs the unconfirmed line and still settles", async () => {
+    const rig = codexRig();
+    const exec = new FakeCodexExecutor(rig.safety, async (ctx) => {
+      commitInTree(ctx.worktreePath, "DEFERRED.txt", "work for the deferred publish\n");
+      return { branch: ctx.branch };
+    }, undefined, rig.capture);
+    const r = await buildRig({ recovery: "own", iid: 1221, executor: exec });
+    api.failStateWhen(r.claim.run_id, completedAnswer, { httpStatus: 409, runStatus: "completed" });
+    await r.run.execute(r.claim);
+    assert.ok(r.wires("completed").length >= 1, "the deferred completed reached the wire");
+    assert.equal(r.wires("failed").length, 0);
+    assert.deepEqual(unconfirmedLines(r).map(l => l["disposition"]), ["already_terminal"]);
+    assert.equal(r.lines.some(l => l["msg"] === "run completed"), false, "no success log");
+    assert.equal(r.calls.settleAfterCompletion, 1, "the matching terminal status keeps custody, so the closure settles");
+  });
+
+  it("m1i: a reserve-exhausted failed answered by a 200 cancelled (the api's mapping on a stopped run) is applied: no latch, custody and discards proceed", async () => {
+    const r = await unconfirmedRig({ executor: { run: async () => { throw new Error("agent boom"); } } });
+    const m = methods(r.run);
+    const discardApplied: Array<boolean | undefined> = [];
+    const discard = m["discardPublicationRecordsOnTerminalAck"]!.bind(r.run);
+    mock.method(m, "discardPublicationRecordsOnTerminalAck", (...a: unknown[]) => {
+      if ((a[1] as StateRequest).status === "failed") discardApplied.push((a[2] as { applied?: boolean }).applied);
+      return discard(...a);
+    });
+    const ledger = (r.run as unknown as { credentialSwitchLedger?: { cleanup: AnyFn } }).credentialSwitchLedger;
+    assert.ok(ledger, "the rig wired a credential-switch ledger stub");
+    const cleanup = mock.method(ledger, "cleanup", async () => undefined);
+    answerSequence(r.claim.run_id, failedAnswer, [raw(200, { run: { id: r.claim.run_id, status: "cancelled" } })]);
+    await r.run.execute(r.claim);
+    const flight = r.flight();
+    assert.equal(r.wires("failed").length, 1, "exactly one failed wire");
+    assert.equal(flight.terminalUnresolved, undefined, "no latch");
+    assert.equal(flight.terminalResolved, true, "the flight is resolved");
+    assert.equal(r.warnings().length, 0, "no warning");
+    assert.equal(unconfirmedLines(r).length, 0, "an applied failed logs no unconfirmed line");
+    assert.equal(r.calls.settleRecoveryGeneration, 1, "generation custody settles as at base");
+    assert.ok(discardApplied.length > 0 && discardApplied.every(a => a === true), "the publication-record discard reads an applied answer");
+    assert.equal(cleanup.mock.callCount(), 1, "the credential ledger is cleaned up");
+  });
 });
