@@ -45,6 +45,12 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **An eval can set its own trial time limit at create ([#5140](https://github.com/vtmocanu/uzi/pull/5140), [#5148](https://github.com/vtmocanu/uzi/pull/5148)).**
   Pass `uzi eval create --trial-wall 5h`, `"trial_wall_seconds"` in the API or the web field **Trial time limit (minutes)**; an explicit limit runs from 30 minutes to the lower of `RUN_TIMEOUT` and 24 days, the default stays 2 hours when omitted, and a longer limit lets a stalled trial spend longer before it stops. The limit is frozen at create, a same-key replay returns the original limit, and an older API rejects the field as unknown; see `docs/evals.md`.
 
+- **The owner can extend a running eval's trial time limit and is warned when a trial nears it ([#5142](https://github.com/vtmocanu/uzi/pull/5142), [#5164](https://github.com/vtmocanu/uzi/pull/5164)).**
+  Run `uzi eval extend <eval-id> --by 1h`, call `POST /api/evals/{id}/extend` or choose **Extend time limit…** on the eval page; every running trial and every later trial gets the same added seconds (at least 60 per extension, never one trial alone), bounded by the admin `run_extension_cap_seconds` per-request cap and `RUN_WALL_CEILING`, and a retry with the same idempotency key adds the time once. `uzi eval get`, `uzi eval report` and the eval page show each extension with its delivery to the worker (pending, applied or failed) and each running trial's share of its limit used, flagged at the `health_near_timeout_pct` threshold. A trial that stops at an earlier limit because its worker did not apply a later extension settles as the infrastructure failure `wall_extension_unapplied`, outside the comparison denominator. Extending is off until an administrator sets `UZI_EVAL_WALL_EXTEND_ENABLED`, which should wait until every API and maintenance process runs this release and trials claimed under the previous release have settled; migration 00619 waits up to 5 seconds for each eval table lock (if it cannot get them the API exits at boot and is restarted by Kubernetes and the packaged compose stack), and rolling back follows the ordered steps in `docs/evals.md`, never running the previous release on 00619.
+
+- **Slack DMs the owner when a self-improvement run waits for plan approval ([#5170](https://github.com/vtmocanu/uzi/pull/5170), [#5173](https://github.com/vtmocanu/uzi/pull/5173)).**
+  A scheduled self-improvement run stopped at its plan gate now sends one standalone DM with a run link, under the plan-decision quiet-hours rules.
+
 ### Changed
 
 - **Routine dependency updates ([#5154](https://github.com/vtmocanu/uzi/pull/5154)).**
@@ -63,6 +69,18 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **Vendor Claude eval grades use structured output ([#5137](https://github.com/vtmocanu/uzi/pull/5137), [#5141](https://github.com/vtmocanu/uzi/pull/5141)).**
   A vendor Claude reviewer's grade now comes from the SDK's structured output, so a valid grade is no longer recorded `unknown` (`malformed_result`) because of surrounding prose or a code fence, and single-grade reviewers on both harnesses are told to reply with the JSON object only; a reviewer on a model provider still reads its plain reply text.
+
+- **Anthropic credential routes reject other credential kinds ([#5166](https://github.com/vtmocanu/uzi/pull/5166)).**
+  The Anthropic token routes no longer rename, rotate, promote or delete a Codex or OpenAI credential addressed by id, so such a request cannot corrupt it or leave its slot without a default; once the request passes its usual body and vault checks it gets 404.
+
+- **A top-level PR comment that is only `/agentic_review` no longer triggers an MR rework ([#5174](https://github.com/vtmocanu/uzi/pull/5174)).**
+  The MR rework lane now treats a top-level comment consisting solely of Qodo's `/agentic_review` review command like `@coderabbitai review` and `@greptileai review`: it asks a bot for a review and is not feedback, so it no longer starts a rework run on the owner's credential. Adding any other words, or posting it as an inline comment, still makes it count.
+
+- **A scheduled issues-mode prompt run whose diff cannot be computed now fails typed instead of pushing a branch and opening a merge request ([#5157](https://github.com/vtmocanu/uzi/pull/5157), [#5163](https://github.com/vtmocanu/uzi/pull/5163)).**
+  The schedule's output mode is frozen onto the run at fire time and delivered on every claim, so later schedule edits do not change an in-flight run. The failure (`prompt_publication_unverified`, labelled "proposal not published: diff unknown") is never judged; its scrubbed summary is stored as one transcript message only when the failure report carries the message fence, so a worker without an outbox keeps the type and reason but not the summary. `mr`-mode, CI-repair and legacy prompt runs are unchanged; during a rollback or mixed-version roll, an older API records the failure as `agent_failure`.
+
+- **A newer top-level note no longer lets an MR rework fire on review findings for a superseded head ([#5175](https://github.com/vtmocanu/uzi/pull/5175), [#5177](https://github.com/vtmocanu/uzi/pull/5177)).**
+  The head check now follows the new triggering comments instead of the newest comment, a trigger with no head SHA keeps the debounce-only fallback, and a current-head trigger now fires even when a newer comment names an older head.
 
 ## [0.87.0] - 2026-12-13
 
