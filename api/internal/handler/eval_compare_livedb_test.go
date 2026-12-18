@@ -133,7 +133,8 @@ func testEvalWeightsRoute(t *testing.T, router http.Handler, pool *pgxpool.Pool,
 	const custom = `{"quality":33.33,"cost":50,"active_time":16.67}`
 	const other = `{"quality":5,"cost":0,"active_time":0}`
 	comparePath := "/api/evals/compare?ids=" + eval.String()
-	// The owner is an admin, so this admin_ro token carries the owner's identity and may write the owner's weights.
+	// A CLI token of either kind carries its owner's identity; being an admin only lets the owner mint this
+	// admin_ro (uza_) token, which may write the owner's weights like a uzc_ token.
 	adminRO := cliMintToken(t, pool, owner, clitoken.ScopeAdminRO)
 	jwt := cliMintJWT(t, pool, owner)
 	assertCode := func(rec *httptest.ResponseRecorder, want int) {
