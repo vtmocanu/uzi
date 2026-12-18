@@ -4,7 +4,7 @@
 
 **Priority:** Medium
 
-**Status:** In progress, r16 2026-11-22. M1–M5 delivered; M6's web, CLI and docs part delivered; M6's live acceptance pending (maintainer). r3 narrowed scope to one real issue tracker; r4 fixed a repo's issue source before first enable (D13); r4 and r5 fixed the YouTrack id, tag and author decisions before the driver; r6 records the M3 rework that follows them; r7 records the M4 preconditions from the maintainer's M3 approval (id-scoped intake, `ListLabels` limited to usable tags) and the M4 design decisions; r8 records M4's completion; r9 (2026-11-16) records the M4 follow-ups (the enable and link race, forge health on linked repos, removed and re-listed repos, the autopilot D11 guard, small items); r10 (2026-11-17) records the port of M4 and the M4 follow-ups onto the final M3 and the current upstream main. r11 (2026-11-17) records the M5 design decisions before code. r12 (2026-11-18) records M5's delivery: the board and issue writes on YouTrack; the web and CLI surfaces, docs and the live pass remain M6. r13 (2026-11-19) records the M6 design decisions for the web, CLI and docs before code. r14 (2026-11-19) records M6's web, CLI and docs delivery; the live acceptance and the PR screenshots stay with the maintainer. r15 (2026-11-20) records the M6 follow-up decisions (issue #27): the link control only where a link can succeed, and a State field run by a state machine refused. r16 (2026-11-22) records the M6 follow-up 2 decision (issue #29): a State field uzi cannot read as a plain State field is refused, not written.
+**Status:** Complete, 2026-12-18, closed by maintainer decision without the live acceptance. M1 to M5 and M6's web, CLI and docs part are merged (#4175, #4185, #4187, #4431, #4477, #4757). M6's live acceptance was never run and is no longer tracked here; anything a live pass finds is filed as a new bug. Revision history: r1 to r16, last 2026-11-22.
 
 **Delivery:** one PR per milestone, each merged before the next starts. No implementation or validation step touches `.github/workflows/**`.
 
@@ -141,7 +141,7 @@ Progress (one PR per milestone, each merged before the next starts):
 - [x] **M3:** issue tracker connections and the YouTrack driver. The contract suite, with the `ProjectGuard` and `SameNameTagUsesEligibilityTag` cases, runs on the real YouTrack driver and the three real forge drivers; the tag sharing settings parse is tested against a response recorded from a real YouTrack; the chart renders `issueTracker.allowedBaseURLs` and refuses a non-https entry.
 - [x] **M4:** issue identity, the repo link and issue intake from YouTrack. Live-DB acceptance tests with the YouTrack fake cover linked intake, D11 author mapping and eviction; the linked claim golden is read by the agent contract test; the recorded-call golden of the repo handlers changed in the 2026-11-17 port (the three `ListIssues` calls after a repo enable are gone, because upstream moved the first import from the enable request to the poller, issue #4399); every other recorded call is unchanged.
 - [x] **M5:** the board and issue writes on YouTrack. The forge recorded-call goldens are byte-identical (the Recorder keeps `MoveToColumn` in a separate `Moves()` log); live-DB tests with the YouTrack fake cover a move writing the State and caching the column, an unmapped, failed, moved-away or already-resolved-in-YouTrack move leaving the card where it was, and close refusing a State renamed to Won't fix; `ClosableState` is an allowlist of done names.
-- [ ] **M6:** web and CLI surfaces, docs and live acceptance. The web, CLI and docs part is delivered (2026-11-19); the live acceptance below is pending.
+- [x] **M6:** web and CLI surfaces, docs and live acceptance. The web, CLI and docs part was implemented 2026-11-19 and merged 2026-11-27 (#4757). The live acceptance was not run; the PRD closed without it on 2026-12-18 (findings are filed as new bugs).
 
 ### M1: the `IssueTracker` and `CodeHost` interfaces
 
@@ -201,7 +201,7 @@ Settings → Issue trackers, the CLI commands, a setup page under `docs/`.
   - tag sharing is checked at link time, but whether those people can edit issues in the project is not, and the admin confirms it (D14).
 
 - **Blocked by:** M5.
-- **Acceptance (maintainer-owned, live):** connect, link, tag, run, board move and close verified on a real YouTrack from a hosted Kubernetes install, with the allowlist set through the chart, and a regression pass on GitHub, GitLab and Forgejo.
+- **Acceptance (maintainer-owned, live; historical scope, not run before closure on 2026-12-18):** connect, link, tag, run, board move and close verified on a real YouTrack from a hosted Kubernetes install, with the allowlist set through the chart, and a regression pass on GitHub, GitLab and Forgejo.
 
 ## Testing decisions
 
@@ -209,7 +209,7 @@ Settings → Issue trackers, the CLI commands, a setup page under `docs/`.
 - **The E2E harness follows every changed issue or forge call in the same PR** (`AGENTS.md`, "A product contract change updates the E2E harness in the same PR"): the old identifiers are searched across `e2e/phases/`, `e2e/lib.sh`, `e2e/lib.test.sh` and `e2e/forge-fake/`, stale expectations and fake routes are updated, `task test:e2e-lib` and `task test:forge-fake` run, and the PR names the affected phases left unrun.
 - **No change in behaviour on forge-backed repos:** the existing API, web, agent and E2E suites pass; M2's two mechanical test edits are the only ones allowed without a finding.
 - **Parity is the contract suite on the real drivers (D7)**, not a per-driver checklist and not a run against in-memory fakes.
-- **Hosted Kubernetes is verified, not only compose:** the chart test in M3 and the live acceptance in M6.
+- **Hosted Kubernetes verification.** M3 covered Helm chart rendering. The M6 live acceptance was not run before closure.
 
 ## Risks
 
