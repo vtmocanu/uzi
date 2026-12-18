@@ -323,6 +323,7 @@ uzi eval publication get --repo <repo-id>
 uzi eval publication configure --repo <repo-id> --revision <n> --draft-pr-enabled=<true|false> [--check <app-id:name>]
 uzi eval publication verify-cleanup <publication-id>
 uzi eval confirm <eval-id> --revision <n> --confirm-grading --confirm-pairwise-grading
+uzi eval extend <eval-id> --by <duration> [--idempotency-key <key>]
 uzi eval get <eval-id>
 uzi eval list [--cursor <cursor>]
 uzi eval report <eval-id>
@@ -2367,6 +2368,29 @@ choices.
   `patch_base64`). `uzi eval cancel <eval-id>` stops admission and cancels any active trial.
   For a settled eval, cancellation stops further publication and schedules custody-checked
   cleanup of eligible drafts. `uzi eval delete <eval-id>` removes a draft or finished eval.
+- `uzi eval extend <eval-id> --by <duration>` adds time to the wall-clock limit of every running trial of your
+  eval, and to the limit later trials start with (`--by 1h`, `--by 90m` or `--by 1d`; at least 60 seconds).
+  Owner only. It prints `idempotency key: <key>` on stderr before it sends anything. When the connection
+  fails, when the server answers a 5xx or 429 that names no reason, or when it answers
+  `eval_extend_contended`, it retries up to twice with the same key, so the time is added once. If it
+  still fails, the error says `the extension may have been recorded; re-run with --idempotency-key <key>`;
+  a 5xx or 429 that names a reason, and a 401 or 403 that names none, are not retried but end the same
+  way. Re-run with that key, never with a new one: a new key adds the time again. Pass
+  `--idempotency-key <key>` to choose the key yourself (up to 100 bytes of printable text).
+  Every refusal is a 409 (exit 5) whose message names its reason, and the limit and the room left when it
+  has one. `eval_extend_contended` (still contended after the retries) is the only one that may have been
+  recorded. The rest are decided and never retried: `eval_extend_disabled`, `eval_extend_wall_exceeded`
+  and `eval_extend_deadline_passed` (a trial already reached its limit), `eval_extend_worker_unsupported`,
+  `eval_extend_cap_disabled`, `eval_extend_over_cap`, `eval_extend_over_ceiling`,
+  `eval_extend_over_timer_limit`, `eval_state_conflict` and `eval_idempotency_conflict`.
+  A bad `--by` or an invalid body is exit 2.
+  `uzi eval get` and `uzi eval report` show the result. The `Extended trial time limit` row is the limit
+  after extensions. Each extension gets a `Limit extension` row,
+  `+1h0m0s at <time> (applied|pending|failed)`: pending until the worker holding a running trial
+  acknowledges it, failed when a worker refused it or none can. Each running trial gets a
+  `Trial <label> time used` row such as `87% of 3h0m0s`; once the warning threshold is reached it adds
+  `(near limit)` and a ready `uzi eval extend` command. `--json` carries `wall_extensions`,
+  `effective_trial_wall_seconds`, `near_limit_percent` and each running trial's `time_limit`.
 - If repository or forge connection removal returns a 409 listing blocking eval publications,
   keep the forge connection and run `uzi eval publication verify-cleanup <publication-id>` as
   the owner for each listed ID. Repository removal lists the complete set of IDs and exact

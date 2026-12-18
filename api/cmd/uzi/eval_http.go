@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -157,6 +158,9 @@ func evalStatusError(status int, body []byte) error {
 	var failure struct {
 		Error  string `json:"error"`
 		Reason string `json:"reason"`
+		// LimitSeconds and RoomSeconds ride on an eval_extend_* refusal that has a limit (issue #5142).
+		LimitSeconds *int64 `json:"limit_seconds"`
+		RoomSeconds  *int64 `json:"room_seconds"`
 	}
 	_ = json.Unmarshal(body, &failure)
 	if failure.Error == "" {
@@ -165,5 +169,18 @@ func evalStatusError(status int, body []byte) error {
 	if failure.Reason != "" && failure.Reason != failure.Error {
 		failure.Error += " (" + failure.Reason + ")"
 	}
-	return uzicli.Exitf(code, "eval HTTP %d: %s", status, failure.Error)
+	var limits []string
+	if failure.LimitSeconds != nil {
+		limits = append(limits, "limit "+evalWallDuration(*failure.LimitSeconds))
+	}
+	if failure.RoomSeconds != nil {
+		limits = append(limits, "room left "+evalWallDuration(*failure.RoomSeconds))
+	}
+	if len(limits) > 0 {
+		failure.Error += " [" + strings.Join(limits, ", ") + "]"
+	}
+	// Reason is the server's machine-readable code, so a command can branch on it instead of the message
+	// (`uzi eval extend` retries eval_extend_contended, the one ambiguous 409, and an ExitUnreachable this
+	// returns with no Reason: a 5xx or 429 that names none).
+	return &uzicli.ExitError{Code: code, Err: fmt.Errorf("eval HTTP %d: %s", status, failure.Error), Reason: failure.Reason}
 }

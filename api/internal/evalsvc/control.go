@@ -37,13 +37,30 @@ type evalAssignment struct {
 	generation int64
 }
 
+// assignmentReader reads the eval's run assignments, ordered by run ID, for the lock helpers below. Cancel
+// reads every running trial and unfinished grading (cancelAssignments); the owner's extend reads the running
+// trials alone (trialAssignments).
+type assignmentReader func(ctx context.Context, tx pgx.Tx, owner, id uuid.UUID) ([]evalAssignment, error)
+
 func cancelAssignments(ctx context.Context, tx pgx.Tx, owner, id uuid.UUID) ([]evalAssignment, error) {
 	const active = `SELECT r.id,r.worker_id,r.claim_generation FROM runs r JOIN (
 		SELECT run_id FROM eval_trials WHERE eval_id=$2 AND status='running'
 		UNION ALL
 		SELECT run_id FROM eval_gradings WHERE eval_id=$2 AND finished_at IS NULL
 	) child ON child.run_id=r.id WHERE r.user_id=$1 ORDER BY r.id`
-	rows, err := tx.Query(ctx, active, owner, id)
+	return readAssignments(ctx, tx, active, owner, id)
+}
+
+// trialAssignments is cancelAssignments without the gradings: the runs of the eval's running trials.
+func trialAssignments(ctx context.Context, tx pgx.Tx, owner, id uuid.UUID) ([]evalAssignment, error) {
+	const active = `SELECT r.id,r.worker_id,r.claim_generation FROM runs r
+		JOIN eval_trials t ON t.run_id=r.id
+		WHERE t.eval_id=$2 AND t.status='running' AND r.user_id=$1 ORDER BY r.id`
+	return readAssignments(ctx, tx, active, owner, id)
+}
+
+func readAssignments(ctx context.Context, tx pgx.Tx, query string, owner, id uuid.UUID) ([]evalAssignment, error) {
+	rows, err := tx.Query(ctx, query, owner, id)
 	if err != nil {
 		return nil, err
 	}
@@ -69,7 +86,7 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 		return err
 	}
 	q := s.q.WithTx(tx)
-	observed, workers, err := lockAssignedWorkers(ctx, tx, q, owner, id)
+	observed, workers, err := lockAssignedWorkers(ctx, tx, q, cancelAssignments, owner, id)
 	if err != nil {
 		return err
 	}
@@ -123,7 +140,7 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 	default:
 		return ErrStateConflict
 	}
-	runs, err := lockAssignedRuns(ctx, tx, q, owner, row, observed)
+	runs, err := lockAssignedRuns(ctx, tx, q, cancelAssignments, owner, row, observed)
 	if err != nil {
 		return err
 	}
@@ -218,8 +235,8 @@ func (s *Service) cancel(ctx context.Context, owner, id uuid.UUID) error {
 
 // lockAssignedWorkers reads the eval's active run assignments, then locks their
 // workers in ID order. The caller rechecks the assignments after locking the eval.
-func lockAssignedWorkers(ctx context.Context, tx pgx.Tx, q *store.Queries, owner, id uuid.UUID) ([]evalAssignment, map[uuid.UUID]store.Worker, error) {
-	observed, err := cancelAssignments(ctx, tx, owner, id)
+func lockAssignedWorkers(ctx context.Context, tx pgx.Tx, q *store.Queries, read assignmentReader, owner, id uuid.UUID) ([]evalAssignment, map[uuid.UUID]store.Worker, error) {
+	observed, err := read(ctx, tx, owner, id)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -247,8 +264,8 @@ func lockAssignedWorkers(ctx context.Context, tx pgx.Tx, q *store.Queries, owner
 // lockAssignedRuns runs after the owner and eval locks. It rechecks that the
 // assignments match the pre-lock read, then locks every usage boundary and run in
 // ID order and confirms each claim is unchanged.
-func lockAssignedRuns(ctx context.Context, tx pgx.Tx, q *store.Queries, owner uuid.UUID, row store.Eval, observed []evalAssignment) ([]store.Run, error) {
-	current, err := cancelAssignments(ctx, tx, owner, row.ID)
+func lockAssignedRuns(ctx context.Context, tx pgx.Tx, q *store.Queries, read assignmentReader, owner uuid.UUID, row store.Eval, observed []evalAssignment) ([]store.Run, error) {
+	current, err := read(ctx, tx, owner, row.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -294,7 +311,7 @@ func lockCancellableTrial(ctx context.Context, q *store.Queries, run store.Run) 
 // preference rows and leaves grade runs to reconcileGrade. The caller holds the
 // worker, owner and eval locks and commits.
 func cancelStoppedTrials(ctx context.Context, tx pgx.Tx, q *store.Queries, owner uuid.UUID, row store.Eval, observed []evalAssignment, workers map[uuid.UUID]store.Worker) error {
-	runs, err := lockAssignedRuns(ctx, tx, q, owner, row, observed)
+	runs, err := lockAssignedRuns(ctx, tx, q, cancelAssignments, owner, row, observed)
 	if err != nil {
 		return err
 	}
@@ -370,7 +387,7 @@ func (s *Service) reconcileStoppedEvalOnce(ctx context.Context, owner, id uuid.U
 		return err
 	}
 	q := s.q.WithTx(tx)
-	observed, workers, err := lockAssignedWorkers(ctx, tx, q, owner, id)
+	observed, workers, err := lockAssignedWorkers(ctx, tx, q, cancelAssignments, owner, id)
 	if err != nil {
 		return err
 	}

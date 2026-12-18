@@ -4917,6 +4917,12 @@ type StateRequest struct {
 	// every other decision ignore it. httpx.DecodeJSON rejects unknown fields, so a worker sends
 	// it only once the api advertises the run_checkpoint_durability feature.
 	CheckpointContainsLatest *bool `json:"checkpoint_contains_latest"`
+	// EvalWallStoppedAt (issue #5142, feature eval_wall_extend_v1) is the exact deadline_at string a worker
+	// stopped an eval trial at, sent on its failed wall_exceeded report. The server classifies the wall by it
+	// instead of by arrival time (see evalWallOutcome). Valid only on a failed eval_trial report whose reason is
+	// wall_exceeded; anything else is ErrInvalidState (400). httpx.DecodeJSON rejects unknown fields, so a worker
+	// sends it only once the api advertises the feature.
+	EvalWallStoppedAt *string `json:"eval_wall_stopped_at,omitempty"`
 }
 
 // ProposalPayload is the structured idea a scheduled issues-mode prompt run emits on
@@ -5015,6 +5021,11 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	if err := validateRetainedHandoffShape(wkr, req); err != nil {
 		return store.Run{}, false, err
 	}
+	// Issue #5142: the wall-stop field is shape-checked next, for every run kind and before any other branch, so
+	// no later path can act on it. Its run-kind half is checked where the owned run is read.
+	if err := validateEvalWallStoppedShape(req); err != nil {
+		return store.Run{}, false, err
+	}
 	if req.State == stateCodexSwitchStopped {
 		return s.stopCodexSwitch(ctx, wkr, runID, req)
 	}
@@ -5100,6 +5111,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		return store.Run{}, false, err
 	}
 
+	if req.EvalWallStoppedAt != nil && owned.Kind != runkind.EvalTrial {
+		return owned, false, fmt.Errorf("%w: eval_wall_stopped_at is valid only on an eval trial", ErrInvalidState)
+	}
 	if owned.Kind == runkind.EvalHoldout {
 		return store.Run{}, false, ErrInvalidState
 	}

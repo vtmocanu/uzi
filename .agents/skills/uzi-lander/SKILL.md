@@ -729,6 +729,9 @@ Keep one observer per gate; require one exit callback including expiry/error, no
 automatic re-arm. A pending correlated mailbox is not an expiry callback.
 Persist logs outside the harness's temporary output path. On resume, after long
 work and before waiting/done, reconcile unfinished observations and request states.
+**After a restart or compaction, first run `S/rearm.sh OWNER/REPO`** (print-only):
+`GATE` act now; `REARM` relaunch via a verified route after reconciling survivors;
+`NEXT` re-snapshot; `ORPHANED` a dead old identity: confirm, claim again.
 
 A user reply that arrives first wins. Branch on the poller's own `EXIT=`/`RESULT=`
 line, never the harness task status: `script > log; echo "EXIT=$?"` completes with 0.

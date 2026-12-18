@@ -8413,6 +8413,41 @@ export interface EvalTrial {
   cost_status?: string;
   cost_usd?: number;
   patch_size?: number;
+  /** Set on a running trial whose wall deadline is stamped; absent on every other trial. */
+  time_limit?: EvalTrialTimeLimit;
+}
+
+/** Where an owner's extension stands: pending until the worker of each live running trial (held, or queued for a reclaim) acknowledges it. */
+export type EvalExtensionDelivery = "pending" | "applied" | "failed";
+
+/** A running trial's time limit and how much of it is used (issue #5142). */
+export interface EvalTrialTimeLimit {
+  /** The first claim: the deadline less wall_seconds, so setup and limit waits count. */
+  started_at: string;
+  deadline_at: string;
+  /** The base limit plus every extension this trial carries. */
+  wall_seconds: number;
+  /** Whole percent of the limit used so far, 0 to 100. */
+  used_percent: number;
+  near_limit: boolean;
+  /** The newest extension at the trial's current claim; absent when the trial is not live or none targets that claim. */
+  extension_delivery?: EvalExtensionDelivery;
+}
+
+/** One extension of the trial time limit, as the owner's ledger lists it (oldest first). */
+export interface EvalWallExtension {
+  id: string;
+  seconds: number;
+  created_at: string;
+  /** The eval's effective trial wall once this extension counted. */
+  wall_seconds_after: number;
+  delivery: EvalExtensionDelivery;
+}
+
+/** The body of POST /api/evals/{id}/extend: seconds is 60 to 2147483647, the key 1 to 256 bytes. */
+export interface EvalExtendRequest {
+  seconds: number;
+  idempotency_key: string;
 }
 
 /** A candidate as the owner requests it. provider_id names an organization-funded provider. */
@@ -8502,7 +8537,7 @@ export interface EvalAdmissionSummary {
   grading?: EvalGradingConsent;
 }
 
-/** GET /api/evals/{id} and the body of create, confirm (when it answers 200) and cancel. */
+/** GET /api/evals/{id} and the body of create, confirm (when it answers 200), cancel and extend. */
 export interface EvalView {
   finished_at?: string;
   trials?: EvalTrial[];
@@ -8514,6 +8549,12 @@ export interface EvalView {
   failure_reason?: string;
   admission_summary: EvalAdmissionSummary;
   trial_id?: string;
+  /** The owner's extensions, oldest first. A Go-zero view carries null where a served view carries []. */
+  wall_extensions: EvalWallExtension[] | null;
+  /** The base limit plus every extension: what a trial that starts now is stamped with. */
+  effective_trial_wall_seconds: number;
+  /** The live warning threshold; 0 means a trial's near_limit is never set. */
+  near_limit_percent: number;
 }
 
 /** GET /api/evals/{id}/report embeds the frozen view and owner-visible evidence. */

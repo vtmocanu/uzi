@@ -33,6 +33,7 @@ func (h *Handler) mountEvalRoutes(r chi.Router, forgeLimiter *mw.Limiter) {
 		r.Put("/evals/weights", h.setEvalWeights)
 		r.Get("/evals/{id}/report", h.reportEval)
 		r.Post("/evals/{id}/cancel", h.cancelEval)
+		r.Post("/evals/{id}/extend", h.extendEval)
 		r.Delete("/evals/{id}", h.deleteEval)
 		r.Get("/evals/{id}", h.getEval)
 		r.Post("/evals/{id}/confirm", h.confirmEval)
@@ -225,6 +226,31 @@ func (h *Handler) cancelEval(w http.ResponseWriter, r *http.Request) {
 	writeEvalView(w, http.StatusOK, view, err)
 }
 
+// extendEval adds seconds to the trial time limit of a running eval's trials. A read-only token cannot write.
+func (h *Handler) extendEval(w http.ResponseWriter, r *http.Request) {
+	if credential, ok := mw.CLICredentialFromContext(r.Context()); ok && credential.Scope == clitoken.ScopeAdminRO {
+		httpx.Error(w, http.StatusForbidden, "read-only credential")
+		return
+	}
+	id, ok := httpx.PathUUID(w, r, "id", "eval")
+	if !ok {
+		return
+	}
+	var req evalsvc.ExtendRequest
+	if err := httpx.DecodeJSONStrict(r, &req); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			httpx.RespondDecodeError(w, err, "")
+			return
+		}
+		httpx.ErrorReason(w, http.StatusBadRequest, "invalid eval extension body", evalsvc.ErrInvalidRequest.Error())
+		return
+	}
+	user, _ := mw.UserFromContext(r.Context())
+	view, err := h.evalSvc.Extend(r.Context(), user.ID, id, req)
+	writeEvalView(w, http.StatusOK, view, err)
+}
+
 func (h *Handler) deleteEval(w http.ResponseWriter, r *http.Request) {
 	id, ok := httpx.PathUUID(w, r, "id", "eval")
 	if !ok {
@@ -246,8 +272,22 @@ func writeEvalView(w http.ResponseWriter, status int, view evalsvc.View, err err
 	httpx.JSON(w, status, view)
 }
 
+// extendRefusalBody is the 409 body of an eval_extend_* refusal: the standard error and reason envelope, plus
+// the limit that refused it and the room it leaves, in seconds, when the refusal has a limit.
+type extendRefusalBody struct {
+	Error        string `json:"error"`
+	Reason       string `json:"reason"`
+	LimitSeconds *int64 `json:"limit_seconds,omitempty"`
+	RoomSeconds  *int64 `json:"room_seconds,omitempty"`
+}
+
 func writeEvalError(w http.ResponseWriter, err error) {
+	var refusal *evalsvc.ExtendRefusal
 	switch {
+	case errors.As(err, &refusal):
+		httpx.JSON(w, http.StatusConflict, extendRefusalBody{
+			Error: refusal.Message, Reason: refusal.Reason, LimitSeconds: refusal.LimitSeconds, RoomSeconds: refusal.RoomSeconds,
+		})
 	case errors.Is(err, evalsvc.ErrNotFound):
 		httpx.ErrorReason(w, http.StatusNotFound, "eval resource not found", evalsvc.ErrNotFound.Error())
 	case errors.Is(err, evalsvc.ErrModelDefaultRequired):

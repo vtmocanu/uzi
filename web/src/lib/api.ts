@@ -203,6 +203,7 @@ import type {
   ProviderTestResult,
   EvalConfirmRequest,
   EvalCreateRequest,
+  EvalExtendRequest,
   EvalHoldoutMetadata,
   EvalListPage,
   EvalComparison,
@@ -2784,6 +2785,10 @@ const realApi = {
   confirmEval: (id: string, body: EvalConfirmRequest) =>
     request<EvalView>("POST", `/evals/${encodeURIComponent(id)}/confirm`, body),
   cancelEval: (id: string) => request<EvalView>("POST", `/evals/${encodeURIComponent(id)}/cancel`),
+  // Issue #5142: adds seconds to every running trial's time limit. The idempotency key makes a retry
+  // safe: a repeat of an accepted request answers 200 with the view and extends nothing again.
+  extendEval: (id: string, body: EvalExtendRequest) =>
+    request<EvalView>("POST", `/evals/${encodeURIComponent(id)}/extend`, body),
   deleteEval: (id: string) => request<void>("DELETE", `/evals/${encodeURIComponent(id)}`),
   // attempt follows the exact verification attempt a verify POST returned.
   getEvalHoldout: (id: string, attempt?: string, signal?: AbortSignal) =>

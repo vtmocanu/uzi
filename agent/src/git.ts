@@ -467,6 +467,33 @@ export type ScratchPublicationStep =
 /** Monotonic budget (ms past a wall-clock-honouring timer's original due time) within which it may re-arm. */
 const RECOVERY_TIMER_REARM_BUDGET_MS = 50;
 
+/** Issue #5142: a deadline an owner can move later while an operation runs (the eval trial wall). `deadline` is read
+ *  live (epoch ms); `expirySignal` aborts once, when the deadline has passed unextended. The scope owns no timer of its
+ *  own for it: the owner's `expirySignal` aborts it, and it also refuses on its own (when it starts and before each
+ *  child spawns) once Date.now() has reached `deadline`, which can be before the owner's timer has run. An owner has to
+ *  refuse a later deadline once the same clock has reached the one it holds, or a scope could end at a deadline
+ *  the owner then moves past (EvalWall.extend reads the clock and refuses). */
+export interface ExtendableDeadline {
+  readonly deadline: number;
+  expirySignal(): AbortSignal;
+  /** Called with the typed error a scope raises when this deadline passed and the deadline value it ended on, so the
+   *  owner can record that cut and recognise the error by identity later. The error's class and message are untouched. */
+  noteExpiry?(error: Error, site: string, deadline: number): void;
+}
+
+/** The live part of an extendable recovery scope: `live()` is its current deadline; `cap` is the fixed, non-extendable
+ *  bound (a nested request, a metered budget) that still caps a child's native timeout. */
+interface RecoveryExtendable {
+  readonly live: () => number;
+  readonly cap: number;
+  /** See {@link ExtendableDeadline.noteExpiry}; kept by nested operations that follow the same live deadline, which note it
+   *  only when that deadline, not their own tighter request, is the one they ended on. */
+  readonly note?: (error: Error, site: string, deadline: number) => void;
+}
+
+/** execFile's timeout is an unsigned 32-bit integer of milliseconds. */
+const RECOVERY_NATIVE_TIMEOUT_MAX_MS = 2_147_483_647;
+
 /** An intrinsic recovery-operation deadline (the withRecoveryOperation clock or the per-process remaining budget).
  *  The message is load-bearing for existing text matchers; the type lets the retained loop classify without text. */
 export class RecoveryDeadlineExhaustedError extends Error {
@@ -1446,6 +1473,27 @@ const CHECKPOINT_SCAN_MAX_MERGES = 32;
 const GITLEAKS_DEADLINE_MARGIN_MS = 500;
 /** Byte cap on one merge's own-contribution diff fed to `gitleaks stdin`. */
 const CHECKPOINT_SCAN_MAX_MERGE_DIFF_BYTES = 32 * 1024 * 1024;
+
+/**
+ * Issue #5142: the wall cut a Git failure carries, as the `wallCut` property `EvalWall.cutOf` reads. Only a child that a
+ * wall-bound Codex boundary stopped at its own deadline carries one; every other failure answers undefined.
+ */
+function wallCutOf(error: unknown): unknown {
+  return (error as { wallCut?: unknown } | null | undefined)?.wallCut;
+}
+
+/** Issue #5142: `error`, carrying `cut` (when there is one) the way the failure it replaces did. */
+function withWallCut<E extends Error>(error: E, cut: unknown): E {
+  if (cut !== undefined) Object.defineProperty(error, "wallCut", { value: cut, configurable: true });
+  return error;
+}
+
+/**
+ * The verdict of the exact-value object scan ({@link GitCache.scanObjectsForRunEnv}). `wallCut` is set only on an untrusted
+ * verdict that a stopped wall-bound child caused (issue #5142), and only with the cut that failure carried: `trusted` and
+ * `reason` are the same with or without it, so a caller that does not read it is unaffected.
+ */
+type ObjectScanVerdict = { trusted: true; findings: SecretFinding[] } | { trusted: false; reason: string; wallCut?: unknown };
 
 /** issue #1597 M2: why a checkpoint scan is untrusted (run log only; the feed names the class). */
 export type CheckpointScanUntrustedReason =
@@ -5046,6 +5094,8 @@ export class GitCache {
     closureCache: { identities: Map<string, Map<string, ClosureObject>>; entries: number };
     /** The operation's deadline when its timer is wall-clock-honouring (see withRecoveryOperation). */
     wallClockDeadline?: number;
+    /** Issue #5142: set only on a scope whose deadline can move later while it runs; `deadline` is then a live getter. */
+    extendable?: RecoveryExtendable;
   }>();
 
   // Diagnostic-only work sink for the active public retained call (undefined when the caller passed none).
@@ -6547,7 +6597,12 @@ export class GitCache {
       /** Top-level operations only (ignored under a parent): a deadline timer that is due but fires before
        *  Date.now() reaches the deadline re-arms within RECOVERY_TIMER_REARM_BUDGET_MS of monotonic time; a far-early
        *  fire or an exhausted budget aborts at once. */
-      wallClockDeadline?: boolean }): Promise<T> {
+      wallClockDeadline?: boolean;
+      /** Issue #5142, top-level operations only (ignored under a parent): the scope's deadline is this live value, not
+       *  the `deadline` argument. The scope holds no timer; it aborts with RecoveryDeadlineExhaustedError when the
+       *  value's `expirySignal` aborts, so a later `deadline` keeps the scope, and its queued lock waits and children,
+       *  running. A child's native timeout carries no deadline term (see recoveryRemaining): the abort stops it. */
+      extendableDeadline?: ExtendableDeadline }): Promise<T> {
     // A caller-shared decoded-byte account is used by identity, but never above this cache's own ceiling.
     if (opts?.closureBudget) {
       // A NaN or negative limit is a refusal (0 admits nothing); anything else is capped at the ceiling.
@@ -6556,18 +6611,59 @@ export class GitCache {
     }
     const parent = this.recoveryOperations.getStore();
     budget = parent?.budget ?? MaintenanceBudget.current() ?? budget;
-    deadline = Math.min(deadline, parent?.deadline ?? Infinity);
+    // Issue #5142: the live scope this operation follows. A nested operation tighter than an extendable parent keeps
+    // today's plain timer at its own request and is not extendable. One at or beyond the parent's current deadline
+    // follows the parent live (the parent's abort reaches it through `combined`) and keeps its own request as a fixed cap.
+    const requestedDeadline = deadline;
+    let extendable: RecoveryExtendable | undefined;
+    let expiry: AbortSignal | undefined;
+    if (parent === undefined) {
+      const source = opts?.extendableDeadline;
+      if (source) {
+        expiry = source.expirySignal();
+        extendable = { live: () => source.deadline, cap: Infinity,
+          ...(source.noteExpiry ? { note: (error: Error, site: string, at: number) => source.noteExpiry!(error, site, at) } : {}) };
+      }
+    } else if (parent.extendable && requestedDeadline >= parent.deadline) {
+      const inherited = parent.extendable;
+      // The cut is noted only when the parent's live deadline is what binds. A request tighter than the live deadline ends on
+      // its own bound, which an extension never moves, so what it ends is no cut of the wall.
+      const bindingNote = inherited.note;
+      extendable = { live: () => Math.min(requestedDeadline, inherited.live()), cap: Math.min(requestedDeadline, inherited.cap),
+        ...(bindingNote ? { note: (error: Error, site: string, at: number) => {
+          if (at >= inherited.live()) bindingNote(error, site, at);
+        } } : {}) };
+    }
+    if (!extendable) deadline = Math.min(deadline, parent?.deadline ?? Infinity);
     const timeout = new AbortController();
     const pending = MaintenanceBudget.signal();
     const combined = AbortSignal.any([signal, timeout.signal, ...(parent ? [parent.signal] : []),
       ...(budget ? [budget.signal] : []), ...(pending ? [pending] : [])]);
     // Wall-clock honouring applies to a top-level opt-in, or a nested operation whose clamped deadline equals its
     // wall-clock-honouring parent's. Every other operation keeps the plain timer.
-    const wallClock = Number.isFinite(deadline) && (parent === undefined
+    const wallClock = !extendable && Number.isFinite(deadline) && (parent === undefined
       ? opts?.wallClockDeadline === true
       : parent.wallClockDeadline !== undefined && parent.wallClockDeadline === deadline);
     let timer: ReturnType<typeof setTimeout> | undefined;
-    if (!Number.isFinite(deadline)) timer = undefined;
+    let detachExpiry: (() => void) | undefined;
+    if (extendable) {
+      const expire = (): void => {
+        const error = new RecoveryDeadlineExhaustedError();
+        extendable!.note?.(error, "git_scope", extendable!.live());
+        timeout.abort(error);
+      };
+      if (expiry) {
+        if (expiry.aborted) expire();
+        else {
+          const source = expiry;
+          source.addEventListener("abort", expire, { once: true });
+          detachExpiry = () => source.removeEventListener("abort", expire);
+        }
+      } else if (Number.isFinite(requestedDeadline) && requestedDeadline - Date.now() <= RECOVERY_NATIVE_TIMEOUT_MAX_MS)
+        timer = setTimeout(expire, Math.max(0, requestedDeadline - Date.now()));
+      if (Date.now() >= extendable.live()) expire();
+    }
+    else if (!Number.isFinite(deadline)) timer = undefined;
     else if (!wallClock) timer = setTimeout(() => timeout.abort(new RecoveryDeadlineExhaustedError()), Math.max(0, deadline - Date.now()));
     else {
       // The libuv timer runs on a monotonic ms clock and can fire while Date.now() still reads deadline-1.
@@ -6588,7 +6684,7 @@ export class GitCache {
       };
       timer = setTimeout(fire, delay);
     }
-    if (Date.now() >= deadline) timeout.abort(new RecoveryDeadlineExhaustedError());
+    if (!extendable && Date.now() >= deadline) timeout.abort(new RecoveryDeadlineExhaustedError());
     const run = async (): Promise<T> => {
       try {
         combined.throwIfAborted();
@@ -6598,13 +6694,17 @@ export class GitCache {
           opts.restrictionProgress.cause = "pre_read_unavailable";
         throw error;
       }
-      return this.recoveryOperations.run({ signal: combined, deadline, budget,
+      const common = { signal: combined, budget,
         // An explicit closureBudget is used by identity (never copied): the caller shares one mutable decoded-byte
         // account across several operations, independent of the ambient parent's.
         closureBudget: opts?.closureBudget ?? parent?.closureBudget ?? { delivered: 0, limit: this.recoveryDecodedLimitBytes },
         closureCache: parent?.closureCache ?? { identities: new Map(), entries: 0 },
         ...(wallClock ? { wallClockDeadline: deadline } : {}),
-      }, async () => {
+      };
+      const live = extendable;
+      return this.recoveryOperations.run(live
+        ? { ...common, extendable: live, get deadline(): number { return live.live(); } }
+        : { ...common, deadline }, async () => {
         const result = await action(combined);
         try { this.checkRecoveryInterruption(); }
         catch (error) {
@@ -6623,7 +6723,10 @@ export class GitCache {
         opts.restrictionProgress.cause = "pre_read_unavailable";
       throw error;
     }
-    finally { if (timer) clearTimeout(timer); }
+    finally {
+      if (timer) clearTimeout(timer);
+      detachExpiry?.();
+    }
   }
 
   /** Positive identity only: the error is a deadline expiry raised by one of these budgets (or the ambient one). */
@@ -6632,29 +6735,44 @@ export class GitCache {
   }
 
   /** Central helpers also honor a budget scoped before any explicit recovery wrapper. */
-  private recoveryOperation(): { signal: AbortSignal; deadline: number; budget?: MaintenanceBudget } | undefined {
+  private recoveryOperation(): { signal: AbortSignal; deadline: number; budget?: MaintenanceBudget; extendable?: RecoveryExtendable } | undefined {
     let operation = this.recoveryOperations.getStore();
     MaintenanceResources.checkIfActive();
     const meteredSignal = MaintenanceResources.signalIfActive();
-    if (meteredSignal) operation = { ...operation,
-      signal: AbortSignal.any([meteredSignal, ...(operation ? [operation.signal] : [])]),
-      deadline: Math.min(operation?.deadline ?? Infinity, Date.now() + MaintenanceResources.remainingMsIfActive()),
-      closureBudget: operation?.closureBudget ?? { delivered: 0, limit: this.recoveryDecodedLimitBytes },
-      closureCache: operation?.closureCache ?? { identities: new Map(), entries: 0 },
-    };
+    if (meteredSignal) {
+      const meteredAt = Date.now() + MaintenanceResources.remainingMsIfActive();
+      operation = { ...operation,
+        signal: AbortSignal.any([meteredSignal, ...(operation ? [operation.signal] : [])]),
+        deadline: Math.min(operation?.deadline ?? Infinity, meteredAt),
+        closureBudget: operation?.closureBudget ?? { delivered: 0, limit: this.recoveryDecodedLimitBytes },
+        closureCache: operation?.closureCache ?? { identities: new Map(), entries: 0 },
+        // The metered bound is fixed, so it joins the extendable scope's cap instead of being lost in a snapshot.
+        ...(operation?.extendable ? { extendable: { live: operation.extendable.live, cap: Math.min(operation.extendable.cap, meteredAt) } } : {}),
+      };
+    }
     const budget = operation?.budget ?? MaintenanceBudget.current();
     if (!budget) return operation;
     budget.check();
     return { signal: operation ? AbortSignal.any([operation.signal, budget.signal]) : budget.signal,
-      deadline: operation?.deadline ?? Infinity, budget };
+      deadline: operation?.deadline ?? Infinity, budget,
+      ...(operation?.extendable ? { extendable: operation.extendable } : {}) };
   }
 
-  private recoveryRemaining(operation: { signal: AbortSignal; deadline: number; budget?: MaintenanceBudget }): number {
+  private recoveryRemaining(operation: { signal: AbortSignal; deadline: number; budget?: MaintenanceBudget; extendable?: RecoveryExtendable }): number {
     operation.budget?.check();
     operation.signal.throwIfAborted();
+    // An extendable scope's deadline can move after a child starts, so its native timeout carries only the fixed cap
+    // and the budget: the scope's abort stops the child at the live deadline. A spawn after that deadline is refused here.
+    const extendable = operation.extendable;
+    if (extendable && Date.now() >= extendable.live()) {
+      const error = new RecoveryDeadlineExhaustedError();
+      extendable.note?.(error, "git_scope", extendable.live());
+      throw error;
+    }
     // Native execFile requires an unsigned integer timeout. Rounding down also
     // keeps the per-operation cap within the absolute remaining budget.
-    const remaining = Math.floor(Math.min(operation.deadline - Date.now(), operation.budget?.remainingMs() ?? Infinity));
+    const remaining = Math.floor(Math.min((extendable ? extendable.cap : operation.deadline) - Date.now(),
+      operation.budget?.remainingMs() ?? Infinity, extendable ? RECOVERY_NATIVE_TIMEOUT_MAX_MS : Infinity));
     if (remaining <= 0) throw new RecoveryDeadlineExhaustedError();
     return remaining;
   }
@@ -10584,7 +10702,9 @@ export class GitCache {
         { caps: { maxObjects: EVAL_PATH_LIMIT * 2, maxTotalBytes: EVAL_CHANGED_LIMIT + EVAL_METADATA_LIMIT } });
       if (!scan.trusted || scan.findings.length > 0 ||
           containsCredential(patch.stdout)) {
-        throw new Error("eval artifact credential scan refused");
+        // Issue #5142: an untrusted scan caused by a child a wall-bound boundary stopped at its own deadline refuses with that cut,
+        // so the trial's failure still names the bound that ended the scan.
+        throw withWallCut(new Error("eval artifact credential scan refused"), scan.trusted ? undefined : scan.wallCut);
       }
       const pack = await bytes(["pack-objects", "--stdout", "--thin", "--revs", "--quiet",
         "--window=0", "--no-reuse-object", "--no-reuse-delta"],
@@ -22025,7 +22145,7 @@ export class GitCache {
     range: { tip: string; tips?: readonly string[]; excludes: readonly string[]; excludeRemoteTracking?: boolean },
     needles: ReadonlyArray<{ name: string; forms: readonly string[] }>,
     opts: { deadlineMs?: number; maxBytes?: number; caps?: { maxObjects?: number; maxTotalBytes?: number; maxPaths?: number; maxPathBytes?: number } } = {},
-  ): Promise<{ trusted: true; findings: SecretFinding[] } | { trusted: false; reason: string }> {
+  ): Promise<ObjectScanVerdict> {
     return this.scanObjectsGrouped(barePath, range,
       needles.map((n) => ({ label: n.name, forms: n.forms })), opts, RUN_ENV_RULE_ID, "run variable scan");
   }
@@ -22086,14 +22206,16 @@ export class GitCache {
     opts: { deadlineMs?: number; maxBytes?: number; caps?: { maxObjects?: number; maxTotalBytes?: number; maxPaths?: number; maxPathBytes?: number } },
     ruleId: string,
     what: string,
-  ): Promise<{ trusted: true; findings: SecretFinding[] } | { trusted: false; reason: string }> {
+  ): Promise<ObjectScanVerdict> {
     const active = groups
       .map((g) => ({ label: g.label, forms: [...new Set(g.forms)].filter((l) => l.length > 0) }))
       .filter((g) => g.forms.length > 0);
     if (active.length === 0) return { trusted: true, findings: [] };
-    const untrusted = (reason: string): { trusted: false; reason: string } => {
+    // `wallCut` (issue #5142): the cut a stopped wall-bound child's failure carried, handed on because this verdict replaces that
+    // failure. The reason is unchanged.
+    const untrusted = (reason: string, wallCut?: unknown): { trusted: false; reason: string; wallCut?: unknown } => {
       this.log.warn(`${what}: untrusted, not publishing`, { barePath, reason });
-      return { trusted: false, reason };
+      return wallCut === undefined ? { trusted: false, reason } : { trusted: false, reason, wallCut };
     };
     const tips = range.tips ?? [range.tip];
     if (tips.length === 0 || tips.some((t) => !SHA40_RE.test(t)) || !SHA40_RE.test(range.tip) ||
@@ -22125,7 +22247,7 @@ export class GitCache {
         maxPathBytes: opts.caps?.maxPathBytes ?? CHECKPOINT_SCAN_MAX_PATH_BYTES,
         maxCommits: maxObjects,
       }, remaining);
-      if (!pathPass.complete) return untrusted("path_scan_incomplete");
+      if (!pathPass.complete) return untrusted("path_scan_incomplete", pathPass.wallCut);
       const pathFindings: SecretFinding[] = pathPass.hits.map((h) => ({
         file: PATH_WITHHELD, startLine: 0, commit: h.commit, ruleId, attribution: "path_change" as const,
         ...(h.label === undefined ? {} : { variable: h.label }),
@@ -22269,7 +22391,7 @@ export class GitCache {
       const abort = this.boundaryAbortError(err);
       if (abort) throw abort;
       if (err instanceof CheckpointSoftDeadlineError || err instanceof GitBoundaryAbortError) throw err;
-      return untrusted(`scan_failed`);
+      return untrusted(`scan_failed`, wallCutOf(err));
     }
   }
 
@@ -22298,7 +22420,7 @@ export class GitCache {
     active: ReadonlyArray<{ label: string | undefined; forms: readonly string[] }>,
     caps: { maxPaths: number; maxPathBytes: number; maxCommits: number },
     remaining: () => number,
-  ): Promise<{ complete: true; hits: Array<{ label: string | undefined; commit: string }> } | { complete: false }> {
+  ): Promise<{ complete: true; hits: Array<{ label: string | undefined; commit: string }> } | { complete: false; wallCut?: unknown }> {
     const incomplete = { complete: false } as const;
     // A deadline already spent on entry is incomplete before any git work (a zero-commit range never checks the deadline otherwise).
     if (remaining() <= 0) return incomplete;
@@ -22397,7 +22519,9 @@ export class GitCache {
       const abort = this.boundaryAbortError(err);
       if (abort) throw abort;
       if (err instanceof CheckpointSoftDeadlineError || err instanceof GitBoundaryAbortError) throw err;
-      return incomplete;
+      // Issue #5142: a child a wall-bound boundary stopped at its own deadline hands its cut on with the verdict.
+      const wallCut = wallCutOf(err);
+      return wallCut === undefined ? incomplete : { complete: false, wallCut };
     }
   }
 
@@ -31367,7 +31491,9 @@ try {
     // Preserve git's numeric exit code on the wrapped error so a caller can discriminate
     // an expected non-zero status (e.g. `config --unset-all` exit 5 = key absent) from a
     // real failure — the same `.code` idiom `tryGit` reads off the raw execFile error.
-    const failure = new Error(`git ${args.join(" ")} failed: ${gitErrorMessage(err)}`);
+    // Issue #5142: a child that a wall-bound Codex boundary stopped at its own deadline carries that bound's cut; the
+    // wrapper keeps it, so the eval capture's classification still sees which bound ended the Git step.
+    const failure = withWallCut(new Error(`git ${args.join(" ")} failed: ${gitErrorMessage(err)}`), wallCutOf(err));
     if (isBoundOverflow(err) && !hasChildStderr(err)) BOUND_OVERFLOW_ERRORS.add(failure);
     const code = (err as { code?: unknown }).code;
     if (typeof code === "number") (failure as { code?: number }).code = code;

@@ -582,6 +582,12 @@ type ClaimRepo struct {
 type ClaimEvalTrial struct {
 	BaseSHA        string    `json:"base_sha"`
 	WallDeadlineAt time.Time `json:"wall_deadline_at"`
+	// WallExtendable (issue #5142) tells the worker the owner may raise this trial's wall limit while it runs.
+	// The eval timer (WallDeadlineAt, re-read from GET /runs/{id}/eval-wall) is meant to be the only wall, so
+	// claim assembly sets the in-turn wall the executor arms once from Config.RunTimeoutSeconds to
+	// EvalTrialMaxWallSeconds, the largest limit an eval can carry. Claim assembly sets it on every eval trial
+	// claim; it is omitted when false, so a claim without it keeps the shape an older worker decodes.
+	WallExtendable bool `json:"wall_extendable,omitempty"`
 }
 
 // ClaimSecrets are the decrypted secrets for this run only. The worker holds the

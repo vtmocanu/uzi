@@ -288,7 +288,15 @@ func TestEvalsMigrationCatalogAndDownLiveDB(t *testing.T) {
 	}
 	started := time.Now().UTC().Truncate(time.Second)
 	mustExec(ctx, t, pool, `UPDATE runs SET claimed_at = $2 WHERE id = $1`, trial.RunID, started)
-	stamped, err := fx.q.StampEvalTrialDeadline(ctx, trial.RunID)
+	// Raw SQL: the sqlc StampEvalTrialDeadline tracks the head schema (eval_wall_extensions and
+	// eval_trials.wall_extension_seconds), which this test's schema lacks. This is the 00562-era text.
+	var stamped pgtype.Timestamptz
+	err := pool.QueryRow(ctx, `UPDATE eval_trials t SET wall_deadline_at = COALESCE(t.wall_deadline_at,
+			r.claimed_at + make_interval(secs => e.trial_wall_seconds))
+		FROM runs r, evals e
+		WHERE t.run_id = r.id AND e.id = t.eval_id AND t.run_id = $1
+		  AND t.status = 'running' AND r.claimed_at IS NOT NULL
+		RETURNING t.wall_deadline_at`, trial.RunID).Scan(&stamped)
 	if err != nil || !stamped.Time.Equal(started.Add(2*time.Hour)) {
 		t.Fatalf("stamp deadline: got %v, err=%v", stamped, err)
 	}

@@ -996,6 +996,7 @@ describe("Worker — job dispatch and capability (PRD #1908 M4)", () => {
     assert.ok(caps?.includes("job_files_v1"), "job_files_v1 (PRD #1909 M1 rollout gate) is on the register wire next to job_runner_v1");
     assert.ok(caps?.includes("eval_trial_v1"), "forge-silent eval delivery is advertised on registration");
     assert.ok(caps?.includes("eval_trial_reclaim_v1"), "eval trial re-delivery is advertised on registration");
+    assert.ok(caps?.includes("eval_wall_extend_v1"), "the extendable eval wall (issue #5142) is advertised on registration");
     assert.ok(caps?.includes("cross_check_v1"), "cross_check_v1 is advertised even when Codex is unavailable on this worker");
     assert.ok(caps?.includes("cross_check_pins_v1"), "cross-check pins are advertised independently of Codex availability");
     assert.ok(caps?.includes("template_effort_v1"), "template effort pins (issue #3258) are advertised independently of Codex availability");
@@ -1054,6 +1055,7 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
     "job_files_v1",
     "eval_trial_v1",
     "eval_trial_reclaim_v1",
+    "eval_wall_extend_v1",
     "cross_check_v1",
     "cross_check_rounds_v1",
     "cross_check_pins_v1",
