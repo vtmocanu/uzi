@@ -3024,6 +3024,16 @@ UPDATE runs SET
     first_started_at = COALESCE(first_started_at, now()),
     iteration_count  = GREATEST(iteration_count, @iteration_count),
     session_id       = COALESCE(sqlc.narg('session_id'), session_id),
+    planning_wall_session_proof_generation = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('fresh_confirm_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('fresh_confirm_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('fresh_confirm_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
+    planning_wall_session_proof_id = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('fresh_confirm_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('fresh_confirm_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
     -- Compatible-lane one-claim Fresh confirmation (#3607 Mf): a running report carrying a session id
     -- confirms the new conversation only when the report's authenticated claim generation equals the
     -- generation that consumed the authorization AND is still the row's current generation. Anything
@@ -3464,7 +3474,19 @@ UPDATE runs SET
             THEN sqlc.narg('plan_cross_check_diff_refusal')::text
         ELSE runs.plan_cross_check_diff_refusal END,
     status     = 'awaiting_approval',
-    status_since = now(),
+    -- Issue #5155: an owner revision re-presents the gate from awaiting_approval or
+    -- awaiting_input. The elapsed gate interval is banked here, in the same UPDATE that
+    -- restarts the clock, so the owner's think time and the revision turn never count
+    -- against the run's wall budget (SetRunRunning banks the final stretch on approval).
+    -- Keyed on the OLD row (every SET right-hand side sees the pre-update tuple): a first
+    -- presentation from running or claimed banks 0. GREATEST stops this write from moving
+    -- the boundary backwards when it commits after a writer that began later. The WHERE
+    -- clause is unchanged, so every fence still applies.
+    budget_paused_seconds = budget_paused_seconds
+        + CASE WHEN runs.status IN ('awaiting_approval', 'awaiting_input')
+               THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - runs.status_since))::int)
+               ELSE 0 END,
+    status_since = GREATEST(runs.status_since, now()),
     plan_md    = @plan_md,
     -- 🔴 PRD #209 D8 SAFETY FIX, carried in the SAME UPDATE that rewrites plan_md.
     -- plan_source describes the row's BIRTH; plan_md is MUTABLE, and this statement is
@@ -3589,6 +3611,16 @@ UPDATE runs SET
     -- so a garbled worker report becomes a nil param (no change) rather than a bad value.
     size_class = COALESCE(sqlc.narg('size_class'), runs.size_class),
     session_id = COALESCE(sqlc.narg('session_id'), session_id),
+    planning_wall_session_proof_generation = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('session_report_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('session_report_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_report_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
+    planning_wall_session_proof_id = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('session_report_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('session_report_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
     -- 🔴 INVARIANT, carried by THREE call sites and by nothing else:
     -- NO SETTER MAY LEAVE A RESOLVED open_question_id BEHIND. The sibling clears are in
     -- SetRunRunning, which covers the mid-run path, and in SettleRunClarificationToGate
@@ -3694,7 +3726,8 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   -- Issue #4838: a publication_forge_auth_rejected hold keeps its claim and generation through the
   -- owner's Resume (queued, same worker); a late same-generation report must not move the queued row.
   -- publication_auth_hold_generation = claim_generation is the fence; the next claim lifts it.
-  AND NOT (status = 'queued' AND publication_auth_hold_generation IS NOT NULL AND publication_auth_hold_generation = claim_generation);
+  AND NOT (status = 'queued' AND publication_auth_hold_generation IS NOT NULL AND publication_auth_hold_generation = claim_generation)
+  AND NOT (status = 'queued' AND planning_wall_generation IS NOT NULL AND planning_wall_generation = claim_generation);
 
 -- PRD #1795 M1: gate revision allocation. Every statement below runs inside SetState's
 -- awaiting_approval transaction, AFTER GetRunOwnedByWorkerForUpdate locked the run row and the
@@ -3953,6 +3986,16 @@ UPDATE runs SET
     codex_claim_epoch    = CASE WHEN harness = 'codex' THEN codex_claim_epoch + 1 ELSE codex_claim_epoch END,
     limit_dead_secret_id = sqlc.narg('limit_dead_secret_id'),
     session_id           = COALESCE(sqlc.narg('session_id'), session_id),
+    planning_wall_session_proof_generation = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('claim_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('claim_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('claim_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
+    planning_wall_session_proof_id = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('claim_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('claim_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at           = now()
 WHERE id = @id AND worker_id = @worker_id
@@ -4273,6 +4316,16 @@ UPDATE runs SET
         THEN NULL ELSE provider_park_streak_started_at END,
     recovery_retry_not_before = @retry_not_before,
     session_id                = COALESCE(sqlc.narg('session_id'), session_id),
+    planning_wall_session_proof_generation = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('claim_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('claim_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('claim_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
+    planning_wall_session_proof_id = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('claim_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('claim_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at                = now()
 WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
@@ -4338,6 +4391,16 @@ UPDATE runs SET
     forge_park_count          = forge_park_count + 1,
     recovery_retry_not_before = @retry_not_before,
     session_id                = COALESCE(sqlc.narg('session_id'), session_id),
+    planning_wall_session_proof_generation = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('session_report_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('session_report_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_report_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
+    planning_wall_session_proof_id = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('session_report_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('session_report_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at                = now()
 WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
@@ -4417,6 +4480,16 @@ UPDATE runs SET
     recovery_wait_cause = 'forge_unreachable', recovery_retry_not_before = NULL,
     recovery_wait_count = recovery_wait_count + 1,
     session_id = COALESCE(sqlc.narg('session_id'), session_id),
+    planning_wall_session_proof_generation = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.arg('claim_generation')::bigint = runs.claim_generation
+         AND sqlc.arg('claim_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.arg('claim_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
+    planning_wall_session_proof_id = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.arg('claim_generation')::bigint = runs.claim_generation
+         AND sqlc.arg('claim_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE id = @id AND worker_id = @worker_id
@@ -4459,6 +4532,16 @@ UPDATE runs SET
     recovery_wait_cause = 'data_volume_full', recovery_retry_not_before = NULL,
     recovery_wait_count = recovery_wait_count + 1,
     session_id = COALESCE(sqlc.narg('session_id'), session_id),
+    planning_wall_session_proof_generation = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.arg('claim_generation')::bigint = runs.claim_generation
+         AND sqlc.arg('claim_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.arg('claim_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
+    planning_wall_session_proof_id = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.arg('claim_generation')::bigint = runs.claim_generation
+         AND sqlc.arg('claim_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE id = @id AND worker_id = @worker_id
@@ -4556,6 +4639,16 @@ UPDATE runs SET
     disk_park_count           = disk_park_count + CASE WHEN sqlc.arg('counted')::boolean THEN 1 ELSE 0 END,
     recovery_retry_not_before = @retry_not_before,
     session_id                = COALESCE(sqlc.narg('session_id'), session_id),
+    planning_wall_session_proof_generation = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('claim_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('claim_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('claim_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
+    planning_wall_session_proof_id = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('claim_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('claim_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at                = now()
 WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id AND frt.state IN ('pending', 'claimed'))
@@ -4601,6 +4694,16 @@ UPDATE runs SET
     provider_park_count       = @provider_park_count,
     provider_park_streak_started_at = @provider_park_streak_started_at,
     session_id                = COALESCE(sqlc.narg('session_id'), session_id),
+    planning_wall_session_proof_generation = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.arg('claim_generation')::bigint = runs.claim_generation
+         AND sqlc.arg('claim_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.arg('claim_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
+    planning_wall_session_proof_id = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.arg('claim_generation')::bigint = runs.claim_generation
+         AND sqlc.arg('claim_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at                = now()
 WHERE id = @id AND worker_id = @worker_id
@@ -4644,6 +4747,16 @@ UPDATE runs SET
     status             = 'paused',
     status_since       = now(),
     session_id         = COALESCE(sqlc.narg('session_id'), runs.session_id),
+    planning_wall_session_proof_generation = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.arg('claim_generation')::bigint = runs.claim_generation
+         AND sqlc.arg('claim_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.arg('claim_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
+    planning_wall_session_proof_id = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.arg('claim_generation')::bigint = runs.claim_generation
+         AND sqlc.arg('claim_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
     hold_reason        = 'provider_unavailable',
     provider_park_count = @provider_park_count,
     provider_park_streak_started_at = @provider_park_streak_started_at,
@@ -4947,6 +5060,16 @@ UPDATE runs SET
     status             = 'paused',
     status_since       = now(),
     session_id         = COALESCE(sqlc.narg('session_id'), session_id),
+    planning_wall_session_proof_generation = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('session_report_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('session_report_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_report_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
+    planning_wall_session_proof_id = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('session_report_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('session_report_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
     -- PRD #3522 M4a: a SYSTEM reserve request parks with the weekly_reserve hold, the cause the
     -- sweeper's release pass keys on (an owner milestone/now park leaves hold_reason as it was). The
     -- CASE reads the OLD pause_mode, which this same statement clears.
@@ -5183,6 +5306,26 @@ WITH candidates AS MATERIALIZED (
 )
 UPDATE runs SET
     status                = 'queued',
+    -- Use the old row and this statement's snapshot of applied approvals.
+    planning_wall_generation = CASE
+        WHEN runs.hold_reason = 'budget_exhausted' AND runs.kind <> 'cross_check' AND runs.harness = 'claude'
+         AND NOT (COALESCE(runs.plan_md, '') !~ '^[\u0009-\u000D\u0020\u0085   - \u2028\u2029  　]*$'
+              AND (runs.auto_approve OR runs.plan_source = 'seeded'
+                  OR EXISTS (SELECT 1 FROM run_user_inputs i
+                    WHERE i.run_id = runs.id
+                      AND i.kind = 'approve_plan'
+                      AND i.applied_at IS NOT NULL
+                      AND i.disposition IS DISTINCT FROM 'superseded'
+                      AND (NOT (runs.plan_cross_check_required OR runs.plan_cross_check_gated) OR
+                           (runs.plan_md IS NOT NULL
+                            AND i.gate_binding = 'bound'
+                            AND i.gate_revision = runs.gate_revision
+                            AND runs.gate_presented_payload->>'plan_md' = runs.plan_md
+                            AND runs.gate_presented_payload->'milestones' = COALESCE(runs.milestones_candidate, 'null'::jsonb)
+                            AND runs.gate_presented_payload->'required_tools' = to_jsonb(ARRAY(
+                                SELECT DISTINCT tool FROM unnest(runs.required_tools) AS tool ORDER BY tool))
+                            AND runs.gate_presented_payload->'size_class' = COALESCE(to_jsonb(NULLIF(runs.size_class, '')), 'null'::jsonb))))))
+        THEN runs.claim_generation ELSE runs.planning_wall_generation END,
     status_since          = now(),
     budget_paused_seconds = runs.budget_paused_seconds
         + GREATEST(0, EXTRACT(EPOCH FROM (now() - runs.status_since))::int),
@@ -5802,10 +5945,29 @@ WHERE id = @id AND worker_id = @worker_id AND (kind <> 'cross_check' OR claim_ge
 -- window and an owner completion-continue can never resolve the wrong question.
 UPDATE runs SET
     status           = 'awaiting_input',
-    status_since     = now(),
+    -- Issue #5155: bank the elapsed gate interval when the old row was already at a human
+    -- gate (a clarification asked during an owner revision starts from awaiting_approval,
+    -- and a repeated park re-stamps awaiting_input). Keyed on the OLD row, so a park from
+    -- running or claimed banks 0. GREATEST stops this write from moving the boundary
+    -- backwards when it commits after a writer that began later. WHERE is unchanged.
+    budget_paused_seconds = budget_paused_seconds
+        + CASE WHEN runs.status IN ('awaiting_approval', 'awaiting_input')
+               THEN GREATEST(0, EXTRACT(EPOCH FROM (now() - runs.status_since))::int)
+               ELSE 0 END,
+    status_since     = GREATEST(runs.status_since, now()),
     open_question_id = @open_question_id,
     completion_question_at = sqlc.narg('completion_question_at'),
     session_id       = COALESCE(sqlc.narg('session_id'), session_id),
+    planning_wall_session_proof_generation = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('session_report_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('session_report_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_report_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
+    planning_wall_session_proof_id = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('session_report_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('session_report_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM 'data_volume_full' AND recovery_retry_not_before IS NULL)
@@ -5815,6 +5977,8 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   AND (policy_outcome_id IS NULL OR policy_resolved_at IS NOT NULL)
   AND id = @id AND worker_id = @worker_id AND (kind <> 'cross_check' OR claim_generation > 0)
   AND NOT (status = 'paused' AND COALESCE(hold_reason = 'iteration_budget_exhausted', FALSE))
+  AND NOT (status = 'paused' AND COALESCE(hold_reason = 'budget_exhausted', FALSE))
+  AND NOT (status = 'queued' AND planning_wall_generation IS NOT NULL AND planning_wall_generation = claim_generation)
   AND claim_released_at IS NULL
   AND status NOT IN ('completed', 'failed', 'cancelled')
   -- PRD #1733: a late report from the parking flight must not turn an owner-facing provider hold
@@ -5863,12 +6027,17 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
 -- budget_paused_seconds exactly as SetRunRunning banks a park->running transition. Postgres
 -- evaluates every SET right-hand side against the OLD row, so status_since is the park entry.
 --
+-- Issue #5155: status_since is GREATEST(runs.status_since, now()), not a plain now(). SetRunAwaitingInput
+-- and SetRunAwaitingApproval now bank the gate interval they leave, so this statement can commit after
+-- a same-gate write that began later and already moved status_since forward; a plain now() would move
+-- the boundary back and the next crediting write would count that span a second time.
+--
 -- Every run_user_inputs subquery binds i.run_id = runs.id: the other runs of the same worker may
 -- share a claim generation and gate revision, and a receipt of another run must never satisfy
 -- this run's predicate.
 UPDATE runs SET
     status                = 'awaiting_approval',
-    status_since          = now(),
+    status_since          = GREATEST(runs.status_since, now()),
     updated_at            = now(),
     open_question_id      = NULL,
     completion_question_at = NULL,
@@ -9613,6 +9782,7 @@ WITH candidates AS MATERIALIZED (
   -- Issue #4838: nor may it revive a publication_forge_auth_rejected hold the owner Resumed (queued,
   -- same worker and generation): the fence holds until the next claim moves claim_generation.
   AND NOT (r.publication_auth_hold_generation IS NOT NULL AND r.publication_auth_hold_generation = r.claim_generation)
+  AND NOT (r.planning_wall_generation IS NOT NULL AND r.planning_wall_generation = r.claim_generation)
   AND (r.policy_outcome_id IS NULL OR r.policy_resolved_at IS NOT NULL)
   AND r.worker_id = @worker_id
   AND r.status = 'queued'
@@ -9692,6 +9862,7 @@ WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = r.id AN
   -- Issue #4838: nor may it revive a publication_forge_auth_rejected hold the owner Resumed (queued,
   -- same worker and generation): the fence holds until the next claim moves claim_generation.
   AND NOT (r.publication_auth_hold_generation IS NOT NULL AND r.publication_auth_hold_generation = r.claim_generation)
+  AND NOT (r.planning_wall_generation IS NOT NULL AND r.planning_wall_generation = r.claim_generation)
   AND (r.policy_outcome_id IS NULL OR r.policy_resolved_at IS NOT NULL)
   AND r.worker_id = @worker_id
   AND r.status = 'queued'
@@ -11824,6 +11995,26 @@ WITH candidates AS MATERIALIZED (
                              + runs.budget_extension_seconds + runs.budget_finalize_seconds))
             + GREATEST(0, EXTRACT(EPOCH FROM (now() - runs.status_since))::int),
         status = 'queued',
+        -- Use the old row and this statement's snapshot of applied approvals.
+        planning_wall_generation = CASE
+            WHEN runs.kind <> 'cross_check' AND runs.harness = 'claude'
+             AND NOT (COALESCE(runs.plan_md, '') !~ '^[\u0009-\u000D\u0020\u0085   - \u2028\u2029  　]*$'
+                  AND (runs.auto_approve OR runs.plan_source = 'seeded'
+                      OR EXISTS (SELECT 1 FROM run_user_inputs i
+                        WHERE i.run_id = runs.id
+                          AND i.kind = 'approve_plan'
+                          AND i.applied_at IS NOT NULL
+                          AND i.disposition IS DISTINCT FROM 'superseded'
+                          AND (NOT (runs.plan_cross_check_required OR runs.plan_cross_check_gated) OR
+                               (runs.plan_md IS NOT NULL
+                                AND i.gate_binding = 'bound'
+                                AND i.gate_revision = runs.gate_revision
+                                AND runs.gate_presented_payload->>'plan_md' = runs.plan_md
+                                AND runs.gate_presented_payload->'milestones' = COALESCE(runs.milestones_candidate, 'null'::jsonb)
+                                AND runs.gate_presented_payload->'required_tools' = to_jsonb(ARRAY(
+                                    SELECT DISTINCT tool FROM unnest(runs.required_tools) AS tool ORDER BY tool))
+                                AND runs.gate_presented_payload->'size_class' = COALESCE(to_jsonb(NULLIF(runs.size_class, '')), 'null'::jsonb))))))
+            THEN runs.claim_generation ELSE runs.planning_wall_generation END,
         status_since = now(),
         worker_id = CASE WHEN runs.claim_released_at IS NOT NULL THEN NULL ELSE runs.worker_id END,
         hold_reason = NULL,
@@ -15100,6 +15291,16 @@ UPDATE runs SET status='recovery_wait', status_since=now(), updated_at=now(),
  retained_park_count=retained_park_count+CASE WHEN @counted::boolean THEN 1 ELSE 0 END,
  recovery_retry_not_before=sqlc.narg('retry_not_before')::timestamptz,
  session_id=COALESCE(sqlc.narg('session_id')::text, session_id),
+ planning_wall_session_proof_generation = CASE
+     WHEN sqlc.narg('session_id')::text IS NOT NULL
+      AND sqlc.arg('claim_generation')::bigint = runs.claim_generation
+      AND sqlc.arg('claim_generation')::bigint > runs.planning_wall_generation
+     THEN sqlc.arg('claim_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
+ planning_wall_session_proof_id = CASE
+     WHEN sqlc.narg('session_id')::text IS NOT NULL
+      AND sqlc.arg('claim_generation')::bigint = runs.claim_generation
+      AND sqlc.arg('claim_generation')::bigint > runs.planning_wall_generation
+     THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
  checkpoint_contains_latest=sqlc.narg('checkpoint_contains_latest')::boolean,
  claim_released_at=now(),
  released_worker_id=CASE WHEN sqlc.narg('recovery_detail')::text = 'source_end_declined' THEN worker_id ELSE released_worker_id END,

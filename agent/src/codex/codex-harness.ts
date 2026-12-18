@@ -203,6 +203,13 @@ export interface CodexLaunchRootResult {
  *  returning an in-memory transport (NO real Codex process). */
 export type LaunchRootSeam = (spec: CodexLaunchRootSpec) => Promise<CodexLaunchRootResult>;
 
+/** A control stopped provider preparation before the launcher could start a process. */
+export class ProviderLaunchPrevented extends Error {
+  constructor(readonly control: unknown) {
+    super("provider launch stopped during preparation");
+  }
+}
+
 /** The injected session-presence seam backing {@link CodexHarness.inspectSession}. */
 export type SessionInspectSeam = (id: string) => Promise<SessionPresence>;
 
@@ -1912,11 +1919,12 @@ export class CodexHarness implements RunHarness {
         credentialValue: this.appServerAuth === undefined ? this.credentialValue : undefined,
       });
     } catch (error) {
-      // This seam has no exact-attempt cleanup certificate. Constructor fields
-      // cannot prove that a failed native startup left no descendants.
-      this.registry.markLaunchCleanupUnconfirmed();
+      if (!(error instanceof ProviderLaunchPrevented)) {
+        // A failed native startup has no exact-attempt cleanup certificate.
+        this.registry.markLaunchCleanupUnconfirmed();
+      }
       this.registry.cancelReservation(reservation.reservation);
-      throw error;
+      throw error instanceof ProviderLaunchPrevented ? error.control : error;
     }
     // No await may separate the retirement fence from work registration. A late root
     // still belongs to this registry, but only through rejected-root cleanup custody.
@@ -2116,7 +2124,8 @@ export class CodexHarness implements RunHarness {
     const sentEffort = this.leadEffortDecision(request, rendered).effort;
     if (sentEffort !== undefined) params.effort = sentEffort;
     // Retry only preparation when negotiation invalidates an unsent permit.
-    // Cancellation and the run wall bound this wait; no provider attempt is started.
+    // Cancellation and the executor's run wall or owner revision admission deadline
+    // bound preparation before any provider attempt starts.
     do {
       await dispatch?.prepare();
       signal.throwIfAborted();

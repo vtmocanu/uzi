@@ -311,10 +311,11 @@ func (s *Service) parkForgeUnreachableAttempt(ctx context.Context, wkr store.Wor
 	// jitter — so the forge park shares the empty-turn park's promotion cadence.
 	retryNotBefore := s.now().Add(s.recoveryParkFallbackFor(run.RecoveryWaitCount) + recoveryParkJitter())
 	parked, perr := qtx.ParkRunForgeUnreachable(ctx, store.ParkRunForgeUnreachableParams{
-		RetryNotBefore: pgconv.Time(retryNotBefore),
-		SessionID:      sessionID,
-		ID:             run.ID,
-		WorkerID:       workerID,
+		SessionReportGeneration: pgconv.Int8Ptr(req.ClaimGeneration),
+		RetryNotBefore:          pgconv.Time(retryNotBefore),
+		SessionID:               sessionID,
+		ID:                      run.ID,
+		WorkerID:                workerID,
 	})
 	if perr != nil {
 		if errors.Is(perr, pgx.ErrNoRows) {

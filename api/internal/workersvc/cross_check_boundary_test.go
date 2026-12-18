@@ -223,7 +223,12 @@ func TestGatedLegacyGateUsesLockedGeneration(t *testing.T) {
 			t.Fatalf("unexpected write: %s", sql)
 		}
 		tx.writes++
-		if got := args[14].(pgtype.Int8); !got.Valid || got.Int64 != 7 {
+		// $13 carries raw report provenance. $16 carries the separate, locked
+		// gate-admission generation which may be inferred for a legacy report.
+		if got := args[12].(pgtype.Int8); got.Valid {
+			t.Fatalf("legacy session proof generation = %+v; want NULL", got)
+		}
+		if got := args[15].(pgtype.Int8); !got.Valid || got.Int64 != 7 {
 			t.Fatalf("SQL generation = %+v; want locked generation 7", got)
 		}
 		if got := args[5].(pgtype.Text); !got.Valid || got.String != "worker_unsupported" {

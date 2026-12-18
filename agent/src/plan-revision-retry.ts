@@ -21,6 +21,13 @@ export class PlanRevisionRecoveryStoppedError extends Error {
   }
 }
 
+export class OwnerRevisionAdmissionTimeout extends PlanRevisionRecoveryStoppedError {
+  constructor() {
+    super("plan revision dispatch admission timed out");
+    this.name = "OwnerRevisionAdmissionTimeout";
+  }
+}
+
 type Report = (request: StateRequest) => Promise<StateAck>;
 interface Source { revision: number; request: StateRequest; report: Report }
 interface Active {
@@ -109,8 +116,9 @@ export class PlanRevisionRecovery {
       this.source = { request: structuredClone(request), revision, report };
   }
 
-  /** A question answer must reach running before this revision's next ownership probe. The
-   * cross-check clarification settlement (`clarification_settled`) does not depend on this. */
+  /** Before the next ownership probe, a cross-check clarification answer settles back to
+   * awaiting approval and an ordinary answer returns to running. The worker exempts the
+   * owner revision from its local wall budget in either case. */
   get hasActiveRevision(): boolean {
     return this.active !== undefined;
   }
@@ -245,7 +253,7 @@ export class PlanRevisionRecovery {
     this.deps.steering.setGateRevision(a.source.revision);
     await this.deps.notice(
       `${a.cause instanceof TransientRecoveryError && a.cause.idleStallKind === "zero_evidence" ? a.cause.providerOrigin ? "silence after a provider-reported rate limit or transport retry. " : "No model output within the idle timeout. " : ""}Plan revision retry allowance exhausted (generation ${this.deps.generation}, source gate ${a.source.revision}, pending revision ${a.id}, ${this.limit} automatic re-drives in this flight). Feedback remains pending; no revised plan answering it has persisted. ` +
-      "Use an ordinary revise bound to this source gate for a new, normally charged revision, if the server's PLAN_MAX_REVISIONS permits. If that cap is exhausted, no further revise/retry is available on this run. " +
+      "Use an ordinary revise bound to this source gate for a new revision (owner revisions do not use the run's time budget), if the server's PLAN_MAX_REVISIONS permits. If that cap is exhausted, no further revise/retry is available on this run. " +
       "Cancel and source-bound reject remain available. Approval and follow-up cannot resume this wait. For further changes after the cap, cancel/reject and dispatch a new run. This live gate remains busy and can defer a worker image roll until it ends or existing drain/shutdown policy acts.",
     );
     for (;;) {
@@ -282,7 +290,7 @@ export class PlanRevisionRecovery {
       // A spent wall can unwind the source probe. Keep a taken replacement so an
       // extension resumes its proof, without taking feedback twice or losing it.
       a.replacement = verdict;
-      await this.confirmSource(a, false, remainingWallMs);
+      await this.confirmSource(a, false, remainingWallMs, false, false, undefined, "takenReplacement");
       this.predecessors.push(a.id);
       this.accept(verdict);
       delete a.replacement;
@@ -507,7 +515,7 @@ export class PlanRevisionRecovery {
    * acknowledgment's own probes ask for it; every other caller still stops at `claimed`.
    */
   private async confirmSource(a: Active, replay = false, remainingWallMs?: () => number, dispatchProof = false,
-    admitClaimed = false, budget?: ProofBudget): Promise<RunOwnershipResponse> {
+    admitClaimed = false, budget?: ProofBudget, proof: "ordinary" | "takenReplacement" = "ordinary"): Promise<RunOwnershipResponse> {
     const admitted = admitClaimed ? CLAIMED_SOURCE_STATUSES : SOURCE_STATUSES;
     for (;;) {
       this.control(a, dispatchProof);
@@ -527,9 +535,12 @@ export class PlanRevisionRecovery {
         throw new PlanRevisionRecoveryStoppedError("plan revision recovery stopped at " + owned.status, owned.status);
       if (positive(owned.gate_revision) && owned.gate_revision !== a.source.revision && !replay)
         throw new PlanRevisionRecoveryStoppedError("plan revision source gate changed", owned.status);
-      this.requireRemainingWall(remainingWallMs);
-      if (positive(owned.claim_generation) && positive(owned.gate_revision) &&
-          owned.claim_released === false && admitted.includes(owned.status)) return owned;
+      const proven = positive(owned.claim_generation) && positive(owned.gate_revision) &&
+        owned.claim_released === false && admitted.includes(owned.status);
+      // A replacement already taken from the owner gets its own meter once proven.
+      // An inconclusive reply still uses the predecessor's remaining proof budget.
+      if (proof !== "takenReplacement" || !proven) this.requireRemainingWall(remainingWallMs);
+      if (proven) return owned;
       await this.waitForProof(remainingWallMs, dispatchProof, budget); // uncertainty grants neither a provider start nor a write
     }
   }
