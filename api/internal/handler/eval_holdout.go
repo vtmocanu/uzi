@@ -7,23 +7,14 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
-	"github.com/vtmocanu/uzi/api/internal/clitoken"
 	"github.com/vtmocanu/uzi/api/internal/evalholdout"
 	"github.com/vtmocanu/uzi/api/internal/evalsvc"
 	"github.com/vtmocanu/uzi/api/internal/httpx"
 	mw "github.com/vtmocanu/uzi/api/internal/middleware"
 )
 
-func holdoutEvalID(w http.ResponseWriter, r *http.Request, write bool) (uuid.UUID, bool) {
-	if credential, ok := mw.CLICredentialFromContext(r.Context()); write && ok && credential.Scope == clitoken.ScopeAdminRO {
-		httpx.Error(w, http.StatusForbidden, "read-only credential")
-		return uuid.Nil, false
-	}
-	return httpx.PathUUID(w, r, "id", "eval")
-}
-
 func (h *Handler) putEvalHoldout(w http.ResponseWriter, r *http.Request) {
-	id, ok := holdoutEvalID(w, r, true)
+	id, ok := httpx.PathUUID(w, r, "id", "eval")
 	if !ok {
 		return
 	}
@@ -39,7 +30,7 @@ func (h *Handler) putEvalHoldout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) getEvalHoldout(w http.ResponseWriter, r *http.Request) {
-	id, ok := holdoutEvalID(w, r, false)
+	id, ok := httpx.PathUUID(w, r, "id", "eval")
 	if !ok {
 		return
 	}
@@ -62,7 +53,7 @@ func (h *Handler) getEvalHoldout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) verifyEvalHoldout(w http.ResponseWriter, r *http.Request) {
-	id, ok := holdoutEvalID(w, r, true)
+	id, ok := httpx.PathUUID(w, r, "id", "eval")
 	if !ok {
 		return
 	}

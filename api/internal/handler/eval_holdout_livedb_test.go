@@ -38,6 +38,7 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	ownerJWT := cliMintJWT(t, pool, owner)
 	adminToken := cliMintToken(t, pool, admin, "admin_ro")
 	ownerToken := cliMintToken(t, pool, owner, "user")
+	ownerAdminToken := cliMintToken(t, pool, owner, "admin_ro")
 	path := "/api/evals/" + id.String() + "/holdout"
 	const images = "/api/admin/holdout-images"
 	digest := "sha256:" + strings.Repeat("a", 64)
@@ -85,8 +86,12 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 	if nonAdminList.Code != http.StatusForbidden || strings.Contains(nonAdminList.Body.String(), digest) {
 		t.Fatalf("non-admin cookie GET %s = %d %s, want 403 without the seeded digest", images, nonAdminList.Code, nonAdminList.Body.String())
 	}
-	expect(bearerReqBody(router, http.MethodPut, path, adminToken, manifest), http.StatusForbidden, "read-only")
-	expect(bearerReq(router, http.MethodPost, path+"/verify", adminToken), http.StatusForbidden, "read-only")
+	// A real admin's read-only token is not the eval's owner, so its upload is a 404 and stores nothing.
+	expect(bearerReqBody(router, http.MethodPut, path, adminToken, manifest), http.StatusNotFound, "eval_resource_not_found")
+	var holdouts int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM eval_holdouts WHERE eval_id=$1`, id).Scan(&holdouts); err != nil || holdouts != 0 {
+		t.Fatalf("the admin's refused upload left %d holdout rows, err=%v", holdouts, err)
+	}
 	foreignToken := cliMintToken(t, pool, cliSeedUser(t, pool, false), "user")
 	expect(bearerReqBody(router, http.MethodPut, path, foreignToken, manifest), http.StatusNotFound, "")
 	expect(bearerReqBody(router, http.MethodPut, path, ownerToken, strings.Repeat(" ", evalholdout.MaxBundleBytes+1)), http.StatusRequestEntityTooLarge, "holdout_too_large")
@@ -114,9 +119,15 @@ func TestEvalHoldoutRoutesLiveDB(t *testing.T) {
 		t.Fatal("ciphertext opened under a different version")
 	}
 
-	expect(bearerReq(router, http.MethodPost, path+"/verify", ownerToken), http.StatusAccepted, `"verification":"pending"`)
+	// With a bundle attached, a verify from another user's read-only token must still be a 404 that starts no attempt.
+	expect(bearerReq(router, http.MethodPost, path+"/verify", adminToken), http.StatusNotFound, "eval_resource_not_found")
+	var attempts int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM eval_holdout_attempts WHERE eval_id=$1`, id).Scan(&attempts); err != nil || attempts != 0 {
+		t.Fatalf("the admin's refused verify left %d holdout attempts, err=%v", attempts, err)
+	}
+	expect(bearerReq(router, http.MethodPost, path+"/verify", ownerAdminToken), http.StatusAccepted, `"verification":"pending"`)
 	expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"verification":"pending"`)
-	expect(bearerReqBody(router, http.MethodPut, path, ownerToken, manifest), http.StatusOK, `"revision":3`)
+	expect(bearerReqBody(router, http.MethodPut, path, ownerAdminToken, manifest), http.StatusOK, `"revision":3`)
 	expect(bearerReq(router, http.MethodGet, path, ownerToken), http.StatusOK, `"verification":"unverified"`)
 	var oldAttempt uuid.UUID
 	var oldRevoked, oldRetired bool

@@ -92,10 +92,12 @@ func TestEvalExtendRoutesLiveDB(t *testing.T) {
 
 	owner := cliSeedUser(t, pool, false)
 	foreign := cliSeedUser(t, pool, false)
+	admin := cliSeedUser(t, pool, true)
 	repo := cliSeedOwnedRepo(t, pool, owner)
 	ownerToken := cliMintToken(t, pool, owner, "user")
 	readOnlyToken := cliMintToken(t, pool, owner, "admin_ro")
 	foreignToken := cliMintToken(t, pool, foreign, "user")
+	adminToken := cliMintToken(t, pool, admin, "admin_ro")
 	ownerJWT := cliMintJWT(t, pool, owner)
 	capable := []string{capability.EvalTrialV1, capability.EvalWallExtendV1}
 
@@ -126,12 +128,12 @@ func TestEvalExtendRoutesLiveDB(t *testing.T) {
 		return got
 	}
 
-	t.Run("no credential, a stranger and a read-only token write nothing", func(t *testing.T) {
+	t.Run("no credential, a stranger and another admin's read-only token write nothing", func(t *testing.T) {
 		rec := httptest.NewRecorder()
 		enabled.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, path, strings.NewReader(body(3600, "denied"))))
 		assertStatus(t, rec, http.StatusUnauthorized)
 		assertStatus(t, bearerReqBody(enabled, http.MethodPost, path, foreignToken, body(3600, "denied")), http.StatusNotFound)
-		wantRefusal(t, bearerReqBody(enabled, http.MethodPost, path, readOnlyToken, body(3600, "denied")), http.StatusForbidden, "")
+		wantRefusal(t, bearerReqBody(enabled, http.MethodPost, path, adminToken, body(3600, "denied")), http.StatusNotFound, evalsvc.ErrNotFound.Error())
 		if n := evalExtendLedger(t, pool, evalID); n != 0 {
 			t.Fatalf("ledger rows = %d, want 0", n)
 		}
@@ -196,6 +198,31 @@ func TestEvalExtendRoutesLiveDB(t *testing.T) {
 		var view evalsvc.View
 		if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || len(view.WallExtensions) != 2 || view.EffectiveTrialWallSeconds != 12600 {
 			t.Fatalf("view = %s (%v)", rec.Body.String(), err)
+		}
+	})
+	t.Run("the owner's read-only token extends the owner's eval", func(t *testing.T) {
+		evalRO, _ := evalExtendSeed(t, pool, fixture.q, owner, repo, "extend-admin-ro", capable)
+		rec := bearerReqBody(enabled, http.MethodPost, "/api/evals/"+evalRO.String()+"/extend", readOnlyToken, body(3600, "ro"))
+		assertStatus(t, rec, http.StatusOK)
+		var view evalsvc.View
+		if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || view.ID != evalRO || len(view.WallExtensions) != 1 || view.EffectiveTrialWallSeconds != 10800 {
+			t.Fatalf("view = %s (%v)", rec.Body.String(), err)
+		}
+		if n := evalExtendLedger(t, pool, evalRO); n != 1 {
+			t.Fatalf("ledger rows = %d, want 1", n)
+		}
+	})
+	t.Run("an admin's read-only token extends the admin's own eval", func(t *testing.T) {
+		adminRepo := cliSeedOwnedRepo(t, pool, admin)
+		adminEval, _ := evalExtendSeed(t, pool, fixture.q, admin, adminRepo, "extend-admin-own", capable)
+		rec := bearerReqBody(enabled, http.MethodPost, "/api/evals/"+adminEval.String()+"/extend", adminToken, body(3600, "admin-own"))
+		assertStatus(t, rec, http.StatusOK)
+		var view evalsvc.View
+		if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil || view.ID != adminEval || len(view.WallExtensions) != 1 || view.EffectiveTrialWallSeconds != 10800 {
+			t.Fatalf("view = %s (%v)", rec.Body.String(), err)
+		}
+		if n := evalExtendLedger(t, pool, adminEval); n != 1 {
+			t.Fatalf("ledger rows = %d, want 1", n)
 		}
 	})
 	t.Run("a different amount under an accepted key is a conflict", func(t *testing.T) {

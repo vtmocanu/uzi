@@ -71,9 +71,26 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 	policyBody := `{"revision":0,"draft_pr_enabled":false}`
 	adminRead := cliMintToken(t, pool, owner, "admin_ro")
 	assertStatus(t, bearerReq(router, http.MethodGet, policyPath, adminRead), http.StatusOK)
-	for _, body := range []string{policyBody, "malformed policy"} {
-		assertStatus(t, bearerReqBody(router, http.MethodPut, policyPath, adminRead, body), http.StatusForbidden)
+	// Ownership decides who may write a policy, not the credential's scope: another admin's read-only token is a
+	// stranger to this repository, while that admin's own repository is theirs to configure.
+	admin := cliSeedUser(t, pool, true)
+	adminToken := cliMintToken(t, pool, admin, "admin_ro")
+	denied := bearerReqBody(router, http.MethodPut, policyPath, adminToken, policyBody)
+	assertStatus(t, denied, http.StatusNotFound)
+	var deniedBody struct {
+		Reason string `json:"reason"`
 	}
+	if err := json.Unmarshal(denied.Body.Bytes(), &deniedBody); err != nil || deniedBody.Reason != evalsvc.ErrNotFound.Error() {
+		t.Fatalf("another admin's policy write: %s (%v), want reason %q", denied.Body.String(), err, evalsvc.ErrNotFound.Error())
+	}
+	adminRepo := cliSeedOwnedRepo(t, pool, admin)
+	adminPolicyRec := bearerReqBody(router, http.MethodPut, "/api/evals/publication/"+adminRepo.String(), adminToken, policyBody)
+	assertStatus(t, adminPolicyRec, http.StatusOK)
+	var adminPolicy evalsvc.PublicationPolicy
+	if err := json.Unmarshal(adminPolicyRec.Body.Bytes(), &adminPolicy); err != nil || adminPolicy.Revision != 1 || adminPolicy.DraftPREnabled {
+		t.Fatalf("the admin's own policy: %s (%v)", adminPolicyRec.Body.String(), err)
+	}
+	assertStatus(t, bearerReqBody(router, http.MethodPut, policyPath, adminRead, "malformed policy"), http.StatusBadRequest)
 	for _, tc := range []struct {
 		method, path, body string
 	}{
@@ -134,6 +151,18 @@ func TestEvalPublicRoutesLiveDB(t *testing.T) {
 				t.Fatalf("saved checks = %s, want %s (%v)", saved.Checks, tc.checks, err)
 			}
 		}
+	}
+	// The owner's read-only token configures the owner's policy at the current revision, and the owner reads it back.
+	rec = bearerReqBody(router, http.MethodPut, policyPath, adminRead, `{"revision":4,"draft_pr_enabled":true,"expected_checks":[]}`)
+	assertStatus(t, rec, http.StatusOK)
+	if err := json.Unmarshal(rec.Body.Bytes(), &policy); err != nil || policy.Revision != 5 || !policy.DraftPREnabled {
+		t.Fatalf("policy written by the read-only token: %s (%v)", rec.Body.String(), err)
+	}
+	rec = bearerReq(router, http.MethodGet, policyPath, ownerToken)
+	assertStatus(t, rec, http.StatusOK)
+	var readBack evalsvc.PublicationPolicy
+	if err := json.Unmarshal(rec.Body.Bytes(), &readBack); err != nil || readBack.Revision != 5 {
+		t.Fatalf("policy read back after the read-only write: %s (%v)", rec.Body.String(), err)
 	}
 	for _, step := range []struct {
 		label string
