@@ -14,7 +14,7 @@
 # Usage: watch-run.sh <run-id> [stop-csv] [interval-secs] [max-polls] [min-plan-seq] [min-question-seq]
 #   stop-csv (default) covers a plan gate, a question park, and every terminal
 #   state: completed,failed,cancelled,awaiting_approval,awaiting_input
-#   (`paused`, recovery_wait/worker_requeue_exhausted, recovery_wait/retained_recovery_adoption_failed, recovery_wait/retained_continuation_unwitnessed, recovery_wait/worker_memory_pressure and recovery_wait/anthropic_spend_limit always stop; retained_recovery_exhausted stops when owner-held; see below)
+#   (`paused`, recovery_wait/worker_requeue_exhausted, recovery_wait/retained_recovery_adoption_failed, recovery_wait/retained_continuation_unwitnessed, recovery_wait/worker_memory_pressure and recovery_wait/anthropic_spend_limit always stop; retained_recovery_exhausted and codex_idle_stall stop when owner-held; see below)
 #   For "watch to the end only" (after you have approved), pass:
 #     watch-run.sh <id> completed,failed,cancelled 60
 #
@@ -73,6 +73,7 @@
 # RESULT=stop:recovery_wait, exit 0. So does an owner-held `retained_recovery_exhausted` park (#3495:
 # recovery_retry_not_before present and explicitly null = retries capped):
 # STOP=recovery_wait:retained_recovery_exhausted. A stamped, omitted or malformed exhaustion stamp keeps polling.
+# An owner-held `codex_idle_stall` park (same null-stamp rule) stops as STOP=recovery_wait:codex_idle_stall.
 # Every worker_memory_pressure park requires an owner decision, regardless of memory_hold:
 # remaining counts interventions, not automatic retries. Always emit
 # STOP=recovery_wait:worker_memory_pressure, RESULT=stop:recovery_wait, exit 0. Back up available
@@ -232,6 +233,13 @@ while [ "$i" -lt "$MAX" ]; do
        printf '%s' "$rj" | jq -e 'has("recovery_retry_not_before") and .recovery_retry_not_before == null' >/dev/null 2>&1; then
       printf 'STOP=recovery_wait:retained_recovery_exhausted\n'
       printf 'NOTE owner decision: automatic retained-recovery retries are capped (no retry stamp); local work and custody are retained; uzi run resume or cancel\n'
+      printf 'RESULT=stop:recovery_wait\n'
+      exit 0
+    fi
+    if [ "$rc_cause" = codex_idle_stall ] &&
+       printf '%s' "$rj" | jq -e 'has("recovery_retry_not_before") and .recovery_retry_not_before == null' >/dev/null 2>&1; then
+      printf 'STOP=recovery_wait:codex_idle_stall\n'
+      printf 'NOTE owner decision: the Codex turn stalled and no recovery retry is scheduled; uzi run resume or cancel\n'
       printf 'RESULT=stop:recovery_wait\n'
       exit 0
     fi

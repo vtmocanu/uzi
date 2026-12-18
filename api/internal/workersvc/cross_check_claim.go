@@ -16,11 +16,13 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/config"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// ClaimPlanCrossCheck carries the stored candidate only. Credentials stay in the
-// existing child claim's worker-owned secret envelope, never in this model input.
+// ClaimPlanCrossCheck carries the stored candidate only, plus the server-derived plan-only
+// PlanRepoInstructionsEnabled and LeadKind fields that sit outside the candidate digest.
+// Credentials stay in the existing child claim's worker-owned secret envelope, never in this model input.
 type ClaimPlanCrossCheck struct {
 	CoverageSupported       bool            `json:"coverage_supported,omitempty"`
 	RepoInstructionsCommit  *string         `json:"repo_instructions_commit,omitempty"`
@@ -42,6 +44,11 @@ type ClaimPlanCrossCheck struct {
 	// PlanRepoInstructionsEnabled is plan-only consent to deliver the repo's root CLAUDE.md; it
 	// sits on this outer struct so PlanCrossCheckCandidate.Digest is unaffected. Never set for code.
 	PlanRepoInstructionsEnabled *bool `json:"plan_repo_instructions_enabled,omitempty"`
+	// LeadKind is server-derived from the locked lead row's runs.kind. It is set only to
+	// "self_improve", only on plan-stage claims, and never from the lead's submission. It is
+	// optional: MarshalCrossCheckClaim omits it when it does not fit the envelope. It sits on
+	// this outer struct so PlanCrossCheckCandidate.Digest is unaffected.
+	LeadKind string `json:"lead_kind,omitempty"`
 	PlanCrossCheckCandidate
 }
 
@@ -235,6 +242,12 @@ func (s *Service) assemblePlanCrossCheckInput(ctx context.Context, worker store.
 			}
 		}
 		input.PlanRepoInstructionsEnabled = &consent
+		// lead is the row LockPlanCrossCheckLeadForVerdict locked for this child; it need not
+		// run on the claiming worker, so its kind is read here rather than through the
+		// worker-owned PlanCrossCheckLeadKind lookup.
+		if lead.Kind == runkind.SelfImprove {
+			input.LeadKind = runkind.SelfImprove
+		}
 		// The lead's frozen issue-comment snapshot rides the plan checker claim only.
 		payload.IssueComments = replayIssueComments(lead.ID, lead.IssueComments)
 		// Issue #3841: a round frozen with owner steering delivers those exact bytes. No row is a

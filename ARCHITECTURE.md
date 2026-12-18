@@ -712,8 +712,10 @@ credential or producing claim output. The bit is omitted on other claims, includ
 The guard screens outbound payloads and worker logs for supported key forms. Marked trial output is
 memory-only on the worker, with no disk spill or terminal replay. Any prefix committed by the API
 survives a later refusal or transport failure. An unsettled trial still held by a worker fails
-`wall_exceeded` at the wall or settles as infrastructure failure `worker_lost` if its worker goes
-stale or re-registers before the wall.
+`wall_exceeded` at its current wall deadline (an owner extension moves it, #5142), or as
+infrastructure failure `wall_extension_unapplied` when its worker refused a later extension, or
+settles as infrastructure failure `worker_lost` if its worker goes stale or re-registers before the
+wall.
 See [ADR-4324's #5028 M3 amendment](adr/4324-admin-shared-providers.md#amended-for-5028-m3-2026-12-10),
 [PRD #5028](prds/5028-codex-organization-funded-provider-keys.md) and
 [the provider runbook](docs/providers.md#organization-key).
@@ -1037,7 +1039,15 @@ Every coverage item uses one of these prefixes; defects never use either.
 Missing/external/unreadable/oversized sources get a summary uncertainty note,
 never a covered claim. No defect found does not establish coverage. Omitted
 stated safety, security or data-integrity constraints remain error defects,
-without coverage prefixes, requiring REVISE under existing defect rules.
+without coverage prefixes, requiring REVISE under existing defect rules,
+except for a self-improvement lead: its plan claim carries the server-set
+`lead_kind` (outside the candidate digest, attached only when it fits), and
+the brief judges `issue_body` coverage against the plan's chosen candidate
+only, so an unchosen candidate's omission, its constraint wording included, is
+not a defect, while violating an applicable safety, security or
+data-integrity constraint in code the plan touches, or omitting its required
+safeguard, stays an error requiring REVISE
+(see [Cross-check](docs/cross-check.md#self-improvement-candidate-lists)).
 Coverage alone never justifies REVISE or BLOCK. Defects take priority within
 the 20-item cap; spare slots hold coverage, with overflow summarized literally
 as `N coverage notes omitted`. Coverage and its count do not displace defects.
@@ -1063,8 +1073,8 @@ introduced. Advice is worker-local and lost on reclaim; the dormant semantic
 human-gate path drops it when it drops the checker approval. Old lead workers
 discard approving findings; old checkers supply no new coverage account, and
 new leads render the findings received. These instruction contracts do not
-prove model convergence. No wire/API/schema, capability or persistence change
-is introduced; code-stage revision prompt bytes remain unchanged. See
+prove model convergence. Advice delivery introduces no wire/API/schema,
+capability or persistence change; code-stage revision prompt bytes remain unchanged. See
 [PRD #3168](prds/3168-plan-cross-check-coverage.md) and the
 [2026-10-23 amendment](adr/2149-cross-check.md#advisory-plan-coverage-amendment-2026-10-23-3334--3168-m1)
 for rationale and validation boundaries.

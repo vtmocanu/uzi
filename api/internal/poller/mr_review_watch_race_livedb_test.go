@@ -124,6 +124,52 @@ func TestMRReworkAutoDoesNotReconsumeACompletedManualCycleLiveDB(t *testing.T) {
 	}
 }
 
+// Issue #5175: the pre-listing ledger leaves a SHA-less note new, so the watcher's own gates
+// pass. A competing manual cycle then consumes that note and completes during the listing; what
+// is still new is only an inline finding written against a superseded head, which the create's
+// under-lock head rule refuses without writing the ledger.
+func TestMRReworkAutoRefusesStaleOnlyTriggersAfterACompetingCycleLiveDB(t *testing.T) {
+	l := newMRWLive(t)
+	l.seedLedger(t, 1, 150)
+	t0 := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	f := landedForge(
+		mrwComment(190, t0, "oldsha00"),
+		mrwSummaryComment(300, t0.Add(time.Second), "maintainer", "please also rename X"),
+	)
+	f.onList = func() {
+		f.onList = nil
+		snap := &workersvc.ReviewCommentsSnapshot{Comments: []workersvc.ReviewCommentSnapshot{{ID: 300, AuthorUsername: "maintainer", Body: "please also rename X", ReviewState: "summary"}}}
+		plan := workersvc.ReviewPlan{MaxActionableID: 300, MaxActionable: map[string]int64{forge.CommentNSIssueComment: 300}}
+		if _, err := l.svc.CreateManualMRReworkRun(l.ctx, l.owner, l.repo, mrwRef, mrwMrIID, l.source, "t", "d", snap, plan, nil); err != nil {
+			t.Error(err)
+			return
+		}
+		l.exec(t, "UPDATE runs SET status='completed' WHERE kind='mr_rework' AND repo_id=$1", l.repo)
+	}
+
+	// Wrap the real starter so the test proves the watcher reached the create and the locked
+	// recheck refused it, rather than an earlier gate returning before any create attempt.
+	runs := &startCounter{inner: l.svc}
+	row := mrwRepoRow()
+	row.ID = l.repo
+	NewMRReviewWatch(l.q, runs, poolQueue{l.pool}, nil, mrwSettings{enabled: true, capVal: 5}, 5, 0).detect(l.ctx, row, f, f)
+
+	if runs.attempts != 1 || runs.starts != 0 {
+		t.Fatalf("create attempts=%d starts=%d, want 1 attempt refused under the lock", runs.attempts, runs.starts)
+	}
+	if n := l.reworkRuns(t); n != 1 {
+		t.Fatalf("mr_rework runs = %d, want 1 (the manual one): the watcher must not rework a stale-only trigger", n)
+	}
+	got := l.ledger(t)
+	if got.AttemptCount != 1 {
+		t.Fatalf("attempt_count = %d, want the seeded 1", got.AttemptCount)
+	}
+	m := mrwMarks(t, got)
+	if rc, ok := m[forge.CommentNSReviewComment]; !ok || rc != 150 || m[forge.CommentNSIssueComment] != 300 {
+		t.Fatalf("marks = %v, want review_comment exactly the seeded 150 and issue_comment 300", m)
+	}
+}
+
 // A concurrent cycle spends the last attempt while the watcher is listing, so the watcher's
 // pre-listing count (1 of 2) is stale. A newer eligible comment is still not reworked past the cap.
 func TestMRReworkAutoRespectsACapSpentDuringTheListingLiveDB(t *testing.T) {

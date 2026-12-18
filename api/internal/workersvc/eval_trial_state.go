@@ -21,6 +21,7 @@ import (
 
 const (
 	evalWallExceeded    = "wall_exceeded"
+	evalTrialFailed     = "eval_trial_failed"
 	evalWorkerLost      = "worker_lost"
 	evalQuestion        = "needs_human: question"
 	evalApprovalBlocked = "needs_human: approval_blocked"
@@ -175,7 +176,10 @@ func (s *Service) setEvalTrialState(ctx context.Context, wkr store.Worker, obser
 	if !l.trial.WallDeadlineAt.Valid {
 		return l.run, false, ErrStaleClaim
 	}
-	status, reason := evalReportOutcome(l.run, req, expired)
+	status, reason, err := evalReportOutcome(ctx, tx, l, req, expired)
+	if err != nil {
+		return l.run, false, err
+	}
 	run := l.run
 	applied := true
 	if status != "" {
@@ -196,29 +200,36 @@ func (s *Service) setEvalTrialState(ctx context.Context, wkr store.Worker, obser
 	return run, true, nil
 }
 
-func evalReportOutcome(run store.Run, req StateRequest, expired bool) (status, reason string) {
+// evalReportOutcome is the settlement a worker's report on the locked trial asks for ("" status: none, record
+// the running report). A wall report (failed, wall_exceeded) is classified by the deadline the worker stopped
+// at, before and regardless of the server's clock (issue #5142); any other report on an expired trial is the
+// wall the server observed. Both are decided by evalWallOutcome. A non-wall report on an unexpired trial reads
+// no delivery row.
+func evalReportOutcome(ctx context.Context, tx pgx.Tx, l lockedEvalTrial, req StateRequest, expired bool) (status, reason string, err error) {
 	switch {
+	case isEvalWallReport(req):
+		return l.evalWallOutcome(ctx, tx, true, req.EvalWallStoppedAt)
 	case expired:
-		return "failed", evalWallExceeded
+		return l.evalWallOutcome(ctx, tx, false, nil)
 	case req.State == "awaiting_input":
-		return "failed", evalQuestion
+		return "failed", evalQuestion, nil
 	case req.State == "awaiting_approval":
-		return "failed", evalApprovalBlocked
+		return "failed", evalApprovalBlocked, nil
 	case req.State == "running":
-		if !run.AutoApprove || len(run.AutoApproveBlockedReasons) != 0 {
-			return "failed", evalApprovalBlocked
+		if !l.run.AutoApprove || len(l.run.AutoApproveBlockedReasons) != 0 {
+			return "failed", evalApprovalBlocked, nil
 		}
-		return "", ""
+		return "", "", nil
 	}
 	if req.FailureReason != nil {
 		switch *req.FailureReason {
-		case evalQuestion, evalApprovalBlocked, "artifact_capture", "unsupported_base", "eval_usage_unacknowledged", evalWallExceeded:
-			return "failed", *req.FailureReason
+		case evalQuestion, evalApprovalBlocked, "artifact_capture", "unsupported_base", "eval_usage_unacknowledged":
+			return "failed", *req.FailureReason, nil
 		case "infra_failure: worker_lost":
-			return "infra_failure", evalWorkerLost
+			return "infra_failure", evalWorkerLost, nil
 		}
 	}
-	return "failed", "eval_trial_failed"
+	return "failed", evalTrialFailed, nil
 }
 
 func (s *Service) recordEvalRunning(ctx context.Context, q *store.Queries, run store.Run, worker store.Worker, req StateRequest) (store.Run, bool, error) {
@@ -322,7 +333,9 @@ func (s *Service) settleEvalTrialsOnRegister(ctx context.Context, tx pgx.Tx, pri
 			return nil, err
 		}
 		if expired {
-			status, reason = "failed", evalWallExceeded
+			if status, reason, err = l.evalWallOutcome(ctx, tx, false, nil); err != nil {
+				return nil, err
+			}
 		}
 		run, err := s.finishEvalTrial(ctx, tx, l, status, reason)
 		if err != nil {
@@ -470,7 +483,8 @@ func (s *Service) sweepEvalTrial(ctx context.Context, c evalSweepCandidate, stal
 	}
 	expired := l.trial.WallDeadlineAt.Valid && !dbNow.Before(l.trial.WallDeadlineAt.Time)
 	status, reason := "failed", evalWallExceeded
-	if !expired {
+	switch {
+	case !expired:
 		if released {
 			return l.run, false, nil // never the heartbeat branch: no worker holds this trial
 		}
@@ -479,6 +493,12 @@ func (s *Service) sweepEvalTrial(ctx context.Context, c evalSweepCandidate, stal
 			return l.run, false, nil
 		}
 		status, reason = "infra_failure", evalWorkerLost
+	case !released:
+		// The active claim's wall, as the server observed it. An undelivered release has no active claim and no
+		// acknowledgement to have been refused, so it stays wall_exceeded.
+		if status, reason, err = l.evalWallOutcome(ctx, tx, false, nil); err != nil {
+			return l.run, false, err
+		}
 	}
 	run, err := s.finishEvalTrial(ctx, tx, l, status, reason)
 	if err != nil {

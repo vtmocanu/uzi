@@ -6,9 +6,11 @@
 # plan gate or a question. Nothing pages anyone; the run waits until someone looks. Run this
 # on every pass over parked work and before treating a claimed PR as idle.
 #
-# Usage: owned-gates.sh OWNER/REPO
+# Usage: owned-gates.sh [--owner-only] OWNER/REPO
 #
-# Gate statuses: awaiting_approval, awaiting_input, paused, recovery_wait. Against this
+# Gate statuses: awaiting_approval, awaiting_input, paused, recovery_wait. --owner-only narrows
+# them to lib/owner-gate.jq (shared with rearm.sh and the tower): timed parks drop out,
+# owner-held parks and awaiting_followup stay. Against this
 # session's claims for OWNER/REPO (claims.sh list --json, owner_uuid = whoami):
 #   run-<ID> claim  -> `uzi run get <ID>` (exact id, no list needed)
 #   #<PR> claim     -> runs in `uzi run list` with this repo's exact repo_id whose mr_iid is the
@@ -28,8 +30,13 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CLAIMS="${OWNED_GATES_CLAIMS:-$HERE/claims.sh}"
 GATES='["awaiting_approval","awaiting_input","paused","recovery_wait"]'
 
-[ $# -eq 1 ] && [ -n "$1" ] || { sed -n '2,25p' "$0" >&2; exit 2; }
+OWNER_ONLY=false
+[ "${1:-}" = --owner-only ] && { OWNER_ONLY=true; shift; }
+[ $# -eq 1 ] && [ -n "$1" ] || { sed -n '2,28p' "$0" >&2; exit 2; }
 repo="$1"
+# is_gate($g): the status list, or the shared owner-gate predicate under --owner-only.
+# shellcheck disable=SC2016  # jq program, expanded by jq
+GATE_DEF='include "owner-gate"; def is_gate($g): if $owner then owner_gate else (.status as $s | $g | index($s) != null) end;'
 broken() { echo "owned-gates: $*" >&2; echo "RESULT=unknown"; exit 3; }
 gate_line() { # $1 key, stdin: one run JSON
   jq -r --arg k "$1" '"GATE key=\($k) run=\(.id) kind=\(.kind) status=\(.status) since=\(.created_at) title=\((.issue_title // "") | gsub("[\\r\\n\\t]"; " "))"'
@@ -51,8 +58,8 @@ while IFS= read -r key; do
   case "$key" in
     run-*)
       run="$(uzi run get "${key#run-}" --json 2>/dev/null)" || broken "uzi run get ${key#run-} failed"
-      is_gate="$(jq -r --argjson g "$GATES" \
-        'if (.id | type) == "string" and (.status | type) == "string" then (.status as $s | $g | index($s) != null) else error("run without id/status") end' \
+      is_gate="$(jq -r -L "$HERE/lib" --argjson g "$GATES" --argjson owner "$OWNER_ONLY" \
+        "$GATE_DEF"' if (.id | type) == "string" and (.status | type) == "string" then is_gate($g) else error("run without id/status") end' \
         <<<"$run" 2>/dev/null)" || broken "uzi run get ${key#run-}: no id/status"
       [ "$is_gate" = true ] && lines+=("$(gate_line "$key" <<<"$run")") ;;
     '#'*)
@@ -69,9 +76,9 @@ if [ "$(jq length <<<"$targets")" -gt 0 ]; then
   [ -n "$ids" ] || broken "repo $repo is missing, ambiguous or id-less in uzi repo list"
   runs="$(uzi run list --json 2>/dev/null)" || broken "uzi run list failed"
   jq -e 'type == "array"' >/dev/null 2>&1 <<<"$runs" || broken "uzi run list is not a JSON array"
-  matched="$(jq -r --argjson t "$targets" --arg rid "$ids" --argjson g "$GATES" '
+  matched="$(jq -r -L "$HERE/lib" --argjson t "$targets" --arg rid "$ids" --argjson g "$GATES" --argjson owner "$OWNER_ONLY" "$GATE_DEF"'
     if all(.[]; (.id | type) == "string" and (.status | type) == "string") then . else error("run row without id/status") end
-    | [ .[] | select(.repo_id == $rid) | . as $r | select($g | index($r.status) != null)
+    | [ .[] | select(.repo_id == $rid) | select(is_gate($g)) | . as $r
       | ($t[] | . as $c | select(
             ($r.mr_iid // -1) == $c.pr
          or ($c.head != "" and (($r.branch // "") == $c.head

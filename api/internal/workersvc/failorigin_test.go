@@ -29,6 +29,12 @@ func TestCoerceFailOrigin(t *testing.T) {
 			t.Fatalf("CoerceFailOrigin(%q) = %v, want passthrough", in, got)
 		}
 	}
+	// #5157: prompt_publication_unverified is worker-reportable and passes through verbatim.
+	if o := "prompt_publication_unverified"; !failOriginSet[o] || !workerReportableFailOrigins[o] {
+		t.Fatalf("%q must be a stored, worker-reportable origin", o)
+	} else if got := CoerceFailOrigin(&o); got == nil || *got != o {
+		t.Fatalf("CoerceFailOrigin(%q) = %v, want passthrough", o, got)
+	}
 	// Server-authoritative classes are NOT worker-reportable: a worker naming one is a
 	// forgery and must coerce to nil (→ the failed arm defaults to agent_failure), so a
 	// worker cannot inject worker_lost/run_timeout/plan_rejected/auto_stopped/

@@ -520,6 +520,10 @@ type ReviewSnapshotResult struct {
 	unknownAuthor      map[CommentKey]int64 // comment key -> author id, for unknownActionable
 	class              map[CommentKey]reviewClass
 	inSnapshot         map[CommentKey]bool
+	// headSHA is the head commit each kept eligible actionable comment was written against
+	// (ReviewCommentSnapshot.HeadSHA). A missing entry, like a nil map, reads "": the comment
+	// carries no head SHA (a top-level note), which HasNewOnHeadAgainst treats as qualifying.
+	headSHA map[CommentKey]string
 	// ledger is the state the assessment was begun with (ReviewAssessParams.Ledger), which
 	// callers read BEFORE listing the comments. PlanAssessed plans against exactly this, never
 	// a later re-read.
@@ -591,6 +595,10 @@ func (r *ReviewAssessment) Snapshot(ctx context.Context) *ReviewSnapshotResult {
 		res.inSnapshot[key] = true
 		if eligibleActionable[offset+i] {
 			res.eligibleActionable = append(res.eligibleActionable, key)
+			if res.headSHA == nil {
+				res.headSHA = map[CommentKey]string{}
+			}
+			res.headSHA[key] = snap.Comments[i].HeadSHA
 		}
 	}
 	res.Snapshot = snap
@@ -656,6 +664,33 @@ func (res *ReviewSnapshotResult) HasNewAgainst(state ReviewLedgerState) bool {
 		}
 	}
 	return false
+}
+
+// HasNewOnHeadAgainst is HasNewAgainst narrowed by the head rule of issue #5175: it reports
+// whether some eligible actionable comment that is new against state also qualifies on head,
+// meaning its recorded head SHA is empty (a top-level note the forge cannot tie to a commit,
+// which keeps the debounce-only fallback of PRD #700 Decision 6) or equals headSHA. It is false
+// exactly when every new triggering comment names a superseded head. Comments already consumed
+// and non-actionable notes never enter the decision, so a newer SHA-less note cannot hide that
+// the new inline findings were written against an old head, and a stale newest comment cannot
+// hide a new current-head trigger.
+func (res *ReviewSnapshotResult) HasNewOnHeadAgainst(state ReviewLedgerState, headSHA string) bool {
+	pending := state.pendingSet()
+	for _, k := range res.eligibleActionable {
+		if !state.isNewKey(k, pending) {
+			continue
+		}
+		if sha := res.headSHA[k]; sha == "" || sha == headSHA {
+			return true
+		}
+	}
+	return false
+}
+
+// HasNewOnHeadAssessed runs HasNewOnHeadAgainst against the ledger state the assessment began
+// with, as PlanAssessed does for the plan.
+func (res *ReviewSnapshotResult) HasNewOnHeadAssessed(headSHA string) bool {
+	return res.HasNewOnHeadAgainst(res.ledger, headSHA)
 }
 
 // Plan computes the plan against a ledger state. The state must have been read before the

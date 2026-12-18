@@ -71,6 +71,9 @@ services:
       # Paired eval admission (#5136). Empty = off. Enable only after every API and
       # maintenance process runs this release; see docs/evals.md.
       UZI_EVAL_PAIRED_ADMISSION_ENABLED: ${UZI_EVAL_PAIRED_ADMISSION_ENABLED:-}
+      # Eval trial wall extension (#5142). Empty = off. Enable only after every API and maintenance
+      # process runs this release and trials claimed under the previous release have settled; see docs/evals.md.
+      UZI_EVAL_WALL_EXTEND_ENABLED: ${UZI_EVAL_WALL_EXTEND_ENABLED:-}
       UZI_JOB_OUTPUTS_MAX_BYTES: ${UZI_JOB_OUTPUTS_MAX_BYTES:-}
       UZI_JOB_FILES_PER_OWNER_BYTES: ${UZI_JOB_FILES_PER_OWNER_BYTES:-}
       UZI_JOB_FILES_INSTANCE_BYTES: ${UZI_JOB_FILES_INSTANCE_BYTES:-}

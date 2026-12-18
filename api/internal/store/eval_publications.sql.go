@@ -387,7 +387,7 @@ func (q *Queries) GetEvalPublicationSettings(ctx context.Context, arg GetEvalPub
 }
 
 const getEvalPublicationTrial = `-- name: GetEvalPublicationTrial :one
-SELECT id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, wall_deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status, publication_scan_digest, publication_scanned_at FROM eval_trials
+SELECT id, eval_id, candidate_id, ordinal, run_id, status, failure_reason, base_sha, wall_deadline_at, finished_at, artifact_receipt_id, artifact_worker_id, artifact_claim_generation, artifact_digest, head_sha, tree_sha, patch, patch_sha256, patch_size, neutral_pack, artifacts_purged_at, queue_ms, active_ms, elapsed_ms, limit_wait_count, usage_finalized_at, usage_snapshot, cost_usd, cost_status, publication_scan_digest, publication_scanned_at, wall_extension_seconds FROM eval_trials
 WHERE id = $1 AND eval_id = $2 AND status = 'completed' AND artifacts_purged_at IS NULL
 FOR SHARE
 `
@@ -432,6 +432,7 @@ func (q *Queries) GetEvalPublicationTrial(ctx context.Context, arg GetEvalPublic
 		&i.CostStatus,
 		&i.PublicationScanDigest,
 		&i.PublicationScannedAt,
+		&i.WallExtensionSeconds,
 	)
 	return i, err
 }
@@ -728,7 +729,7 @@ func (q *Queries) ListHeldEvalPublicationsForRepo(ctx context.Context, arg ListH
 }
 
 const listReadyEvalPublicationTrials = `-- name: ListReadyEvalPublicationTrials :many
-SELECT t.id, t.eval_id, t.candidate_id, t.ordinal, t.run_id, t.status, t.failure_reason, t.base_sha, t.wall_deadline_at, t.finished_at, t.artifact_receipt_id, t.artifact_worker_id, t.artifact_claim_generation, t.artifact_digest, t.head_sha, t.tree_sha, t.patch, t.patch_sha256, t.patch_size, t.neutral_pack, t.artifacts_purged_at, t.queue_ms, t.active_ms, t.elapsed_ms, t.limit_wait_count, t.usage_finalized_at, t.usage_snapshot, t.cost_usd, t.cost_status, t.publication_scan_digest, t.publication_scanned_at
+SELECT t.id, t.eval_id, t.candidate_id, t.ordinal, t.run_id, t.status, t.failure_reason, t.base_sha, t.wall_deadline_at, t.finished_at, t.artifact_receipt_id, t.artifact_worker_id, t.artifact_claim_generation, t.artifact_digest, t.head_sha, t.tree_sha, t.patch, t.patch_sha256, t.patch_size, t.neutral_pack, t.artifacts_purged_at, t.queue_ms, t.active_ms, t.elapsed_ms, t.limit_wait_count, t.usage_finalized_at, t.usage_snapshot, t.cost_usd, t.cost_status, t.publication_scan_digest, t.publication_scanned_at, t.wall_extension_seconds
 FROM eval_trials t
 JOIN evals e ON e.id = t.eval_id
 JOIN eval_publication_settings s ON s.eval_id = e.id AND s.eval_revision = e.revision
@@ -795,6 +796,7 @@ func (q *Queries) ListReadyEvalPublicationTrials(ctx context.Context, arg ListRe
 			&i.CostStatus,
 			&i.PublicationScanDigest,
 			&i.PublicationScannedAt,
+			&i.WallExtensionSeconds,
 		); err != nil {
 			return nil, err
 		}

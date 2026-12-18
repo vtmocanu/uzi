@@ -142,7 +142,7 @@ func TestCreatePromptRunGuardrailBlocksBeforeInsert(t *testing.T) {
 	svc := New(fs, newBox(t), testParams())
 	svc.SetRepoGuard(guard)
 
-	_, err := svc.CreatePromptRun(context.Background(), user, repo, sched, "t", "p", false, false, nil, nil, false, nil, nil)
+	_, err := svc.CreatePromptRun(context.Background(), user, repo, sched, "t", "p", false, false, nil, nil, false, nil, nil, "")
 	assertGuardrailBlocked(t, err, wantMsgs)
 	if guard.called != 1 {
 		t.Fatalf("guard called %d times, want 1", guard.called)
@@ -161,7 +161,7 @@ func TestCreatePromptRunNotBlockedGuardProceeds(t *testing.T) {
 	svc := New(fs, newBox(t), testParams())
 	svc.SetRepoGuard(guard)
 
-	if _, err := svc.CreatePromptRun(context.Background(), user, repo, sched, "t", "p", false, false, nil, nil, false, nil, nil); err != nil {
+	if _, err := svc.CreatePromptRun(context.Background(), user, repo, sched, "t", "p", false, false, nil, nil, false, nil, nil, ""); err != nil {
 		t.Fatalf("CreatePromptRun with a clearing guard: %v", err)
 	}
 	if guard.called != 1 {

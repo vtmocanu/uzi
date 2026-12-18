@@ -214,6 +214,7 @@ export function decodeCrossCheckClaim(v: unknown): ClaimPlanCrossCheck | ClaimCo
   }
   if (v.stage === "code") {
     if ("plan_repo_instructions_enabled" in v) return invalid();
+    if ("lead_kind" in v) return invalid();
     if (v.coverage_supported !== undefined && typeof v.coverage_supported !== "boolean") return invalid();
     if (v.repo_instructions_commit !== undefined && (typeof v.repo_instructions_commit !== "string"
       || v.repo_instructions_commit.length !== 40 || !/^[a-f0-9]{40}$/.test(v.repo_instructions_commit))) return invalid();
@@ -237,6 +238,8 @@ export function decodeCrossCheckClaim(v: unknown): ClaimPlanCrossCheck | ClaimCo
   }
   if ("repo_instructions_commit" in v || "coverage_supported" in v) return invalid();
   if (v.plan_repo_instructions_enabled !== undefined && typeof v.plan_repo_instructions_enabled !== "boolean") return invalid();
+  // Absent is fine; any present value, null included, must be exactly "self_improve".
+  if (v.lead_kind !== undefined && v.lead_kind !== "self_improve") return invalid();
   if (!Number.isInteger(v.round) || (v.round as number) < 1 || (v.round as number) > 5
     || !v.plan_md || !bounded(v.planning_diff, 512 * 1024)
     || !Array.isArray(v.milestones) || v.milestones.length > 64

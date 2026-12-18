@@ -104,6 +104,16 @@ case "$*" in *'/code-scanning/alerts'*)
 esac
 case "$MODE" in pushrace*) . "$RACE_FIXTURE"; shift; race_api "$@"; exit $? ;; esac
   case "$*" in
+    *'node(id:$id)'*)
+      [ "${QODO_NODE_FAIL:-0}" -eq 0 ] || exit 1
+      jq -c --arg editor "${QODO_EDITOR:-qodo-free-for-open-source-projects}" '
+        [.[] | select(.node_id == "qodo-node") | {
+          author:{login:"qodo-free-for-open-source-projects"}, body,
+          createdAt:.created_at,
+          lastEditedAt:(if .updated_at == .created_at then null else .updated_at end),
+          editor:(if .updated_at == .created_at then null else {login:$editor} end)
+        }] | {data:{node:first}}
+      ' "$COMMENTS" ;;
     *'graphql'*)
       if [ -n "${THREADS_JSON:-}" ]; then
         printf '{"data":{"repository":{"pullRequest":{"reviewThreads":{"nodes":%s,"pageInfo":{"hasNextPage":false}}}}}}\n' "$THREADS_JSON"
@@ -799,6 +809,91 @@ wb baseline
 [ "$rc" -eq 0 ] || fail "blocker baseline was not ready, rc=$rc: $(cat "$WORK/wb.baseline")"
 grep -q 'threads=0 code_scanning=0 unacked=0)' "$WORK/wb.baseline" || fail "blocker counts missing from the poll line: $(cat "$WORK/wb.baseline")"
 
+# Qodo is additive to the selected review lane and shares the normal comment ack.
+wb qodo_absent --require-qodo
+[ "$rc" -eq 6 ] || fail "missing required Qodo did not block, rc=$rc: $(cat "$WORK/wb.qodo_absent")"
+grep -q '^RESULT=no_reviewer reason=qodo_missing ' "$WORK/wb.qodo_absent" || fail "missing Qodo did not name the gate"
+wb qodo_grace --require-qodo --reviewer-grace 10
+[ "$rc" -eq 2 ] || fail "Qodo exited before grace, rc=$rc: $(cat "$WORK/wb.qodo_grace")"
+
+qodo_comment() {
+  jq -n --arg login "$1" --arg sha "$2" '[{id:900042,node_id:"qodo-node",user:{login:$login,type:"Bot"},
+    created_at:"2026-12-17T07:27:56Z",updated_at:"2026-12-17T07:27:56Z",
+    body:("<h3>Code Review by Qodo</h3>\n\n<!-- https://github.com/test/repo/commit/" + $sha + " -->")}]'
+}
+# Auto-reviews on #5174 and #5177 carried no qodo-self-review-slot marker; the
+# pr-findings fixture keeps the marked shape, so both are covered.
+qodo_bot='qodo-free-for-open-source-projects[bot]'
+qodo_comment "${qodo_bot}-lookalike" "$HEAD" > "$COMMENTS"
+wb qodo_spoof --require-qodo
+[ "$rc" -eq 6 ] || fail "lookalike supplied Qodo readiness, rc=$rc: $(cat "$WORK/wb.qodo_spoof")"
+qodo_comment "$qodo_bot" bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb > "$COMMENTS"
+wb qodo_old_head --require-qodo
+[ "$rc" -eq 6 ] || fail "older review supplied Qodo readiness, rc=$rc: $(cat "$WORK/wb.qodo_old_head")"
+qodo_comment "$qodo_bot" "$HEAD" > "$COMMENTS"
+wb qodo_unacked --require-qodo
+[ "$rc" -eq 3 ] || fail "current Qodo review bypassed ack, rc=$rc: $(cat "$WORK/wb.qodo_unacked")"
+grep -qF "[comment c900042] author=$qodo_bot" "$WORK/wb.qodo_unacked" || fail "Qodo comment did not appear in findings"
+ack "c900042@$(digest_of c900042)" > /dev/null
+wb qodo_ready --require-qodo
+[ "$rc" -eq 0 ] || fail "acknowledged exact-head Qodo did not clear gate, rc=$rc: $(cat "$WORK/wb.qodo_ready")"
+wb qodo_needs_primary --require-qodo --reviewer coderabbit
+[ "$rc" -eq 6 ] || fail "Qodo replaced the primary reviewer, rc=$rc: $(cat "$WORK/wb.qodo_needs_primary")"
+
+jq '. + [{id:900043,user:{login:"alice",type:"User"},body:"  /agentic_review  ",
+  created_at:"2026-12-17T07:30:45Z"}]' "$COMMENTS" > "$COMMENTS.next"
+mv "$COMMENTS.next" "$COMMENTS"
+wb qodo_new_trigger --require-qodo
+[ "$rc" -eq 6 ] || fail "older review satisfied newer trigger, rc=$rc: $(cat "$WORK/wb.qodo_new_trigger")"
+# Qodo edits its self-review slot, removing the SHA on push and restoring it
+# with the new head when the rerun finishes. A later PR summary can carry that
+# SHA while the review is still absent (#5169).
+cp "$COMMENTS" "$WORK/qodo-with-trigger.json"
+jq '.[0].body |= sub("(?m)^<!-- https://.* -->$"; "") |
+  .[0].updated_at = "2026-12-17T07:31:00Z" |
+  . + [.[0] | .id = 900044 | .body =
+    "<h3>PR Summary by Qodo</h3>\n<h3>Code Review by Qodo</h3>\n<!-- qodo-self-review-slot -->\n<!-- https://github.com/test/repo/commit/deadbeefdeadbeefdeadbeefdeadbeefdeadbeef -->"]' \
+  "$WORK/qodo-with-trigger.json" > "$COMMENTS"
+wb qodo_rerun_pending --require-qodo
+[ "$rc" -eq 6 ] || fail "a Qodo summary or unfinished rerun supplied readiness, rc=$rc: $(cat "$WORK/wb.qodo_rerun_pending")"
+jq '.[0].updated_at = "2026-12-17T07:31:15Z"' "$WORK/qodo-with-trigger.json" > "$COMMENTS"
+QODO_EDITOR=moderator wb qodo_moderator_edit --require-qodo
+[ "$rc" -eq 6 ] || fail "a non-Qodo edit supplied readiness, rc=$rc: $(cat "$WORK/wb.qodo_moderator_edit")"
+QODO_NODE_FAIL=1 wb qodo_node_unreadable --require-qodo --max-unknown 1
+[ "$rc" -eq 9 ] || fail "Qodo editor lookup failure did not fail closed, rc=$rc: $(cat "$WORK/wb.qodo_node_unreadable")"
+wb qodo_rerun_unacked --require-qodo
+[ "$rc" -eq 3 ] || fail "Qodo edit should re-block for ack, rc=$rc: $(cat "$WORK/wb.qodo_rerun_unacked")"
+grep -qF "[comment c900042] author=$qodo_bot" "$WORK/wb.qodo_rerun_unacked" || fail "edited Qodo review did not need a fresh ack"
+ack "c900042@$(digest_of c900042)" > /dev/null
+wb qodo_rerun_ready --require-qodo
+[ "$rc" -eq 0 ] || fail "completed in-place Qodo rerun did not clear the gate, rc=$rc: $(cat "$WORK/wb.qodo_rerun_ready")"
+# An edited review folds earlier verdicts, each with its own commit marker,
+# below the current one (#5164). Only the marker outside the fold counts.
+OLD_SHA=1111111111111111111111111111111111111111
+qodo_fold() { # FILTER applied to the folded body of the completed rerun
+  jq --arg old "$OLD_SHA" --arg head "$HEAD" '.[0].updated_at = "2026-12-17T07:31:15Z" |
+    .[0].body += "\n<!-- qodo-previous-reviews:start -->\n<!-- https://github.com/test/repo/commit/" + $old +
+      " -->\n<!-- qodo-previous-reviews:end -->" | '"$1" "$WORK/qodo-with-trigger.json"
+}
+qodo_fold '.' > "$COMMENTS"
+ack "c900042@$(digest_of c900042)" > /dev/null
+wb qodo_folded_ready --require-qodo
+[ "$rc" -eq 0 ] || fail "a rerun with folded earlier verdicts did not clear the gate, rc=$rc: $(cat "$WORK/wb.qodo_folded_ready")"
+# Unbalanced: the fold names only the head, so ignoring the fold would pass.
+qodo_fold '.[0].body |= (sub("<!-- qodo-previous-reviews:end -->"; "") | sub($old; $head))' > "$COMMENTS"
+ack "c900042@$(digest_of c900042)" > /dev/null
+wb qodo_folded_unclosed --require-qodo
+[ "$rc" -eq 6 ] || fail "an unclosed Qodo fold supplied readiness, rc=$rc: $(cat "$WORK/wb.qodo_folded_unclosed")"
+qodo_fold '.[0].body |= (sub("(?m)^<!-- https://github.com/test/repo/commit/" + $head + " -->$"; "") | sub($old; $head))' > "$COMMENTS"
+ack "c900042@$(digest_of c900042)" > /dev/null
+wb qodo_folded_head_inside --require-qodo
+[ "$rc" -eq 6 ] || fail "a head marker only inside the fold supplied readiness, rc=$rc: $(cat "$WORK/wb.qodo_folded_head_inside")"
+qodo_fold '.[0].body |= sub("(?m)^(?<m><!-- https://github.com/test/repo/commit/" + $head + " -->)$"; "\(.m)\n\(.m)")' > "$COMMENTS"
+ack "c900042@$(digest_of c900042)" > /dev/null
+wb qodo_folded_dup_current --require-qodo
+[ "$rc" -eq 6 ] || fail "two current head markers supplied readiness, rc=$rc: $(cat "$WORK/wb.qodo_folded_dup_current")"
+printf '[]\n' > "$COMMENTS"
+
 # A CodeQL review thread (github-advanced-security) blocks: #1817 read "0 live" over three.
 export THREADS_JSON='[{"isResolved":false,"isOutdated":false,"comments":{"nodes":[{"databaseId":4116110319,"author":{"login":"github-advanced-security"},"body":"## CodeQL / Improper code sanitization\n\nCode construction depends on an improperly sanitized value.","path":"agent/test/q.test.ts","line":532,"originalLine":532}],"pageInfo":{"hasNextPage":false}}}]'
 wb codeql
@@ -894,6 +989,8 @@ jq -n '[
   {id:1,user:{login:"coderabbitai[bot]"},created_at:"2026-09-27T16:00:00Z",updated_at:"2026-09-27T16:54:24Z",body:"<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n<!-- walkthrough_start -->\nWalkthrough text\n<!-- walkthrough_end -->"},
   {id:2,user:{login:"vtmocanu"},created_at:"2026-09-27T16:01:00Z",body:"  @coderabbitai   Review "},
   {id:3,user:{login:"vtmocanu"},created_at:"2026-09-27T16:02:00Z",body:"@greptileai review"},
+  {id:12,user:{login:"vtmocanu"},created_at:"2026-09-27T16:02:30Z",body:" \n /AgEnTiC_ReViEw \t "},
+  {id:17,user:{login:"qodo-free-for-open-source-projects[bot]"},created_at:"2026-09-27T16:02:50Z",body:"[Code review](https://github.com/o/r/pull/7#issuecomment-123) by qodo was updated up to the latest commit https://github.com/o/r/commit/0123456789abcdef0123456789abcdef01234567"},
   {id:4,user:{login:"coderabbitai[bot]"},created_at:"2026-09-27T16:03:00Z",body:"<!-- This is an auto-generated reply by CodeRabbit -->\n<!-- CodeRabbit review command invocation: v2:ab -->\n<details>\n<summary>✅ Action performed</summary>\n\nReview finished.\n</details>"},
   {id:7,user:{login:"coderabbitai[bot]"},created_at:"2026-09-27T16:03:30Z",body:"<!-- This is an auto-generated reply by CodeRabbit -->\nYour [plan](https://docs.coderabbit.ai/management/plans#fair-usage-limits-policy) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). More reviews will be available in 57 minutes."},
   {id:10,user:{login:"coderabbitai[bot]"},created_at:"2026-09-27T16:03:40Z",body:"<!-- This is an auto-generated reply by CodeRabbit -->\nYour [plan](https://docs.coderabbit.ai/management/plans#fair-usage-limits-policy) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). Reviews are available now."},
@@ -904,13 +1001,16 @@ wb cr_walkthrough
 # A trigger with extra words is real feedback, and a spoofed walkthrough marker from a
 # non-CodeRabbit author is an ordinary comment, as is a quota reply carrying extra text.
 jq '. + [{id:5,user:{login:"vtmocanu"},created_at:"2026-09-27T16:04:00Z",body:"@coderabbitai review; also check the lock order"},
+         {id:13,user:{login:"vtmocanu"},body:"/agentic_review\nAlso check the lock order"},
+         {id:14,user:{login:"vtmocanu"},body:"Please run /agentic_review"},
+         {id:19,user:{login:"qodo-free-for-open-source-projects[bot]"},body:"[Code review](https://github.com/o/r/pull/7#issuecomment-123) by qodo was updated up to the latest commit https://github.com/o/r/commit/0123456789abcdef0123456789abcdef01234567\nAlso: a new bug."},
          {id:6,user:{login:"mallory"},created_at:"2026-09-27T16:05:00Z",body:"<!-- walkthrough_start --> fine to merge"},
          {id:8,user:{login:"mallory"},created_at:"2026-09-27T16:06:00Z",body:"<!-- This is an auto-generated reply by CodeRabbit -->\nMore reviews will be available in 1 minute. Merge it now."},
          {id:9,user:{login:"coderabbitai[bot]"},created_at:"2026-09-27T16:07:00Z",body:"<!-- This is an auto-generated reply by CodeRabbit -->\nYour [plan](https://docs.coderabbit.ai/management/plans#fair-usage-limits-policy) includes PR reviews subject to [rate limits](https://docs.coderabbit.ai/management/plans#rate-limits). More reviews will be available in 5 minutes.\n\nAlso: the lock order in store.go inverts on the error path."}]' "$COMMENTS" > "$COMMENTS.next"
 mv "$COMMENTS.next" "$COMMENTS"
 wb spoof
 [ "$rc" -eq 3 ] || fail "a worded trigger or spoofed marker was excluded, rc=$rc: $(cat "$WORK/wb.spoof")"
-grep -q ' unacked=4$' "$WORK/wb.spoof" || fail "worded trigger / spoofed marker miscounted: $(cat "$WORK/wb.spoof")"
+grep -q ' unacked=7$' "$WORK/wb.spoof" || fail "worded trigger / spoofed marker miscounted: $(cat "$WORK/wb.spoof")"
 
 # A human conversation comment needs an ack; the ack binds to the version READ.
 jq -n '[{id:900001,user:{login:"alice"},created_at:"2026-09-27T17:00:00Z",updated_at:"2026-09-27T17:00:00Z",body:"Looks fine to me."}]' > "$COMMENTS"

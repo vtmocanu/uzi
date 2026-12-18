@@ -584,6 +584,12 @@ type ClaimRepo struct {
 type ClaimEvalTrial struct {
 	BaseSHA        string    `json:"base_sha"`
 	WallDeadlineAt time.Time `json:"wall_deadline_at"`
+	// WallExtendable (issue #5142) tells the worker the owner may raise this trial's wall limit while it runs.
+	// The eval timer (WallDeadlineAt, re-read from GET /runs/{id}/eval-wall) is meant to be the only wall, so
+	// claim assembly sets the in-turn wall the executor arms once from Config.RunTimeoutSeconds to
+	// EvalTrialMaxWallSeconds, the largest limit an eval can carry. Claim assembly sets it on every eval trial
+	// claim; it is omitted when false, so a claim without it keeps the shape an older worker decodes.
+	WallExtendable bool `json:"wall_extendable,omitempty"`
 }
 
 // ClaimSecrets are the decrypted secrets for this run only. The worker holds the
@@ -851,6 +857,11 @@ type ClaimConfig struct {
 	// omitempty: false is omitted so an off run's claim is byte-identical to today's
 	// wire; an un-upgraded worker ignores the field and degrades safely to pins-win.
 	OverrideSubagentModel bool `json:"override_subagent_model,omitempty"`
+	// OutputMode is the prompt run's output mode (mr|issues) frozen onto the run row at
+	// fire time (#5157), so every claim and reclaim delivers the mode the fire resolved
+	// even after the schedule is edited or deleted. Absent (nil) for legacy, unscheduled
+	// and CI-repair runs, keeping their claims byte-identical.
+	OutputMode *string `json:"output_mode,omitempty"`
 	// SkillMaxBytes and SkillsMaxPerRun are the skill caps the server configured,
 	// delivered so the worker enforces the same limits (no hardcoded drift): the
 	// worker applies SkillMaxBytes to repo-borne skills and re-enforces

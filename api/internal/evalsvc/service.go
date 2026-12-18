@@ -50,8 +50,9 @@ const (
 	// workerTimerMaxWallSeconds is 24 days. The worker arms a setTimeout for
 	// deadline - Date.now() and refuses a delay over 2^31-1 ms (about 24.8
 	// days), so this ceiling keeps about 20.5 h of margin for clock lag between
-	// the database and the worker.
-	workerTimerMaxWallSeconds = 2_073_600
+	// the database and the worker. The value lives in workersvc.EvalTrialMaxWallSeconds,
+	// which also bounds the in-turn wall every eval trial claim carries.
+	workerTimerMaxWallSeconds = workersvc.EvalTrialMaxWallSeconds
 )
 
 var fullSHA = regexp.MustCompile(`^[0-9a-f]{40}$`)
@@ -83,6 +84,11 @@ type Service struct {
 	pairedAdmissionEnabled bool
 	// trialWallMaxSeconds is the largest accepted trial_wall_seconds override.
 	trialWallMaxSeconds int64
+	// wallExtension configures the owner's extend of a running eval's trial wall (SetWallExtension).
+	wallExtension WallExtensionConfig
+	// nearLimitPercent resolves the live near-limit warning percentage from the view's settings rows
+	// (SetNearLimitPercent). Nil means off.
+	nearLimitPercent func([]store.AppSetting) (int, error)
 
 	maintenance         maintenanceState
 	cleanupVerification sync.Mutex
@@ -167,6 +173,14 @@ type View struct {
 	FailureReason    string           `json:"failure_reason,omitempty"`
 	AdmissionSummary AdmissionSummary `json:"admission_summary"`
 	TrialID          *uuid.UUID       `json:"trial_id,omitempty"`
+	// WallExtensions is the owner's extension ledger, oldest first, each with its derived delivery state.
+	// AdmissionSummary.TrialWallSeconds stays the frozen base; EffectiveTrialWallSeconds is the base plus
+	// every extension.
+	WallExtensions            []WallExtensionView `json:"wall_extensions"`
+	EffectiveTrialWallSeconds int64               `json:"effective_trial_wall_seconds"`
+	// NearLimitPercent is the live warning threshold a running trial's time_limit.near_limit is judged by. 0
+	// means the warning is off.
+	NearLimitPercent int `json:"near_limit_percent"`
 }
 
 func normalize(req CreateRequest) (CreateRequest, error) {

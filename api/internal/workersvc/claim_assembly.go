@@ -1164,6 +1164,7 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 			// straight off the run row — not re-derived from the schedule. false for every
 			// run that did not opt in, so omitempty keeps its claim byte-identical to today.
 			OverrideSubagentModel: run.OverrideSubagentModel,
+			OutputMode:            runOutputMode(run),
 			SkillMaxBytes:         s.p.SkillMaxBytes,
 			SkillsMaxPerRun:       s.p.SkillsMaxPerRun,
 			ToolPackages:          toolPackages,
@@ -1263,6 +1264,17 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 		payload.Config.PlanMaxRevisions = frozen.PlanMaxRevisions
 		payload.Config.SkillMaxBytes = frozen.SkillMaxBytes
 		payload.Config.SkillsMaxPerRun = frozen.SkillsMaxPerRun
+	}
+	// Issue #5142: an eval trial's wall may be raised while it runs, and the executor arms its in-turn wall once
+	// from Config.RunTimeoutSeconds, so that wall is the largest limit an eval can carry and the eval timer
+	// stays the only wall. This is outside the frozen-settings block because a legacy eval with NULL settings
+	// has frozen == nil and must carry the marker too. payload.evalSettings is deliberately untouched: the
+	// claim finish compares it with the freshly read frozen settings.
+	if evalTrial {
+		payload.Config.RunTimeoutSeconds = EvalTrialMaxWallSeconds
+		if payload.EvalTrial != nil {
+			payload.EvalTrial.WallExtendable = true
+		}
 	}
 
 	if !isolated && !evalTrial {
@@ -1760,4 +1772,14 @@ func requireCodexCustomModelCapability(run store.Run, model string, caps []strin
 		return errCustomModelCapabilityMissing
 	}
 	return nil
+}
+
+// runOutputMode is the run's frozen prompt output mode for the claim (#5157); nil when the
+// column is NULL (legacy, unscheduled or CI-repair runs).
+func runOutputMode(run store.Run) *string {
+	if !run.OutputMode.Valid {
+		return nil
+	}
+	v := run.OutputMode.String
+	return &v
 }

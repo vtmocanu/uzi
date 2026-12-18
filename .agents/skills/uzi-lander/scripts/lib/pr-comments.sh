@@ -47,12 +47,14 @@ def alert_items:
        body: "\(.rule.id // "?") \(.rule.severity // .rule.security_severity_level // ""): \(.most_recent_instance.message.text // .rule.description // "")"});
 def bare_command:
   ((. // "") | ascii_downcase | [splits("\\s+")] | map(select(. != ""))) as $w
-  | ($w | length) >= 2
-    and (($w[1:] | join(" ")) as $cmd
+  | if $w == ["/agentic_review"] then true
+    elif ($w | length) < 2 then false
+    else ($w[1:] | join(" ")) as $cmd
       | if $w[0] == "@coderabbitai" or $w[0] == "@coderabbitai[bot]" then
           any(["review", "full review", "rate limit", "reviews remaining?", "ignore", "pause", "resume"][]; . == $cmd)
         elif $w[0] == "@greptileai" or $w[0] == "@greptile" then $cmd == "review"
-        else false end);
+        else false end
+    end;
 def status_only:
   (.user.login // "") as $u | (.body // "") as $b
   | ($u == "coderabbitai[bot]" and (
@@ -66,7 +68,11 @@ def status_only:
         or ($b | test("^\\s*(<!-- coderabbit-ai-generated:v[0-9]+ -->\\s*)?<!-- This is an auto-generated reply by CodeRabbit -->\\s*Your \\[plan\\]\\([^)\\s]*\\) includes PR reviews subject to \\[rate limits\\]\\([^)\\s]*\\)\\. (More reviews will be available in [0-9]+ minutes?|Reviews are available now)\\.\\s*$"))))
     or ($u == "greptile-apps[bot]" and (
         ($b | contains("<!-- greptile_comment -->"))
-        or ($b | contains("<!-- greptile_outside_diff -->"))));
+        or ($b | contains("<!-- greptile_outside_diff -->"))))
+    # Qodo OSS rerun notice (measured on #5169), whole body only. Its PR summary can carry
+    # recommendations and its review carries findings: both stay must-ack.
+    or ($u == "qodo-free-for-open-source-projects[bot]" and (
+        ($b | test("^\\s*\\[Code review\\]\\(https://github\\.com/[^/\\s]+/[^/\\s]+/pull/[0-9]+#issuecomment-[0-9]+\\) by qodo was updated up to the latest commit https://github\\.com/[^/\\s]+/[^/\\s]+/commit/[0-9a-f]{40}\\s*$"))));
 def must_ack($issue; $reviews):
   [ ($issue[] | select(((.body // "") | test("\\S")) and (status_only | not) and ((.body | bare_command) | not))
       | {kind: "comment", key: "c\(.id)", id: "c\(.id)", author: (.user.login // "ghost"), at: "-",

@@ -39,6 +39,12 @@ type reworkRecheck struct {
 	// enforceCap refuses with ErrMRReworkCapReached once attempt_count >= capLimit.
 	enforceCap bool
 	capLimit   int
+	// requireHead (the automatic path only, issue #5175) additionally refuses with
+	// ErrReworkNothingNew unless some new triggering comment names headSHA or carries no head
+	// SHA (ReviewSnapshotResult.HasNewOnHeadAgainst). The on-demand path leaves it false: an
+	// owner pressing "Rework now" is not subject to the staleness policy.
+	requireHead bool
+	headSHA     string
 }
 
 // CreateAutoMRReworkRun queues an AUTOMATIC mr_rework run for a completed run's MR that
@@ -102,13 +108,18 @@ func (s *Service) CreateAutoMRReworkRun(ctx context.Context, userID, repoID uuid
 // cycle already consumed the comments, or ErrMRReworkCapReached when the cap was reached
 // meanwhile (capLimit). Any refusal, and an advance failure, leaves neither a run nor a
 // ledger write behind.
-func (s *Service) CreateAutoMRReworkRunAndAdvance(ctx context.Context, userID, repoID uuid.UUID, ref string, mrIID int64, sourceRunID uuid.UUID, title, description string, res *ReviewSnapshotResult, capLimit int) (store.Run, error) {
+//
+// headSHA is the MR's current head (the green pipeline's SHA). Under the lock the recheck also
+// refuses with ErrReworkNothingNew unless some new triggering comment names headSHA or carries
+// no head SHA (issue #5175, ReviewSnapshotResult.HasNewOnHeadAgainst), so the watcher's head
+// check holds against the current ledger row, not only the pre-listing read.
+func (s *Service) CreateAutoMRReworkRunAndAdvance(ctx context.Context, userID, repoID uuid.UUID, ref string, mrIID int64, sourceRunID uuid.UUID, title, description string, res *ReviewSnapshotResult, headSHA string, capLimit int) (store.Run, error) {
 	if res == nil {
 		return store.Run{}, errors.New("create auto mr rework run: review snapshot result is required")
 	}
 	plan := res.PlanAssessed()
 	return s.createMRReworkRun(ctx, userID, repoID, ref, mrIID, sourceRunID, title, description, res.Snapshot, "mr_rework", nil, &plan,
-		&reworkRecheck{fresh: res, enforceCap: true, capLimit: capLimit})
+		&reworkRecheck{fresh: res, enforceCap: true, capLimit: capLimit, requireHead: true, headSHA: headSHA})
 }
 
 // CreateManualMRReworkRun is the ON-DEMAND sibling of CreateAutoMRReworkRun (PRD #1202): the
@@ -380,8 +391,8 @@ func readReworkLedger(ctx context.Context, q Store, repoID uuid.UUID, ref string
 
 // recheckReworkLedger is the in-transaction re-validation of a create decision (issue #2347).
 // It must run under the run-branch lock so a competing create has committed or is waiting, on
-// the row readReworkLedger returned. Deltas stay with the pre-listing plan; only freshness and
-// the cap are judged on that row.
+// the row readReworkLedger returned. Deltas stay with the pre-listing plan; only freshness, the
+// cap and, on the automatic path (requireHead, issue #5175), the head rule are judged on that row.
 func recheckReworkLedger(cur store.GetMRReworkLedgerRow, rc *reworkRecheck) error {
 	state, err := LedgerStateFromRow(cur)
 	if err != nil {
@@ -396,6 +407,11 @@ func recheckReworkLedger(cur store.GetMRReworkLedgerRow, rc *reworkRecheck) erro
 		if rc.fresh.PlanAssessed().UnknownNew > 0 {
 			return ErrReworkPermissionUnknown
 		}
+		return ErrReworkNothingNew
+	}
+	if rc.requireHead && !rc.fresh.HasNewOnHeadAgainst(state, rc.headSHA) {
+		// Everything still new was written against a superseded head (issue #5175).
+		slog.Debug("workersvc: mr rework refused: every new comment names a superseded head")
 		return ErrReworkNothingNew
 	}
 	return nil
@@ -523,7 +539,9 @@ func (s *Service) StartMRReworkForRun(ctx context.Context, userID, runID uuid.UU
 	// the DELTAS come from that pre-listing row, while freshness is re-validated against the
 	// current row under the create lock), computed EXACTLY as the detector does
 	// (ReviewSnapshotResult.Plan): only an eligible actionable comment counts, and
-	// plan.HasNew is the "there is something the automatic watcher would fire on" test.
+	// plan.HasNew is the "there is something new and actionable" test. The automatic watcher
+	// additionally applies the head rule (HasNewOnHeadAssessed, issue #5175); the on-demand path
+	// deliberately does not.
 	var snapshot *ReviewCommentsSnapshot
 	var plan ReviewPlan
 	if res != nil {

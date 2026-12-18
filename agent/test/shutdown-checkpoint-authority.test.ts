@@ -422,6 +422,8 @@ describe("M1 shutdown checkpoint authority", () => {
           kind: "blocked", errors: [{
             category: "protocol", message: "codex dependency install did not settle before reconcile",
           }],
+          // Issue #5142: a wait handed no time ended on its own deadline, and says so; the aborted lifecycle names nothing.
+          ...(obstacle === "installer timeout" ? { deadlineExhausted: true } : {}),
         });
       } finally { finish(); await installer.settle(); }
     });

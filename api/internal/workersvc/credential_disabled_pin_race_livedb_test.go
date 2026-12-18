@@ -171,7 +171,7 @@ func TestPromptFirePinConcurrentDisableRefusedLiveDB(t *testing.T) {
 	schedule := seedPromptScheduleRow(t, fx.env, fx.userID, fx.repoID)
 	pin := &CredentialOverride{Mode: CredentialOverrideModePinned, SecretID: &fx.otherTok}
 	err := fx.raceDisable(t, fx.otherTok, func() error {
-		_, err := fx.svc.CreatePromptRun(fx.env.ctx, fx.userID, fx.repoID, schedule, "review", "review prompt", false, false, nil, nil, false, pin, nil)
+		_, err := fx.svc.CreatePromptRun(fx.env.ctx, fx.userID, fx.repoID, schedule, "review", "review prompt", false, false, nil, nil, false, pin, nil, "")
 		return err
 	})
 	if !errors.Is(err, ErrCredentialDisabled) {

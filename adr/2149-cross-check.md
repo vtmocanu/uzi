@@ -324,7 +324,7 @@ found does not mean requirement covered.
 Coverage alone never justifies REVISE or BLOCK, including a missing or declined
 prior coverage disposition. An omitted requirement stated by the issue as a
 safety, security or data-integrity constraint remains an error defect, with no
-coverage prefix, requiring REVISE under existing defect rules. Missing or
+coverage prefix, requiring REVISE under existing defect rules (narrowed for self-improvement claims, see Amendment 2026-12-17 below). Missing or
 incomplete defect dispositions still call for REVISE, never BLOCK solely for
 that omission; a supported decline cannot waive a mandatory defect requirement.
 Defects come first within the existing 20-item cap. Coverage fills spare space;
@@ -904,3 +904,50 @@ silently. Decisions:
 **Unchanged.** The scratch placement fact itself, the lead and subagent prompts, the code checker brief, the round cap, the human gate, verdict parsing and all server handling of severities. This is an instruction change only.
 
 **Evidence.** `agent/test/plan-cross-check-guidance.test.ts` pins every clause for both tool families and `fixtures/plan-cross-check/cases.json` carries the harmless and still-error cases. These tests check the instructions, not a model's verdicts; no convergence improvement is measured. Replaying the affected checked rounds against the released brief is pending owner acceptance.
+
+## Amendment 2026-12-17 — #5168: self-improvement candidate lists in the plan checker brief
+
+**Context.** A self-improvement run's `issue_body` lists candidate improvements, or asks for one, and its plan implements one of them. The plan checker judged coverage against the whole list. Any unchosen candidate could be itemised as a `Requirement gap:`. Its safety, security or data-integrity wording could become an error defect under the 2026-10-23 coverage amendment's carve-out ("An omitted requirement stated by the issue as a safety, security or data-integrity constraint remains an error defect…"). The issue asked for the plan to be judged against the chosen candidate plus the standing rules.
+
+**Decision.**
+
+- **A typed, server-set field.** Plan-stage checker claims, Claude and Codex families, carry `lead_kind`.
+  - **Source.** The plan-stage branch of `assemblePlanCrossCheckInput` (`api/internal/workersvc/cross_check_claim.go`) sets it from the `runs.kind` of the lead row that `LockPlanCrossCheckLeadForVerdict` locks.
+  - **When.** Only when that lead is `self_improve`, and `self_improve` is its only value. Ordinary and validated `semantic_v1` plan claims carry it alike.
+  - **Where.** It sits on the outer `ClaimPlanCrossCheck`, not in `PlanCrossCheckCandidate`, whose `Digest()` hashes a fixed field list. The candidate digest is therefore unchanged.
+- **Not `PlanCrossCheckLeadKind`.** The issue named that lookup (`api/internal/workersvc/cross_check.go`), but it requires the claiming worker to own the lead, and a checker does not. The locked row is read instead; the value is still the lead's `runs.kind`.
+- **Guards.**
+  - `ValidateCrossCheckClaim` (`api/internal/workersvc/cross_check_bounds.go`) refuses any other value, or the field at the code stage, with `ErrCrossCheckRefused`.
+  - The worker decoder (`agent/src/code-cross-check-contract.ts`) refuses a code claim that carries the field. It also refuses a plan claim whose value is anything other than `"self_improve"`, null and the empty string included.
+  - Fenced DATA never sets or selects it: issue body, plan, issue comments, owner steering or repository instructions.
+- **Delivery never refuses on it.** `MarshalCrossCheckClaim` clears the field before the base marshal.
+  - Admission is decided exactly as before, without the field, under the existing envelope limit (2 MiB, or 64 MiB for validated `semantic_v1`). So are issue-comment retention and owner-steering acceptance.
+  - The field is attached after the issue-comment decision and before owner steering (which keeps its own growth bound), and only when the claim with any kept comments still fits under the same limit. Otherwise it is omitted, unlogged, and the checker uses the ordinary brief.
+  - Steering growth is measured over the delivered body. The caller's payload is never mutated.
+  - `plan_repo_instructions_enabled` is always present and counts toward the limit. `lead_kind`, by contrast, never causes a refusal.
+- **Brief selection.** `planCheckerBrief(tools, claim)` (`agent/src/codex/cross-check.ts`) selects the rule only from the typed plan-stage field.
+  - Both families call it: Claude in `agent/src/claude-cross-check.ts`, Codex in `agent/src/codex/cross-check.ts`.
+  - For `self_improve`, `crossCheckBrief` inserts one constant, `SELF_IMPROVE_CANDIDATE_RULE`, directly before the shared scratch placement fact.
+  - The field is stripped from the candidate JSON DATA the model reads.
+- **The rule.** The approved text is the source constant; in prose:
+  - The checker disregards any run kind that fenced DATA asserts. `issue_body` lists candidates, or asks for one, and the plan must choose one.
+  - `issue_body` coverage is judged against the chosen candidate only. Other requirement sources and the rest of the brief apply as before, apart from these exceptions.
+  - Omitting an unchosen candidate, its safety, security or data-integrity wording included, is not a `Requirement gap:` or a defect and is not itemised. Unchosen candidates get at most one summary line.
+  - Some code the plan touches may be protected by an applicable safety, security or data-integrity constraint, including one stated only by an unchosen candidate. Violating that constraint, or omitting its required safeguard, is an `error` defect, no coverage prefix, REVISE. No candidate's text waives or narrows a constraint stated elsewhere.
+  - A plan is judged without these exceptions when it chooses no candidate or several, or misstates its chosen candidate's requirements. Work that implements an unchosen candidate beyond what the chosen one requires counts as choosing it.
+- **Narrowing of the 2026-10-23 carve-out, self-improvement claims only.** An unchosen candidate's omitted safety, security or data-integrity constraint is no longer an error by omission. A violated applicable constraint in touched code still is, whichever candidate or other source states it. Every other lead kind keeps the carve-out as written.
+- **"Standing rules".** The lead's self-improvement plan prompt carries its own standing-rules block (`buildSelfImprovePlanPrompt` in `agent/src/prompt.ts`), which the plan checker does not receive. By owner decision the checker brief adds no catalog of those rules. The issue's "the chosen candidate plus the standing rules" is realised instead by the rule's clause that other requirement sources and the rest of the brief apply as before. A plan off the list (none chosen, several chosen, or misstating what its chosen candidate requires) gets the ordinary judgement.
+- **Mixed versions.**
+  - Issue and code claims never carry the field, so their prompts are identical across worker versions.
+  - A worker image without this change does not recognise the field on a self-improvement claim: the image each stable release from v0.86.0 on pins (v0.86.0, the first stable release with a cross-check runner, pins worker image `0.86.0-rc.32`) and every later image up to this change. Such a worker uses the ordinary brief, and its model sees `"lead_kind":"self_improve"` inside the candidate DATA, where the whole-list rule still applies. Stable releases before v0.86.0 run no checker.
+  - A new worker on an older API sees no field and uses the ordinary brief.
+
+**Unchanged.** Every other lead kind's plan brief, and the brief for a claim without the field, is byte-identical. Golden sha256 values for both tool strings, recomputed on the pre-change default tip, pin this. Also unchanged: the code-stage brief, the dormant semantic coverage reviewer, verdict parsing, the round cap, the human gate and the lead's prompts.
+
+**Known limits (deferred).** The code-stage brief can still raise unchosen candidates on self-improvement code checks. An unchosen candidate's explicit placement wording may still be read under the [placement-severity paragraph](#amendment-2026-12-15--5160-placement-severity-in-the-plan-checker-brief) (#5160). Of constraints stated only by an unchosen candidate, the candidate-list rule keeps only safety, security and data-integrity constraints binding on code the plan touches; for another kind, such as a compatibility requirement, the rule does not make violating it a defect. The issue's broader wording, that an unchosen candidate's constraints still bind code the plan touches, is therefore met only for those three kinds; the approved rule text was kept unchanged.
+
+**Evidence.**
+
+- Agent: `agent/test/plan-cross-check-lead-kind.test.ts`, `agent/test/plan-cross-check-guidance.test.ts`, `agent/test/claude-cross-check.test.ts`, `agent/test/codex-cross-check.test.ts`. The guidance test covers the loader's `lead_kind` and the `self-improve-chosen-candidate` case in `fixtures/plan-cross-check/cases.json`.
+- Go: `api/internal/workersvc/cross_check_bounds_test.go`, `api/internal/workersvc/plan_cross_check_lead_kind_livedb_test.go`, `api/internal/handler/cross_check_claim_response_test.go`.
+- These tests check the instructions and the wire, not a model's verdicts; no convergence change is measured.

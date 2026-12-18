@@ -1317,6 +1317,9 @@ type Store interface {
 	// the generation fence held (generation_live) — so a fenced-out stale-generation batch is
 	// distinguishable from a duplicate (BLOCKING-4 rework).
 	InsertRunMessage(ctx context.Context, arg store.InsertRunMessageParams) (store.InsertRunMessageRow, error)
+	// NextRunMessageSeqForGeneration returns the next free message seq at an exact live claim
+	// generation, without a status gate (#5157: the failed arm appends after SetRunFailed).
+	NextRunMessageSeqForGeneration(ctx context.Context, arg store.NextRunMessageSeqForGenerationParams) (int64, error)
 	ListRunMessagesAfter(ctx context.Context, arg store.ListRunMessagesAfterParams) ([]store.RunMessage, error)
 	ListRunMessagesAfterPage(ctx context.Context, arg store.ListRunMessagesAfterPageParams) ([]store.RunMessage, error)
 	ListRunMessagesBeforePage(ctx context.Context, arg store.ListRunMessagesBeforePageParams) ([]store.RunMessage, error)
@@ -4914,6 +4917,12 @@ type StateRequest struct {
 	// every other decision ignore it. httpx.DecodeJSON rejects unknown fields, so a worker sends
 	// it only once the api advertises the run_checkpoint_durability feature.
 	CheckpointContainsLatest *bool `json:"checkpoint_contains_latest"`
+	// EvalWallStoppedAt (issue #5142, feature eval_wall_extend_v1) is the exact deadline_at string a worker
+	// stopped an eval trial at, sent on its failed wall_exceeded report. The server classifies the wall by it
+	// instead of by arrival time (see evalWallOutcome). Valid only on a failed eval_trial report whose reason is
+	// wall_exceeded; anything else is ErrInvalidState (400). httpx.DecodeJSON rejects unknown fields, so a worker
+	// sends it only once the api advertises the feature.
+	EvalWallStoppedAt *string `json:"eval_wall_stopped_at,omitempty"`
 }
 
 // ProposalPayload is the structured idea a scheduled issues-mode prompt run emits on
@@ -4937,8 +4946,12 @@ type ProposalPayload struct {
 //
 // A nil messages_through_seq leaves the transition UNFENCED (a legacy worker), byte-identical to
 // before. It runs the count on the SAME q the caller mutates through — the tx-bound qtx when the
-// generation FOR UPDATE fence is engaged, else the pool — so the contiguity read and the terminal
-// write share one snapshot. gap_unrecoverable is checked BEFORE messages_pending so a hole too
+// generation FOR UPDATE fence is engaged, else the pool. Production is READ COMMITTED
+// (beginReadCommitted), so each statement sees its own snapshot and the count does NOT share one
+// with the terminal write; the safety rests on the FOR UPDATE-locked run row and claim generation
+// (no other writer of this flight's messages can advance past the report) and on the through
+// frontier being closed: stored messages only grow, so a contiguous [1..through] stays contiguous.
+// gap_unrecoverable is checked BEFORE messages_pending so a hole too
 // large to fill is never mislabelled as merely pending.
 func (s *Service) terminalMessageFence(ctx context.Context, q Store, runID uuid.UUID, owned store.Run, req StateRequest) error {
 	if req.MessagesThroughSeq == nil {
@@ -5006,6 +5019,11 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	// Issue #4158: the retained-handoff flags are shape-checked before anything else, for every run
 	// kind, so no later branch (the eval-trial route included) can act on a malformed flagged report.
 	if err := validateRetainedHandoffShape(wkr, req); err != nil {
+		return store.Run{}, false, err
+	}
+	// Issue #5142: the wall-stop field is shape-checked next, for every run kind and before any other branch, so
+	// no later path can act on it. Its run-kind half is checked where the owned run is read.
+	if err := validateEvalWallStoppedShape(req); err != nil {
 		return store.Run{}, false, err
 	}
 	if req.State == stateCodexSwitchStopped {
@@ -5093,6 +5111,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		return store.Run{}, false, err
 	}
 
+	if req.EvalWallStoppedAt != nil && owned.Kind != runkind.EvalTrial {
+		return owned, false, fmt.Errorf("%w: eval_wall_stopped_at is valid only on an eval trial", ErrInvalidState)
+	}
 	if owned.Kind == runkind.EvalHoldout {
 		return store.Run{}, false, ErrInvalidState
 	}
@@ -5584,6 +5605,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	// terminal and scope-directed: 'applied' if the re-read carries stop_kind scope_capped,
 	// 'declined' otherwise.
 	var settleScopeDisposition string
+	// #5157: the run-summary message the failed arm appended inside the fence transaction, to
+	// broadcast once that transaction commits.
+	var promptSummary *appendedPromptSummary
 	// providerHeld marks a typed provider park that parkProviderOutage turned into the paused hold (PRD #1733).
 	var semanticRunningContract []byte
 	var semanticRunning bool
@@ -6326,6 +6350,23 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 				// publication_forge_auth_rejected hold; the statement matches no row under the fence.
 				RefusePublicationAuthHold: pgtype.Bool{Bool: true, Valid: true},
 			})
+			// #5157: an issues-mode prompt run whose diff could not be computed stops before
+			// push/MR, so its run summary would otherwise be lost (SetRunFailed writes no
+			// report_md). Append the scrubbed summary to the transcript INSIDE the fence
+			// transaction, after the closed through-frontier: a failure returns before the
+			// commit, the deferred rollback undoes the failed transition, and the worker's
+			// report is retried. The proposal is never read.
+			if err == nil && rows == 1 && failOrigin == "prompt_publication_unverified" &&
+				fenceTx != nil && req.ClaimGeneration != nil && req.MessagesThroughSeq != nil &&
+				owned.Kind == runkind.Prompt && req.ReportMd != nil {
+				if text := scrubThenBound(*req.ReportMd, ReviewSummaryMaxBytes); text != "" {
+					appended, aerr := appendPromptUnverifiedSummary(ctx, q, runID, owned.ClaimGeneration, *req.MessagesThroughSeq, text)
+					if aerr != nil {
+						return store.Run{}, false, fmt.Errorf("append prompt run summary: %w", aerr)
+					}
+					promptSummary = &appended
+				}
+			}
 		}
 	default:
 		return store.Run{}, false, ErrInvalidState
@@ -6371,6 +6412,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			return store.Run{}, false, cerr
 		}
 		fenceTx = nil
+		if promptSummary != nil && s.bcast != nil {
+			s.bcast.PublishMessage(runID, promptSummary.seq, "text", promptSummaryAgent, "", "", promptSummary.payload, s.now())
+		}
 	}
 	if reconciliationOut != nil {
 		*reconciliationOut = reconciliation

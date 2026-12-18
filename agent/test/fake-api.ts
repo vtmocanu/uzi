@@ -520,6 +520,15 @@ export class FakeApi {
   // with non-string entries) so a test can drive register()'s Array.isArray + string-filter guard.
   private registerProtocolFeatures: unknown = undefined;
 
+  /** Issue #5142: the eval-wall routes (GET and POST /runs/{id}/eval-wall) keep one ledger per run, modelled on the
+   *  api's delivery rows: a delivery is `pending` until an acknowledgement's armed deadline reaches its target, and
+   *  `failed` when the acknowledgement refuses a deadline at or beyond it. A run without a ledger answers 404. */
+  private readonly evalWalls = new Map<string, FakeEvalWall>();
+  /** Every eval-wall request in order, exactly as received (GET: the query; POST: the parsed body). */
+  readonly evalWallRequests: Array<{ method: "GET" | "POST"; runId: string; query?: Record<string, string>; body?: Record<string, unknown> }> = [];
+  /** The next GET answers (and POST answers) of the eval-wall routes use this status while it is set. */
+  evalWallForcedStatus: number | undefined;
+
   /** PRD #1798 M6: the in-memory pr-description api (fake-pr-desc-api.ts); unset ⇒ the routes 404. */
   prDescription: FakePrDescApi | undefined;
 
@@ -1619,6 +1628,75 @@ export class FakeApi {
     this.stateAckScope.set(runId, scope);
   }
 
+  /** Issue #5142: opens the eval-wall ledger of a run at `deadlineAt` (the claim's own deadline string) and
+   *  generation. The routes fence on the generation and on `this.registerNonce`, answering 409 `stale_claim`. */
+  openEvalWall(runId: string, deadlineAt: string, claimGeneration = 1): void {
+    this.evalWalls.set(runId, { current: deadlineAt, claimGeneration, rows: [] });
+  }
+
+  /** Issue #5142: the owner extends the trial: the api's current deadline becomes `targetAt` and one delivery is
+   *  `pending` until the worker acknowledges it. */
+  deliverEvalWall(runId: string, targetAt: string): void {
+    const wall = this.evalWalls.get(runId);
+    if (!wall) throw new Error(`no eval wall ledger for ${runId}`);
+    wall.rows.push({ target: targetAt, state: "pending" });
+    wall.current = targetAt;
+  }
+
+  /** Issue #5142: the api serves `deadlineAt` as the trial's current deadline WITHOUT opening a delivery (nothing is
+   *  pending, so no acknowledgement is requested). A real api only ever moves the deadline later; this is how a test
+   *  puts an equal or an earlier deadline on the wire to prove the worker does not follow it. */
+  serveEvalWallDeadline(runId: string, deadlineAt: string): void {
+    const wall = this.evalWalls.get(runId);
+    if (!wall) throw new Error(`no eval wall ledger for ${runId}`);
+    wall.current = deadlineAt;
+  }
+
+  /** Issue #5142: the delivery states, oldest first, as the api's ledger holds them. */
+  evalWallRows(runId: string): ReadonlyArray<{ target: string; state: "pending" | "applied" | "failed" }> {
+    return (this.evalWalls.get(runId)?.rows ?? []).map(row => ({ ...row }));
+  }
+
+  private evalWallRoute(method: "GET" | "POST", runId: string, url: URL, json: Record<string, unknown>, res: http.ServerResponse): void {
+    const query = Object.fromEntries(url.searchParams);
+    this.evalWallRequests.push(method === "GET" ? { method, runId, query } : { method, runId, body: structuredClone(json) });
+    this.requestLog.push(`eval-wall:${method.toLowerCase()}`);
+    if (this.evalWallForcedStatus !== undefined) return send(res, this.evalWallForcedStatus, { error: "fake: forced status" });
+    const wall = this.evalWalls.get(runId);
+    if (!wall) return send(res, 404, { error: "not found" });
+    const generationRaw = method === "GET" ? query.claim_generation : json.claim_generation;
+    const nonce = method === "GET" ? query.register_nonce : json.register_nonce;
+    if (generationRaw === undefined) return send(res, 400, { error: "claim_generation is required", reason: "claim_generation_required" });
+    if (Number(generationRaw) !== wall.claimGeneration || (this.registerNonce !== undefined && nonce !== this.registerNonce))
+      return send(res, 409, { error: "stale claim", reason: "stale_claim" });
+    if (method === "GET") {
+      return send(res, 200, {
+        deadline_at: wall.current, claim_generation: wall.claimGeneration,
+        ack_requested: wall.rows.some(row => row.state === "pending"),
+      });
+    }
+    const allowed = ["claim_generation", "register_nonce", "armed_deadline_at", "refused_deadline_at"];
+    const armedText = json.armed_deadline_at;
+    const refusedText = json.refused_deadline_at;
+    const armed = typeof armedText === "string" ? instantNanos(armedText) : undefined;
+    const refused = typeof refusedText === "string" ? instantNanos(refusedText) : undefined;
+    if (Object.keys(json).some(key => !allowed.includes(key)))
+      return send(res, 400, { error: "invalid request body" });
+    if (armed === undefined || (refusedText !== undefined && refused === undefined))
+      return send(res, 400, { error: "invalid deadline", reason: "invalid_deadline" });
+    if (armed > instantNanos(wall.current)!)
+      return send(res, 400, { error: "armed deadline is later than the current one", reason: "deadline_later_than_current" });
+    if (refused !== undefined && refused <= armed)
+      return send(res, 400, { error: "refused deadline is not after the armed one", reason: "refused_not_after_armed" });
+    for (const row of wall.rows) {
+      if (row.state !== "pending") continue;
+      const target = instantNanos(row.target)!;
+      if (target <= armed) row.state = "applied";
+      else if (refused !== undefined && target <= refused) row.state = "failed";
+    }
+    sendEmpty(res, 204);
+  }
+
   /** PRD #1392 M2 (D7): set the raw `protocol_features` the register endpoint returns beside
    *  worker_id. Never called ⇒ the field is omitted (an older api). Accepts an arbitrary value
    *  (a non-array / non-string entries) so a test can exercise register()'s parsing guard. */
@@ -1839,6 +1917,10 @@ export class FakeApi {
       this.registerClaim(claim);
       return send(res, 200, claim);
     }
+
+    const evalWallMatch = /^\/api\/worker\/runs\/([^/]+)\/eval-wall$/.exec(p);
+    if ((req.method === "GET" || req.method === "POST") && evalWallMatch)
+      return this.evalWallRoute(req.method, evalWallMatch[1] as string, url, json, res);
 
     const codexMatch = /^\/api\/worker\/runs\/([^/]+)\/codex\/(release|refresh)$/.exec(p);
     if (req.method === "POST" && codexMatch) {
@@ -3217,6 +3299,23 @@ function readBody(req: http.IncomingMessage): Promise<string> {
     req.on("end", () => resolve(data));
     req.on("error", reject);
   });
+}
+
+/** Issue #5142: one run's eval-wall ledger (see FakeApi.openEvalWall). */
+interface FakeEvalWall {
+  current: string;
+  claimGeneration: number;
+  rows: Array<{ target: string; state: "pending" | "applied" | "failed" }>;
+}
+
+/** Nanoseconds since the epoch of an RFC3339 UTC instant, compared exactly (an instant the string cannot name is
+ *  undefined). Independent of the worker's own parsing on purpose: the api compares instants, never milliseconds. */
+function instantNanos(text: string): bigint | undefined {
+  const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d{1,9}))?Z$/.exec(text);
+  if (!match) return undefined;
+  const seconds = Date.parse(`${match[1]}Z`);
+  if (!Number.isFinite(seconds)) return undefined;
+  return BigInt(seconds) * 1_000_000n + BigInt((match[2] ?? "").padEnd(9, "0"));
 }
 
 function send(res: http.ServerResponse, status: number, body: unknown): void {

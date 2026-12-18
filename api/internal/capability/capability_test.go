@@ -184,6 +184,29 @@ func TestFilterProtocolKeepsEvalTrialReclaimV1(t *testing.T) {
 	}
 }
 
+// Issue #5142: eval_wall_extend_v1 survives registration (a worker's self-report reaches
+// workers.protocol_capabilities, where the claim finish reads it to decide whether a pending extension
+// delivery is re-keyed or failed), keeps its protocolOrder slot after the reclaim capability, and never
+// becomes a scheduler capability.
+func TestFilterProtocolKeepsEvalWallExtendV1(t *testing.T) {
+	if EvalWallExtendV1 != "eval_wall_extend_v1" {
+		t.Fatalf("EvalWallExtendV1 = %q, want the wire token eval_wall_extend_v1", EvalWallExtendV1)
+	}
+	got := FilterProtocol([]string{EvalWallExtendV1, "bogus_cap", EvalTrialV1, EvalGradeV1, EvalTrialReclaimV1, EvalWallExtendV1})
+	if want := []string{EvalTrialV1, EvalTrialReclaimV1, EvalWallExtendV1, EvalGradeV1}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("FilterProtocol(eval trial, reclaim, wall extend, grade) = %v, want %v in protocolOrder, deduped, unknowns dropped", got, want)
+	}
+	if got := Filter([]string{EvalWallExtendV1}); len(got) != 0 {
+		t.Fatalf("eval wall extend protocol leaked into scheduler capabilities: %v", got)
+	}
+	if got := SelfReportable([]string{EvalWallExtendV1}); len(got) != 0 {
+		t.Fatalf("eval wall extend protocol became a self-reportable scheduler capability: %v", got)
+	}
+	if got := FilterProtocol(Vocabulary()); len(got) != 0 {
+		t.Fatalf("scheduler vocabulary leaked into the protocol vocabulary: %v", got)
+	}
+}
+
 func TestFilterProtocol_SeparateFromSchedulerVocabulary(t *testing.T) {
 	if got := FilterProtocol(Vocabulary()); len(got) != 0 {
 		t.Errorf("FilterProtocol(scheduler vocabulary) = %v, want empty (vocabularies must not overlap)", got)

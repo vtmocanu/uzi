@@ -743,6 +743,7 @@ type EvalTrial struct {
 	CostStatus              pgtype.Text        `json:"cost_status"`
 	PublicationScanDigest   pgtype.Text        `json:"publication_scan_digest"`
 	PublicationScannedAt    pgtype.Timestamptz `json:"publication_scanned_at"`
+	WallExtensionSeconds    int32              `json:"wall_extension_seconds"`
 }
 
 type EvalTrialCheck struct {
@@ -769,6 +770,27 @@ type EvalTrialHoldoutOutcome struct {
 	Verdict   string      `json:"verdict"`
 	Reason    pgtype.Text `json:"reason"`
 	ElapsedMs int32       `json:"elapsed_ms"`
+}
+
+type EvalWallExtension struct {
+	ID               uuid.UUID          `json:"id"`
+	EvalID           uuid.UUID          `json:"eval_id"`
+	Seconds          int32              `json:"seconds"`
+	WallSecondsAfter int32              `json:"wall_seconds_after"`
+	IdempotencyKey   string             `json:"idempotency_key"`
+	CreatedBy        uuid.UUID          `json:"created_by"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	CreatedTxid      pgtype.Uint64      `json:"created_txid"`
+}
+
+type EvalWallExtensionDelivery struct {
+	EvalID           uuid.UUID          `json:"eval_id"`
+	ExtensionID      uuid.UUID          `json:"extension_id"`
+	TrialID          uuid.UUID          `json:"trial_id"`
+	ClaimGeneration  int64              `json:"claim_generation"`
+	TargetDeadlineAt pgtype.Timestamptz `json:"target_deadline_at"`
+	State            string             `json:"state"`
+	ResolvedAt       pgtype.Timestamptz `json:"resolved_at"`
 }
 
 type EvalWeight struct {
@@ -1904,6 +1926,7 @@ type Run struct {
 	PlanningWallGeneration             pgtype.Int8        `json:"planning_wall_generation"`
 	PlanningWallSessionProofGeneration pgtype.Int8        `json:"planning_wall_session_proof_generation"`
 	PlanningWallSessionProofID         pgtype.Text        `json:"planning_wall_session_proof_id"`
+	OutputMode                         pgtype.Text        `json:"output_mode"`
 }
 
 type RunCompletionAttempt struct {

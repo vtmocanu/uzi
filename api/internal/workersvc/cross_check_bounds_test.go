@@ -4,12 +4,15 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 )
 
 func boundedCheckerFixture(t *testing.T) *ClaimPayload {
@@ -131,5 +134,290 @@ func TestPlanRepoInstructionsConsentFieldStageBounds(t *testing.T) {
 	code.CrossCheck.PlanRepoInstructionsEnabled = &yes
 	if err := ValidateCrossCheckClaim(code); !errors.Is(err, ErrCrossCheckRefused) {
 		t.Fatalf("code claim carrying the plan-only field accepted: %v", err)
+	}
+}
+
+// lead_kind is plan-stage only and only ever "self_improve": the claim guard refuses any other
+// value on a plan claim and the field on a code claim, before the envelope is considered.
+func TestPlanCrossCheckLeadKindFieldBounds(t *testing.T) {
+	plan := boundedCheckerFixture(t)
+	plan.CrossCheck.LeadKind = runkind.SelfImprove
+	if err := ValidateCrossCheckClaim(plan); err != nil {
+		t.Fatalf("plan claim with lead_kind self_improve refused: %v", err)
+	}
+	if _, err := MarshalCrossCheckClaim(plan); err != nil {
+		t.Fatalf("plan claim with lead_kind self_improve not marshalled: %v", err)
+	}
+	for _, kind := range []string{runkind.Issue, runkind.Task, runkind.CrossCheck, "SELF_IMPROVE", " self_improve", "self_improve "} {
+		p := boundedCheckerFixture(t)
+		p.CrossCheck.LeadKind = kind
+		if err := ValidateCrossCheckClaim(p); !errors.Is(err, ErrCrossCheckRefused) {
+			t.Fatalf("plan claim with lead_kind %q accepted: %v", kind, err)
+		}
+		if raw, err := MarshalCrossCheckClaim(p); !errors.Is(err, ErrCrossCheckRefused) || raw != nil {
+			t.Fatalf("plan claim with lead_kind %q marshalled: %v", kind, err)
+		}
+	}
+	code := guidanceWireFixture(t)
+	if err := ValidateCrossCheckClaim(code); err != nil {
+		t.Fatalf("baseline code claim refused: %v", err)
+	}
+	for _, kind := range []string{runkind.SelfImprove, runkind.Issue} {
+		code := guidanceWireFixture(t)
+		code.CrossCheck.LeadKind = kind
+		if err := ValidateCrossCheckClaim(code); !errors.Is(err, ErrCrossCheckRefused) {
+			t.Fatalf("code claim carrying lead_kind %q accepted: %v", kind, err)
+		}
+	}
+}
+
+const leadKindWireBytes = len(`,"lead_kind":"self_improve"`)
+
+// leadKindPlan builds a plan checker claim that encodes to exactly n bytes (no trailing newline)
+// while it carries no lead_kind, comments or steering: the size the envelope admission measures.
+func leadKindPlan(t *testing.T, n int) *ClaimPayload {
+	t.Helper()
+	p := boundedCheckerFixture(t)
+	padEnvelopeTo(t, p, n)
+	return p
+}
+
+// leadKindPair returns two otherwise identical claims of n raw bytes, the second tagged with
+// lead_kind. The fixture's run ids and deadline are random, so the pair must share them.
+func leadKindPair(t *testing.T, n int) (plain, tagged *ClaimPayload) {
+	t.Helper()
+	plain = leadKindPlan(t, n)
+	cp, input := *plain, *plain.CrossCheck
+	input.LeadKind = runkind.SelfImprove
+	cp.CrossCheck = &input
+	return plain, &cp
+}
+
+// issueCommentsWireBytes is how many encoded bytes the issue comments fixture adds to a claim.
+func issueCommentsWireBytes(t *testing.T) int {
+	t.Helper()
+	p := boundedCheckerFixture(t)
+	without, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.IssueComments = issueCommentsFixture()
+	with, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(with) - len(without)
+}
+
+func TestMarshalCrossCheckClaimLeadKindLeavesAdmissionAndCommentsAlone(t *testing.T) {
+	limit := crossCheckEnvelopeBytes
+	c := issueCommentsWireBytes(t)
+	for _, n := range []int{100000, limit / 2, limit - c - 30, limit - c - 28, limit - c - 27, limit - c - 1, limit - c,
+		limit - c + 1, limit - 28, limit - 27, limit - 26, limit - 1, limit, limit + 1} {
+		for _, comments := range []bool{false, true} {
+			t.Run(fmt.Sprintf("limit%+d/comments=%v", n-limit, comments), func(t *testing.T) {
+				plain, tagged := leadKindPair(t, n)
+				if comments {
+					plain.IssueComments, tagged.IssueComments = issueCommentsFixture(), issueCommentsFixture()
+				}
+				want, wantErr := MarshalCrossCheckClaim(plain)
+				got, gotErr := MarshalCrossCheckClaim(tagged)
+				if (wantErr == nil) != (gotErr == nil) {
+					t.Fatalf("admission moved with lead_kind: without=%v with=%v", wantErr, gotErr)
+				}
+				if wantErr != nil {
+					if !errors.Is(gotErr, ErrCrossCheckRefused) || got != nil {
+						t.Fatalf("refusal leaked bytes or changed class: %v", gotErr)
+					}
+					return
+				}
+				if strings.Contains(string(got), "issue_comments") != strings.Contains(string(want), "issue_comments") {
+					t.Fatal("lead_kind changed which claims keep their comments")
+				}
+				if len(got) > limit {
+					t.Fatalf("claim of %d bytes beyond the %d byte limit", len(got), limit)
+				}
+				// The field is the only difference: stripping it must give back the plain bytes.
+				if stripped := strings.Replace(string(got), `,"lead_kind":"self_improve"`, "", 1); stripped != string(want) {
+					t.Fatal("lead_kind changed more than its own key")
+				}
+			})
+		}
+	}
+}
+
+func TestMarshalCrossCheckClaimLeadKindEnvelopeEdges(t *testing.T) {
+	limit := crossCheckEnvelopeBytes
+	c := issueCommentsWireBytes(t)
+	if c <= leadKindWireBytes {
+		t.Fatalf("comments fixture (%d bytes) must outweigh lead_kind (%d bytes) for the dropped-comments edge", c, leadKindWireBytes)
+	}
+	for _, tc := range []struct {
+		name                         string
+		n                            int
+		comments                     bool
+		wantKey, wantComments, exact bool
+	}{
+		{"fits to the last byte", limit - leadKindWireBytes - 1, false, true, false, true},
+		{"one byte too large for the field", limit - leadKindWireBytes, false, false, false, false},
+		{"largest admitted claim", limit - 1, false, false, false, false},
+		{"comments and field both fit", limit - c - leadKindWireBytes - 1, true, true, true, true},
+		{"comments fit, field does not", limit - c - leadKindWireBytes, true, false, true, false},
+		{"comments dropped, field fits", limit - c, true, true, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := leadKindPlan(t, tc.n)
+			p.CrossCheck.LeadKind = runkind.SelfImprove
+			if tc.comments {
+				p.IssueComments = issueCommentsFixture()
+			}
+			raw, err := MarshalCrossCheckClaim(p)
+			if err != nil {
+				t.Fatalf("admitted claim refused: %v", err)
+			}
+			s := string(raw)
+			if has := strings.Contains(s, `"lead_kind":"self_improve"`); has != tc.wantKey {
+				t.Fatalf("lead_kind present=%v, want %v", has, tc.wantKey)
+			}
+			if !tc.wantKey && strings.Contains(s, `"lead_kind"`) {
+				t.Fatal("a dropped lead_kind left its key behind")
+			}
+			if has := strings.Contains(s, `"issue_comments"`); has != tc.wantComments {
+				t.Fatalf("issue_comments present=%v, want %v", has, tc.wantComments)
+			}
+			if tc.exact && len(raw) != limit {
+				t.Fatalf("claim is %d bytes, want exactly the %d byte limit", len(raw), limit)
+			}
+			if len(raw) > limit || raw[len(raw)-1] != '\n' {
+				t.Fatalf("claim of %d bytes beyond the limit or without its newline", len(raw))
+			}
+			if tc.wantKey {
+				var decoded ClaimPayload
+				if err := json.Unmarshal(raw, &decoded); err != nil || decoded.CrossCheck == nil || decoded.CrossCheck.LeadKind != runkind.SelfImprove {
+					t.Fatalf("lead_kind did not survive delivery: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// Steering keeps its own growth bound whether or not lead_kind rides along: a claim whose field
+// no longer fits gets the steering without it, and a claim that fits carries both.
+func TestMarshalCrossCheckClaimLeadKindWithOwnerSteering(t *testing.T) {
+	limit := crossCheckEnvelopeBytes
+	snapshot := maximalEscapeSnapshot("<")
+	for _, n := range []int{limit - leadKindWireBytes, limit - 14, limit - 1} {
+		t.Run(fmt.Sprintf("limit%+d", n-limit), func(t *testing.T) {
+			plain, tagged := leadKindPair(t, n)
+			plain.CrossCheckOwnerSteering, tagged.CrossCheckOwnerSteering = steeringFor(snapshot), steeringFor(snapshot)
+			want, err := MarshalCrossCheckClaim(plain)
+			if err != nil {
+				t.Fatalf("steered claim without lead_kind refused: %v", err)
+			}
+			got, err := MarshalCrossCheckClaim(tagged)
+			if err != nil {
+				t.Fatalf("steered claim with lead_kind refused: %v", err)
+			}
+			s := string(got)
+			if !strings.Contains(s, "cross_check_owner_steering") || strings.Contains(s, `"lead_kind"`) {
+				t.Fatal("expected steering without lead_kind")
+			}
+			if string(got) != string(want) {
+				t.Fatal("a dropped lead_kind changed the steered claim bytes")
+			}
+			if len(got) > limit+ownerSteeringWireMaxBytes {
+				t.Fatalf("len %d beyond limit plus steering bound", len(got))
+			}
+		})
+	}
+	t.Run("fitting field rides with steering", func(t *testing.T) {
+		n := limit - leadKindWireBytes - 1
+		p := leadKindPlan(t, n)
+		p.CrossCheck.LeadKind = runkind.SelfImprove
+		p.CrossCheckOwnerSteering = steeringFor(snapshot)
+		raw, err := MarshalCrossCheckClaim(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(raw)
+		if !strings.Contains(s, `"lead_kind":"self_improve"`) || !strings.Contains(s, "cross_check_owner_steering") {
+			t.Fatal("expected both lead_kind and steering")
+		}
+		if len(raw) > limit+ownerSteeringWireMaxBytes {
+			t.Fatalf("len %d beyond limit plus steering bound", len(raw))
+		}
+	})
+}
+
+func TestMarshalCrossCheckClaimLeadKindDeliversWithCommentsAndSteering(t *testing.T) {
+	p := boundedCheckerFixture(t)
+	p.CrossCheck.LeadKind = runkind.SelfImprove
+	p.IssueComments = issueCommentsFixture()
+	p.CrossCheckOwnerSteering = steeringFor("{}")
+	raw, err := MarshalCrossCheckClaim(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded ClaimPayload
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.CrossCheck == nil || decoded.CrossCheck.LeadKind != runkind.SelfImprove ||
+		decoded.IssueComments == nil || decoded.CrossCheckOwnerSteering == nil {
+		t.Fatalf("expected lead_kind, comments and steering together: %s", raw)
+	}
+	if decoded.CrossCheckOwnerSteering.Snapshot != "{}" || len(decoded.IssueComments.Comments) != 1 {
+		t.Fatal("comments or steering changed on delivery")
+	}
+}
+
+// The semantic envelope is far larger than 2 MiB, and lead_kind rides it like any other claim.
+func TestMarshalCrossCheckClaimLeadKindSemanticOverTwoMiB(t *testing.T) {
+	p := semanticEnvelopeFixture(t)
+	padEnvelopeTo(t, p, 3<<20)
+	p.CrossCheck.LeadKind = runkind.SelfImprove
+	raw, err := MarshalCrossCheckClaim(p)
+	if err != nil {
+		t.Fatalf("semantic claim over 2 MiB refused: %v", err)
+	}
+	if !strings.Contains(string(raw), `"lead_kind":"self_improve"`) {
+		t.Fatal("semantic claim lost lead_kind")
+	}
+	if want := 3<<20 + leadKindWireBytes + 1; len(raw) != want {
+		t.Fatalf("semantic claim is %d bytes, want %d", len(raw), want)
+	}
+}
+
+// The three callers of MarshalCrossCheckClaim share one payload, so the marshal must never touch
+// the caller's CrossCheck or its lead_kind, whether the field was delivered, dropped or refused.
+func TestMarshalCrossCheckClaimLeadKindLeavesCallerPayloadUnchanged(t *testing.T) {
+	limit := crossCheckEnvelopeBytes
+	for _, tc := range []struct {
+		name     string
+		n        int
+		leadKind string
+		wantErr  bool
+		wantKey  bool
+	}{
+		{"delivered", 100000, runkind.SelfImprove, false, true},
+		{"dropped", limit - leadKindWireBytes, runkind.SelfImprove, false, false},
+		{"refused over the limit", limit, runkind.SelfImprove, true, false},
+		{"refused by the field guard", 100000, runkind.Issue, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := leadKindPlan(t, tc.n)
+			p.CrossCheck.LeadKind = tc.leadKind
+			input, want := p.CrossCheck, *p.CrossCheck
+			raw, err := MarshalCrossCheckClaim(p)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err=%v, wantErr=%v", err, tc.wantErr)
+			}
+			if err == nil && strings.Contains(string(raw), `"lead_kind"`) != tc.wantKey {
+				t.Fatalf("lead_kind in output = %v, want %v", !tc.wantKey, tc.wantKey)
+			}
+			if p.CrossCheck != input || p.CrossCheck.LeadKind != tc.leadKind || !reflect.DeepEqual(*p.CrossCheck, want) {
+				t.Fatal("marshal changed the caller's CrossCheck")
+			}
+		})
 	}
 }

@@ -207,6 +207,14 @@ button, the Slack card's **Extend** and the CLI command all stop working —
 see [Admin
 settings](admin-settings.md#run-health) for that setting.
 
+An [eval](./evals.md) trial run is the exception: its time limit belongs to its
+eval, and the owner extends it with `uzi eval extend` or **Extend time limit…**
+on the eval page ([Extending the time limit](./evals.md#extending-the-time-limit)),
+never with the run's own Extend. An eval extension moves only the trial's eval
+deadline. The run's own deadline and health, including the run page, its
+near-timeout flag, the board and the health DM, keep using the run's frozen
+budget, so the eval page is the authority for a trial's deadline.
+
 ### How much time a run can have in total
 
 Extension admission retains a 2147483-second limit (24d 20h 31m 23s).

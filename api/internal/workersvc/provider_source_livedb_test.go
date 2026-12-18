@@ -1179,7 +1179,7 @@ func TestProviderScheduledPromptResolvesTheSourceAtFireTimeLiveDB(t *testing.T) 
 	claude := HarnessClaude
 	fire := func(override *CredentialOverride) (store.Run, error) {
 		sched := seedPromptScheduleRow(t, fx.env, fx.userID, fx.repoID)
-		return fx.svc.CreatePromptRun(fx.env.ctx, fx.userID, fx.repoID, sched, "t", "p", false, false, nil, nil, false, override, &claude)
+		return fx.svc.CreatePromptRun(fx.env.ctx, fx.userID, fx.repoID, sched, "t", "p", false, false, nil, nil, false, override, &claude, "")
 	}
 	// Saved before any provider: a vendor fire.
 	run, err := fire(nil)

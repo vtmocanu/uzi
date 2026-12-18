@@ -115,6 +115,7 @@ type stateRequestMinusGateRevision struct {
 	ProductiveTurns             *int32                                 `json:"productive_turns"`
 	ProviderProgressTurns       *int32                                 `json:"provider_progress_turns"`
 	CheckpointContainsLatest    *bool                                  `json:"checkpoint_contains_latest"`
+	EvalWallStoppedAt           *string                                `json:"eval_wall_stopped_at,omitempty"`
 }
 
 func TestWorkerStateDecodesProviderProgress(t *testing.T) {

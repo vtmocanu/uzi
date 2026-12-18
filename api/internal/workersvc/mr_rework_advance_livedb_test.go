@@ -34,7 +34,7 @@ func TestCreateAutoMRReworkRunAndAdvanceFirstFireAndRefusalsLiveDB(t *testing.T)
 	if err != nil {
 		t.Fatalf("seed ci_fix: %v", err)
 	}
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 234710, source, "Rework MR review", "desc", res, 5); !errors.Is(err, ErrBranchInUse) {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 234710, source, "Rework MR review", "desc", res, "head", 5); !errors.Is(err, ErrBranchInUse) {
 		t.Fatalf("create with an active ci_fix = %v, want ErrBranchInUse", err)
 	}
 	if _, err := ledger(); !errors.Is(err, pgx.ErrNoRows) {
@@ -43,7 +43,7 @@ func TestCreateAutoMRReworkRunAndAdvanceFirstFireAndRefusalsLiveDB(t *testing.T)
 	env.exec(`UPDATE runs SET status = 'completed' WHERE id = $1`, ciFix.ID)
 
 	// First fire on an MR with no ledger row: succeeds and records the cycle.
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 234710, source, "Rework MR review", "desc", res, 5); err != nil {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 234710, source, "Rework MR review", "desc", res, "head", 5); err != nil {
 		t.Fatalf("first fire with no ledger row = %v, want success", err)
 	}
 	led, err := ledger()
@@ -60,7 +60,7 @@ func TestCreateAutoMRReworkRunAndAdvanceFirstFireAndRefusalsLiveDB(t *testing.T)
 	// Once that run is terminal, the same (now consumed) result is refused under the lock and the
 	// ledger does not move.
 	env.exec(`UPDATE runs SET status = 'completed' WHERE kind = 'mr_rework' AND target_run_id = $1`, source)
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 234710, source, "Rework MR review", "desc", res, 5); !errors.Is(err, ErrReworkNothingNew) {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 234710, source, "Rework MR review", "desc", res, "head", 5); !errors.Is(err, ErrReworkNothingNew) {
 		t.Fatalf("consumed result = %v, want ErrReworkNothingNew", err)
 	}
 	if got, _ := ledger(); got.AttemptCount != 1 {
@@ -81,10 +81,10 @@ func TestCreateAutoMRReworkRunAndAdvanceCapUnderLockLiveDB(t *testing.T) {
 	}
 	env.exec(`UPDATE mr_rework_ledger SET attempt_count = 2 WHERE repo_id = $1 AND ref = $2`, repoID, branch)
 	res := reviewResultOf(sampleReviewSnapshot())
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 234720, source, "t", "d", res, 2); !errors.Is(err, ErrMRReworkCapReached) {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 234720, source, "t", "d", res, "head", 2); !errors.Is(err, ErrMRReworkCapReached) {
 		t.Fatalf("at the cap = %v, want ErrMRReworkCapReached", err)
 	}
-	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 234720, source, "t", "d", res, 3); err != nil {
+	if _, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 234720, source, "t", "d", res, "head", 3); err != nil {
 		t.Fatalf("under the cap = %v, want success", err)
 	}
 }
@@ -116,7 +116,7 @@ END $$`)
 	})
 	env.exec(`CREATE TRIGGER ` + trg + ` BEFORE INSERT OR UPDATE ON mr_rework_ledger FOR EACH ROW EXECUTE FUNCTION ` + fn + `()`)
 
-	_, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 234730, source, "Rework MR review", "desc", res, 5)
+	_, err := svc.CreateAutoMRReworkRunAndAdvance(env.ctx, userID, repoID, branch, 234730, source, "Rework MR review", "desc", res, "head", 5)
 	if err == nil {
 		t.Fatal("create with a failing ledger upsert succeeded, want an error")
 	}

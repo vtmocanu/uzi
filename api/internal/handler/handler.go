@@ -783,6 +783,13 @@ func New(pool *pgxpool.Pool, q *store.Queries, cfg config.Config, box *secretbox
 		hd.evalSvc.SetGradeAdmission(cfg.EvalGradingEnabled)
 		hd.evalSvc.SetPairedAdmission(cfg.EvalPairedAdmissionEnabled)
 		hd.evalSvc.SetTrialWallLimit(cfg.RunTimeout)
+		wallExtension := evalsvc.WallExtensionConfig{Enabled: cfg.EvalWallExtendEnabled, WallCeiling: cfg.RunWallCeiling}
+		if set != nil {
+			// A nil cache must not become a non-nil interface holding a nil pointer: an unwired cache reads as a cap of 0.
+			wallExtension.Settings = set
+			hd.evalSvc.SetNearLimitPercent(set.HealthNearTimeoutPctFromRows)
+		}
+		hd.evalSvc.SetWallExtension(wallExtension)
 		wsvc.SetEvalTrialSettler(hd.evalSvc.SettleWorkerTrial)
 		wsvc.SetEvalMaintenance(hd.evalSvc.Maintain)
 		hd.evalArtifact = &evalArtifactRoute{db: pool, ingest: hd.evalSvc.IngestArtifact}
@@ -1464,6 +1471,10 @@ func (h *Handler) mountWorkerRoutes(r chi.Router, proposalLimiter *mw.Limiter) {
 		r.Get("/runs/{id}/cross-checks/plan/{round}", h.WorkerPlanCrossCheckStatus)
 		r.Post("/runs/{id}/cross-check-verdict", h.WorkerCrossCheckVerdict)
 		r.Get("/runs/{id}/inputs", h.WorkerRunInputs)
+		// Issue #5142: the eval trial's raised wall deadline (read) and the worker's armed/refused
+		// acknowledgement (write). Not lane-allowlisted: only the eval trial of a held claim answers.
+		r.Get("/runs/{id}/eval-wall", h.WorkerRunEvalWallGet)
+		r.Post("/runs/{id}/eval-wall", h.WorkerRunEvalWallAck)
 		r.Post("/runs/{id}/inputs/ack", h.WorkerRunInputsAck)
 		r.Post("/runs/{id}/inputs/applied", h.WorkerRunInputsApplied)
 		// Not lane-allowlisted: an isolated-lane run never includes follow-ups.

@@ -38,11 +38,11 @@ var ErrActivePromptExists = errors.New("a prompt run is already active for this 
 // run-create paths. auto_approve and wait_on_limit ride straight from the schedule
 // the owner configured. A second active run for the schedule is rejected by the
 // partial unique index → ErrActivePromptExists.
-func (s *Service) CreatePromptRun(ctx context.Context, userID, repoID, scheduleID uuid.UUID, title, prompt string, autoApprove, waitOnLimit bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, credOverride *CredentialOverride, explicit *Harness) (store.Run, error) {
+func (s *Service) CreatePromptRun(ctx context.Context, userID, repoID, scheduleID uuid.UUID, title, prompt string, autoApprove, waitOnLimit bool, mrReworkEnabled *bool, model *string, overrideSubagentModel bool, credOverride *CredentialOverride, explicit *Harness, outputMode string) (store.Run, error) {
 	return s.createPromptRunShared(ctx, promptRunInput{
 		userID: userID, repoID: repoID, scheduleID: scheduleID, title: title, prompt: prompt,
 		autoApprove: autoApprove, waitOnLimit: waitOnLimit, mrReworkEnabled: mrReworkEnabled, model: model,
-		overrideSubagentModel: overrideSubagentModel, credOverride: credOverride, explicit: explicit,
+		overrideSubagentModel: overrideSubagentModel, credOverride: credOverride, explicit: explicit, outputMode: outputMode,
 	}, nil)
 }
 
@@ -56,6 +56,7 @@ type promptRunInput struct {
 	overrideSubagentModel      bool
 	credOverride               *CredentialOverride
 	explicit                   *Harness
+	outputMode                 string // fire-time resolved mr|issues; "" stores NULL (#5157)
 }
 
 // promptRunGuard is what CreateCIRepairRun adds to the shared prompt-run create (PRD #2865):
@@ -125,6 +126,8 @@ func (s *Service) createPromptRunShared(ctx context.Context, in promptRunInput, 
 			CredentialOverrideSecretID: pgOverrideSecretID(credOverride),
 			// PRD #1429 M2 (D1 auditor invariant): the D11-resolved harness frozen in-tx.
 			Harness: string(resolved.Harness),
+			// #5157: the fire-time resolved output mode, frozen so every claim delivers it.
+			OutputMode: pgconv.TextOrNull(in.outputMode),
 			// PRD #4320 M4: the five provider binding columns (all NULL for a vendor run). Unstamped
 			// would be a silent vendor run; createRunAtomic asserts the inserted row against the resolution.
 			ModelProviderID:          bindingOf(resolved).ProviderID,

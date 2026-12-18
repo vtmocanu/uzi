@@ -31,14 +31,13 @@ import type {
   BoundaryRequest,
   BoundarySink,
   BoundaryStep,
-  ChildQuiescence,
   CodexExecutionSafety,
   HarnessError,
   ProcessReap,
   SafeBoundary,
   ToolDisposal,
 } from "../harness.js";
-import type { CaptureSettlement, ExecutionRegistry, ReapOutcome, RegisteredRoot } from "./registry.js";
+import type { CaptureSettlement, ExecutionRegistry, ReapOutcome, RegisteredRoot, RegistryQuiescence } from "./registry.js";
 import { safeErrorName } from "./registry.js";
 import { CodexLaunchError, SupervisedChildExitTimeoutError, classifyCodexLaunchFailure, watchStartupCleanup, type StartupCleanupAuthorization } from "./launcher.js";
 
@@ -73,7 +72,7 @@ export type SpawnBoundaryProcessSeam = (
  *  testable without a real registry or real processes; {@link createCodexExecutionSafety}
  *  wires them to a live {@link ExecutionRegistry}. */
 export interface BoundarySeams {
-  quiesce(request: BoundaryRequest): Promise<ChildQuiescence>;
+  quiesce(request: BoundaryRequest): Promise<RegistryQuiescence>;
   reap(request: BoundaryRequest, closedEpoch: number): Promise<ProcessReap>;
   dispose(request: BoundaryRequest): Promise<ToolDisposal>;
   spawnRoot: SpawnRootSeam;
@@ -120,6 +119,21 @@ export type ReconcileOutcome =
        *  reconcile. This field never grants authority: the boundary still poisons and throws,
        *  and the runner must prove credential-free capture before parking for recovery. */
       deferral?: "vault_locked" | "refresh_unknown" | "account_unavailable";
+      /** Issue #5142: the reconcile ended because its own deadline ran out, as opposed to any other refusal: the dependency
+       *  install wait ended on its own deadline (its timer, no time left when it began, or an install that finished after its
+       *  time was spent), or the credential exchange's clock reached its deadline (before it began or while it ran), and in
+       *  neither case did a signal, an authority loss or a spent maintenance budget end it. A refusal for any other reason,
+       *  however late it is handled (a failed install, an abort, an HTTP refusal), leaves it unset. The boundary reports it to
+       *  a raisable deadline as the cut that ended the step. */
+      deadlineExhausted?: true;
+      /** Issue #5142: the reason of the abort of the signal the reconcile was handed, when that abort is what ended it: the
+       *  dependency install wait ended on the abort, or the credential exchange was refused because the signal was aborted (it
+       *  found it aborted, or the client rejected the exchange as cancelled by it). It is set only there. A refusal that merely
+       *  finds the signal aborted after it had already failed for its own reason (a vault lock, an unavailable account, an HTTP
+       *  refusal, a failure that is not a cancellation) leaves it unset, as does an ending by the deadline alone. The boundary
+       *  compares it by identity with the cut its own timer aborted with: only a match is reported to a raisable deadline as the
+       *  cut that ended the step, whatever any clock reads. */
+      abortReason?: unknown;
     };
 
 /** Issue #1766: the result of {@link CodexExecutionSafetyImpl.settleForCredentialFreeCapture}.
@@ -289,6 +303,9 @@ export class CodexBoundaryError extends Error {
    *  Unicode general category Cc, Cf, Zl or Zp (see `DIAGNOSTIC_CONTROL`). `message` stays the bare
    *  `codex boundary failed at <stage>`. */
   readonly diagnostic: string;
+  /** Issue #5142: the token a raisable deadline returned for the bound that ended this boundary's failing step (see
+   *  `RaisableDeadline.cut`); set only on a failure that bound itself caused, never on an unrelated one. */
+  wallCut?: unknown;
   constructor(
     readonly stage: "reconcile" | "quiesce" | "reap" | "action",
     readonly errors: readonly HarnessError[],
@@ -308,6 +325,14 @@ export class CodexBoundaryError extends Error {
     if (context?.step !== undefined) this.step = context.step;
     this.diagnostic = boundaryDiagnostic(stage, errors, actionError, context?.boundary, context?.sink, context?.step);
   }
+}
+
+/** Issue #5142: whether `error`, or something it wraps (`cause`, `actionError`), is exactly the cut token `cut`. */
+function carriesCut(error: unknown, cut: unknown, depth = 0): boolean {
+  if (error === cut) return true;
+  if (typeof error !== "object" || error === null || depth > 4) return false;
+  const named = error as { cause?: unknown; actionError?: unknown };
+  return carriesCut(named.cause, cut, depth + 1) || carriesCut(named.actionError, cut, depth + 1);
 }
 
 // The permit is minted ONLY here, via a cast. Its brand (`boundaryPermitBrand`, a
@@ -375,6 +400,8 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
   private heldPermit: BoundaryPermit | undefined;
   private currentDeadlineAt = 0;
   private expireCurrentDeadline: (() => void) | undefined;
+  /** Issue #5142: the held boundary's cut recorder (see runBoundary), for a child whose fixed wall bound expired. */
+  private noteWallCut: ((bound: number) => unknown) | undefined;
   private pendingActions: Promise<unknown>[] = [];
   private readonly cleanupWitnesses = new WeakMap<BoundaryPermit, CleanupWitness>();
   private readonly cleanAbortedCompletions = new WeakSet<Promise<unknown>>();
@@ -528,6 +555,11 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
     action: (permit: BoundaryPermit) => Promise<T>,
   ): Promise<T> {
     this.registry.assertWorkAdmission();
+    // Issue #5142: a raisable deadline belongs to a boundary with one hard allowance. A checkpoint stop or a graceful
+    // shutdown carries its own deadline authority, and the queue wait below is untimed, so neither mixes with a raise.
+    if (request.raisableDeadline && (request.checkpointStop || request.gracefulShutdownCheckpoint)) {
+      throw new TrustedExecutionRefusal("codex boundary refused: a raisable deadline carries no checkpoint stop or shutdown checkpoint");
+    }
     // Refusal must precede queue admission and preserve completed capture evidence.
     const state = this.registry.state();
     if (state === "poisoned" || state === "disposed") {
@@ -784,6 +816,10 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
         undefined, undefined, where);
     }
     requireAuthority("reconcile");
+    // Issue #5142: a raise that arrived while this boundary queued moved the live deadline; entry starts from it. This
+    // read and the subscription below run with no await between them, so no raise falls between the two.
+    const raisable = request.raisableDeadline;
+    if (raisable) deadlineAt = Math.max(deadlineAt, raisable.current());
     const atEntry = Math.min(this.remainingMs(deadlineAt),
       cause ? (MaintenanceBudget.current()?.remainingMs() ?? Infinity) : Infinity);
     if (atEntry <= 0) {
@@ -794,24 +830,63 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
     // Issue #1900: record the caller's active step at fire time, before the abort lets the
     // action move on to another step. Only the first fire counts.
     let firedStep: BoundaryStep | undefined;
-    const expireDeadline = () => {
-      if (!boundaryAbort.signal.aborted) firedStep = readStep(request);
-      boundaryAbort.abort();
+    // Issue #5142: what a raisable deadline returns for a bound that ended a step. A bound that fires under an authority,
+    // stop or maintenance abort is that abort's failure and records nothing.
+    // Each bound is recorded once: every failure this boundary attributes to the same bound carries the same cut.
+    const recordedCuts = new Map<number, unknown>();
+    const noteCut = (bound: number): unknown => {
+      if (raisable === undefined || authorityAbort.signal.aborted || stopSignal?.aborted === true || maintenanceSignal?.aborted === true) {
+        return undefined;
+      }
+      if (!recordedCuts.has(bound)) recordedCuts.set(bound, raisable.cut(bound));
+      return recordedCuts.get(bound);
     };
-    const cancelDeadline = (this.seams.armDeadline ?? defaultArmDeadline)(request, atEntry, expireDeadline);
+    const tagged = (error: CodexBoundaryError, cut: unknown): CodexBoundaryError => {
+      if (cut !== undefined) error.wallCut = cut;
+      return error;
+    };
+    // The cut the boundary's own timer recorded: it is also the abort reason, so a failure that surfaces as the abort
+    // carries it by identity.
+    let timerCut: unknown;
+    const expireDeadline = () => {
+      if (!boundaryAbort.signal.aborted) {
+        firedStep = readStep(request);
+        timerCut = noteCut(deadlineAt);
+      }
+      boundaryAbort.abort(timerCut);
+    };
+    let cancelDeadline = (this.seams.armDeadline ?? defaultArmDeadline)(request, atEntry, expireDeadline);
     const requireRemaining = (stage: "reconcile" | "quiesce" | "reap"): void => {
       requireAuthority(stage);
       if (!boundarySignal.aborted && this.remainingMs(deadlineAt) > 0 &&
           (cause ? (MaintenanceBudget.current()?.remainingMs() ?? Infinity) : Infinity) > 0) return;
       const errors: readonly HarnessError[] = [{ category: "timeout", message: `codex boundary deadline expired after ${stage}` }];
       this.registry.poison(errors);
-      throw new CodexBoundaryError(stage, errors, undefined, undefined, where);
+      throw tagged(new CodexBoundaryError(stage, errors, undefined, undefined, where), timerCut ?? noteCut(deadlineAt));
     };
     let stage: "reconcile" | "quiesce" | "reap" | "action" = "reconcile";
     const cancelShutdown = this.watchShutdown(request, deadlineAt, next => {
       deadlineAt = next;
       if (stage === "action") this.currentDeadlineAt = next;
     }, revoke);
+    // Issue #5142: a raise before this boundary aborted moves the one deadline every later bound reads: the timer is
+    // re-armed, `deadlineAt` (read by requireRemaining and the stage budgets) follows, and in the action stage so does
+    // `currentDeadlineAt` (child admission and budgets). The permit is never re-minted. A step already running on a
+    // fixed bound keeps it: the reap, a child launched before the raise (for its own wait), and the reconcile's own bound
+    // (its dependency install wait, and its credential reconcile's checks before and after an exchange). What a raise does
+    // move is the timer behind `boundarySignal`. A credential exchange already in flight is not bounded by the reconcile's
+    // own bound: it ends when the signal it was handed aborts (`boundarySignal`, or the run's lifecycle or shutdown
+    // authority) or at the client's fixed Codex HTTP timeout, so a raise lets it run past the old bound. A child's
+    // post-exit dispose and reap run on `postExitDeadlineAt` (startOwnedProcess): `currentDeadlineAt` for a non-reaper
+    // child; for a reaper child `min(ownedDeadlineAt, currentDeadlineAt)`, where `ownedDeadlineAt` was fixed at its
+    // admission (the live deadline then, or the closed reaper deadline if that was earlier).
+    const unsubscribeRaise = raisable?.subscribe(next => {
+      if (boundaryAbort.signal.aborted || authorityAbort.signal.aborted || !(next > deadlineAt)) return;
+      deadlineAt = next;
+      if (stage === "action") this.currentDeadlineAt = next;
+      cancelDeadline();
+      cancelDeadline = (this.seams.armDeadline ?? defaultArmDeadline)(request, this.remainingMs(next), expireDeadline);
+    });
     try {
     // (1.5) PRD #1171 m4: per-sink auth-mode reconciliation, AFTER the serialization queue
     // (in withBoundary) and BEFORE quiesce/reap/mint. A subscription run refreshes + durably
@@ -822,13 +897,26 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
     // retained separately. Absent seam ⇒ no reconcile step (Claude/tests unaffected). Only
     // the neutral outcome crosses back in; this generic code never sees authMode.
     if (this.reconcileBeforeBoundary) {
+      // Issue #5142: the reconcile's own bound is the one it was handed, and a raise during it does not lengthen it: the
+      // dependency install wait runs its timer on that bound, and the credential reconcile checks it before and after an
+      // exchange (a refusal there names this bound). An exchange already in flight is not bounded by it: it ends when the
+      // signal it was handed aborts (`boundarySignal`, which follows a raise, or the run's lifecycle or shutdown authority)
+      // or at the client's fixed Codex HTTP timeout. Of these aborts, only this boundary's timer names a cut: the bound it
+      // fired at.
+      const reconcileBound = deadlineAt;
       const reconciled = await this.reconcileBeforeBoundary(
         { ...request, deadlineMs: this.remainingMs(deadlineAt) },
         boundarySignal,
       );
       if (reconciled.kind === "blocked") {
         this.registry.poison(reconciled.errors);
-        throw new CodexBoundaryError("reconcile", reconciled.errors, undefined, reconciled.deferral, where);
+        // The cut the failure carries: the reconcile's own deadline (the bound it ran on), or the cut of the boundary's own
+        // timer when the abort that ended the reconcile has that cut as its reason (identity). An abort of any other reason, or
+        // a refusal naming neither, is not the wall's, whatever the clock reads and whenever the timer fired. (While no timer
+        // cut is recorded, `timerCut` is undefined, as is an unset `abortReason`: nothing is tagged.)
+        throw tagged(new CodexBoundaryError("reconcile", reconciled.errors, undefined, reconciled.deferral, where),
+          reconciled.deadlineExhausted === true ? noteCut(reconcileBound)
+            : reconciled.abortReason === timerCut ? timerCut : undefined);
       }
       requireRemaining("reconcile");
       checkCheckpointStop(request.checkpointStop);
@@ -845,7 +933,10 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
           ? q.errors
           : [{ category: "protocol", message: `withBoundary: quiesce returned non-quiescent "${q.kind}"` }];
       this.registry.poison(errors);
-      throw new CodexBoundaryError("quiesce", errors, undefined, undefined, where);
+      // The quiesce wait follows the live deadline, so it ending because that deadline ran out (the registry says so with
+      // `deadlineExpired`) is the live bound's cut. An incomplete result without it ended for its own reason, however late.
+      throw tagged(new CodexBoundaryError("quiesce", errors, undefined, undefined, where),
+        q.kind === "incomplete" && q.deadlineExpired === true ? noteCut(deadlineAt) : undefined);
     }
     requireRemaining("quiesce");
     const epoch = q.epoch;
@@ -853,6 +944,8 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
     // (3) Reap every registered root. Must be observed-empty AND carry the SAME
     // epoch we just quiesced at; a mismatch means a stale/foreign permit domain.
     stage = "reap";
+    // The reap runs on the bound it was handed; a raise during it does not lengthen it (issue #5142).
+    const reapBound = deadlineAt;
     const r = await this.seams.reap({ ...request, deadlineMs: this.remainingMs(deadlineAt) }, epoch);
     if (r.kind !== "observed_empty" || r.epoch !== epoch) {
       const errors: readonly HarnessError[] =
@@ -865,7 +958,8 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
               },
             ];
       this.registry.poison(errors);
-      throw new CodexBoundaryError("reap", errors, undefined, undefined, where);
+      throw tagged(new CodexBoundaryError("reap", errors, undefined, undefined, where),
+        r.kind === "incomplete" && this.now() >= reapBound ? noteCut(reapBound) : undefined);
     }
     requireRemaining("reap");
     checkCheckpointStop(request.checkpointStop);
@@ -887,6 +981,7 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
     });
     this.currentDeadlineAt = deadlineAt;
     this.expireCurrentDeadline = expireDeadline;
+    this.noteWallCut = raisable ? noteCut : undefined;
     this.pendingActions = [];
 
     const reaper = this.createReaperScope(permit, deadlineAt,
@@ -913,6 +1008,7 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
 
     this.heldPermit = undefined;
     this.expireCurrentDeadline = undefined;
+    this.noteWallCut = undefined;
 
     if (stopSignal?.aborted || authorityAbort.signal.aborted) {
       this.registry.poison({ category: "authorization", message: "codex shutdown checkpoint authority revoked" });
@@ -933,13 +1029,15 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
       // the action error is the primary failure and must not be swallowed
       // (harness-contract.md:632 "preserve primary failure and cleanup evidence
       // separately").
-      throw new CodexBoundaryError(
+      // The boundary's own timer is the cause only when the action did not fail for another reason first.
+      const timedOutOnly = timerCut !== undefined && (outcome.ok || carriesCut(outcome.error, timerCut));
+      throw tagged(new CodexBoundaryError(
         "action",
         this.registry.poisonErrors(),
         outcome.ok ? undefined : outcome.error,
         undefined,
         { ...where, step: firedStep ?? readStep(request) },
-      );
+      ), timedOutOnly ? timerCut : undefined);
     }
     if (!outcome.ok) throw outcome.error;
     checkCheckpointStop(request.checkpointStop);
@@ -964,6 +1062,7 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
     } finally {
       cancelDeadline();
       cancelShutdown();
+      unsubscribeRaise?.();
     }
   }
 
@@ -1073,6 +1172,12 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
     }
     const reaperRequest = isClosedReaperRequest(request) ? request : undefined;
     const ownedDeadlineAt = Math.min(this.currentDeadlineAt, reaperRequest ? closedReaperDeadline(request) : Infinity);
+    // Issue #5142: the bound a child's post-exit dispose and reap run on. A reaper child keeps the bound it was admitted
+    // under (`ownedDeadlineAt`, never beyond the live deadline); any other child follows the boundary's live deadline
+    // alone, so a child launched before a raise that then ends on its old bound is still disposed and reaped on the
+    // raised one, not on a spent budget.
+    const postExitDeadlineAt = (): number =>
+      reaperRequest ? Math.min(ownedDeadlineAt, this.currentDeadlineAt) : this.currentDeadlineAt;
     const reservation = capture ? this.captureReserve!(reaperRequest) : this.registry.reserveLaunch("boundary_action", reaperRequest);
     if (reservation.kind !== "reserved" || !this.seams.spawnProcess) {
       if (reservation.kind === "reserved") this.registry.cancelReservation(reservation.reservation);
@@ -1081,6 +1186,10 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
       throw new TrustedExecutionRefusal(error.message);
     }
     const childDeadlineAt = Math.min(ownedDeadlineAt, this.now() + (request.timeoutMs ?? Infinity));
+    // Issue #5142: a child bounded by the boundary's own live deadline, not by its own timeout or the reaper's, keeps
+    // that value when the deadline is raised later; if it then expires on it, the failure carries that bound's cut.
+    const wallBound = !reaperRequest && childDeadlineAt === ownedDeadlineAt && ownedDeadlineAt === this.currentDeadlineAt
+      ? ownedDeadlineAt : undefined;
     const startupCleanup: StartupCleanupAuthorization | undefined = capture || isClosedReaperRequest(request) || request.recoverableTimeout
       ? Object.freeze({ hardDeadlineAt: ownedDeadlineAt, attempt: Object.freeze({}) })
       : undefined;
@@ -1119,7 +1228,7 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
     const registered = this.registry.registerRoot(reservation.reservation, launched.root);
     if (!registered.ok) {
       this.registry.retainRejectedRoot(reservation.reservation, launched.root);
-      await launched.root.dispose(this.remainingMs(Math.min(ownedDeadlineAt, this.currentDeadlineAt))).catch(() => undefined);
+      await launched.root.dispose(this.remainingMs(postExitDeadlineAt())).catch(() => undefined);
       throw new TrustedExecutionRefusal("boundary process failed registry admission");
     }
     const cancellation = new AbortController();
@@ -1135,14 +1244,17 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
     completed = (async (): Promise<{ readonly code: number; readonly softTimedOut?: true }> => {
       let terminal: { readonly code: number } | undefined;
       let terminalError: unknown;
+      // Issue #5142: the refusal this child's own bound threw below, so the catch can tell it from any other failure by identity.
+      let boundRefusal: unknown;
       try {
         if (this.now() >= childDeadlineAt) {
           if (request.recoverableTimeout && !permit.signal.aborted && this.remainingMs(this.currentDeadlineAt) > 0) {
             throw new SupervisedChildExitTimeoutError(request.timeoutMs);
           }
           const message = "boundary process child deadline exceeded during launch";
-          throw capture?.signal.aborted
+          boundRefusal = capture?.signal.aborted
             ? new CaptureOperationRevokedError(message, capture.signal) : new TrustedExecutionRefusal(message);
+          throw boundRefusal;
         }
         terminal = await this.waitChildOrAbort(
           launched,
@@ -1154,6 +1266,18 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
         );
       } catch (error) {
         terminalError = error;
+        // Issue #5142: the child's failure carries its bound's cut only when that bound caused it: the launch refusal above, or
+        // the launcher's typed wait timeout (`SupervisedChildExitTimeoutError`, raised by the wait this child was given
+        // `childDeadlineAt - now` for). Time is never the evidence, in either direction: a Node timer armed from `Date.now()`
+        // was seen to fire while `Date.now()` still read a millisecond short of its bound, so a time test can miss the
+        // bound's own stop; and an unrelated failure handled after that bound is not what the bound ended.
+        if (wallBound !== undefined && !permit.signal.aborted && typeof error === "object" && error !== null &&
+            (error === boundRefusal || error instanceof SupervisedChildExitTimeoutError)) {
+          const cut = this.noteWallCut?.(wallBound);
+          if (cut !== undefined) {
+            try { Object.defineProperty(error, "wallCut", { value: cut, configurable: true }); } catch { /* sealed: unmarked */ }
+          }
+        }
       }
       const softTimeout = request.recoverableTimeout && terminalError instanceof SupervisedChildExitTimeoutError &&
           !permit.signal.aborted && !cancellation.signal.aborted && this.remainingMs(this.currentDeadlineAt) > 0;
@@ -1163,14 +1287,14 @@ export class CodexExecutionSafetyImpl implements CodexExecutionSafety {
         if (disposed) return;
         disposed = true;
         try {
-          await launched.root.dispose(this.remainingMs(Math.min(ownedDeadlineAt, this.currentDeadlineAt)));
+          await launched.root.dispose(this.remainingMs(postExitDeadlineAt()));
         } catch {
           disposalFailed = true;
           this.registry.poison({ category: "tool", message: "boundary process disposal failed" });
         }
       };
       if (softTimeout || cancellation.signal.aborted || permit.signal.aborted) await dispose();
-      const reap = this.registry.reapRoot(launched.root, this.remainingMs(Math.min(ownedDeadlineAt, this.currentDeadlineAt)));
+      const reap = this.registry.reapRoot(launched.root, this.remainingMs(postExitDeadlineAt()));
       // The completion owner alone disposes and reaps. A stop arriving during
       // natural-exit reap still stops the owned root, without starting a second reap.
       await Promise.race([reap, stopped]);
@@ -1495,7 +1619,10 @@ export function createCodexExecutionSafety(
   return new CodexExecutionSafetyImpl(
     registry,
     {
-      quiesce: (request) => registry.quiesceChildren(request.deadlineMs),
+      quiesce: (request) => registry.quiesceChildren(request.deadlineMs, request.raisableDeadline === undefined ? undefined : {
+        subscribe: request.raisableDeadline.subscribe,
+        remainingMs: () => Math.max(0, Math.ceil(request.raisableDeadline!.current() - (now ?? Date.now)())),
+      }),
       reap: (request, closedEpoch) => registry.reapProcesses(request.deadlineMs, closedEpoch),
       dispose: async (request) => {
         const deadlineAt = (now ?? Date.now)() + Math.max(0, request.deadlineMs);

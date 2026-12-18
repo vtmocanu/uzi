@@ -553,9 +553,25 @@ export interface GracefulShutdownCheckpoint {
   readonly deadlineAt: number;
 }
 
+/**
+ * Issue #5142: a boundary deadline its owner may move LATER while the boundary runs (an eval trial's wall the owner
+ * extended). Eval-neutral: the safety owner and the registry see only these three members and never the wall behind
+ * them. `current()` only ever grows; `cut(x)` reports that a step bounded by the value `x` (a value `current()` once
+ * returned) failed on that bound, and returns an opaque token the failure then carries so its owner can tell a bound's
+ * own failure from an unrelated one.
+ */
+export interface RaisableDeadline {
+  current(): number;
+  subscribe(listener: (deadlineAt: number) => void): () => void;
+  cut(deadlineAt: number): unknown;
+}
+
 type BoundaryRequestBase = {
   /** Internal done-only cooperative cancellation; never grants credential authority. */
   checkpointStop?: import("./checkpoint-stop.js").CheckpointStop;
+  /** Issue #5142: the boundary's deadline follows this live value (see {@link RaisableDeadline}). Refused together
+   *  with `checkpointStop` or `gracefulShutdownCheckpoint`: an eval finalize carries neither. */
+  raisableDeadline?: RaisableDeadline;
   deadlineMs: number; // total wall-clock budget, converted once to an absolute deadline
   /** Scheduling policy only; this label grants no lifecycle or credential authority. */
   sink?: BoundarySink;

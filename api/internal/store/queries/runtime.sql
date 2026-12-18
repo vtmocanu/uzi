@@ -14889,6 +14889,18 @@ SELECT GREATEST(r.last_seq, COALESCE((SELECT max(m.seq) FROM run_messages m WHER
 FROM runs r WHERE r.id = @lead_run_id AND r.claim_generation = @claim_generation
   AND r.claim_released_at IS NULL AND r.status IN ('claimed', 'running');
 
+-- name: NextRunMessageSeqForGeneration :one
+-- The next free message seq for a run at an exact live claim generation (#5157): above the
+-- high-water mark, the highest stored seq AND the caller's through seq (the worker's closed
+-- frontier). Like NextPlanCrossCheckMessageSeq but WITHOUT the status gate: the failed arm of
+-- SetState calls it in the same transaction that has already moved the run to failed. A fenced
+-- claim (generation mismatch or released claim) returns no row.
+SELECT (GREATEST(r.last_seq::bigint,
+                 COALESCE((SELECT max(m.seq) FROM run_messages m WHERE m.run_id = r.id), 0)::bigint,
+                 @through::bigint) + 1)::bigint AS next_seq
+FROM runs r WHERE r.id = @run_id AND r.claim_generation = @claim_generation
+  AND r.claim_released_at IS NULL;
+
 -- name: GetPlanCrossCheck :one
 SELECT * FROM cross_checks WHERE lead_run_id = @lead_run_id AND stage = 'plan' ORDER BY round DESC LIMIT 1 FOR UPDATE;
 

@@ -983,6 +983,14 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 				payload.ResumeGateRetainable = s.retainedGateRetainable(ctx, live, locked, payload, identity.workerID)
 			}
 		}
+		if run.Kind == runkind.EvalTrial && payload != nil && payload.EvalTrial != nil && evalClaim.trial.WallDeadlineAt.Valid {
+			// Issue #5142: an extend can commit between the assembly read of the trial and the run and
+			// trial locks taken above, so the payload may carry the pre-extend deadline. The trial
+			// row those locks returned is the live one (the writer moves it under the eval and run
+			// locks): deliver that deadline, so a delivery this claim re-keys is never already
+			// ahead of the deadline the worker arms from.
+			payload.EvalTrial.WallDeadlineAt = evalClaim.trial.WallDeadlineAt.Time.UTC()
+		}
 		// Issue #3396: measure the final payload, after every projection above, so a claim
 		// that would exceed the worker's read cap fails here with a clear reason instead of
 		// being delivered and refused. The exact-claim identity checks above already ran
@@ -1007,6 +1015,14 @@ func (s *Service) finishRunClaimTx(ctx context.Context, run store.Run, payload *
 						return nil, "", errors.Join(err, rollbackErr)
 					}
 					return nil, "", &codexBaselineRolledBack{cause: err, epoch: epoch, hash: hash}
+				}
+			}
+			if run.Kind == runkind.EvalTrial {
+				// Issue #5142: the claim is certain to be delivered, so the trial's pending extension
+				// deliveries of an older generation move with it. Nothing is applied here.
+				if err := settleEvalWallDeliveriesAtClaim(ctx, q.(pgxClaimFinishTx).Queries, evalClaim.trial.ID, locked.ClaimGeneration,
+					slices.Contains(evalClaim.worker.ProtocolCapabilities, capability.EvalWallExtendV1)); err != nil {
+					return nil, "", err
 				}
 			}
 			if err := s.beforeFinishCommit(ctx); err != nil {
