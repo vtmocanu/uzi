@@ -1005,7 +1005,7 @@ function acceptedReceiptMatchesSaved(response: RecoveryReconcileResponse, saved:
  *  travels only as an explicit argument and lets that one operation set a held unjournaled selection aside; it is
  *  never stored, never process-wide, and a bindingless read or a persisted settlement never constructs it. The veto
  *  check compares only `runId` and `generation`: exactness rests on the two construction sites, and `holdId` is
- *  carried for diagnostics only. */
+ *  carried but not read. */
 export interface ExactCleanupAuthority { runId: string; generation: number; holdId: string }
 
 export interface RecoveryCoordinatorOptions {
