@@ -613,6 +613,30 @@ export function currentReleaseDispatchGuard(): (() => void) | undefined {
   return releaseDispatchGuard.getStore();
 }
 
+/** Issue #5162: thrown by a state report inside {@link withUnjournaledTerminalAckScope} when the api answered 200 or
+ *  409 and the acknowledgement body then could not be read. The api may have applied the report, so it is never
+ *  re-POSTed ({@link isTransient}) and never carries body text (the message is fixed). */
+export class TerminalAckUnreadableError extends Error {
+  constructor() {
+    super("terminal acknowledgement received but unreadable");
+    this.name = "TerminalAckUnreadableError";
+  }
+}
+
+export function isTerminalAckUnreadable(err: unknown): boolean {
+  return err instanceof TerminalAckUnreadableError;
+}
+
+/** Issue #5162: the unjournaled terminal send travels in async scope (like {@link withReleaseDispatchGuard}) so the
+ *  `send` seam keeps its arity. A state report only converts an unreadable ACK body when its run and status match. */
+const unjournaledTerminalAckScope = new AsyncLocalStorage<{ runId: string; status: string }>();
+export function withUnjournaledTerminalAckScope<T>(scope: { runId: string; status: string }, fn: () => Promise<T>): Promise<T> {
+  return unjournaledTerminalAckScope.run(scope, fn);
+}
+function currentUnjournaledTerminalAckScope(): { runId: string; status: string } | undefined {
+  return unjournaledTerminalAckScope.getStore();
+}
+
 /** A source-bearing request must never degrade into an ordinary unfenced write. */
 export class RevisionSourceFenceUnavailableError extends Error {
   constructor() {
@@ -4167,7 +4191,18 @@ export class WorkerClient {
           // the ACK so a FRESH run — frozen mid-run at plan-approval, after its claim was
           // already issued — learns its scaled cap here (a resume gets it on the claim
           // config instead). Absent/non-numeric ⇒ left undefined = "no budget update".
-          const fields = await readRunAck(res, maxAckBytes);
+          let fields: Awaited<ReturnType<typeof readRunAck>>;
+          try {
+            fields = await readRunAck(res, maxAckBytes);
+          } catch (readErr) {
+            // Issue #5162: an answer was received but cannot be read, so the api may have applied this terminal.
+            // Inside the unjournaled terminal scope it is classified, never retried. A byte overflow is already
+            // classified (malformed_ack) and a caller abort is not a server answer: both rethrow unchanged.
+            const scope = currentUnjournaledTerminalAckScope();
+            if (scope === undefined || scope.runId !== runId || scope.status !== body.status ||
+                isResponseBodyOverflow(readErr) || signal?.aborted) throw readErr;
+            throw new TerminalAckUnreadableError();
+          }
           if (fields.staleClaim === true ||
               (fields.status && !["claimed", "running", "awaiting_approval"].includes(fields.status)))
             this.retireCodexAdmission(runId, admissionRecord);
@@ -4336,6 +4371,8 @@ export class WorkerClient {
         // but no status came back. Undefined reads as "not parked", which is safe.
         return { applied: true, status: undefined };
       } catch (err) {
+        // Issue #5162: first, so an outer budget check that throws cannot replace the classification.
+        if (err instanceof TerminalAckUnreadableError) throw err;
         MaintenanceBudget.current()?.check();
         if (evidence) {
           if (evidence.ambiguous && err instanceof RequestError && err.status === 400)
@@ -7697,7 +7734,8 @@ export function isTransient(err: unknown): boolean {
   // Issue #5162: a refused terminal report is final, and it is what a dispatch guard throws to stop a send.
   if (err instanceof PrDescriptionMalformedResponse || err instanceof ResponseBodyOverflowError ||
       err instanceof MemorySettlementResponseError || err instanceof EvalOutputGuardError ||
-      err instanceof TerminalReportUnresolvedError || err instanceof UnjournaledSelectionVeto) return false;
+      err instanceof TerminalReportUnresolvedError || err instanceof UnjournaledSelectionVeto ||
+      err instanceof TerminalAckUnreadableError) return false;
   if (err instanceof RequestError) {
     return isTransientStatus(err.status);
   }

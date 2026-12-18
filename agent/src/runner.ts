@@ -9807,7 +9807,7 @@ export class RunRunner {
         const probe: { outcome?: UnjournaledTerminalOutcome } = {};
         let sentBody: object | undefined;
         try {
-          await sendUnjournaledTerminal(deps, installed.canonical, fence, (b, sig) => {
+          await sendUnjournaledTerminal(deps, installed.canonical, flight.runId, fence, (b, sig) => {
             sentBody = b;
             (flight.unjournaledProbes ??= new WeakMap()).set(b, probe);
             return wrappedSend(b, sig);

@@ -13,7 +13,11 @@ import os from "node:os";
 import path from "node:path";
 import { setImmediate as barrier } from "node:timers/promises";
 
-import { RequestError, StateReportUnappliedError, TerminalReportUnresolvedError as ClientTerminalError, WorkerClient } from "../src/client.js";
+import {
+  isTerminalAckUnreadable, RequestError, StateReportUnappliedError, TerminalAckUnreadableError,
+  TerminalReportUnresolvedError as ClientTerminalError, WorkerClient, withUnjournaledTerminalAckScope,
+} from "../src/client.js";
+import { MaintenanceBudget } from "../src/maintenance-budget.js";
 import { Outbox } from "../src/outbox.js";
 import type { StateAck, StateRequest } from "../src/protocol.js";
 import { KNOWN_RUN_STATUSES } from "../src/recovery.js";
@@ -505,6 +509,102 @@ describe("issue #5162: postTerminalState on the reserve-exhausted path", () => {
       assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), false);
       assert.equal(stateWires(h.wires).length, 1);
     }
+  });
+});
+
+// ── an answered terminal whose body read is interrupted ───────────────────────────────────────────────────
+
+/** A response whose headers arrive and whose body stream then errors: the api answered, the answer is unreadable. */
+const interrupted = (status = 200): Response =>
+  new Response(new ReadableStream({ pull(controller) { controller.error(new Error("socket reset " + SENTINEL)); } }, { highWaterMark: 0 }), { status });
+
+describe("issue #5162: an answered but unreadable terminal acknowledgement", () => {
+  it("unjournaled path: one POST, unresolved malformed_ack, the selection held, and a competing failed is outstanding", async () => {
+    for (const status of [200, 409]) {
+      const outbox = await disabledOutbox();
+      const h = apiHarness((call) => call === 1 ? interrupted(status) : Response.json(confirming()), { retrySchedule: [0, 0] });
+      const deps = depsOf(outbox, h);
+      const send = (body: StateRequest, signal?: AbortSignal) => h.client.reportState(RUN, body, signal);
+      const result = await journalAndResolveTerminal(deps, { runId: RUN, claimGeneration: GEN, phase: "running", messagesThroughSeq: FENCE, body: completedReport, send });
+      assert.deepEqual(result, { kind: "unresolved", refusal: "malformed_ack" }, String(status));
+      assert.equal(stateWires(h.wires).length, 1, "the interrupted answer is never re-POSTed");
+      assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), true, "the selection is retained");
+      assert.equal(JSON.stringify(h.lines).includes(SENTINEL), false, "no log record carries the read error text");
+      const failedSend = (body: StateRequest, signal?: AbortSignal) => h.client.reportState(RUN, body, signal);
+      assert.deepEqual(
+        await journalAndResolveTerminal(deps, { runId: RUN, claimGeneration: GEN, phase: "running", messagesThroughSeq: FENCE, body: failedReport, send: failedSend }),
+        { kind: "outstanding" });
+      assert.equal(stateWires(h.wires).length, 1, "the competing failed sends nothing");
+    }
+  });
+
+  it("a caller abort mid-body is not a server answer: the original error propagates, the selection is released", async () => {
+    const outbox = await disabledOutbox();
+    const controller = new AbortController();
+    const readError = new Error("aborted mid-body");
+    const h = apiHarness(() => new Response(new ReadableStream({ pull(c) { controller.abort(); c.error(readError); } }, { highWaterMark: 0 }), { status: 200 }),
+      { retrySchedule: [0, 0] });
+    const deps = depsOf(outbox, h);
+    const send = (body: StateRequest, signal?: AbortSignal) => h.client.reportState(RUN, body, signal);
+    await assert.rejects(
+      journalAndResolveTerminal(deps, { runId: RUN, claimGeneration: GEN, phase: "running", messagesThroughSeq: FENCE, body: completedReport, send, signal: controller.signal }),
+      (err: unknown) => err === readError);
+    assert.equal(stateWires(h.wires).length, 1);
+    assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), false, "an unclassified throw releases the selection, as before");
+    assert.equal(warnings(h.lines).length, 0);
+  });
+
+  it("client contract: an outer budget check that throws cannot replace the unreadable classification", async () => {
+    let t = 0;
+    const budget = new MaintenanceBudget(1000, () => t);
+    const h = apiHarness(() => new Response(new ReadableStream({ pull(c) { t = 10_000_000; c.error(new Error("socket reset")); } }, { highWaterMark: 0 }), { status: 200 }),
+      { retrySchedule: [0, 0] });
+    const err = await MaintenanceBudget.run(budget, () =>
+      withUnjournaledTerminalAckScope({ runId: RUN, status: "completed" }, () => h.client.reportState(RUN, completedReport))
+    ).then(() => undefined, (e: unknown) => e);
+    assert.ok(err instanceof TerminalAckUnreadableError, String(err));
+    assert.equal(stateWires(h.wires).length, 1);
+    assert.throws(() => budget.check(), "the budget really is exhausted");
+  });
+
+  it("control: the same interrupted-then-valid server on the journaled path re-POSTs", async () => {
+    const outbox = await enabledOutbox();
+    const h = apiHarness((call) => call === 1 ? interrupted() : Response.json(confirming()), { retrySchedule: [0, 0] });
+    const deps = depsOf(outbox, h);
+    assert.deepEqual(await post(deps, h, completedReport), { kind: "handled", disposition: "journaled" });
+    assert.equal(stateWires(h.wires).length, 2);
+  });
+
+  it("control: outside the scope, or for another run or status, the interrupted read is retried as before", async () => {
+    const scopes: Array<{ runId: string; status: string } | undefined> = [undefined, { runId: OTHER_RUN, status: "completed" }, { runId: RUN, status: "failed" }];
+    for (const scope of scopes) {
+      const h = apiHarness((call) => call === 1 ? interrupted() : Response.json(confirming()), { retrySchedule: [0, 0] });
+      const run = () => h.client.reportState(RUN, completedReport);
+      const ack = await (scope === undefined ? run() : withUnjournaledTerminalAckScope(scope, run));
+      assert.equal(ack.applied, true);
+      assert.equal(stateWires(h.wires).length, 2, JSON.stringify(scope));
+    }
+  });
+
+  it("control: a connection dropped before the headers stays transient and unclassified inside the scope", async () => {
+    const h = apiHarness((call) => { if (call === 1) throw new TypeError("fetch failed"); return Response.json(confirming()); }, { retrySchedule: [0, 0] });
+    const ack = await withUnjournaledTerminalAckScope({ runId: RUN, status: "completed" }, () => h.client.reportState(RUN, completedReport));
+    assert.equal(ack.applied, true);
+    assert.equal(stateWires(h.wires).length, 2, "retried");
+    const dropped = apiHarness(() => { throw new TypeError("fetch failed"); }, { retrySchedule: [0] });
+    const err = await withUnjournaledTerminalAckScope({ runId: RUN, status: "completed" }, () => dropped.client.reportState(RUN, completedReport))
+      .then(() => undefined, (e: unknown) => e);
+    assert.ok(err instanceof TypeError && !isTerminalAckUnreadable(err));
+    assert.equal(classifyThrownTerminalRefusal(err, RUN), undefined);
+    assert.equal(stateWires(dropped.wires).length, 2);
+  });
+
+  it("an unreadable answer is classified malformed_ack and carries fixed text", () => {
+    const err = new TerminalAckUnreadableError();
+    assert.deepEqual(classifyThrownTerminalRefusal(err, RUN), { kind: "unresolved", refusal: "malformed_ack" });
+    assert.equal(isTerminalAckUnreadable(err), true);
+    assert.equal(isTerminalAckUnreadable(new Error("x")), false);
+    assert.equal(err.message, "terminal acknowledgement received but unreadable");
   });
 });
 

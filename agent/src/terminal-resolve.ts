@@ -34,11 +34,13 @@
 import {
   isResponseBodyOverflow,
   isStrict404Body,
+  isTerminalAckUnreadable,
   isTransientStatus,
   RequestError,
   stateAckEvidence,
   type TerminalRefusalCode,
   type WorkerClient,
+  withUnjournaledTerminalAckScope,
 } from "./client.js";
 import { resolvePolicyOutcome, type CurrentPolicyAuthority } from "./policy-resolve.js";
 import { WORKER_API_PREFIX } from "./protocol.js";
@@ -236,10 +238,12 @@ export function classifyUnjournaledTerminalAck(ack: StateAck, runId: string, sub
  *  - the api's "run not owned" 404 stays unresolved as `not_applied`, as the journaled path keeps that case open;
  *  - any other 4xx that is not transient (408 and 429 are) is unresolved `not_applied`, `StateReportUnappliedError`
  *    included;
- *  - a response body that overflowed its cap is a received but unreadable answer: unresolved `malformed_ack`.
+ *  - a response body that overflowed its cap, or a 200/409 answer whose body read was interrupted inside the
+ *    {@link sendUnjournaledTerminal} scope, is a received but unreadable answer: unresolved `malformed_ack`.
  */
 export function classifyThrownTerminalRefusal(err: unknown, runId: string): UnjournaledTerminalOutcome | undefined {
   if (isResponseBodyOverflow(err)) return unresolved("malformed_ack");
+  if (isTerminalAckUnreadable(err)) return unresolved("malformed_ack");
   if (isStaleClaimRefusal(err)) return { kind: "stale_claim" };
   if (isRunNotOwnedStateRefusal(err, runId)) return unresolved("not_applied");
   if (err instanceof RequestError && err.status >= 400 && !isTransientStatus(err.status)) return unresolved("not_applied");
@@ -358,7 +362,7 @@ async function sendAndClassifyUnjournaledTerminal(
 ): Promise<UnjournaledTerminalOutcome> {
   let ack: StateAck;
   try {
-    ack = await sendUnjournaledTerminal(deps, canonical, messagesThroughSeq, send, signal);
+    ack = await sendUnjournaledTerminal(deps, canonical, runId, messagesThroughSeq, send, signal);
   } catch (err) {
     const refused = classifyThrownTerminalRefusal(err, runId);
     if (refused === undefined) throw err;
@@ -463,11 +467,17 @@ export async function installTerminalWriteAhead(
 export async function sendUnjournaledTerminal(
   deps: TerminalOutboxDeps,
   canonical: Record<string, unknown>,
+  runId: string,
   messagesThroughSeq: number,
   send: SendTerminalState,
   signal?: AbortSignal,
 ): Promise<StateAck> {
-  return send(withTerminalFence(deps, canonical, messagesThroughSeq), signal);
+  const body = withTerminalFence(deps, canonical, messagesThroughSeq);
+  // Issue #5162: inside this scope the client turns an answered-but-unreadable ACK body into a
+  // TerminalAckUnreadableError instead of re-POSTing, since the api may have applied the terminal.
+  if (typeof canonical.status === "string")
+    return withUnjournaledTerminalAckScope({ runId, status: canonical.status }, () => send(body, signal));
+  return send(body, signal);
 }
 
 /**
