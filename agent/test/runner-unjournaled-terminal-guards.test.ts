@@ -292,7 +292,7 @@ interface LiveFlight {
   parked?: boolean;
   iterationCancellationReport?: StateRequest;
   freshResume?: { claim: { id: string }; stage: "pre_receipt" | "receipted" | "abandoned" };
-  reportState(body: StateRequest): Promise<unknown>;
+  reportState(body: StateRequest, signal?: AbortSignal, checked?: boolean | "semantic"): Promise<unknown>;
   steering: Record<string, (...a: unknown[]) => unknown>;
   batcher: { flush(...a: unknown[]): Promise<unknown> };
 }
@@ -1396,4 +1396,124 @@ describe("custody_settle: a latch that lands inside the guarded settle freezes a
     assert.equal(seen.heldDeferredCapture, FROZEN.captureId, "the frozen record is remembered for the held-publication capture");
     assert.equal(seen.retainedAt, undefined);
   });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// custody_settle: the non-guarded settle re-checks the latch right before the archive capture (issue #5162).
+// ---------------------------------------------------------------------------------------------------------------------
+
+/**
+ * One real `execute(claim)` whose executor calls the flight's own `settleRecoveryGeneration` on a claim that is not
+ * inventory-guarded, so it takes the transfer, pin, bootstrap and `recovery.captureAndUpload` branch. The transfer and pin
+ * are stubbed (armed calls only) and the bootstrap holds on a gate, the latest await before the capture, while the latch
+ * lands (`latched`), or not (the control). The gate is released in `finally`.
+ */
+async function settleNonGuarded(latched: boolean): Promise<{ uploads: number; preserve: boolean | undefined; retainedAt: string | undefined }> {
+  const gate = stepGate();
+  let armed = false;
+  let uploads = 0;
+  let flightOf!: () => LiveFlight;
+  let observed: { uploads: number; preserve: boolean | undefined; retainedAt: string | undefined } | undefined;
+  const s = await scene({
+    executor: {
+      run: async ctx => {
+        const f = flightOf() as LiveFlight & { barePath?: string };
+        f.barePath = "/guard-fixture/bare.git";
+        s.claim.inventory_guarded = false;
+        s.claim.repo.default_branch = "main";
+        armed = true;
+        const settling = (methods(s.run)["settleRecoveryGeneration"]!.call(s.run, s.claim, f, nullLogger()) as Promise<void>);
+        try {
+          const outcome = await Promise.race([gate.entered.then(() => "seam" as const), settling.then(() => "settled" as const)]);
+          if (latched && outcome === "seam") f.terminalUnresolved = latch();
+        } finally { gate.release(); }
+        await settling;
+        armed = false;
+        observed = { uploads, preserve: f.preserveRecoveryClone, retainedAt: f.terminalUnresolved?.retainedAt };
+        f.terminalUnresolved = undefined;
+        f.preserveRecoveryClone = false;
+        f.keepGuardedInventoryOpen = false;
+        return new StubExecutor(nullLogger()).run(ctx);
+      },
+    },
+  });
+  flightOf = trackFlight(s.run);
+  const m = methods(s.run);
+  mock.method(m, "transferRestorePointToTrustedBare", async () => "a".repeat(40));
+  mock.method(m, "pinRecoveryGeneration", async () => ({ sourceSha: "a".repeat(40), runId: s.claim.run_id }));
+  const bootstrap = m["bootstrapRemediationRestrictions"]!.bind(s.run);
+  mock.method(m, "bootstrapRemediationRestrictions", async (...a: unknown[]) => {
+    if (armed) await gate.pass();
+    return bootstrap(...a);
+  });
+  const inner = s.run as unknown as { recovery: Record<string, (...a: unknown[]) => unknown> };
+  mock.method(inner.recovery, "captureAndUpload", async () => { uploads++; return { state: "needs_action", reason: "guard fixture" }; });
+  await s.run.execute(s.claim);
+  assert.ok(observed, "the executor reached the settle and the bootstrap seam was entered (a skipped seam is a failure)");
+  return observed;
+}
+
+describe("custody_settle (non-guarded): a latch that lands before the capture uploads nothing (issue #5162)", () => {
+  it("a latch that lands while bootstrapRemediationRestrictions is held never reaches captureAndUpload, preserves the clone and retains at custody_settle", async () => {
+    const seen = await settleNonGuarded(true);
+    assert.equal(seen.uploads, 0, "no capture or upload behind the latch");
+    assert.equal(seen.preserve, true, "the clone is preserved");
+    assert.equal(seen.retainedAt, "custody_settle");
+  });
+
+  it("without the latch the same settle reaches captureAndUpload once (control)", async () => {
+    const seen = await settleNonGuarded(false);
+    assert.equal(seen.uploads, 1, "the unlatched settle captures");
+    assert.equal(seen.retainedAt, undefined);
+  });
+});
+
+describe("19i (gate state): the checked and semantic gate reports thread the dispatch guard through the real reportState closure (issue #5162)", () => {
+  const lanes = [
+    { name: "checked", flag: true as const, method: "reportPlanCrossCheckGateState" },
+    { name: "semantic", flag: "semantic" as const, method: "reportSemanticPlanGateState" },
+  ];
+  for (const lane of lanes) {
+    for (const latched of [true, false]) {
+      it(`19i: the ${lane.name} gate report ${latched ? "latched between the runner check and the dispatch sends no transport call" : "unlatched reaches the transport (control)"}`, async () => {
+        let flightOf!: () => LiveFlight;
+        const guards: unknown[] = [];
+        let transport = 0;
+        let thrown: unknown;
+        let reported = false;
+        mock.method(client as unknown as Record<string, (...a: unknown[]) => unknown>, lane.method, async (...a: unknown[]) => {
+          const opts = (a[3] ?? {}) as { dispatchGuard?: () => void };
+          guards.push(opts.dispatchGuard);
+          // The deferred dispatch window: the latch lands after the runner's own check, before the transport.
+          if (latched) latchFlight(flightOf());
+          opts.dispatchGuard?.();
+          transport++;
+          return { applied: false, status: "running" };
+        });
+        const s = await scene({
+          executor: {
+            run: async (ctx) => {
+              const f = flightOf();
+              try { await f.reportState({ status: "running", claim_generation: GEN } as StateRequest, undefined, lane.flag); } catch (e) { thrown = e; }
+              reported = true;
+              f.terminalUnresolved = undefined;
+              return new StubExecutor(nullLogger()).run(ctx);
+            },
+          },
+        });
+        flightOf = trackFlight(s.run);
+        await s.run.execute(s.claim);
+        assert.equal(reported, true, "the executor reached the report");
+        assert.equal(guards.length, 1, "the client was asked exactly once");
+        assert.equal(typeof guards[0], "function", "the runner passed a dispatchGuard");
+        if (latched) {
+          assert.equal(transport, 0, "latched, no transport call");
+          assert.ok(thrown instanceof TerminalReportUnresolvedError, `the typed error ends the report, got ${String(thrown)}`);
+        } else {
+          assert.equal(transport, 1, "unlatched, the transport is reached");
+          assert.equal(thrown, undefined);
+        }
+      });
+    }
+  }
 });

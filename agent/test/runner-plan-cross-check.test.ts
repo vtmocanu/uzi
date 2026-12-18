@@ -388,8 +388,8 @@ describe("U2 real runner checked gate", () => {
         }
         return post(id, msgs, generation, signal);
       };
-      client.reportPlanCrossCheckGateState = async (id, fields, signal) => {
-        const ack = await report(id, fields, signal);
+      client.reportPlanCrossCheckGateState = async (id, fields, signal, opts) => {
+        const ack = await report(id, fields, signal, opts);
         if (id === c.run_id && fields.status === "awaiting_approval" && fields.plan_md === PLAN) {
           assert.equal(fields.plan_cross_check_gate_reason, "checker_failed");
           assert.equal(fields.plan_cross_check_refusal, "submit_failed");
@@ -464,8 +464,8 @@ describe("U2 real runner checked gate", () => {
       }
       return post(id, msgs, generation, signal);
     };
-    client.reportPlanCrossCheckGateState = async (id, fields, signal) => {
-      const ack = await report(id, fields, signal);
+    client.reportPlanCrossCheckGateState = async (id, fields, signal, opts) => {
+      const ack = await report(id, fields, signal, opts);
       if (id === c.run_id && fields.status === "awaiting_approval") {
         requests.push(fields);
         applied = ack.applied;
@@ -987,8 +987,8 @@ describe("U2 real runner checked gate", () => {
       }
       return post(id, msgs, generation, signal);
     };
-    client.reportPlanCrossCheckGateState = async (id, fields, signal) => {
-      const ack = await report(id, fields, signal);
+    client.reportPlanCrossCheckGateState = async (id, fields, signal, opts) => {
+      const ack = await report(id, fields, signal, opts);
       if (id === c.run_id && fields.status === "awaiting_approval") applied = ack.applied;
       return ack;
     };
@@ -1185,8 +1185,8 @@ describe("U2 real runner checked gate", () => {
       });
       let applied = false;
       const report = client.reportPlanCrossCheckGateState.bind(client);
-      client.reportPlanCrossCheckGateState = async (runId, fields, signal) => {
-        const ack = await report(runId, fields, signal);
+      client.reportPlanCrossCheckGateState = async (runId, fields, signal, opts) => {
+        const ack = await report(runId, fields, signal, opts);
         if (fields.status === "awaiting_approval") {
           assert.equal(fields.claim_generation, c.claim_generation);
           assert.ok(ack.applied && !ack.staleClaim);
@@ -1399,12 +1399,12 @@ describe("U2 real runner checked gate", () => {
         const report = client.reportPlanCrossCheckGateState;
         const requests: PlanCrossCheckStateRequest[] = [];
         const snapshots: string[] = [];
-        client.reportPlanCrossCheckGateState = async (id, fields, signal) => {
+        client.reportPlanCrossCheckGateState = async (id, fields, signal, opts) => {
           if (id === c.run_id && fields.status === "awaiting_approval") {
             requests.push(fields);
             snapshots.push(JSON.stringify(fields));
           }
-          return report.call(client, id, fields, signal);
+          return report.call(client, id, fields, signal, opts);
         };
         let attempts = 0;
         let context!: RunContext;
@@ -2275,7 +2275,7 @@ it(`checked canonical storage resumes after real switch give-up with ${committed
   const requests: PlanCrossCheckStateRequest[] = [];
   const snapshots: string[] = [];
   const report = client.reportPlanCrossCheckGateState.bind(client);
-  client.reportPlanCrossCheckGateState = async (runId, body, signal) => {
+  client.reportPlanCrossCheckGateState = async (runId, body, signal, opts) => {
     if (canonical(body)) {
       requests.push(body);
       snapshots.push(JSON.stringify(body));
@@ -2283,7 +2283,7 @@ it(`checked canonical storage resumes after real switch give-up with ${committed
         initialAbortedAfterControl = switchDelivered;
       }, { once: true });
     }
-    const ack = await report(runId, body, signal);
+    const ack = await report(runId, body, signal, opts);
     if (canonical(body)) {
       assert.ok(ack.applied && ack.status === "running" && !ack.staleClaim);
       applied = true;

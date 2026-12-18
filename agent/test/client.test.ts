@@ -2103,6 +2103,42 @@ describe("issue #5162: the /state dispatch guard", () => {
   });
 });
 
+describe("issue #5162: the dispatch guard on the gate-state variants", () => {
+  const GATE_FEATURES = [...GUARD_FEATURES, "gate_revision_v1"];
+  const DIGEST = "b".repeat(64);
+  const GATES: Array<{ name: string; call: (c: WorkerClient, opts: { dispatchGuard?: () => void }) => Promise<unknown> }> = [
+    { name: "checked plan state", call: (c, o) =>
+      c.reportPlanCrossCheckGateState(GUARD_RUN, { status: "running", claim_generation: 3 } as PlanCrossCheckStateRequest, undefined, o) },
+    { name: "semantic plan state", call: (c, o) =>
+      c.reportSemanticPlanGateState(GUARD_RUN,
+        { status: "running", claim_generation: 3, candidate_digest: DIGEST } as PlanCrossCheckStateRequest, undefined, o) },
+  ];
+
+  for (const g of GATES) {
+    it(`${g.name}: a latch set during the transient-retry backoff stops the retry: the typed error, one request`, async () => {
+      let latched = false;
+      const error = new TerminalReportUnresolvedError("not_applied");
+      const h = await guardHarness({
+        features: GATE_FEATURES,
+        answer: () => Response.json({ error: "down" }, { status: 503 }),
+        onSleep: () => { latched = true; },
+      });
+      const outcome = await settleResult(g.call(h.client, { dispatchGuard: () => { if (latched) throw error; } }));
+      assert.ok("error" in outcome && outcome.error === error, "the typed error, unchanged");
+      assert.equal(h.calls.length, 1, "exactly one request reached the wire");
+      assert.ok(h.sleeps.length >= 1, "the latch landed during a real backoff");
+    });
+
+    it(`${g.name}: a guard that already refuses dispatches nothing`, async () => {
+      const error = new TerminalReportUnresolvedError("not_applied");
+      const h = await guardHarness({ features: GATE_FEATURES });
+      const outcome = await settleResult(g.call(h.client, { dispatchGuard: () => { throw error; } }));
+      assert.ok("error" in outcome && outcome.error === error);
+      assert.equal(h.calls.length, 0);
+    });
+  }
+});
+
 describe("issue #5162: the park and hold dispatch guard", () => {
   const STALE_FREE = { head: "abc123", claimGeneration: 3 };
   const HOLD_UNRESOLVED = { outcome: "unknown", detail: "terminal report refused; outcome unresolved" };

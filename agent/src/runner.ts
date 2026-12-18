@@ -9771,7 +9771,7 @@ export class RunRunner {
         } finally {
           if (sentBody !== undefined) flight.unjournaledProbes?.delete(sentBody);
           // Only a `completed` body reports it: a `failed` send keeps today's log lines and return value. The status
-          // read is the one of the body actually sent (the install's canonical winner), not the caller's.
+          // read is the one of the body actually sent (the canonicalised body actually sent).
           resolvedUnconfirmed = (installed.canonical as { status?: unknown }).status === "completed" && probe.outcome !== undefined &&
             probe.outcome.kind !== "unresolved" && probe.outcome.kind !== "applied";
           if (resolvedUnconfirmed && probe.outcome !== undefined)
@@ -15748,11 +15748,12 @@ export class RunRunner {
           ? this.buildCheckpointPublication(flight) : undefined;
         // Issue #5162 (I1c): the client runs this synchronously right before every transport call of the report (each
         // transient retry, strict-decode resend and deferred dispatch included), so a latch set after the I1 check above
-        // still stops the request. The gate-state variants below carry only gate reports, which I1 covers.
+        // still stops the request. The guard also rides the gate-state variants, so a gate report already in a transient
+        // retry cannot post after a latch.
         const dispatchGuard = (): void => this.assertTerminalOpen(flight);
         const transport = () => checked === "semantic"
-          ? this.client.reportSemanticPlanGateState(runId, stamped, signal)
-          : checked ? this.client.reportPlanCrossCheckGateState(runId, stamped, signal)
+          ? this.client.reportSemanticPlanGateState(runId, stamped, signal, { dispatchGuard })
+          : checked ? this.client.reportPlanCrossCheckGateState(runId, stamped, signal, { dispatchGuard })
           : body === flight.iterationCancellationReport
             ? this.client.reportState(runId, stamped, signal, { iterationCancellation: true, dispatchGuard })
             : handoffReport
@@ -26806,6 +26807,9 @@ export class RunRunner {
         (await this.git.defaultBranchName(barePath)) ||
         "main";
       await this.bootstrapRemediationRestrictions(flight, undefined, undefined, signal);
+      // Issue #5162: a refusal latched during the awaits above (transfer, pin, bootstrap) must not reach capture and
+      // upload; retain the clone and the hold, exactly as the entry check does.
+      if (flight.terminalUnresolved !== undefined) { this.retainUnresolvedTerminal(flight, "custody_settle"); return; }
       const outcome = await this.recovery.captureAndUpload({
         onArchiveAccepted: record => this.archiveAccepted(flight, record),
         onCancellationObserved: () => this.observeCancellation(flight),

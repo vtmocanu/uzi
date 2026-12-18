@@ -3361,15 +3361,18 @@ export class WorkerClient {
   }
 
   /** Checked plan writes never downgrade their immutable generation or gate identity. */
-  async reportPlanCrossCheckGateState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal): Promise<StateAck> {
+  async reportPlanCrossCheckGateState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal,
+    opts?: { dispatchGuard?: () => void }): Promise<StateAck> {
     if (!Number.isSafeInteger(body.claim_generation) || (body.claim_generation ?? 0) <= 0 ||
         !this.serverFeatures.has("gate_revision_v1"))
       throw new Error("checked plan state requires generation and gate_revision_v1");
-    return this.reportStateOnce(runId, `${WORKER_API_PREFIX}/runs/${runId}/state`, body, signal, CROSS_CHECK_RESPONSE_MAX_BYTES);
+    return this.reportStateOnce(runId, `${WORKER_API_PREFIX}/runs/${runId}/state`, body, signal, CROSS_CHECK_RESPONSE_MAX_BYTES,
+      undefined, undefined, undefined, opts?.dispatchGuard);
   }
 
   /** Semantic authority fields never downgrade; advisory observations negotiate separately. */
-  async reportSemanticPlanGateState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal): Promise<StateAck> {
+  async reportSemanticPlanGateState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal,
+    opts?: { dispatchGuard?: () => void }): Promise<StateAck> {
     const frozen: PlanCrossCheckStateRequest = JSON.parse(JSON.stringify(body));
     if (!Number.isSafeInteger(frozen.claim_generation) || (frozen.claim_generation ?? 0) <= 0 ||
         !this.hasFeature("claim_generation_fence") || !this.hasFeature("gate_revision_v1") ||
@@ -3378,7 +3381,7 @@ export class WorkerClient {
         (frozen.status === "awaiting_approval" && !frozen.presentation_id))
       throw new Error("semantic plan state requires exact candidate, generation and gate negotiation");
     const ack = await this.reportStateOnce(runId, `${WORKER_API_PREFIX}/runs/${runId}/state`, frozen, signal,
-      SEMANTIC_GATE_ACK_MAX_BYTES);
+      SEMANTIC_GATE_ACK_MAX_BYTES, undefined, undefined, undefined, opts?.dispatchGuard);
     if (ack.semanticGateMalformed) throw new Error("malformed semantic presentation ACK");
     if (ack.applied && (ack.runId !== runId || ack.status !== frozen.status || ack.staleClaim))
       throw new Error("semantic state ACK does not confirm the requested run and status");
