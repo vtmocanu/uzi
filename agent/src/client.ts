@@ -4377,6 +4377,9 @@ export class WorkerClient {
       } catch (err) {
         // Issue #5162: first, so an outer budget check that throws cannot replace the classification.
         if (err instanceof TerminalAckUnreadableError) throw err;
+        // Likewise an overflowing answer inside the matching scope keeps its malformed_ack class.
+        const ackScope = currentUnjournaledTerminalAckScope();
+        if (isResponseBodyOverflow(err) && ackScope?.runId === runId && ackScope.status === body.status) throw err;
         MaintenanceBudget.current()?.check();
         if (evidence) {
           if (evidence.ambiguous && err instanceof RequestError && err.status === 400)

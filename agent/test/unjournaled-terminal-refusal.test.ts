@@ -14,7 +14,7 @@ import path from "node:path";
 import { setImmediate as barrier } from "node:timers/promises";
 
 import {
-  isTerminalAckUnreadable, RequestError, StateReportUnappliedError, TerminalAckUnreadableError,
+  isResponseBodyOverflow, isTerminalAckUnreadable, RequestError, StateReportUnappliedError, TerminalAckUnreadableError,
   TerminalReportUnresolvedError as ClientTerminalError, WorkerClient, withUnjournaledTerminalAckScope,
 } from "../src/client.js";
 import { MaintenanceBudget } from "../src/maintenance-budget.js";
@@ -611,6 +611,22 @@ describe("issue #5162: an answered but unreadable terminal acknowledgement", () 
       withUnjournaledTerminalAckScope({ runId: RUN, status: "completed" }, () => h.client.reportState(RUN, completedReport))
     ).then(() => undefined, (e: unknown) => e);
     assert.ok(err instanceof TerminalAckUnreadableError, String(err));
+    assert.equal(stateWires(h.wires).length, 1);
+    assert.throws(() => budget.check(), "the budget really is exhausted");
+  });
+
+  it("client contract: an outer budget check that throws cannot replace an overflowing answer's classification", async () => {
+    let t = 0;
+    const budget = new MaintenanceBudget(1000, () => t);
+    // The budget expires in the cleanup after the overflow is detected, so the outer catch meets the overflow after expiry.
+    const huge = new TextEncoder().encode(JSON.stringify({ run: { id: RUN, status: "completed", issue_description: "x".repeat(6 * 1024 * 1024) } }));
+    const h = apiHarness(() => new Response(new ReadableStream({ pull(c) { c.enqueue(huge); }, cancel() { t = 10_000_000; } }, { highWaterMark: 0 }), { status: 200 }),
+      { retrySchedule: [0, 0] });
+    const err = await MaintenanceBudget.run(budget, () =>
+      withUnjournaledTerminalAckScope({ runId: RUN, status: "completed" }, () => h.client.reportState(RUN, completedReport))
+    ).then(() => undefined, (e: unknown) => e);
+    assert.equal(isResponseBodyOverflow(err), true, String(err));
+    assert.deepEqual(classifyThrownTerminalRefusal(err, RUN), { kind: "unresolved", refusal: "malformed_ack" });
     assert.equal(stateWires(h.wires).length, 1);
     assert.throws(() => budget.check(), "the budget really is exhausted");
   });
