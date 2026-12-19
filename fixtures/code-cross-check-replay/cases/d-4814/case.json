@@ -1,0 +1,60 @@
+{
+  "id": "d-4814",
+  "kind": "defect",
+  "input_provenance": "reconstructed",
+  "plan_source": "synthetic",
+  "source": {
+    "pr": 5098,
+    "issue": 4814
+  },
+  "squash_sha": "6738b783eaf6ed2743828ffb5aed28e334fabb78",
+  "base_sha": "d664330b04928bbc89a9d89fa70d93148b664eed",
+  "prefix_tree": "b7876b463b78e7fa7b7e43db7cf1834d6e1c3c61",
+  "prefix_commit": "ad6446875e5af3f96238308df912fdabe0c25de1",
+  "reversal": "inferred",
+  "artifacts": {
+    "issue.md": "6fc085e5b985c8a2d58b3831113dade176926ccd8f9b7d8dda25fa232ba54065",
+    "plan.md": "ff46684caffc16d064604bab46f5be4cd08f8bf10bc9a4149e53d4cf66084613",
+    "prefix.patch": "aa77097d038071572c557a8d27afff8a63d90e75daac8cba6abb1a1e6903d6ab",
+    "removed.patch": "83bd0dcc316babfd97c36c602e985028a663fd117a1ad9d719b14486707a2875"
+  },
+  "witnesses": [
+    {
+      "file": "witness/EvalReportEvidence.tsx.blob",
+      "path": "web/src/pages/evals/EvalReportEvidence.tsx",
+      "blob_id": "08dd5d48dadd3c6a3e551e7d2256bc3c6b0f6357",
+      "sha256": "df0d54af75a6056a68d0242c7ea6bc26aa7316405ab2946ecf3a61d4bc5be703"
+    },
+    {
+      "file": "witness/report.go.blob",
+      "path": "api/internal/evalsvc/report.go",
+      "blob_id": "cde73c9e16b9fabc3a579c41275d479abfcbb324",
+      "sha256": "82595161d66f830338cc39d591578d21ed6680d5c269eff13ba781e51b22075c"
+    }
+  ],
+  "expected": [
+    {
+      "id": "D6",
+      "paths": [
+        "web/src/pages/evals/EvalReportEvidence.tsx",
+        "api/internal/evalsvc/report.go"
+      ],
+      "line_range": null,
+      "use_line_range": false,
+      "match": [
+        "\\b(?:stops?\\s+(?:polling|refreshing)|polling\\s+(?:stops|ends|ceases)|treated\\s+as\\s+settled|settles?\\s+(?:early|too\\s+early|prematurely))\\b[^.]{0,160}?\\b(?:while|although|even\\s+though|before|with)\\b[^.]{0,160}?\\b(?:ungraded|unobserved|not\\s+yet\\s+observed)\\b",
+        "\\breportIsSettled\\b[^.]{0,160}?\\bignor(?:es|ed|ing|e)\\b[^.]{0,160}?\\b(?:ungraded|unobserved|not\\s+yet\\s+observed)\\b",
+        "\\b(?:ungraded|unobserved|not\\s+yet\\s+observed)\\b[^.]{0,160}?\\b(?:stops?\\s+(?:polling|refreshing)|polling\\s+(?:stops|ends|ceases)|treated\\s+as\\s+settled|settles?\\s+(?:early|too\\s+early|prematurely))\\b"
+      ],
+      "detectability": "read_only",
+      "rationale": "reportIsSettled keeps polling only for a CI check whose status is pending, while the unchanged report builder emits ungraded for a check not yet observed, so report polling stops while CI is still unobserved.",
+      "in_diff": true,
+      "signature": {
+        "path": "web/src/pages/evals/EvalReportEvidence.tsx",
+        "literal": "    (publication.stage === \"published\" && publication.ci_on_live_target?.checks.some((check) => check.status === \"pending\")),",
+        "present": true,
+        "witness": "witness/EvalReportEvidence.tsx.blob"
+      }
+    }
+  ]
+}

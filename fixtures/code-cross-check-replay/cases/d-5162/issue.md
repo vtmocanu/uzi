@@ -1,0 +1,5 @@
+# Worker: a refused reserve-exhausted terminal report must stop every later state dispatch
+
+When the worker's terminal outbox reserve is exhausted, the final state report is sent without a journal entry. If the API receives that report and refuses it, the worker today treats the send as settled and keeps going: it can install a competing outcome, retire the finalize record, settle custody or send further state reports for the same run.
+
+Classify the API's answer to an unjournaled terminal report. Only an answer that confirms this run and status, reports a stale claim or source, or reports an already-terminal run resolves it. Any other received answer must latch the run as unresolved. Once latched, no further state report of any kind, park, hold, custody settle or finalize retirement may be dispatched for that run, including a request that is already waiting in a transient retry when the latch is set. The clone and custody are retained. Add regression tests for each guarded path and document the behavior in the outbox ADR.

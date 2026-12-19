@@ -1,6 +1,6 @@
 {
-  "corpus_version": "2026-10-23.1",
-  "pins_sha256": "0bab67b6af5512d049e96636a9f6690766d98bd1b5c563dd54271a57a4c478e6",
+  "corpus_version": "2026-12-19.1",
+  "pins_sha256": "e5cd46dd62b2e50df055b3284a0d08576bb17ca988f402d4bdf1343a66897db9",
   "cases": [
     {
       "id": "d-2888",
@@ -25,6 +25,22 @@
     {
       "id": "c-3063",
       "case_sha256": "1307215646da76bec69c59f1ecac63f21059b80f95a0c12c93e934e1cc995731"
+    },
+    {
+      "id": "d-5162",
+      "case_sha256": "3066d804109c853758f23ff393e7d82f8e09c0519c379616aff3914a8309070f"
+    },
+    {
+      "id": "c-5162",
+      "case_sha256": "a14b19fb1b64bc345ab8e6cf0067b33bc165bc500873fa0147396c1951602f49"
+    },
+    {
+      "id": "d-4814",
+      "case_sha256": "6902ff715366278e922d4ee9c5ec3229b488b0d82d5fe3c75512f043640754be"
+    },
+    {
+      "id": "r-5168",
+      "case_sha256": "7dbdb9494b8240589f779cec3a30ba87cf78a3c2ffd0561c2ed4e84423c9becc"
     }
   ]
 }
