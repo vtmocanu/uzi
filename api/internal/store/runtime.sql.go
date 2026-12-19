@@ -29606,7 +29606,7 @@ type SetRunAwaitingFollowupParams struct {
 }
 
 // Issue #5205 planning-wall proof: this writer records the planning-wall session proof exactly
-// like SetRunAwaitingInput. An interactive Claude task is planless, can be wall-parked and
+// like SetRunAwaitingInput (the proof CASE only; its status fences differ, see ADR-5205). An interactive Claude task is planless, can be wall-parked and
 // extended, and its follow-up park report can be the first explicit save of the session id at
 // the current claim generation when the best-effort running save was lost.
 // PRD #517 M2/M3: the interactive-task park. On signal_done an interactive task run

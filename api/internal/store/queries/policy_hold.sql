@@ -1,5 +1,6 @@
 -- name: ApplyPolicyHold :one
--- Issue #5205 audit: Codex only (non-interactive, harness codex in the Go guard and the SQL). The
+-- Issue #5205 audit: Codex only (non-interactive, harness codex in the Go guard, the eligibility
+-- check in ReportPolicyHold in workersvc/policy_hold.go, and in the SQL). The
 -- planning-wall marker is stamped only for Claude runs, so no marked row reaches this writer.
 -- Caller holds the worker/run mutation fence and has reconciled the recorded identity.
 WITH held AS (

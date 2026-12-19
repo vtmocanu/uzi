@@ -1053,6 +1053,8 @@ func (f *gateFix) followupWallFixture(t *testing.T) (uuid.UUID, *ClaimPayload) {
 	t.Helper()
 	f.liveWorker()
 	id := f.newRun("issue")
+	// auto_approve=true and dispatched_at=now() are the production task shape (task.sql); ClaimRun
+	// offers a queued task only once dispatched_at is set.
 	f.exec(`UPDATE runs SET kind='task', issue_iid=NULL, branch='uzi/interactive-test', interactive=true,
 	        auto_approve=true, dispatched_at=now() WHERE id=$1`, id)
 	initial := f.obReport(t, id, StateRequest{State: "running", ClaimGeneration: i64(1)})
@@ -1157,6 +1159,37 @@ func TestPlanningWallFollowupParkProofLiveDB(t *testing.T) {
 		after := f.planningWallRow(t, id)
 		if after.Status != "awaiting_followup" || after.SessionID.String != session {
 			t.Fatalf("store park: status=%q session=%v", after.Status, after.SessionID)
+		}
+		requireNoPlanningWallSessionProof(t, after)
+	})
+
+	// Direct store call: SetState rejects a stale report generation in Go before the query runs, so
+	// this pins the `= runs.claim_generation` clause of the proof CASE on its own. The marker (1) is
+	// below the claim generation (2) and the report generation (3) exceeds both, so only the equality
+	// clause can refuse the proof.
+	t.Run("store_generation_not_claim_generation_no_proof", func(t *testing.T) {
+		f := newGateFix(t, 3)
+		f.liveWorker()
+		id := f.newRun("issue")
+		f.exec(`UPDATE runs SET kind='task', issue_iid=NULL, branch='uzi/interactive-test', interactive=true,
+		        planning_wall_generation = 1, claim_generation = 2 WHERE id=$1`, id)
+		before := f.planningWallRow(t, id)
+		if !before.PlanningWallGeneration.Valid || before.PlanningWallGeneration.Int64 != 1 || before.ClaimGeneration != 2 {
+			t.Fatalf("premise: marker=%v claim_generation=%d, want 1 and 2", before.PlanningWallGeneration, before.ClaimGeneration)
+		}
+		requireNoPlanningWallSessionProof(t, before)
+		reported := before.ClaimGeneration + 1
+		rows, err := f.q.SetRunAwaitingFollowup(f.ctx, store.SetRunAwaitingFollowupParams{
+			ID: id, WorkerID: pgconv.UUID(f.wkr.ID),
+			SessionID:               pgconv.TextOrNull(session),
+			SessionReportGeneration: pgconv.Int8Ptr(&reported),
+		})
+		if err != nil || rows != 1 {
+			t.Fatalf("SetRunAwaitingFollowup: rows=%d err=%v, want 1 row", rows, err)
+		}
+		after := f.planningWallRow(t, id)
+		if after.Status != "awaiting_followup" || after.SessionID.String != session {
+			t.Fatalf("store park: status=%q session=%v, want awaiting_followup/%q", after.Status, after.SessionID, session)
 		}
 		requireNoPlanningWallSessionProof(t, after)
 	})
