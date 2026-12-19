@@ -1809,7 +1809,7 @@ backup schemas and verification before model execution remain unchanged.
 
 ## Amendment (2026-11-01, #3727 C2): local thin proof still grants nothing; a pinned closure is a separate API proof
 
-**Status**: Implemented by C2 of [PRD #2506](../prds/2506-prerequisite-closure.md).
+**Status**: Implemented by C2 of [PRD #2506](../prds/done/2506-prerequisite-closure.md).
 
 The local-proof rule is unchanged: a verified thin bundle with locally available prerequisites permits local adoption and model execution, but that local proof never releases custody. C2 adds a different route that does not rest on the worker's local proof at all: the API releases a thin archive FINAL only after its own fresh listing confirms the pinned closure ([ADR-1296](1296-durable-run-recovery.md), 2026-11-01 amendment). The worker's cached default-branch tip and merge bases remain unproven for public availability.
 

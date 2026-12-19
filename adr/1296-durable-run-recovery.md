@@ -849,7 +849,7 @@ The #4609 queue-latency investigation, which records no decision, is in
 
 ## Amendment (2026-11-01, #3727 C2): D5 thin archive FINAL on a pinned prerequisite closure
 
-**Status**: Implemented by C2 of [PRD #2506](../prds/2506-prerequisite-closure.md); builds on the pin lifecycle in [ADR-3591](3591-prerequisite-closure.md). The parent #2506 stays open (C3, E5 and parent acceptance).
+**Status**: Implemented by C2 of [PRD #2506](../prds/done/2506-prerequisite-closure.md); builds on the pin lifecycle in [ADR-3591](3591-prerequisite-closure.md). The parent #2506 stays open (C3, E5 and parent acceptance).
 
 D5's refusal of a thin archive FINAL is narrowed, not removed. For an inventory-guarded **archive** FINAL only, a capture that lists prerequisites may release its hold when the API proves, at release time, that the capture's closure is pinned: the closure row is bound to the exact capture and hold, its checksum and prerequisites match the capture, no absence is recorded, and one fresh listing of `refs/uzi-prereq/<capture-id>` on GitHub.com shows the recorded tip. The hold then records `release_evidence = prerequisite_closure` with a `final_closure_id`. Without a positive listing the hold stays open: a recorded absence is refused as `prerequisite_pin_missing`, a different tip as `prerequisite_pin_foreign` (409), and an unlistable pin, timeout or limiter refusal as `prerequisite_pin_unavailable` (503). The proof is archive-only; it adds nothing for publication, held-publication or empty-inventory dispositions, and the server still does not parse bundle bytes (T1-T5 of ADR-3591 are unchanged).
 

@@ -97,7 +97,7 @@ This narrowly amends [ADR-1296](1296-durable-run-recovery.md); it does not close
 
 ## Amendment (2026-11-01, #3727 C2): option A's release shares the guard and the evidence CHECK
 
-**Status**: Implemented by C2 of [PRD #2506](../prds/2506-prerequisite-closure.md); option D's behavior is unchanged.
+**Status**: Implemented by C2 of [PRD #2506](../prds/done/2506-prerequisite-closure.md); option D's behavior is unchanged.
 
 Option A's thin archive FINAL on a pinned prerequisite closure ([ADR-1296](1296-durable-run-recovery.md), 2026-11-01 amendment) is a different proof from `merged_predecessor_discard` and does not widen it. It rebuilds the same `recovery_inventory_hold_guard` function and the `release_evidence` CHECK this ADR also touches, adding a `prerequisite_closure` value and a `final_closure_id` that the guard preserves with the rest of the FINAL columns. The merged-predecessor binding branch is carried forward from its live body, not rewritten. The closure proof is archive-only, and a closure-released hold remains not history-safe for forge placement.
 

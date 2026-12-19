@@ -622,7 +622,7 @@ remain excluded.
 
 **Status**: Implemented in API/store at `991df8b3`; exact-head CI/lander
 acceptance remains pending. This is C1a of
-[PRD-2506](../prds/2506-prerequisite-closure.md#c1a-execution-and-evidence-2026-10-28-child-3590),
+[PRD-2506](../prds/done/2506-prerequisite-closure.md#c1a-execution-and-evidence-2026-10-28-child-3590),
 not completion of #2506 or prerequisite-closure release.
 
 ### The invariant
@@ -679,7 +679,7 @@ remain separate work.
 
 ## Amendment (2026-11-01, #3727 C2): guarded retention releases a thin archive on a pinned closure
 
-**Status**: Implemented by C2 of [PRD #2506](../prds/2506-prerequisite-closure.md).
+**Status**: Implemented by C2 of [PRD #2506](../prds/done/2506-prerequisite-closure.md).
 
 The prerequisite-free requirement for a guarded archive FINAL gains one exact exception: the capture lists prerequisites, is bound and unexpired, and its closure is pinned and re-listed by the API at release time ([ADR-1296](1296-durable-run-recovery.md), 2026-11-01 amendment). The database guard `recovery_inventory_hold_guard` gains a branch that requires such a pinned, absence-free closure whose checksum and prerequisites match the capture, and the release-evidence CHECK admits `prerequisite_closure` only together with `final_closure_id`. The C1a available-capture UPDATE entry rule is unchanged. The proof is archive-only; retention of unpublished sources, pins and journals otherwise follows the existing rules.
 

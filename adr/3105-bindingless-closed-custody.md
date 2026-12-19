@@ -95,7 +95,7 @@ reconciliation to [#2494](https://github.com/vtmocanu/uzi/issues/2494) is unchan
 Producer enablement is excluded. Owner pin visibility and restore guidance remain
 [#3728](https://github.com/vtmocanu/uzi/issues/3728); self-contained archive send
 ordering remains [#3754](https://github.com/vtmocanu/uzi/issues/3754). The parent
-[prerequisite-closure PRD](../prds/2506-prerequisite-closure.md) is not completed
+[prerequisite-closure PRD](../prds/done/2506-prerequisite-closure.md) is not completed
 by this issue.
 
 The isolated regression and mutation proofs were executed at runtime/test revision

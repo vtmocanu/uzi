@@ -1011,7 +1011,7 @@ upload/manifest/state/locking behavior. They are not a new live forge probe.
 The combined released-custody proof is described under
 [Releasing custody on a pinned closure](#releasing-custody-on-a-pinned-closure).
 
-The separate [local E5 owner measurement](../prds/2506-prerequisite-closure.md#c3-local-e5-measurement-2026-11-01-3728)
+The separate [local E5 owner measurement](../prds/done/2506-prerequisite-closure.md#c3-local-e5-measurement-2026-11-01-3728)
 used owned native HTTP Git transport and full 2,405-commit input history, with a
 tiny generated 26-byte source file: 507 archive bytes, 97,835,961 native
 upload-pack response-body bytes and a 13.915937-second export-through-import

@@ -1,6 +1,8 @@
 # PRD #2506 (option A): a pinned prerequisite closure lets a thin guarded capture release custody
 
 **Issue:** #2506 (option A only). Delivery under this PRD is **non-closing**: every PR uses `Refs #2506` and closes only its own child issue. #2506 stays open until the whole acceptance below is met. Option D shipped separately (ADR-2506) and does not complete this.
+**Completed (2026-12-19):** #2506 closed as completed on production evidence. All children landed (C1a #3601, C1b #3655, C2 #3748, C3 #3778) and the #3803 combined large-history proof landed in #3821. The two-week hosted E6 observation (issue comment of 2026-11-17) recorded 34 holds released automatically with `prerequisite_closure` evidence in its window, no cleanup-exhausted pins and no removal blockers; holds tied to refused closures were discarded (33), released (11) or still open on two explained runs (4). The sections below are the historical record.
+
 **Current execution (2026-11-02):** C1a [#3601](https://github.com/vtmocanu/uzi/pull/3601), C1b [#3655](https://github.com/vtmocanu/uzi/pull/3655), C2 [#3748](https://github.com/vtmocanu/uzi/pull/3748) and C3 [#3778](https://github.com/vtmocanu/uzi/pull/3778) are merged, with exact-head child CI/lander acceptance recorded below. E5 is the scoped local full-history measurement, not a production release. The first two [parent goals](#acceptance-assessment-after-the-child-merges-2026-11-02) are met by the #3803 combined large-history release/native-prune/restore proof (landed in [#3821](https://github.com/vtmocanu/uzi/pull/3821); see "#3803 landing"). E6 remains two weeks of hosted post-roll reporting only; no release or operator observation is claimed or authorized by this update. The parent stays active and non-closing. Earlier worker-handoff records remain historical, not the current landing status.
 
 **Historical design status:** DRAFT, revision 18 (2026-10-28), approved C1a/C1b split and review folds, pending exact-text final review. C1a and C1b are API-only; no filing or dispatch follows from this draft. Based on the exact revision-11 artifact (SHA256 `2205e1146950263b2aa90f35863cadec3f3debfbd350590b9e65bd560a9640ec`, whose header still said revision 10). The earlier paired architecture reviews and owner decisions remain the design history; this new evidence fold requires recov6 review and is not filing, dispatch or implementation approval. **E2 ran on GitHub on 2026-10-27 and returned FINDING (one measured workflow-scope refusal, zero probe malfunctions), conclusive for the tested production credential class.** The anchor strategy is feasible in that tested case; other forges and protected/ruleset configurations remain unverified. Existing source line anchors are historical at `91647464c02bd12ae30d4fce6aa656f2245e88e1`, not refreshed line numbers for current main. The new E2 section states the exact observed scope and remaining gates.
@@ -623,8 +625,8 @@ they do not assert that hosted checks were available at that earlier time.
 - [x] C2 thin FINAL release, feature/worker advertisement, permission/replay/reconciliation and real freeze-path authority acceptance. Landed in [#3748](https://github.com/vtmocanu/uzi/pull/3748), merge `a07f813708ced206cd7b8c3f9d09e259b2fff64b`; final head `b6672fc5c50d7f3799936829e9ed286d3999f8ec`, [CI run 41316452742](https://github.com/vtmocanu/uzi/actions/runs/41316452742). The landing record below supersedes the historical worker-handoff gaps, not the open combined parent goals.
 - [x] C3 owner/web/CLI pin visibility and E5 restore-time acceptance. Landed in [#3778](https://github.com/vtmocanu/uzi/pull/3778), merge `11b072e83c123ae209485901d1c2298ee461a253`; final head `d26ff555a78b12e77157cdde75c2e45a691ea4e3`, [CI run 41422943989](https://github.com/vtmocanu/uzi/actions/runs/41422943989). E5 remains the explicitly scoped local full-history owner workflow recorded below, not a hosted release measurement.
 - [x] #3803 combined large-history proof (released capture through pin, FINAL, native prune and owner restore; refusal before preparation). Landed in [#3821](https://github.com/vtmocanu/uzi/pull/3821), merge `861068032794551922a2ec5587ec1ca81a1f2b1c`; final head `347dcd36560b3c7af12bf089e856e57c3b22b32b`, [CI run 41502176074](https://github.com/vtmocanu/uzi/actions/runs/41502176074). See "#3803 landing" below.
-- [ ] E6 two weeks of hosted post-roll counts and growth, including unresolved/exhausted pins and removal blockers (reporting only, not a closure gate).
-- [ ] Parent release/acceptance: all child acceptance and remaining end-to-end/rollout criteria below.
+- [x] E6 two weeks of hosted post-roll counts and growth, including unresolved/exhausted pins and removal blockers (reporting only, not a closure gate).
+- [x] Parent release/acceptance: all child acceptance and remaining end-to-end/rollout criteria below.
 
 **Hosted timing at landing.** The advisory report for CI run 41182433894
 compared execution steps with a five-sample main median: store-it 2,794s
@@ -653,7 +655,7 @@ setup dependencies.
 | M4 at `db652da5` | `gate-log.8pCKA2` EXIT 0: 71 top-level PASS, 13 LiveDB PASS, zero SKIP/race; focused six-package build/vet. TestRecoveryPrerequisiteClosureUploadIntegrityLiveDB and TestRecoveryPrerequisiteClosurePinnedThinFinalLiveDB preserve immutable upload/continued thin FINAL refusal. TestPrerequisiteUploadKicksBrokerOnceLiveDB covers ACK/lost-ACK/request-cancelled committed kicks. A survived early cancellation mutant was repaired and killed; it was not counted as a red. |
 
 Additional exact test names and limits are recorded in
-[ADR-3591](../adr/3591-prerequisite-closure.md#local-evidence-and-remaining-acceptance).
+[ADR-3591](../../adr/3591-prerequisite-closure.md#local-evidence-and-remaining-acceptance).
 Local command times include varying compile/cache/fixture costs; they are not
 comparable before/after hosted job or critical-path measurements. No new live
 forge probe was run. E2 remains the previously recorded tested GitHub case.
@@ -673,7 +675,7 @@ one-hour backoff. O10 accepts unbounded unresolved/leaked pins/tombstones;
 active cap 256 does not bound them. Knob-off contains incoming S0 only;
 connectivity repair preserves binding/diagnostics and cannot reset a ceiling.
 No manual delete, DB override, owner shortcut or purge authorization is
-introduced. See the [operator runbook](../docs/run-recovery.md#operating-an-o10-backlog).
+introduced. See the [operator runbook](../../docs/run-recovery.md#operating-an-o10-backlog).
 
 **Every-checkbox disposition.** The four original parent goals remain open:
 (1) custody release is C2; (2) local restore-after-pin is demonstrated but
@@ -915,7 +917,7 @@ the ADR amendments dated 2026-11-01.
 
 - **Depends on:** C1b (states). Parallel with C2 only with disjoint file ownership.
 - **Scope and evidence:** owner DTO, fixtures, web and CLI (`cellText`), `pin_lost` and `pin_cleanup_exhausted` visibility, restore commands, `docs/cli.md`; E5 measured.
-- **Local completion (#3728, 2026-11-01; landing updated 2026-11-02):** M1–M3 were implemented/reviewed at `60c71323`; M4 guide/product checks passed on `287b04b9` after reviewed documentation at `10ff078c` and a reviewed fixture repair. C3 has since landed in #3778 with the exact-head acceptance below; parent release remains open. Owner projection is advisory persisted history with eight states and independent absence/cleanup flags, not a fresh probe or release/cleanup authority. The [owner restore guide](../docs/run-recovery.md#restoring-with-a-confirmed-pin) uses existing export, a UUID-derived ref and full-tip comparison before native verify/import. E6 remains an unperformed post-roll observation.
+- **Local completion (#3728, 2026-11-01; landing updated 2026-11-02):** M1–M3 were implemented/reviewed at `60c71323`; M4 guide/product checks passed on `287b04b9` after reviewed documentation at `10ff078c` and a reviewed fixture repair. C3 has since landed in #3778 with the exact-head acceptance below; parent release remains open. Owner projection is advisory persisted history with eight states and independent absence/cleanup flags, not a fresh probe or release/cleanup authority. The [owner restore guide](../../docs/run-recovery.md#restoring-with-a-confirmed-pin) uses existing export, a UUID-derived ref and full-tip comparison before native verify/import. E6 remains an unperformed post-roll observation.
 
 #### C3 local E5 measurement (2026-11-01, #3728)
 
