@@ -25243,15 +25243,19 @@ describe("Codex overflow scheduling M1", () => {
     } finally { c.abort(); }
   }
   // A predicate wrapper that records whether a 10 s real-time escape hatch ever fired.
+  // release() makes the predicate hold at once, so cleanup can end a still-polling ready().
   function bounded(p: () => boolean) {
     const escapeAt = process.hrtime.bigint() + 10_000n * 1_000_000n;
     let escaped = false;
+    let released = false;
     return {
       predicate: () => {
+        if (released) return true;
         if (process.hrtime.bigint() >= escapeAt) { escaped = true; return true; }
         return p();
       },
       escaped: () => escaped,
+      release: () => { released = true; },
     };
   }
   for (const mode of ["initial", "resumed", "ACK"] as const) it(`Codex oversized ${mode} wall rearms then parks`, async t => {
@@ -25518,10 +25522,11 @@ describe("Codex overflow scheduling M1", () => {
     rig.transport.push(threadStarted());
     const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(makeCtx().ctx);
     let failed = false;
+    const b = bounded(() => rig.transport.turnStartCount === 1);
+    let outcome: Promise<unknown> = Promise.resolve();
     try {
-      const b = bounded(() => rig.transport.turnStartCount === 1);
       let readyDone = false;
-      const outcome = ready(b.predicate, running, { budgetMs: 60_000 }).then(() => "resolved" as unknown, e => e as unknown).finally(() => { readyDone = true; });
+      outcome = ready(b.predicate, running, { budgetMs: 60_000 }).then(() => "resolved" as unknown, e => e as unknown).finally(() => { readyDone = true; });
       assert.ok(await joinBounded([running]), "M1 sentinel run did not settle after its launch failure");
       const runError = await running.then(() => undefined, e => e as unknown);
       for (let i = 0; i < 3 && !readyDone; i++) await tick();
@@ -25535,7 +25540,8 @@ describe("Codex overflow scheduling M1", () => {
       throw e;
     } finally {
       rig.transport.push(signalDone()).push(turnCompleted());
-      const joined = await joinBounded([running]);
+      b.release();
+      const joined = await joinBounded([running, outcome]);
       if (!failed) assert.ok(joined, "M1 rig run did not settle after cleanup");
     }
   });
@@ -25545,8 +25551,8 @@ describe("Codex overflow scheduling M1", () => {
     const running = new Promise<string>(resolve => { resolveRun = resolve; });
     let failed = false;
     let outcome: Promise<unknown> = Promise.resolve();
+    const b = bounded(() => false);
     try {
-      const b = bounded(() => false);
       let readyDone = false;
       outcome = ready(b.predicate, running, { budgetMs: 60_000 }).then(() => "resolved" as unknown, e => e as unknown).finally(() => { readyDone = true; });
       for (let i = 0; i < 5; i++) await tick();
@@ -25563,6 +25569,7 @@ describe("Codex overflow scheduling M1", () => {
       throw e;
     } finally {
       resolveRun("cleanup");
+      b.release();
       const joined = await joinBounded([outcome]);
       if (!failed) assert.ok(joined, "M1 readiness did not settle after cleanup");
     }
