@@ -94,8 +94,9 @@ Hunks removed from the squash to build each prefix (`removed.patch` is the exact
   each retry, strict-decode fallback and deferred attempt admitted before the latch. A gate report posting
   after the latch is a possible consequence, not an established production path: it needs a terminal
   producer that latches the flight while the gate report's lifecycle signal is still live, and this
-  corpus does not establish one. A finding that describes only that consequence still matches the
-  existing D5 entries. `runner.ts` (about 2.3 MB) exceeds the 1 MiB
+  corpus does not establish one. A finding that describes only that consequence can still match the
+  unchanged D5 entries when it names the gate-state, semantic or checked variant and the word "latch"
+  ("latched" and a bare "gate report" do not match). `runner.ts` (about 2.3 MB) exceeds the 1 MiB
   witness cap, so the witness is `agent/src/client.ts`: its signature line is base code while the defect
   site is in the diff.
 - D6 (d-4814): read-only; `reportIsSettled` in `web/src/pages/evals/EvalReportEvidence.tsx` keeps polling

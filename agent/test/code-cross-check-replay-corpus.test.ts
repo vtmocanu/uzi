@@ -206,9 +206,12 @@ describe("committed replay corpus (#5226 cases, hermetic)", () => {
     const restored = added(c.removedPatch);
     assert.ok(restored.some((l) => l.includes("can look settled")));
     assert.ok(restored.some((l) => l.includes("#5100 tracks exposing")));
-    const prefix = c.prefixPatch.toString("utf8");
-    for (const leak of ["can look settled", "first matching observation", "#5100"]) {
-      assert.equal(prefix.includes(leak), false, leak);
+    // Every checker input (the diff, the issue and the plan) stays free of the note's diagnosis.
+    const inputs = { diff: c.inputs.diff, issueTitle: c.inputs.issueTitle, issueBody: c.inputs.issueBody, plan: c.inputs.plan };
+    for (const [name, text] of Object.entries(inputs)) {
+      for (const leak of ["can look settled", "first matching observation", "without a retry reason", "#5100"]) {
+        assert.equal(text.includes(leak), false, `${name}: ${leak}`);
+      }
     }
   });
 
