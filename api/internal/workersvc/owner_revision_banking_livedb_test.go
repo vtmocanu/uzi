@@ -59,10 +59,15 @@ func (a obRow) equal(b obRow) bool {
 	return a.status == b.status && sameQuestion && a.since.Equal(b.since) && a.updated.Equal(b.updated) && a.paused == b.paused && a.gate == b.gate
 }
 
+// obRead reads the run row. The read is bounded like obXactStart's, so a stalled pool acquisition or
+// query while a writer is parked fails the test and reaches the race cleanup that releases it, instead
+// of waiting for the package timeout.
 func (f *gateFix) obRead(t *testing.T, id uuid.UUID) obRow {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(f.ctx, 30*time.Second)
+	defer cancel()
 	var r obRow
-	if err := f.pool.QueryRow(f.ctx, `SELECT status, open_question_id, status_since, updated_at, budget_paused_seconds, gate_revision
+	if err := f.pool.QueryRow(ctx, `SELECT status, open_question_id, status_since, updated_at, budget_paused_seconds, gate_revision
 	      FROM runs WHERE id = $1`, id).Scan(&r.status, &r.question, &r.since, &r.updated, &r.paused, &r.gate); err != nil {
 		t.Fatalf("read run: %v", err)
 	}
