@@ -378,6 +378,30 @@ test("raw records go to an owner-only file; stdout carries ids, counts and pins 
   assert.deepEqual(leaked.lines, ['{"error":"records_invalid"}']);
 });
 
+test("score accepts --adjudications followed by --profile revised and applies the adjudication", async () => {
+  const r = await cli(replayArgs(["--authorize-real-model-calls"]), { checkers: { claude: checker(completes()) } });
+  assert.equal(r.code, 0);
+  const { records_file } = JSON.parse(r.errLines[0]!) as { records_file: string };
+  type Scored = { profile: string; groups: Array<{ unmatched_findings: number; control_findings: number; unadjudicated_findings: number; adjudicated_findings?: number; verified_false_positives?: number }> };
+  const parse = (line: string | undefined): Scored => JSON.parse(line!) as Scored;
+  const plain = await cli(["score", records_file, "--profile", "revised"], { profile: undefined });
+  assert.equal(plain.code, 0);
+  const before = parse(plain.lines[0]).groups.find((g) => g.control_findings === 1)!;
+  assert.equal(before.adjudicated_findings, undefined);
+  assert.equal(before.unadjudicated_findings, 1);
+
+  const adjFile = path.join(tc.root, "adjudications-revised.json");
+  await fs.writeFile(adjFile, JSON.stringify([{ record_key: `${tc.controlId}/claude/1`, finding_id: "F1", verdict: "false_positive" }]));
+  const scored = await cli(["score", records_file, "--adjudications", adjFile, "--profile", "revised"], { profile: undefined });
+  assert.equal(scored.code, 0);
+  const agg = parse(scored.lines[0]);
+  assert.equal(agg.profile, "revised");
+  const after = agg.groups.find((g) => g.control_findings === 1)!;
+  assert.equal(after.adjudicated_findings, 1);
+  assert.equal(after.verified_false_positives, 1);
+  assert.equal(after.unadjudicated_findings, 0);
+});
+
 test("a mid-run failure still reports the partial records file", async () => {
   const r = await cli(replayArgs(["--authorize-real-model-calls"]), {
     materialize: async () => { throw new Error("disk exploded"); },

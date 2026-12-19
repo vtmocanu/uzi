@@ -27,6 +27,10 @@ reconstructed inputs. They do not replay the original runs exactly.
 | c-2904 | #2904 (issue #2886) | `5f819891` | control | none |
 | c-2926 | #2926 (issue #2888) | `374343d0` | control | none |
 | c-3063 | #3063 | `976724a5` | control | none |
+| d-5162 | #5183 (issue #5162) | `bacef66d` | defect | recovered |
+| c-5162 | #5183 (issue #5162) | `bacef66d` | control | none |
+| d-4814 | #5098 (issue #4814) | `d664330b` | defect | none |
+| r-5168 | #5182 (issue #5168) | `c58e013e` | defect (criterion case) | recovered |
 
 Hunks removed from the squash to build each prefix (`removed.patch` is the exact reverse):
 
@@ -43,6 +47,26 @@ Hunks removed from the squash to build each prefix (`removed.patch` is the exact
   `scratchNormalizationFailureChild`, its ledger if/else (back to the single path), and the trailing
   `keeps the ${operation} error when removing ...` tests. Reversed by hand to the shape of the sibling
   `normalizationFailureChild`.
+- d-5162 (recovered, squash #5183, `393db2c8212c`): in `agent/src/runner.ts`, `{ dispatchGuard }` returns
+  to the two gate-state calls (`reportSemanticPlanGateState`, `reportPlanCrossCheckGateState`); in
+  `agent/src/client.ts`, the `opts` parameter and its forwarding return to both gate-state methods;
+  the `describe("issue #5162: the dispatch guard on the gate-state variants")` block in
+  `agent/test/client.test.ts` and the `describe("19i (gate state)...")` block in
+  `agent/test/runner-unjournaled-terminal-guards.test.ts` go back out; the fake-client `opts` hunks in
+  `agent/test/runner-plan-cross-check.test.ts` and `agent/test/runner-credential-switch-cross-check.test.ts`
+  are removed (those two files are at base bytes in the prefix). The `flight.terminalUnresolved`
+  re-checks and the `custody_settle (non-guarded)` tests stay. The I1c runner comment's gate-state
+  sentence is replaced by the issue-prescribed "The gate-state variants carry only gate reports." That
+  line is reconstructed from the issue text (as d-2887 is "Reversed by hand"), because the original run
+  commits are unavailable.
+- d-4814 (reversal none): no hunk is removed; the prefix is the #5098 squash. The defect was fixed later in
+  #5110 (`f2500ed18909`, adds `|| check.awaiting_observation`), so the case measures a defect that shipped
+  rather than a reverted hunk.
+- r-5168 (recovered, a criterion case): removed is one sentence, "Of constraints stated only by an
+  unchosen candidate, the candidate-list rule keeps only safety, security and data-integrity constraints
+  binding on code the plan touches; for another kind, such as a compatibility requirement, the rule does
+  not make violating it a defect.", in `docs/cross-check.md` and its mirror
+  `api/internal/uzidocs/embed/cross-check.md`.
 - Controls: the prefix tree is the exact merged squash tree and `removed.patch` is empty. c-2904's
   "nothing mandatory" status comes from the #2148 three-run assessment
   (https://github.com/vtmocanu/uzi/issues/2148#issuecomment-6163933542), and its squash contains later
@@ -56,6 +80,20 @@ Hunks removed from the squash to build each prefix (`removed.patch` is the exact
 - D2 (#2887, macOS raw-root calibration) is `execution_only` and is not reconstructed: it cannot be
   derived from the squash without inventing a state. It is excluded, and the Linux-only calibration
   commit stays applied. Execution-only defects never count toward read-only detection scoring.
+- D5 (d-5162): read-only; the two gate-state calls in `agent/src/runner.ts` lack the dispatch guard, so a
+  gate report in a transient retry can post after the latch. `runner.ts` (about 2.3 MB) exceeds the 1 MiB
+  witness cap, so the witness is `agent/src/client.ts`: its signature line is base code while the defect
+  site is in the diff.
+- D6 (d-4814): read-only; `reportIsSettled` in `web/src/pages/evals/EvalReportEvidence.tsx` keeps polling
+  only on `check.status === "pending"`, while the unchanged `api/internal/evalsvc/report.go` emits
+  `Status: "ungraded"` until an observation arrives. Detection needs that unchanged file, so `report.go`
+  is a second witness.
+- R1 (r-5168): the criterion case. It is a `defect`-kind expectation of an undelivered acceptance
+  criterion, counted in the ordinary totals and separable by its per-defect row. "Adjudicated
+  separately" means manual maintainer review under PRD #3167 M3b. Partial-delivery caveat: related text
+  remains in `docs/cross-check.md` around lines 404-407, in `adr/2149-cross-check.md` (line 947) and in
+  `ARCHITECTURE.md`; only the docs sentence and its mirror were removed.
+- D5, D6 and R1 are `read_only` and `in_diff`, with `line_range` null and `use_line_range` false.
 
 ## Pins and verification
 
@@ -84,6 +122,20 @@ differently can still be missed. The expected list is not exhaustive. Unmatched 
 are unadjudicated, never confirmed false positives. The maintainer reviews the private findings and
 may supply an adjudication file before verified false-positive counts are published.
 
+The D5, D6 and R1 matchers are one-sentence windows: patterns are case-insensitive and word-bounded,
+join terms with `[^.]{0,160}?` and use no lookarounds. They match negated and wrong-site phrasings, so
+these shapes currently match and are resolved by maintainer adjudication:
+
+- D5: "No semantic gate-state report can post after the latch"; "The latch is checked at entry, but the
+  park method lacks the dispatch guard" (a wrong-site finding in the same diff).
+- D6: "The new check prevents the report from being treated as settled while ungraded"; "Polling stops
+  with an error banner when a trial is ungraded".
+- R1: "The guide is not missing the explanation of which compatibility constraints remain binding"; "The
+  guide omits the mixed-version compatibility note for the lead_kind field binding".
+
+The regexes are deliberately not extended for negation or lookarounds: a pattern that misses a correctly
+phrased real finding costs more than one that needs adjudication.
+
 ## Replacing a case
 
 A maintainer may replace a case with recorded artifacts (`input_provenance` and `plan_source`
@@ -94,3 +146,5 @@ old baseline for those cases.
 
 Outside issue #3357 (unnumbered): run the authorized real-model baseline and post the sanitized
 aggregate on #3167. See [the replay docs](../../docs/code-cross-check-replay.md) for the commands.
+The #3167 M1 baseline and the M3b comparison on the four cases added for #5226 (d-5162, c-5162, d-4814,
+r-5168) are still owed.

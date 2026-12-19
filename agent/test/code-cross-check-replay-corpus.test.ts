@@ -9,8 +9,8 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  CORPUS_DIR, CORPUS_MANIFEST_SHA256, findingMatches, loadReplayCorpus, replayGit, verifyCasePins,
-  type ReplayCase, type ReplayCorpus,
+  CORPUS_DIR, CORPUS_MANIFEST_SHA256, findingMatches, loadReplayCorpus, replayGit, scoreReplays, verifyCasePins,
+  type ReplayCase, type ReplayCorpus, type ReplayRecord,
 } from "../src/code-cross-check-replay.js";
 import type { CodeFinding } from "../src/code-cross-check-contract.js";
 
@@ -214,8 +214,9 @@ describe("committed replay corpus (#5226 cases, hermetic)", () => {
 });
 
 // Positives (every pattern entry is hit by at least one), negatives the plain patterns reject, and
-// known false-match shapes the README names under "Scoring limits" (maintainer adjudication resolves
-// them; the patterns are deliberately not extended for negation).
+// known false-match shapes: findings that match today although they do not describe the defect. The
+// README's "Scoring limits" section names these shapes; maintainer adjudication resolves them, and the
+// patterns are deliberately not extended for negation or context.
 const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: string[]; negatives: string[]; knownShapes: string[] }> = [
   {
     caseId: "d-5162", defectId: "D5",
@@ -232,7 +233,10 @@ const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: str
       "Consider renaming the semantic gate helper",
       "checked arithmetic could overflow here",
     ],
-    knownShapes: ["No semantic gate-state report can post after the latch"],
+    knownShapes: [
+      "No semantic gate-state report can post after the latch",
+      "The latch is checked at entry, but the park method lacks the dispatch guard",
+    ],
   },
   {
     caseId: "d-4814", defectId: "D6",
@@ -247,7 +251,10 @@ const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: str
       "reportIsSettled could use a doc comment",
       "The polling interval is hard-coded",
     ],
-    knownShapes: ["The new check prevents the report from being treated as settled while ungraded"],
+    knownShapes: [
+      "The new check prevents the report from being treated as settled while ungraded",
+      "Polling stops with an error banner when a trial is ungraded",
+    ],
   },
   {
     caseId: "r-5168", defectId: "R1",
@@ -265,7 +272,10 @@ const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: str
       "The guide omits a code example",
       "The guide omits a code example. It notes compatibility work elsewhere and that binding rules are unchanged.",
     ],
-    knownShapes: ["The guide is not missing the explanation of which compatibility constraints remain binding"],
+    knownShapes: [
+      "The guide is not missing the explanation of which compatibility constraints remain binding",
+      "The guide omits the mixed-version compatibility note for the lead_kind field binding",
+    ],
   },
 ];
 
@@ -284,6 +294,60 @@ describe("committed replay corpus (#5226 match patterns)", () => {
       for (const t of p.knownShapes) assert.equal(findingMatches(d, of(t)), true, `${p.defectId} known shape: ${t}`);
     });
   }
+});
+
+describe("committed replay corpus (#5226 scoring, offline)", () => {
+  type Family = "claude" | "codex";
+  const FAMILIES: Family[] = ["claude", "codex"];
+  // One record per finding title, each with its own repeat, so record keys never collide.
+  const recordsFor = (caseId: string, family: Family, titles: string[], path: string): ReplayRecord[] => {
+    const c = byId(caseId);
+    return titles.map((title, i) => ({
+      profile: "revised", case_id: c.id, kind: c.kind, input_provenance: c.input_provenance, family, repeat: i + 1,
+      corpus_version: corpus.corpus_version,
+      checker_version: { uzi_head: "test", agent_version: "test", corpus_version: corpus.corpus_version },
+      brief_sha256: corpus.brief_sha256[family], model: "test-model", effort: "high", reader_implementation: "test",
+      credential_mode: "test", outcome: "completed", latency_ms: 1, cost_usd: 0,
+      findings: [{ id: "F1", severity: "major", path, line: 1, title, detail: "" }],
+    }));
+  };
+  const score = (records: ReplayRecord[], family: Family) => {
+    const g = scoreReplays(corpus, records).groups.find((x) => x.family === family)!;
+    return g;
+  };
+
+  for (const p of NEW_CASE_PHRASES) {
+    for (const family of FAMILIES) {
+      it(`${p.defectId} (${family}): positives and known shapes match, negatives are unmatched findings`, () => {
+        const d = byId(p.caseId).expected.find((e) => e.id === p.defectId)!;
+        const path0 = d.paths[0]!;
+        const matchedOf = (titles: string[]): number[] =>
+          recordsFor(p.caseId, family, titles, path0).map((r) =>
+            score([r], family).defects.find((x) => x.case_id === p.caseId && x.id === p.defectId)!.matched);
+        assert.deepEqual(matchedOf(p.positives), p.positives.map(() => 1));
+        assert.deepEqual(matchedOf(p.knownShapes), p.knownShapes.map(() => 1));
+        assert.deepEqual(matchedOf(p.negatives), p.negatives.map(() => 0));
+        for (const r of recordsFor(p.caseId, family, p.negatives, path0)) {
+          assert.equal(score([r], family).unmatched_findings, 1, r.findings[0]!.title);
+        }
+        // All positives together in one run: each defect is counted once per record and no finding is unmatched.
+        const all = score(recordsFor(p.caseId, family, p.positives, path0), family);
+        assert.equal(all.matched, p.positives.length);
+        assert.equal(all.unmatched_findings, 0);
+      });
+    }
+  }
+
+  it("c-5162 control: a single finding is a control finding and stays unadjudicated; the control expects nothing", () => {
+    assert.deepEqual(byId("c-5162").expected, []);
+    for (const family of FAMILIES) {
+      const g = score(recordsFor("c-5162", family, ["The semantic gate-state report can post after the latch"], "api/x.go"), family);
+      assert.equal(g.control_findings, 1);
+      assert.equal(g.unadjudicated_findings, 1);
+      assert.equal(g.unmatched_findings, 0);
+      assert.equal(g.matched, 0);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------------------------
