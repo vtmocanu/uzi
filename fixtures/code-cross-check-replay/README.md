@@ -146,6 +146,10 @@ it out of the unmatched and adjudication counts, so an adjudication file has no 
 emitted aggregates keep it. The maintainer reviews these shapes manually, outside the scorer, as part of
 the PRD #3167 M3b comparison. The regexes are deliberately not extended for negation or lookarounds: a
 pattern that misses a correctly phrased real finding costs more than one that needs that manual review.
+The approved word boundaries and term order also cost some recall. Known misses include plurals
+("Missing guards", "after the latches clear"), "data integrity" without the hyphen, and a D6 finding
+with the state first ("A check that is still ungraded is treated as settled, so the view stops polling").
+Hyphenated compounds such as "latch-release" still match, because a hyphen is a word boundary.
 
 ## Replacing a case
 

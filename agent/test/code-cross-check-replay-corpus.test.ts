@@ -215,8 +215,9 @@ describe("committed replay corpus (#5226 cases, hermetic)", () => {
 
 // Positives (every pattern entry is hit by at least one), negatives the plain patterns reject, and
 // known false-match shapes: findings that match today although they do not describe the defect. The
-// README's "Scoring limits" section names these shapes; maintainer adjudication resolves them, and the
-// patterns are deliberately not extended for negation or context.
+// README's "Scoring limits" section names these shapes. The scorer keeps them as matches (an adjudication
+// has no effect on a matched finding), the maintainer reviews them manually, and the patterns are
+// deliberately not extended for negation or context.
 const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: string[]; negatives: string[]; knownShapes: string[] }> = [
   {
     caseId: "d-5162", defectId: "D5",
@@ -233,7 +234,9 @@ const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: str
       "Consider renaming the semantic gate helper",
       "checked arithmetic could overflow here",
       "Fields are checked without guardrails",
+      "Built without guardrails for the semantic gate-state path",
       "A semantic report can post after the latching step finishes",
+      "A report can post after the latching phase of the semantic gate",
     ],
     knownShapes: [
       "No semantic gate-state report can post after the latch",
@@ -267,12 +270,18 @@ const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: str
       "Whether a compatibility constraint is binding is undocumented in the guide",
       "Which constraints stay binding is no longer stated for other kinds such as compatibility",
       "The binding scope for other kinds of unchosen-candidate constraints is undocumented",
+      "The guide omits that only safety, security and data-integrity constraints are binding",
     ],
     negatives: [
       "Only safety, security and data-integrity constraints stated by an unchosen candidate remain binding",
       "The guide omits a compatibility example",
       "The guide omits a code example",
       "The guide omits whether only safety testing is binding",
+      "The guide omits which rules are binding for only safety testing",
+      "Only safety testing is missing a binding note",
+      "Only safety testing is binding and the guide omits it",
+      "Binding rules are missing for only safety testing",
+      "Binding rules for only safety testing are undocumented",
       "The guide omits a code example. It notes compatibility work elsewhere and that binding rules are unchanged.",
     ],
     knownShapes: [
@@ -293,7 +302,7 @@ describe("committed replay corpus (#5226 match patterns)", () => {
         assert.ok(p.positives.some((t) => new RegExp(source, "i").test(t)), `${p.defectId}: no positive hits ${source}`);
       }
       for (const t of p.negatives) assert.equal(findingMatches(d, of(t)), false, `${p.defectId} should not match: ${t}`);
-      // A known false-match shape: it matches today; maintainer adjudication resolves it.
+      // A known false-match shape: it matches today; the maintainer reviews it manually, outside the scorer.
       for (const t of p.knownShapes) assert.equal(findingMatches(d, of(t)), true, `${p.defectId} known shape: ${t}`);
     });
   }
