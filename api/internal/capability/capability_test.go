@@ -363,6 +363,27 @@ func TestFilterProtocol_KeepsFreshResumeV1(t *testing.T) {
 	}
 }
 
+// TestFilterProtocol_KeepsPlanningWallFreshV1 pins issue #5207: planning_wall_fresh_v1 survives
+// registration (ClaimRun's claimant and peer clauses and the fresh resume locked-target step read it
+// off workers.protocol_capabilities), is not a scheduler capability, and orders last in protocolOrder,
+// after provider_model_effort_v1. Removing it from protocolVocabulary makes FilterProtocol drop it, and
+// no worker could ever claim a fresh-context planning resume.
+func TestFilterProtocol_KeepsPlanningWallFreshV1(t *testing.T) {
+	want := []string{WallParkV1, FreshResumeV1, ProviderModelEffortV1, PlanningWallFreshV1}
+	if got := FilterProtocol([]string{PlanningWallFreshV1, ProviderModelEffortV1, "not_a_protocol_cap", FreshResumeV1, WallParkV1}); !reflect.DeepEqual(got, want) {
+		t.Errorf("FilterProtocol = %v, want %v", got, want)
+	}
+	if got := Filter([]string{PlanningWallFreshV1}); len(got) != 0 {
+		t.Errorf("Filter(%q) = %v, want empty (a protocol cap must not be a scheduler cap)", PlanningWallFreshV1, got)
+	}
+	if got := SelfReportable([]string{PlanningWallFreshV1}); len(got) != 0 {
+		t.Errorf("SelfReportable(%q) = %v, want empty", PlanningWallFreshV1, got)
+	}
+	if PlanningWallFreshV1 != "planning_wall_fresh_v1" {
+		t.Errorf("PlanningWallFreshV1 = %q, want planning_wall_fresh_v1", PlanningWallFreshV1)
+	}
+}
+
 // TestUnmet_SubsetPresent pins the empty result when every required capability is present
 // in the effective set — the run is approvable/claimable by that worker (PRD #84 M4 4c).
 func TestUnmet_SubsetPresent(t *testing.T) {

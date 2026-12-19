@@ -219,7 +219,7 @@ func TestPlanningWallSpendLimitFirstSaveLiveDB(t *testing.T) {
 
 func TestPlanningWallRetainEchoLiveDB(t *testing.T) {
 	f := newGateFix(t, 3)
-	f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1, capability.RetainedGateHandoffV1)
+	f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1, capability.RetainedGateHandoffV1, capability.PlanningWallFreshV1)
 	f.liveWorker()
 	id := f.newRun("issue")
 	running := f.obReport(t, id, StateRequest{State: "running", ClaimGeneration: i64(1)})
@@ -371,7 +371,7 @@ func TestPlanningWallBareResumeInvalidatesProofLiveDB(t *testing.T) {
 func newPlanningWallFenceFixture(t *testing.T, approved bool) (*gateFix, store.Run) {
 	t.Helper()
 	f := newGateFix(t, 3)
-	f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1, capability.WallParkV1)
+	f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1, capability.WallParkV1, capability.PlanningWallFreshV1)
 	f.liveWorker()
 	id := f.newRun("issue")
 	if approved {
@@ -682,7 +682,7 @@ func TestPlanningWallServerParkLiveDB(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newGateFix(t, 3)
-			caps := []string{capability.InputReceiptsV1, capability.GateRevisionV1, capability.WallParkV1}
+			caps := []string{capability.InputReceiptsV1, capability.GateRevisionV1, capability.WallParkV1, capability.PlanningWallFreshV1}
 			worker, oldNonce, err := f.svc.Register(f.ctx, f.wkr, "", "", nil, []string{capability.Docker}, caps, nil)
 			if err != nil || oldNonce == "" {
 				t.Fatalf("register old worker: nonce set=%t err=%v", oldNonce != "", err)
@@ -809,7 +809,7 @@ func TestPlanningWallApprovalPredicateLiveDB(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					f := newGateFix(t, 3)
-					f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1, capability.WallParkV1, capability.CrossCheckV1, capability.CrossCheckGatedV1)
+					f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1, capability.WallParkV1, capability.CrossCheckV1, capability.CrossCheckGatedV1, capability.PlanningWallFreshV1)
 					f.liveWorker()
 					id := f.newRun("issue")
 					req := StateRequest{State: "running", ClaimGeneration: i64(1)}
@@ -882,7 +882,7 @@ func TestPlanningWallSubmittedPlanRePresentLiveDB(t *testing.T) {
 	for _, resume := range planningWallResumePaths {
 		t.Run(resume.name, func(t *testing.T) {
 			f := newGateFix(t, 3)
-			f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1, capability.RetainedGateHandoffV1)
+			f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1, capability.RetainedGateHandoffV1, capability.PlanningWallFreshV1)
 			f.liveWorker()
 			id := f.newRun("issue")
 			req := gateReq(i64(1), uid())

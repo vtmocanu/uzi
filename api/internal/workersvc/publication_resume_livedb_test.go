@@ -34,7 +34,9 @@ func newPublicationResumeFixture(t *testing.T) *publicationResumeFixture {
 	env := setupCodexLiveDB(t)
 	f := newCustodyContinuationFixture(t, env)
 	f.svc.p.PublicationResume = true
-	f.wkr.ProtocolCapabilities = []string{capability.RecoveryArchiveV1, capability.PublicationResumeV1}
+	// PlanningWallFreshV1 too (#5207): a wall-park Extend marks the fixture's planning run, and a worker
+	// without the capability is refused its fresh-context claim, so the custodian could never re-claim it.
+	f.wkr.ProtocolCapabilities = []string{capability.RecoveryArchiveV1, capability.PublicationResumeV1, capability.PlanningWallFreshV1}
 	env.exec("UPDATE workers SET protocol_capabilities=$2 WHERE id=$1", f.workerID, f.wkr.ProtocolCapabilities)
 	id := f.seedRun("running", 1)
 	env.exec("UPDATE runs SET worker_id=$2, started_at=now(), branch='agent/issue-1' WHERE id=$1", id, f.workerID)

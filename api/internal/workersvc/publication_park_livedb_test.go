@@ -302,7 +302,9 @@ func TestPublicationParkDuplicateAndGenerationKeepClockLiveDB(t *testing.T) {
 func (f *publicationParkFixture) peerWorker(t *testing.T) store.Worker {
 	t.Helper()
 	id := uuid.New()
-	caps := []string{capability.RecoveryArchiveV1, capability.PublicationResumeV1}
+	// PlanningWallFreshV1 too, so a peer's refusal of a marked planning run is the custodian-only clause, not
+	// the #5207 planning-wall-fresh capability gate.
+	caps := []string{capability.RecoveryArchiveV1, capability.PublicationResumeV1, capability.PlanningWallFreshV1}
 	f.env.exec(`INSERT INTO workers (id,user_id,name,token_hash,status,last_heartbeat_at,protocol_capabilities) VALUES ($1,$2,'peer',$3,'online',now(),$4)`,
 		id, f.userID, id[:], caps)
 	return store.Worker{ID: id, UserID: f.userID, Name: "peer", Status: "online", ProtocolCapabilities: caps}

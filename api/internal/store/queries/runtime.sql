@@ -1657,6 +1657,15 @@ WITH checker_template_pins AS MATERIALIZED (
       AND (NOT EXISTS (SELECT 1 FROM run_publication_resume pr WHERE pr.run_id = r.id AND pr.state = 'active') OR 'publication_resume_v1' = ANY(@worker_protocol_caps::text[]))
       -- Issue #1324 D5: an enrolled run with no handoff is claimable only by its custodian, the side row's worker_id (not runs.worker_id, which resume writers clear); a NULL side worker_id is held. No affinity-ceiling release.
       AND NOT EXISTS (SELECT 1 FROM run_publication_resume pc WHERE pc.run_id = r.id AND pc.state = 'active' AND pc.handoff IS NULL AND pc.worker_id IS DISTINCT FROM @worker_id)
+      -- #5207: the NON-BYPASSABLE fresh-context planning-wall claim clause (standalone, outside
+      -- fn_worker_can_claim, required_capabilities and @capability_aware). A run whose claim would carry
+      -- planning_wall_fresh (fn_planning_wall_fresh_claim, the SQL twin of planningWallFreshClaim) is claimable
+      -- only by a worker reporting 'planning_wall_fresh_v1': an older worker ignores the field and can set the
+      -- owned checkpoint aside. Evaluated in the target CTE, from which every data-modifying CTE and the final UPDATE
+      -- derive, so a refused run is not written. Placed after @worker_protocol_caps' first use so ClaimRunParams
+      -- keeps its field order, and mirrored for the fleet-spread peer below.
+      AND (NOT fn_planning_wall_fresh_claim(r.kind, r.planning_wall_generation, r.session_id, r.planning_wall_session_proof_id, r.planning_wall_session_proof_generation)
+           OR 'planning_wall_fresh_v1' = ANY(@worker_protocol_caps::text[]))
       -- A claim outside a transaction cannot set the publication-resume opt-in the trigger requires.
       AND (NOT @skip_publication_resume::boolean OR NOT EXISTS (SELECT 1 FROM run_publication_resume pr WHERE pr.run_id = r.id AND pr.state = 'active'))
       AND (r.completion_contract_version IS NULL
@@ -2018,6 +2027,10 @@ WITH checker_template_pins AS MATERIALIZED (
       AND (NOT EXISTS (SELECT 1 FROM run_publication_resume pr WHERE pr.run_id = r.id AND pr.state = 'active') OR 'publication_resume_v1' = ANY(p.protocol_capabilities))
       -- Issue #1324 D5: an enrolled run with no handoff is claimable only by its custodian, the side row's worker_id (not runs.worker_id, which resume writers clear); a NULL side worker_id is held. No affinity-ceiling release.
       AND NOT EXISTS (SELECT 1 FROM run_publication_resume pc WHERE pc.run_id = r.id AND pc.state = 'active' AND pc.handoff IS NULL AND pc.worker_id IS DISTINCT FROM p.id)
+                -- #5207: MIRROR the non-bypassable fresh-context planning-wall clause for the peer, or fleet-spread
+                -- could DEFER a marked run to an older idle peer that the clause above would refuse.
+                AND (NOT fn_planning_wall_fresh_claim(r.kind, r.planning_wall_generation, r.session_id, r.planning_wall_session_proof_id, r.planning_wall_session_proof_generation)
+                     OR 'planning_wall_fresh_v1' = ANY(p.protocol_capabilities))
                 AND (r.completion_contract_version IS NULL
                      OR 'completion_interlock_v1' = ANY(p.protocol_capabilities))
                 -- PRD #2865: the NON-BYPASSABLE CI-config-guard claim clause (standalone, outside
