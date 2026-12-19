@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Hermetic contract for the weekly Renovate window and the oasdiff / npm lint-tooling groups.
+// Hermetic contract for the weekly Renovate window, the oasdiff / npm lint-tooling groups and
+// the npm overrides range strategy.
 import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 const read = (name) => readFileSync(new URL(`../${name}`, import.meta.url), "utf8");
@@ -28,6 +29,7 @@ const matches = (rule, dep) =>
   (!rule.matchPackageNames || rule.matchPackageNames.includes(dep.packageName)) &&
   (!rule.matchDepNames || rule.matchDepNames.includes(dep.depName)) &&
   (!rule.matchManagers || rule.matchManagers.includes(dep.manager)) &&
+  (!rule.matchDepTypes || rule.matchDepTypes.includes(dep.depType)) &&
   (!rule.matchDatasources || rule.matchDatasources.includes(dep.datasource)) &&
   (!rule.matchUpdateTypes || rule.matchUpdateTypes.includes(dep.updateType));
 const groupOf = (dep) => config.packageRules.filter((r) => matches(r, dep) && "groupName" in r)
@@ -51,6 +53,24 @@ for (const name of ["knip", "oxlint"]) {
   for (const updateType of ["patch", "minor", "major"]) {
     assert.equal(groupOf({ depName: name, packageName: name, manager: "npm", updateType }),
       "npm lint tooling", `${name} ${updateType}`);
+  }
+}
+
+// A ranged npm override must bump: under the default "auto" strategy an in-range update is
+// lockfile-only, and npm refuses to install a package that exists only as an override
+// (EOVERRIDE), so Renovate can never create that PR.
+const rangeStrategyOf = (dep) => config.packageRules.filter((r) => matches(r, dep) && "rangeStrategy" in r)
+  .reduce((_, r) => r.rangeStrategy, config.rangeStrategy ?? "auto");
+const ranged = ["agent", "web"].flatMap((dir) =>
+  Object.entries(JSON.parse(read(`${dir}/package.json`)).overrides ?? {})
+    .filter(([, spec]) => typeof spec === "string" && /^[\^~]/.test(spec))
+    .map(([name]) => `${dir}:${name}`));
+assert.ok(ranged.length > 0, "fixture: at least one ranged npm override exists");
+for (const id of ranged) {
+  const name = id.split(":")[1];
+  for (const updateType of ["patch", "minor"]) {
+    assert.equal(rangeStrategyOf({ depName: name, packageName: name, manager: "npm", depType: "overrides", updateType }),
+      "bump", `${id} ${updateType} override must bump its range`);
   }
 }
 
