@@ -329,11 +329,15 @@ func obRaceFix(t *testing.T) *gateFix {
 	return f
 }
 
-// obXactStart reads the open transaction's xact_start for backend pid from a separate connection.
+// obXactStart reads the open transaction's xact_start for backend pid from a separate connection. The
+// read is bounded so a stalled pool acquisition or query fails the test and reaches the race cleanup
+// that releases the parked writer, instead of waiting for the package timeout.
 func (f *gateFix) obXactStart(t *testing.T, pid uint32) time.Time {
 	t.Helper()
+	ctx, cancel := context.WithTimeout(f.ctx, 30*time.Second)
+	defer cancel()
 	var xs *time.Time
-	if err := f.pool.QueryRow(f.ctx, `SELECT xact_start FROM pg_stat_activity WHERE pid = $1`, int64(pid)).Scan(&xs); err != nil {
+	if err := f.pool.QueryRow(ctx, `SELECT xact_start FROM pg_stat_activity WHERE pid = $1`, int64(pid)).Scan(&xs); err != nil {
 		t.Fatalf("read xact_start of backend %d: %v", pid, err)
 	}
 	if xs == nil {
@@ -994,8 +998,11 @@ func TestOwnerRevisionBankingMixedWriterLiveDB(t *testing.T) {
 				if !afterT1.updated.Before(afterT2.updated) {
 					t.Fatalf("T1's own now() %s is not earlier than T2's %s: the writers did not overlap", afterT1.updated, afterT2.updated)
 				}
-				if !afterT1.since.Equal(afterT2.since) || afterT1.paused != afterT2.paused {
-					t.Fatalf("T1 moved the banking columns: status_since %s -> %s, budget_paused_seconds %d -> %d", afterT2.since, afterT1.since, afterT2.paused, afterT1.paused)
+				if !afterT1.since.Equal(afterT2.since) {
+					t.Fatalf("T1 moved status_since from T2's %s to %s", afterT2.since, afterT1.since)
+				}
+				if afterT1.paused != afterT2.paused {
+					t.Fatalf("T1 credited %d, want 0", afterT1.paused-afterT2.paused)
 				}
 				m.step(t, "T1 settlement", "awaiting_input", afterT1)
 				// The lead then presents the revised plan, and the owner approves it. The boundary and
@@ -1015,8 +1022,11 @@ func TestOwnerRevisionBankingMixedWriterLiveDB(t *testing.T) {
 			} else {
 				// T2 applied the re-presentation, so T1's WHERE no longer matches: a 0-row statement is not a
 				// model step and leaves the row exactly as T2 did.
-				if res.applied || !afterT1.equal(afterT2) {
-					t.Fatalf("T1 after a re-presentation: applied %v, row %+v, want not applied and the row %+v", res.applied, afterT1, afterT2)
+				if res.applied {
+					t.Fatalf("T1 after a re-presentation: applied, want a 0-row statement")
+				}
+				if !afterT1.equal(afterT2) {
+					t.Fatalf("T1 after a re-presentation changed the row: %+v, want T2's %+v", afterT1, afterT2)
 				}
 			}
 			f.obQuiet(t, r.id, "owner approval", func() { f.obApprove(t, r.id, r.gen, 2) })
