@@ -96,7 +96,7 @@ func newGateFix(t *testing.T, maxRefusals int) *gateFix {
 	if _, err := q.RegisterWorker(ctx, store.RegisterWorkerParams{
 		ID:                   wkrID,
 		Capabilities:         []string{capability.Docker},
-		ProtocolCapabilities: []string{capability.InputReceiptsV1, capability.GateRevisionV1},
+		ProtocolCapabilities: []string{capability.InputReceiptsV1, capability.GateRevisionV1, capability.PlanningWallFreshV1},
 	}); err != nil {
 		t.Fatalf("RegisterWorker: %v", err)
 	}

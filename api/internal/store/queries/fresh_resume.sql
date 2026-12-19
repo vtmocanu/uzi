@@ -104,6 +104,10 @@ WHERE t.user_id = @user_id AND t.state = 'pending' AND t.admission_deadline > no
                    ELSE @reserve_worker_static_blocked::boolean
                END
            ))
+  -- #5207: ClaimRun's fresh-context planning-wall clause, as an efficiency prefilter only (a marker committed
+  -- after this read is caught by LockFreshClaimTarget on the locked row).
+  AND (NOT fn_planning_wall_fresh_claim(r.kind, r.planning_wall_generation, r.session_id, r.planning_wall_session_proof_id, r.planning_wall_session_proof_generation)
+       OR 'planning_wall_fresh_v1' = ANY(@worker_protocol_caps::text[]))
 ORDER BY t.created_at, t.id
 LIMIT @row_limit::int;
 
@@ -134,6 +138,11 @@ WHERE t.id = @id AND t.user_id = @user_id AND t.state = 'pending' AND t.admissio
                     AND (a.reported_at >= @snapshot_fresh_cutoff::timestamptz
                          OR (a.terminal_pending AND a.terminal_pending_until > now())))
   AND NOT EXISTS (SELECT 1 FROM workers w WHERE w.id = r.worker_id AND w.pending_overflow_until > now())
+  -- #5207: ClaimRun's fresh-context planning-wall clause, authoritative here on the locked run: it is
+  -- evaluated before the headroom refusal (2.5), the opt-in and the prepare, so a claimant without
+  -- planning_wall_fresh_v1 skips a marked run with nothing written (the caller's savepoint rolls back).
+  AND (NOT fn_planning_wall_fresh_claim(r.kind, r.planning_wall_generation, r.session_id, r.planning_wall_session_proof_id, r.planning_wall_session_proof_generation)
+       OR 'planning_wall_fresh_v1' = ANY(@worker_protocol_caps::text[]))
 FOR UPDATE OF r, t SKIP LOCKED;
 
 -- name: LockCaptureForFreshClaim :one

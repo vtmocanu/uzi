@@ -720,8 +720,12 @@ WHERE t.user_id = $1 AND t.state = 'pending' AND t.admission_deadline > now()
                    ELSE $20::boolean
                END
            ))
+  -- #5207: ClaimRun's fresh-context planning-wall clause, as an efficiency prefilter only (a marker committed
+  -- after this read is caught by LockFreshClaimTarget on the locked row).
+  AND (NOT fn_planning_wall_fresh_claim(r.kind, r.planning_wall_generation, r.session_id, r.planning_wall_session_proof_id, r.planning_wall_session_proof_generation)
+       OR 'planning_wall_fresh_v1' = ANY($21::text[]))
 ORDER BY t.created_at, t.id
-LIMIT $21::int
+LIMIT $22::int
 `
 
 type ListPendingFreshResumeCandidatesParams struct {
@@ -745,6 +749,7 @@ type ListPendingFreshResumeCandidatesParams struct {
 	ReserveBlockedClaude       []uuid.UUID        `json:"reserve_blocked_claude"`
 	ReserveWorkerMode          string             `json:"reserve_worker_mode"`
 	ReserveWorkerStaticBlocked bool               `json:"reserve_worker_static_blocked"`
+	WorkerProtocolCaps         []string           `json:"worker_protocol_caps"`
 	RowLimit                   int32              `json:"row_limit"`
 }
 
@@ -787,6 +792,7 @@ func (q *Queries) ListPendingFreshResumeCandidates(ctx context.Context, arg List
 		arg.ReserveBlockedClaude,
 		arg.ReserveWorkerMode,
 		arg.ReserveWorkerStaticBlocked,
+		arg.WorkerProtocolCaps,
 		arg.RowLimit,
 	)
 	if err != nil {
@@ -912,6 +918,11 @@ WHERE t.id = $1 AND t.user_id = $2 AND t.state = 'pending' AND t.admission_deadl
                     AND (a.reported_at >= $4::timestamptz
                          OR (a.terminal_pending AND a.terminal_pending_until > now())))
   AND NOT EXISTS (SELECT 1 FROM workers w WHERE w.id = r.worker_id AND w.pending_overflow_until > now())
+  -- #5207: ClaimRun's fresh-context planning-wall clause, authoritative here on the locked run: it is
+  -- evaluated before the headroom refusal (2.5), the opt-in and the prepare, so a claimant without
+  -- planning_wall_fresh_v1 skips a marked run with nothing written (the caller's savepoint rolls back).
+  AND (NOT fn_planning_wall_fresh_claim(r.kind, r.planning_wall_generation, r.session_id, r.planning_wall_session_proof_id, r.planning_wall_session_proof_generation)
+       OR 'planning_wall_fresh_v1' = ANY($5::text[]))
 FOR UPDATE OF r, t SKIP LOCKED
 `
 
@@ -920,6 +931,7 @@ type LockFreshClaimTargetParams struct {
 	UserID              uuid.UUID          `json:"user_id"`
 	WorkerID            uuid.UUID          `json:"worker_id"`
 	SnapshotFreshCutoff pgtype.Timestamptz `json:"snapshot_fresh_cutoff"`
+	WorkerProtocolCaps  []string           `json:"worker_protocol_caps"`
 }
 
 type LockFreshClaimTargetRow struct {
@@ -946,6 +958,7 @@ func (q *Queries) LockFreshClaimTarget(ctx context.Context, arg LockFreshClaimTa
 		arg.UserID,
 		arg.WorkerID,
 		arg.SnapshotFreshCutoff,
+		arg.WorkerProtocolCaps,
 	)
 	var i LockFreshClaimTargetRow
 	err := row.Scan(
