@@ -570,12 +570,14 @@ const ProviderModelEffortV1 = "provider_model_effort_v1"
 // PlanningWallFreshV1 (issue #5207) negotiates the fresh-context planning-wall resume: a worker that
 // reports it understands the claim payload's planning_wall_fresh field (issue #5165) and, when it is
 // set, starts the resumed planning turn in a fresh context while adopting the owned checkpoint instead
-// of setting it aside. The api never offers a claim that carries the field to a worker without it:
-// ClaimRun's claimant clause and peer clause, and the fresh resume locked-target step, refuse before any
-// claim mutation, so the run stays queued with its claim generation and custody untouched. A protocol
-// capability and a NON-BYPASSABLE claim clause (fn_planning_wall_fresh_claim), standalone outside
-// fn_worker_can_claim and @capability_aware. It is advertised unconditionally by every worker that
-// carries it, so only an older worker image lacks it.
+// of setting it aside. The api never offers a claim that carries the field to a worker without it.
+// ClaimRun's claimant clause never selects such a queued run for an older worker, so the run stays queued
+// with its claim generation and custody untouched. The fresh resume locked-target step (LockFreshClaimTarget)
+// skips such a recovery_wait run for an older claimant: the run stays in recovery_wait and its transfer stays
+// pending. ClaimRun's peer clause refuses nothing: it only stops fleet spread from deferring a marked run to
+// an older peer. A protocol capability and a NON-BYPASSABLE claim clause (fn_planning_wall_fresh_claim),
+// standalone outside fn_worker_can_claim and @capability_aware. It is advertised unconditionally by every
+// worker that carries it, so only an older worker image lacks it.
 const PlanningWallFreshV1 = "planning_wall_fresh_v1"
 
 var protocolVocabulary = map[string]struct{}{

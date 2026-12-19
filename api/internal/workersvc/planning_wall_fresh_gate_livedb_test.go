@@ -21,9 +21,10 @@ import (
 
 // Issue #5207: a claim that would carry planning_wall_fresh is offered only to a worker that advertises
 // planning_wall_fresh_v1. These LiveDB proofs run the real ClaimRun (claimant clause and fleet-spread peer
-// clause) through Service.Claim against the migrated schema. A refusal must leave the refused run's
-// claim-owned state byte-identical: the runs row, its recovery_custody_holds, the claimant's
-// forge_origin_cooldowns reservation rows and its run_user_inputs.
+// clause) against the migrated schema: cases (a), (b), (c) and (e) through Service.Claim, case (d) by calling
+// the store's ClaimRun directly. A refusal must leave the refused run's claim-owned state byte-identical: the
+// runs row, its recovery_custody_holds, the claimant's forge_origin_cooldowns reservation rows and its
+// run_user_inputs.
 //
 // Skipped unless UZI_TEST_DATABASE_URL points at a throwaway Postgres; run via ./e2e/run-store-it.sh.
 
@@ -156,7 +157,7 @@ func firstScopeMismatch(before, after string) string {
 	return "documents differ in a key set"
 }
 
-// requireRefusedWithoutMutation polls as the claimant, requires an idle poll, and requires the run still
+// requirePlanningWallFreshRefused polls as the claimant, requires an idle poll, and requires the run still
 // queued at the same claim generation with its claim-owned state byte-identical to before.
 func (f *gateFix) requirePlanningWallFreshRefused(step string, id uuid.UUID, claimant store.Worker) {
 	f.t.Helper()
@@ -274,6 +275,17 @@ func TestPlanningWallFreshClaimGateLiveDB(t *testing.T) {
 				queued.Status, queued.WorkerID, queued.ClaimGeneration, queued.ReleasedWorkerID, queued.PlanningWallGeneration)
 		}
 
+		// The released owner cannot claim, so the older peer below is the sole worker able to: its heartbeat is
+		// stale, and the run's released pair names its current register nonce, the exact incarnation ClaimRun
+		// refuses to hand its own parked run back to.
+		var ownerStale bool
+		var ownerNonce pgtype.Text
+		if err := f.pool.QueryRow(f.ctx, `SELECT last_heartbeat_at < now() - interval '45 seconds', snapshot_register_nonce FROM workers WHERE id = $1`, owner.ID).
+			Scan(&ownerStale, &ownerNonce); err != nil || !ownerStale || !ownerNonce.Valid || queued.ReleasedWorkerNonce != ownerNonce {
+			t.Fatalf("premise: released owner stale = %t, register nonce = %v, run's released nonce = %v (err %v), want a stale heartbeat and the released incarnation",
+				ownerStale, ownerNonce, queued.ReleasedWorkerNonce, err)
+		}
+
 		older := f.planningWallFreshPeer(planningWallFreshOlderCaps(), 0)
 		f.requirePlanningWallFreshRefused("older peer", id, older)
 		if got := f.openCustodyHolds(id); got != 0 {
@@ -365,5 +377,40 @@ func TestPlanningWallFreshClaimGateLiveDB(t *testing.T) {
 		if err != nil || got.ID != judge {
 			t.Fatalf("a marked judge run: claim = (%v, %v), want the judge run %s claimed by the older worker", got.ID, err, judge)
 		}
+	})
+
+	// (e) A marked run whose replacement session is PROVEN (session_id equals the proof id, proven at a
+	// generation after the wall's) is claimed without planning_wall_fresh, so an older worker may take it: the
+	// gate must not apply to a resume that does not carry the field.
+	t.Run("e_older_worker_claims_a_proven_resume", func(t *testing.T) {
+		const proven = "planning-wall-proven-5207"
+		f := newGateFix(t, 3)
+		f.setCaps(planningWallFreshCapableCaps()...)
+		f.liveWorker()
+		id := f.newRun("issue")
+		running := f.obReport(t, id, StateRequest{State: "running", ClaimGeneration: i64(1)})
+		f.recordOwnedTip(id, ownedTip)
+		f.extendPlanningWall(t, f.planningWallPark(t, running))
+
+		// A capable worker claims the marked run, then reports its replacement session at its own generation.
+		f.requirePlanningWallFreshClaimed("capable owner", id, f.wkr, 2, ownedTip)
+		f.obReport(t, id, StateRequest{State: "running", SessionID: ptr(proven), ClaimGeneration: i64(2)})
+		f.requeuePlanningWall(t, id)
+
+		queued := f.planningWallRow(t, id)
+		requirePlanningWallSessionProof(t, queued, proven, 2)
+		if queued.Status != "queued" || !queued.PlanningWallGeneration.Valid ||
+			queued.PlanningWallSessionProofGeneration.Int64 <= queued.PlanningWallGeneration.Int64 {
+			t.Fatalf("premise: status=%q wall generation=%v proof generation=%v, want queued, marked, and proven after the wall",
+				queued.Status, queued.PlanningWallGeneration, queued.PlanningWallSessionProofGeneration)
+		}
+
+		// The same worker, now an older image: the run is not gated, and the claim withholds nothing.
+		f.setCaps(planningWallFreshOlderCaps()...)
+		if stored, err := f.q.GetWorkerByID(f.ctx, f.wkr.ID); err != nil || slices.Contains(stored.ProtocolCapabilities, capability.PlanningWallFreshV1) {
+			t.Fatalf("premise: worker capabilities = %v (err %v), want an older worker without %s", stored.ProtocolCapabilities, err, capability.PlanningWallFreshV1)
+		}
+		claim := f.claimPlanningWall(t, id, 3)
+		requirePlanningWallOffer(t, "older worker, proven resume", claim, proven, false)
 	})
 }
