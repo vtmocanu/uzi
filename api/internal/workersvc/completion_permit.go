@@ -734,6 +734,8 @@ func (s *Service) setRunCompletionHoldLocked(ctx context.Context, wkr store.Work
 	// worker-authored text field, and required because hold_captured_head accepts arbitrary
 	// worker input (a NUL in a text column raises Postgres 22021).
 	clean, _ := stripNUL(capturedHead)
+	// SessionID is deliberately omitted so the stored id is kept; passing one would need the
+	// planning-wall proof CASE (see SetRunAwaitingInput).
 	run, err := s.q.SetRunCompletionHold(ctx, store.SetRunCompletionHoldParams{
 		ID:               runID,
 		WorkerID:         pgconv.UUID(wkr.ID),

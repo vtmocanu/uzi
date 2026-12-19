@@ -4345,6 +4345,9 @@ WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id
        OR runs.claim_generation = sqlc.narg('claim_generation')::bigint);
 
 -- name: ParkRunningCodexAccountUnavailable :execrows
+-- Issue #5205 audit: Codex only (the caller guards on the codex harness), and the planning-wall
+-- marker is stamped only for Claude runs, so no marked row reaches it. A Claude run goes through
+-- the recovery-wait path, which writes the proof.
 -- The running checkpoint park retains worker affinity, custody, counters and pause requests.
 -- The caller re-derives the hold under run -> alias -> account locks.
 UPDATE runs SET
@@ -5089,6 +5092,9 @@ WHERE id = @id AND worker_id = @worker_id
   AND pause_mode IN ('milestone', 'now', 'reserve');
 
 -- name: SetRunCompletionHold :one
+-- Issue #5205 audit: no planning-wall session gap. The sole caller (workersvc completion_permit.go)
+-- omits SessionID, so the stored id is kept. Passing a session here would need the planning-wall
+-- proof CASE used by SetRunAwaitingInput.
 -- Park an OWNED, INTERLOCKED run on the completion interlock's dedicated HOLD transition
 -- (PRD #1226 M4, D6). This is a SIBLING of SetRunPaused, NOT a widening of it: the owner-pause
 -- park (SetRunPaused) and this completion hold are two different reasons a run reaches `paused`,
@@ -5483,6 +5489,9 @@ SELECT EXISTS (SELECT 1 FROM run_user_inputs WHERE run_id = @run_id
     AND disposition IS DISTINCT FROM 'superseded')::boolean;
 
 -- name: SetRunWallPark :one
+-- Issue #5205 audit: no planning-wall session gap. The sole caller (workersvc wall_park.go) never
+-- sets SessionID, so the session_id COALESCE keeps the stored id. Passing a session here would
+-- need the planning-wall proof CASE used by SetRunAwaitingInput.
 -- PRD #1497 M1 (D4/D14/D15): the worker's own capture-first wall park. A NEW worker-authored,
 -- FENCED transition for the `wall_park` report. running -> paused, NON-TERMINAL, hold_reason
 -- 'budget_exhausted'. It admits BOTH the request-driven park (the worker dropped its turn on the
@@ -6241,6 +6250,10 @@ WHERE id = @id AND worker_id = @worker_id
   AND (NOT (plan_cross_check_required AND auto_approve) OR plan_md IS NOT NULL);
 
 -- name: SetRunAwaitingFollowup :execrows
+-- Issue #5205 planning-wall proof: this writer records the planning-wall session proof exactly
+-- like SetRunAwaitingInput. An interactive Claude task is planless, can be wall-parked and
+-- extended, and its follow-up park report can be the first explicit save of the session id at
+-- the current claim generation when the best-effort running save was lost.
 -- PRD #517 M2/M3: the interactive-task park. On signal_done an interactive task run
 -- parks here IN-PROCESS (Decision 3) rather than finalizing to `completed`, holding
 -- its worker slot, clone and session alive so `uzi run follow-up` can resume the SAME
@@ -6264,6 +6277,16 @@ UPDATE runs SET
     status     = 'awaiting_followup',
     status_since = now(),
     session_id = COALESCE(sqlc.narg('session_id'), session_id),
+    planning_wall_session_proof_generation = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('session_report_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('session_report_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_report_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
+    planning_wall_session_proof_id = CASE
+        WHEN sqlc.narg('session_id')::text IS NOT NULL
+         AND sqlc.narg('session_report_generation')::bigint = runs.claim_generation
+         AND sqlc.narg('session_report_generation')::bigint > runs.planning_wall_generation
+        THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
     -- Issue #552 M1 / #559 M1: the park-scoped follow_up watermark. The value is now
     -- WORKER-PROVIDED — the highest follow_up id the worker has ALREADY DELIVERED/applied
     -- to a turn at the moment it parks — and CLAMPED here to the server-derived max

@@ -22654,6 +22654,9 @@ type ParkRunningCodexAccountUnavailableParams struct {
 	ClaimGeneration int64       `json:"claim_generation"`
 }
 
+// Issue #5205 audit: Codex only (the caller guards on the codex harness), and the planning-wall
+// marker is stamped only for Claude runs, so no marked row reaches it. A Claude run goes through
+// the recovery-wait path, which writes the proof.
 // The running checkpoint park retains worker affinity, custody, counters and pause requests.
 // The caller re-derives the hold under run -> alias -> account locks.
 func (q *Queries) ParkRunningCodexAccountUnavailable(ctx context.Context, arg ParkRunningCodexAccountUnavailableParams) (int64, error) {
@@ -29495,6 +29498,16 @@ UPDATE runs SET
     status     = 'awaiting_followup',
     status_since = now(),
     session_id = COALESCE($1, session_id),
+    planning_wall_session_proof_generation = CASE
+        WHEN $1::text IS NOT NULL
+         AND $2::bigint = runs.claim_generation
+         AND $2::bigint > runs.planning_wall_generation
+        THEN $2::bigint ELSE runs.planning_wall_session_proof_generation END,
+    planning_wall_session_proof_id = CASE
+        WHEN $1::text IS NOT NULL
+         AND $2::bigint = runs.claim_generation
+         AND $2::bigint > runs.planning_wall_generation
+        THEN $1::text ELSE runs.planning_wall_session_proof_id END,
     -- Issue #552 M1 / #559 M1: the park-scoped follow_up watermark. The value is now
     -- WORKER-PROVIDED — the highest follow_up id the worker has ALREADY DELIVERED/applied
     -- to a turn at the moment it parks — and CLAMPED here to the server-derived max
@@ -29545,11 +29558,11 @@ UPDATE runs SET
     -- stamp, and this floor — unlike the pre-fix pure-LEAST clamp — would then hold the
     -- watermark too high; such a change must reckon with the wake guard.
     open_followup_id = GREATEST(0, COALESCE(open_followup_id, 0), LEAST(
-        COALESCE($2::bigint,
+        COALESCE($3::bigint,
                  (SELECT COALESCE(MAX(id), 0) FROM run_user_inputs
-                  WHERE run_user_inputs.run_id = $3 AND kind = 'follow_up' AND applied_at IS NOT NULL)),
+                  WHERE run_user_inputs.run_id = $4 AND kind = 'follow_up' AND applied_at IS NOT NULL)),
         (SELECT COALESCE(MAX(id), 0) FROM run_user_inputs
-         WHERE run_user_inputs.run_id = $3 AND kind = 'follow_up' AND applied_at IS NOT NULL))),
+         WHERE run_user_inputs.run_id = $4 AND kind = 'follow_up' AND applied_at IS NOT NULL))),
     health = 'ok', health_reason = NULL, health_since = NULL,
     updated_at = now()
 WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM 'data_volume_full' AND recovery_retry_not_before IS NULL)
@@ -29557,7 +29570,7 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   AND NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM 'anthropic_spend_limit')
   AND hold_reason IS DISTINCT FROM 'codex_policy_hold'
   AND (policy_outcome_id IS NULL OR policy_resolved_at IS NOT NULL)
-  AND id = $3 AND worker_id = $4 AND (kind <> 'cross_check' OR claim_generation > 0)
+  AND id = $4 AND worker_id = $5 AND (kind <> 'cross_check' OR claim_generation > 0)
   AND NOT (status = 'paused' AND COALESCE(hold_reason = 'iteration_budget_exhausted', FALSE))
   AND claim_released_at IS NULL
   AND status NOT IN ('completed', 'failed', 'cancelled')
@@ -29585,12 +29598,17 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
 `
 
 type SetRunAwaitingFollowupParams struct {
-	SessionID      pgtype.Text `json:"session_id"`
-	OpenFollowupID pgtype.Int8 `json:"open_followup_id"`
-	ID             uuid.UUID   `json:"id"`
-	WorkerID       pgtype.UUID `json:"worker_id"`
+	SessionID               pgtype.Text `json:"session_id"`
+	SessionReportGeneration pgtype.Int8 `json:"session_report_generation"`
+	OpenFollowupID          pgtype.Int8 `json:"open_followup_id"`
+	ID                      uuid.UUID   `json:"id"`
+	WorkerID                pgtype.UUID `json:"worker_id"`
 }
 
+// Issue #5205 planning-wall proof: this writer records the planning-wall session proof exactly
+// like SetRunAwaitingInput. An interactive Claude task is planless, can be wall-parked and
+// extended, and its follow-up park report can be the first explicit save of the session id at
+// the current claim generation when the best-effort running save was lost.
 // PRD #517 M2/M3: the interactive-task park. On signal_done an interactive task run
 // parks here IN-PROCESS (Decision 3) rather than finalizing to `completed`, holding
 // its worker slot, clone and session alive so `uzi run follow-up` can resume the SAME
@@ -29613,6 +29631,7 @@ type SetRunAwaitingFollowupParams struct {
 func (q *Queries) SetRunAwaitingFollowup(ctx context.Context, arg SetRunAwaitingFollowupParams) (int64, error) {
 	result, err := q.db.Exec(ctx, setRunAwaitingFollowup,
 		arg.SessionID,
+		arg.SessionReportGeneration,
 		arg.OpenFollowupID,
 		arg.ID,
 		arg.WorkerID,
@@ -30071,6 +30090,9 @@ type SetRunCompletionHoldParams struct {
 	ClaimGeneration  pgtype.Int8 `json:"claim_generation"`
 }
 
+// Issue #5205 audit: no planning-wall session gap. The sole caller (workersvc completion_permit.go)
+// omits SessionID, so the stored id is kept. Passing a session here would need the planning-wall
+// proof CASE used by SetRunAwaitingInput.
 // Park an OWNED, INTERLOCKED run on the completion interlock's dedicated HOLD transition
 // (PRD #1226 M4, D6). This is a SIBLING of SetRunPaused, NOT a widening of it: the owner-pause
 // park (SetRunPaused) and this completion hold are two different reasons a run reaches `paused`,
@@ -32770,6 +32792,9 @@ type SetRunWallParkParams struct {
 	GlobalTimeoutSeconds     int32              `json:"global_timeout_seconds"`
 }
 
+// Issue #5205 audit: no planning-wall session gap. The sole caller (workersvc wall_park.go) never
+// sets SessionID, so the session_id COALESCE keeps the stored id. Passing a session here would
+// need the planning-wall proof CASE used by SetRunAwaitingInput.
 // PRD #1497 M1 (D4/D14/D15): the worker's own capture-first wall park. A NEW worker-authored,
 // FENCED transition for the `wall_park` report. running -> paused, NON-TERMINAL, hold_reason
 // 'budget_exhausted'. It admits BOTH the request-driven park (the worker dropped its turn on the

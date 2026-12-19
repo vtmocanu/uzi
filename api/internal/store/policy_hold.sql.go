@@ -380,6 +380,8 @@ type ApplyPolicyHoldRow struct {
 	PlanningWallSessionProofID         pgtype.Text        `json:"planning_wall_session_proof_id"`
 }
 
+// Issue #5205 audit: Codex only (non-interactive, harness codex in the Go guard and the SQL). The
+// planning-wall marker is stamped only for Claude runs, so no marked row reaches this writer.
 // Caller holds the worker/run mutation fence and has reconciled the recorded identity.
 func (q *Queries) ApplyPolicyHold(ctx context.Context, arg ApplyPolicyHoldParams) (ApplyPolicyHoldRow, error) {
 	row := q.db.QueryRow(ctx, applyPolicyHold,
