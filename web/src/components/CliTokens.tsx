@@ -24,7 +24,7 @@ import { Alert, Badge, Button, Card, EmptyState, Field, Input, SectionTitle } fr
 import { ScopePicker } from "./ScopePicker";
 import { KeyIcon } from "./icons";
 
-const scopeLabel = (scope: CliTokenScope) => (scope === "admin_ro" ? "admin (read-only)" : "user");
+const scopeLabel = (scope: CliTokenScope) => (scope === "admin_ro" ? "admin (own writes + read-only admin views)" : "user");
 
 export function CliTokens({
   productTokenActiveCount = 0,
@@ -208,8 +208,8 @@ export function CliTokens({
           </Field>
         </div>
         {/* Scope picker: admin-only (the shared component owns the gate). A 'user'
-            token is capped to the owner's own access; 'admin_ro' reads the whole
-            factory and only an admin may mint it (the server also enforces this —
+            token is capped to the owner's own access; 'admin_ro' keeps the owner's own
+            reads and writes plus read-only admin views, and only an admin may mint it (the server also enforces this —
             the hidden control is UX, not the security boundary). */}
         <ScopePicker
           admin={isAdmin}

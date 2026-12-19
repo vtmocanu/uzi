@@ -109,6 +109,14 @@ describe("CliTokens forensic surface (Risk 8)", () => {
     expect(await screen.findByText("revoked")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Revoke" })).toBeNull();
   });
+
+  it("labels an admin_ro token as also writing the owner's own resources (#5190)", async () => {
+    mockApi.listCliTokens.mockResolvedValue({
+      tokens: [aToken({ token_prefix: "uza_a1b2", scope: "admin_ro" })],
+    });
+    renderPage();
+    expect(await screen.findByText("admin (own writes + read-only admin views)")).toBeTruthy();
+  });
 });
 
 describe("CliTokens scope picker is admin-only", () => {
@@ -117,7 +125,9 @@ describe("CliTokens scope picker is admin-only", () => {
     renderPage();
     await screen.findByRole("button", { name: "Create token" });
     expect(screen.getByLabelText("Scope")).toBeTruthy();
-    expect(screen.getByRole("option", { name: /Admin \(read-only\)/ })).toBeTruthy();
+    expect(
+      screen.getByRole("option", { name: "Admin (your own reads and writes, plus read-only admin views)" }),
+    ).toBeTruthy();
   });
 
   it("hides the scope picker from a non-admin and mints a user token", async () => {

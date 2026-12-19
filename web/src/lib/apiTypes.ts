@@ -2641,8 +2641,8 @@ export interface HealthEvidence {
 
 // ── CLI tokens (PRD #64) ──────────────────────────────────────────────────
 // A Bearer credential the `uzi` CLI presents (sha256 at rest). scope is a
-// ceiling: 'user' is the owner's own authority, 'admin_ro' reads the whole
-// factory (mintable only by an admin). The token VALUE is never a field — it is
+// ceiling: 'user' is the owner's own authority, 'admin_ro' keeps the owner's
+// own reads and writes plus read-only admin views (mintable only by an admin). The token VALUE is never a field — it is
 // shown once at mint (CliTokenMint below) and never returned again.
 export type CliTokenScope = "user" | "admin_ro";
 
