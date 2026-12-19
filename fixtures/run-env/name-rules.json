@@ -1,6 +1,6 @@
 {
   "harness_versions": {
-    "claude_agent_sdk": "0.3.337",
+    "claude_agent_sdk": "0.3.346",
     "codex": "0.177.3"
   },
   "invariants": [
@@ -2839,6 +2839,24 @@
       "harness": "claude",
       "decision": "denied",
       "reason": "reclassified from harness_control: a dev endpoint switch the CLI groups with USE_LOCAL_OAUTH and USE_STAGING_OAUTH"
+    },
+    {
+      "name": "MSYS",
+      "harness": "claude",
+      "decision": "allowed",
+      "reason": "Windows shell configuration, like MSYSTEM, with no role in provider or credential selection on Linux workers"
+    },
+    {
+      "name": "CLAUDE_CODE_ENABLE_BG_SHELL_PRESSURE_REAP",
+      "harness": "claude",
+      "decision": "denied",
+      "reason": "the CLAUDE_ prefix reserves the CLI switch that stops background commands under memory pressure"
+    },
+    {
+      "name": "OTEL_LOG_SYSTEM_PROMPTS",
+      "harness": "claude",
+      "decision": "denied",
+      "reason": "the OTEL_LOG_ prefix blocks the CLI switch that includes system prompts in telemetry"
     }
   ]
 }
