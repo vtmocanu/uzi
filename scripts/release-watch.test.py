@@ -600,6 +600,64 @@ class JournalAdmission(unittest.TestCase):
         watch.main_api.rerun.assert_not_called()
 
 
+class WallClockBound(unittest.TestCase):
+    def pending_watcher(self, max_seconds, tick_cost, oversleep=0.0, max_ticks=100):
+        now = [0.0]
+        sleeps = []
+        self.poll_starts = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds + oversleep
+
+        def resolve(workflow):
+            if workflow == engine().WORKFLOWS[0]:
+                self.poll_starts.append(now[0])
+            now[0] += tick_cost / 2
+            return ''
+
+        watch = engine().Watcher('0.2.0', max_ticks=max_ticks, interval=60, sleep=sleep,
+                                 clock=lambda: now[0], max_seconds=max_seconds)
+        watch.resolve = resolve
+        return watch, now, sleeps
+
+    def test_max_seconds_stops_polling_before_the_bound(self):
+        watch, now, sleeps = self.pending_watcher(max_seconds=6300, tick_cost=20)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(watch.poll(), 2)
+        self.assertLessEqual(now[0], 6300)
+        self.assertLess(len(sleeps), 100)
+        self.assertIn('(max-seconds reached)', out.getvalue())
+
+    def test_no_poll_starts_at_or_after_the_deadline(self):
+        # 6300 is an exact multiple of the 60 s interval with free ticks, and the
+        # oversleep cases push a sleep past it (0 s ticks + 30 s oversleep land on 6300).
+        for tick_cost, oversleep in ((0, 0.0), (0, 7.0), (0, 30.0), (20, 0.0), (20, 45.0)):
+            with self.subTest(tick_cost=tick_cost, oversleep=oversleep):
+                # max_ticks is generous so the deadline, not the tick count, ends polling.
+                watch, _now, _sleeps = self.pending_watcher(6300, tick_cost, oversleep, max_ticks=1000)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(watch.poll(), 2)
+                self.assertIn('(max-seconds reached)', out.getvalue())
+                self.assertTrue(self.poll_starts)
+                self.assertLess(max(self.poll_starts), 6300)
+
+    def test_without_max_seconds_the_tick_count_still_bounds_polling(self):
+        watch, now, sleeps = self.pending_watcher(max_seconds=None, tick_cost=20)
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(watch.poll(), 2)
+        self.assertEqual(len(sleeps), 100)
+        self.assertIn('(max-ticks reached)', out.getvalue())
+
+    def test_cli_refuses_a_non_positive_bound(self):
+        module = engine()
+        with (patch.object(module.sys, 'argv', ['release-watch.py', '0.2.0', '--max-seconds', '0']),
+              patch.object(module.Watcher, 'run', return_value=0),
+              patch.object(module.subprocess, 'run', return_value=Mock(returncode=0)),
+              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO())):
+            self.assertEqual(module.main(), 3)
+
+
 class CommandSafety(unittest.TestCase):
     def test_cli_rejects_abbreviations_and_retains_legacy_missing_value_status(self):
         cases = [(['0.2.0', '--int', '5'], 3), (['0.2.0', '--max-reruns'], 1),

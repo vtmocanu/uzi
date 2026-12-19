@@ -147,12 +147,16 @@ def terminal_jobs(jobs):
 
 
 class Watcher:
-    def __init__(self, version, max_reruns=2, interval=60, max_ticks=60, sleep=time.sleep, *, clock=time.monotonic):
+    def __init__(self, version, max_reruns=2, interval=60, max_ticks=60, sleep=time.sleep, *, clock=time.monotonic,
+                 max_seconds=None):
         self.version = version.removeprefix('v')
         self.tag = 'v' + self.version
         self.max_reruns = max_reruns
         self.interval = interval
         self.max_ticks = max_ticks
+        # Optional soft deadline on polling, read from the same clock as the write
+        # backstop: no new tick starts at or after it (see deadline_passed).
+        self.max_seconds = max_seconds
         self.sleep = sleep
         self.remaining = dict.fromkeys(WORKFLOWS, max_reruns)
         self.gh_errors = 0
@@ -552,10 +556,21 @@ class Watcher:
             self.classify_main()
         return result
 
+    def deadline_passed(self, ahead):
+        # Soft deadline: decides only whether to start (or sleep toward) another
+        # tick; a tick already in flight runs to completion.
+        return self.max_seconds is not None and self.clock() - self.started + ahead >= self.max_seconds
+
+    def deadline_pending(self):
+        print(f'=== {self.tag}: still pending after {int(self.clock() - self.started)}s (max-seconds reached) ===')
+        return 2
+
     def poll(self):
         mode = 'rc' if '-' in self.version else 'stable'
         print(f'release-watch: {self.tag} is a {mode} release; watching: {" ".join(WORKFLOWS)}')
         for tick in range(self.max_ticks):
+            if self.deadline_passed(0):
+                return self.deadline_pending()
             all_green = True
             smoke_state = self.recovery_tick() if self.recovering else 'green'
             if smoke_state != 'green':
@@ -668,6 +683,8 @@ class Watcher:
                 used = sum(self.max_reruns - value for value in self.remaining.values())
                 print(f'=== {self.tag}: {" ".join(WORKFLOWS)} all-green after {tick * self.interval}s (reruns used: {used}) ===')
                 return 0
+            if self.deadline_passed(self.interval):
+                return self.deadline_pending()
             self.sleep(self.interval)
         print(f'=== {self.tag}: still pending after {self.max_ticks * self.interval}s (max-ticks reached) ===')
         return 2
@@ -681,6 +698,7 @@ def main():
     parser.add_argument('--max-reruns', type=int, default=2)
     parser.add_argument('--interval', type=int, default=60)
     parser.add_argument('--max-ticks', type=int, default=60)
+    parser.add_argument('--max-seconds', type=int)
     parser.add_argument('--journal')
     parser.add_argument('--operation')
     parser.add_argument('--repository')
@@ -696,7 +714,10 @@ def main():
     if root.returncode:
         print('release-watch: not in a git checkout', file=sys.stderr)
         return 3
-    watch = Watcher(args.version, args.max_reruns, args.interval, args.max_ticks)
+    if args.max_seconds is not None and args.max_seconds <= 0:
+        print('release-watch: --max-seconds must be positive', file=sys.stderr)
+        return 3
+    watch = Watcher(args.version, args.max_reruns, args.interval, args.max_ticks, max_seconds=args.max_seconds)
     if args.journal:
         try:
             watch.repository, watch.sha, watch.kind = args.repository, args.sha, args.kind

@@ -167,9 +167,12 @@ All writes in recovery mode, including ordinary publication retries, require
 unchanged remote tag object/peeled SHA and, for a
 stable, no newer stable. A 120-minute monotonic backstop starts with the watcher
 and forbids new writes only; it neither limits observation nor cancels remote
-runs. The existing shared 60-tick publication loop and 125-minute job ceiling
-remain; no subprocess timeout is introduced. A hung transport is bounded only
-by that enclosing job ceiling.
+runs. The release-automation watch polls for at most 100 ticks, under a soft
+105-minute deadline (`--max-seconds 6300`, read from the backstop's clock),
+inside the 125-minute job ceiling; no subprocess timeout is introduced. The
+deadline only stops scheduling: no tick starts at or after it, and a tick already
+in flight finishes first. A hung transport is still bounded only by the
+enclosing job ceiling, which remains the hard limit.
 
 KinD retries require the tagged KinD workflow blob to equal the trusted
 controller's KinD blob. Assertion recovery requires both KinD and release blobs
@@ -269,3 +272,21 @@ promotion. [ADR-2957](2957-changelog-fragments.md) retains fragment assembly and
 oracle boundaries. PR #2718's bounded metadata inheritance supersedes waiting
 for the release commit's own full CI before tagging. Brew publication separately
 requires the same tag's successful Release workflow.
+
+## Watch budget (2026-12-19)
+
+The release-automation watch loop moved from 60 one-minute ticks to at most
+100 ticks under a soft 105-minute deadline. On
+the v0.88.0-rc.2 nightly cut, runner queueing behind concurrent main CI, KinD
+and CodeQL runs stretched `release.yml` to 72 minutes. The 60-tick watcher
+reported a failure six minutes before the release finished green. At the
+observed pace of the 60-tick run (about 65 seconds per tick), the tick count
+would allow about 108 minutes, so slower ticks would reach the 125-minute job
+ceiling before the watch-log handoff to the report job. The deadline is checked
+before each tick and before each sleep: the watcher starts no tick at or after
+105 minutes and sleeps only when the next tick would start before it, then
+returns the same pending exit as an exhausted tick count once the current tick
+finishes. The remaining 20 minutes are headroom for setup, the watch-log export
+and `release-verify.sh`, not a guarantee: a slow final tick consumes part of
+them, and the 125-minute job timer stays the hard limit. The 120-minute write
+backstop is unchanged.
