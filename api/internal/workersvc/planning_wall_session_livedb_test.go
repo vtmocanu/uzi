@@ -1128,8 +1128,10 @@ func TestPlanningWallFollowupParkProofLiveDB(t *testing.T) {
 		if !running.StartedAt.Valid {
 			t.Fatal("premise: generation-2 row has no started_at")
 		}
-		// RunDeadline is nil for an interactive run; probe well past any extended deadline.
-		late2 := running.StartedAt.Time.Add(f.svc.p.RunTimeout + 24*time.Hour)
+		// RunDeadline is nil for an interactive run; probe past the wall budget the row carries
+		// (run timeout + granted extension + banked pause), with an hour of margin.
+		late2 := running.StartedAt.Time.Add(f.svc.p.RunTimeout +
+			time.Duration(running.BudgetExtensionSeconds+running.BudgetPausedSeconds)*time.Second + time.Hour)
 		if !f.obWallParkAt(t, id, 2, late2) {
 			t.Fatal("ReportWallPark refused the generation-2 flight after the deadline")
 		}
