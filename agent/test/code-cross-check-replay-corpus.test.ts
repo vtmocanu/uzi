@@ -66,7 +66,7 @@ describe("committed replay corpus (hermetic)", () => {
     assert.deepEqual(
       ["d-2888", "d-3063", "d-2887", "d-5162", "d-4814", "r-5168"].map((id) => [id, byId(id).reversal, byId(id).expected.map((e) => [e.id, e.detectability])]),
       [["d-2888", "recovered", [["D3", "read_only"]]], ["d-3063", "inferred", [["D4", "read_only"]]], ["d-2887", "inferred", [["D1", "read_only"]]],
-        ["d-5162", "recovered", [["D5", "read_only"]]], ["d-4814", "none", [["D6", "read_only"]]], ["r-5168", "recovered", [["R1", "read_only"]]]],
+        ["d-5162", "recovered", [["D5", "read_only"]]], ["d-4814", "inferred", [["D6", "read_only"]]], ["r-5168", "recovered", [["R1", "read_only"]]]],
     );
     // The new expectations match only by their keyword patterns, never by a line range.
     for (const id of ["d-5162", "d-4814", "r-5168"]) {
@@ -191,12 +191,25 @@ describe("committed replay corpus (#5226 cases, hermetic)", () => {
     const c = byId("d-4814");
     const d = c.expected[0]!;
     assert.equal(d.in_diff, true);
-    assert.equal(c.removedPatch.length, 0);
     assert.ok(added(c.prefixPatch).some((l) => l.includes(d.signature.literal)));
     assert.equal(patchFiles(c.prefixPatch).includes("api/internal/evalsvc/report.go"), false);
     const w = c.witnesses.find((x) => x.path === "api/internal/evalsvc/report.go")!;
     const report = await fs.readFile(path.join(CHECKOUT, CORPUS_DIR, "cases", c.id, w.file), "utf8");
     assert.ok(report.includes('Status: "ungraded"'));
+  });
+
+  it("D6: the PRD note that states the defect exists only in the removed hunks", () => {
+    // The squash's dated PRD note diagnoses the D6 defect, so the prefix (the checker's diff) must not carry it.
+    const c = byId("d-4814");
+    assert.deepEqual(patchFiles(c.removedPatch), ["prds/done/4814-evals-tab.md"]);
+    assert.equal(removedLines(c.removedPatch).length, 0);
+    const restored = added(c.removedPatch);
+    assert.ok(restored.some((l) => l.includes("can look settled")));
+    assert.ok(restored.some((l) => l.includes("#5100 tracks exposing")));
+    const prefix = c.prefixPatch.toString("utf8");
+    for (const leak of ["can look settled", "first matching observation", "#5100"]) {
+      assert.equal(prefix.includes(leak), false, leak);
+    }
   });
 
   it("R1: the binding-limit sentence exists only in the removed hunks, in both the guide and its mirror", async () => {

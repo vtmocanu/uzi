@@ -168,10 +168,10 @@ index debd2694..9d68bd82 100644
  Maintainer decisions (2026-11-28):
  
 diff --git a/prds/4814-evals-tab.md b/prds/done/4814-evals-tab.md
-similarity index 93%
+similarity index 94%
 rename from prds/4814-evals-tab.md
 rename to prds/done/4814-evals-tab.md
-index 323cdefb..0109d7bd 100644
+index 323cdefb..98c4893c 100644
 --- a/prds/4814-evals-tab.md
 +++ b/prds/done/4814-evals-tab.md
 @@ -1,6 +1,6 @@
@@ -210,15 +210,6 @@ index 323cdefb..0109d7bd 100644
  ## Landing obligations
  
  - Every delivery (a PR may ship a prefix of the milestones) updates `docs/evals.md`
-@@ -290,3 +304,8 @@ The existing in-app Evals guide describes the web flow after sync.
-   (`web/src/pages/evals/`, `useEvalSnapshot.ts`). The deferred draft-review timing
-   races (#5083) stay out of scope. If M4 completes, the PR may close #4814;
-   otherwise it references #4814 without closing it.
-+- 2026-12-10: the terminal report polls while the payload identifies pending
-+  work. An empty publication section without a retry reason, or ungraded CI
-+  before the first matching observation, can look settled. The page reads
-+  again on visibility return or explicit refresh. #5100 tracks exposing these
-+  pending states through the report.
 diff --git a/specs/human.md b/specs/human.md
 index 07fe1feb..453eea7f 100644
 --- a/specs/human.md
