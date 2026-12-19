@@ -1027,6 +1027,11 @@ export class Worker {
           // row can be asked to park itself; an image WITHOUT it has its out-of-time run parked
           // server-side at once (never failed), so advertising it is negotiation, not a toggle.
           "wall_park_v1",
+          // Issue #5207: this image honours a claim's `planning_wall_fresh` (a Claude wall resume without
+          // a proven replacement session; claimExecutedBefore in runner.ts counts it as prior execution).
+          // Advertised UNCONDITIONALLY: the api refuses a claim carrying that field to a worker that
+          // does not advertise this capability.
+          "planning_wall_fresh_v1",
           "park_run_v1",
           "input_receipts_v1",
           // Issue #1800: this image reports when an owner follow-up was really put into an
