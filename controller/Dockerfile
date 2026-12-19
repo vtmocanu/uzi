@@ -6,7 +6,7 @@
 
 # --- build stage ---
 # Cross-compiles on the build platform, matching api/Dockerfile.
-FROM --platform=$BUILDPLATFORM golang:1.26@sha256:3c3e25a4da13fd0478eed2df1eb35a0e667094a7124d3993a6a1d30f71c17e79 AS build
+FROM --platform=$BUILDPLATFORM golang:1.26@sha256:5f240956f965ebed294243ca174e775f8357e25d3a7bce8923d69c0909b08f7f AS build
 WORKDIR /src
 
 # M3 brought in the kube client, so the go.sum + `go mod download` this comment
