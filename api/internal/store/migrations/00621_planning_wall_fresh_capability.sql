@@ -9,9 +9,11 @@
 -- its Go twin (claim assembly), pinned to it by TestPlanningWallFreshClaimParityLiveDB: change either
 -- side and that test goes red.
 --
--- The kinds excluded here are the kinds whose claim payload is built on a path that never reaches the
+-- The kinds excluded here are kinds whose claim payload is built on a path that never reaches the
 -- planning_wall_fresh assembly (chat: ChatClaimPayload; judge, job and eval_grade: their own payload
--- forks), so a marker on such a row is inert and must never gate a claim.
+-- forks), so a marker on such a row is inert and must never gate a claim. The list is not every such
+-- kind: eval_holdout never reaches the assembly either, but ClaimRun already filters r.kind <>
+-- 'eval_holdout', so it needs no entry here.
 --
 -- The function is deliberately not STRICT (a NULL p_kind or any NULL input must read as a definite
 -- answer, never as NULL: the outer COALESCE turns an unknown into TRUE, the fail-closed side, which is
@@ -19,8 +21,8 @@
 -- the planner can inline it. CREATE FUNCTION takes no table lock, so there is no lock_timeout.
 --
 -- Rollback: a code-only rollback is safe, the function is inert to old code. Running this Down while the
--- new code serves makes every ClaimRun and every run-health read that calls it fail ("function does not
--- exist"), so roll the code back first.
+-- new code serves makes every query that calls it (ClaimRun, the fresh resume lock and candidate list, and
+-- any later caller) fail ("function does not exist"), so roll the code back first.
 --
 -- The migration number is a draft: it is renumbered above the live head at landing.
 
