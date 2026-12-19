@@ -19,9 +19,9 @@ var _ planningWallFreshCounter = (*store.Queries)(nil)
 
 // reasonNoPlanningWallFreshCapableWorker (issue #5207) is emitted for a queued run whose claim would
 // carry planning_wall_fresh (ListActiveRunsForHealthRow.PlanningWallFreshRequired) when no online worker
-// of a shape ClaimRun admits for it advertises planning_wall_fresh_v1: ClaimRun's planning_wall_fresh_v1
-// claimant clause then refuses every current worker, so the run stays queued until a current worker is
-// online.
+// of a shape ClaimRun admits for it advertises planning_wall_fresh_v1: ClaimRun then refuses every current
+// worker (its planning_wall_fresh_v1 claimant clause refuses the workers of those shapes, and its other
+// claimant clauses refuse the rest), so the run stays queued until a current worker is online.
 const reasonNoPlanningWallFreshCapableWorker = "no eligible online worker advertises planning_wall_fresh_v1, which this fresh-context planning resume requires; update or provision a current worker"
 
 // planningWallFreshReason answers reasonNoPlanningWallFreshCapableWorker for a queued run, or "" when

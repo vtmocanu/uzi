@@ -13626,12 +13626,14 @@ WHERE w.user_id = @user_id
 -- runs.worker_id leaves only the intake arm, and a NULL @ephemeral_lease admits no lease.
 --
 -- A ZERO proves no online, non-lane, unfenced worker of those shapes advertises the capability, so
--- ClaimRun's planning_wall_fresh_v1 clause refuses every current worker for this run. A POSITIVE count
+-- ClaimRun refuses every current worker for this run (its planning_wall_fresh_v1 clause refuses the
+-- workers of those shapes, and its other claimant clauses refuse the rest). A POSITIVE count
 -- is NOT proof that a worker can take custody now: it omits ClaimRun's other conjuncts (the affinity pin,
 -- the released incarnation, fleet spread, free slots, custody holds, the docker preference, and the
 -- already-bound and custodian guards), so it over-counts. It only suppresses this one reason, and the
 -- run falls through to the rungs below it. Reads workers.protocol_capabilities DIRECTLY, like its
--- siblings. Only called for a queued run already past its health threshold, so it is off the hot path.
+-- siblings. Only called for a queued run already past its health threshold (or one the early
+-- docker-allowlist probe found online-but-ineligible), so it is off the hot path.
 WITH target_run AS (
   SELECT r.id, r.worker_id, r.repo_id, r.kind, r.branch, r.pipeline_ref, r.issue_iid, r.failure_snapshot, r.egress_profile_id
   FROM runs r

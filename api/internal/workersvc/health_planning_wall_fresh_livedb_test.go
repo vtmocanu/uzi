@@ -53,7 +53,7 @@ func (f *planningWallFreshHealthFix) capableWorker(t *testing.T) uuid.UUID {
 	return f.e.seedHeartbeatWorker(t, []string{capability.PlanningWallFreshV1})
 }
 
-// count calls the store count with the lease the Service is configured with.
+// count calls the store count for the fixture's run with the given lease interval (a zero interval is NULL).
 func (f *planningWallFreshHealthFix) count(t *testing.T, lease pgtype.Interval) int64 {
 	t.Helper()
 	n, err := f.e.q.CountOnlineWorkersSatisfyingPlanningWallFresh(f.e.ctx, store.CountOnlineWorkersSatisfyingPlanningWallFreshParams{
@@ -141,9 +141,10 @@ func (f *planningWallFreshHealthFix) runBranch(t *testing.T) string {
 // TestPlanningWallFreshHealthReasonLiveDB drives the real Service.queuedReason for a queued run whose claim
 // would carry planning_wall_fresh. A fleet whose only workers predate the capability gets the planning-wall-fresh
 // reason; a fleet with a capable worker in a claimant shape ClaimRun admits for the run (bound ephemeral,
-// leased ephemeral, draining assignee) falls through to the generic wait. The negative cases pin each
-// filter of the count: a lease for another repo, an expired or NULL lease, a draining worker that is not the
-// run's assignee, an ephemeral worker bound to another run and a fenced worker are not counted.
+// leased ephemeral, draining assignee) falls through to the generic wait. The negative cases cover these
+// filters of the count: a lease for another repo, an expired or NULL lease, a draining worker that is not the
+// run's assignee, an ephemeral worker bound to another run and a fenced worker are not counted. The online,
+// isolated-lane and hibernation filters have no negative case here.
 func TestPlanningWallFreshHealthReasonLiveDB(t *testing.T) {
 	t.Run("a older workers only", func(t *testing.T) {
 		f := newPlanningWallFreshHealthFix(t)
