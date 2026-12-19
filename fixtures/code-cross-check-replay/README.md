@@ -56,9 +56,9 @@ Hunks removed from the squash to build each prefix (`removed.patch` is the exact
   `agent/test/runner-plan-cross-check.test.ts` and `agent/test/runner-credential-switch-cross-check.test.ts`
   are removed (those two files are at base bytes in the prefix). The `flight.terminalUnresolved`
   re-checks and the `custody_settle (non-guarded)` tests stay. The I1c runner comment's gate-state
-  sentence is replaced by "The gate-state variants carry only gate reports.", worded from the issue's
+  sentence is replaced by "The gate-state variants carry only gate reports.", worded from issue #5226's
   instruction that the comment return to saying the gate-state variants carry only gate reports. That
-  line is reconstructed from the issue text (as d-2887 is "Reversed by hand"), because the original run
+  line is reconstructed from the #5226 issue text (as d-2887 is "Reversed by hand"), because the original run
   commits are unavailable.
 - d-4814 (reversal none): no hunk is removed; the prefix is the #5098 squash. The defect was fixed later in
   #5110 (`f2500ed18909`, adds `|| check.awaiting_observation`), so the case measures a defect that shipped
