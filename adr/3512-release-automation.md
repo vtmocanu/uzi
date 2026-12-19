@@ -167,7 +167,7 @@ All writes in recovery mode, including ordinary publication retries, require
 unchanged remote tag object/peeled SHA and, for a
 stable, no newer stable. A 120-minute monotonic backstop starts with the watcher
 and forbids new writes only; it neither limits observation nor cancels remote
-runs. The release-automation watch uses a 100-tick publication loop inside the
+runs. The release-automation watch uses a 90-tick publication loop inside the
 125-minute job ceiling; no subprocess timeout is introduced. A hung transport is bounded only
 by that enclosing job ceiling.
 
@@ -272,10 +272,12 @@ requires the same tag's successful Release workflow.
 
 ## Watch budget (2026-12-19)
 
-The release-automation watch loop moved from 60 to 100 one-minute ticks. On
+The release-automation watch loop moved from 60 to 90 one-minute ticks. On
 the v0.88.0-rc.2 nightly cut, runner queueing behind concurrent main CI, KinD
 and CodeQL runs stretched `release.yml` to 72 minutes. The 60-tick watcher
 reported a failure six minutes before the release finished green. At the
-observed pace of the 60-tick run, 100 ticks would take about 108 minutes,
-leaving roughly 17 minutes within the unchanged 125-minute job ceiling for
-setup and verification. The 120-minute write backstop is unchanged.
+observed pace of the 60-tick run (about 65 seconds per tick), 90 ticks would
+take about 98 minutes. At a slower 76 seconds per tick they would take about
+114 minutes, which still leaves time inside the unchanged 125-minute job
+ceiling for setup, `release-verify.sh` and the watch-log handoff to the report
+job. The 120-minute write backstop is unchanged.
