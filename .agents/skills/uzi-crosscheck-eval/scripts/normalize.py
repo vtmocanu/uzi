@@ -177,7 +177,9 @@ def bots(d, out):
             out.append(f"- Qodo summary {c['created_at']} (skipped: description, not findings)")
         elif who.startswith("qodo"):
             out.append(f"- Qodo comment {c['created_at']} PARSER MISS: unrecognized layout; read the raw comment")
-        elif re.search(r"walkthrough|rate limit|review skipped|reviews? paused|summary by coderabbit", body, flags=re.I):
+        elif re.search(r"<!-- This is an auto-generated comment: [^>]{0,80} by coderabbit\.ai -->", body):
+            # Only the vendor's own template marker identifies a summary; words
+            # such as "rate limit" also occur inside findings.
             m = re.search(r"(rate limit|review skipped|reviews? paused)[^\n]{0,200}", strip(body), flags=re.I)
             out.append(f"- {who} summary comment {c['created_at']} (walkthrough skipped){' — ' + cap(m.group(0), 200) if m else ''}")
         else:

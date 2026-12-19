@@ -93,9 +93,15 @@ class NormalizeTest(unittest.TestCase):
         self.assertIn("UNRECOGNIZED", text)
         self.assertIn("never resets its counter", text)
 
+    def test_finding_that_mentions_a_rate_limit_is_shown(self):
+        text = self.render(bot_issue_comments=[{"id": 4, "user": "other[bot]", "created_at": "2026-01-01T00:00:00Z",
+                                                "body": "## Walkthrough\nThe retry loop ignores the rate limit after reconnecting."}])
+        self.assertIn("UNRECOGNIZED", text)
+        self.assertIn("ignores the rate limit after reconnecting", text)
+
     def test_recognized_walkthrough_comment_is_skipped(self):
         text = self.render(bot_issue_comments=[{"id": 3, "user": "coderabbitai[bot]", "created_at": "2026-01-01T00:00:00Z",
-                                                "body": "## Walkthrough\nThis PR changes things at length."}])
+                                                "body": "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\n## Walkthrough\nThis PR changes things at length."}])
         self.assertIn("walkthrough skipped", text)
         self.assertNotIn("changes things", text)
 
