@@ -249,13 +249,14 @@ assert.call(scan_pattern.split('|'), pin_prefixes, 'veto prefixes match the agen
 end
 assert.call(rules.fetch('all'), ['**'], 'all changed paths counted')
 # Conservatively collect literal PRD paths in Go/TS tests that exist in THIS checkout.
-# Most PRD path strings describe temp clones or DTOs. Only these three exact pairs
+# Most PRD path strings describe temp clones or DTOs. Only these four exact pairs
 # are known value-only fixtures; no whole-file or directory exclusions are allowed.
 # Any new existing literal must be vetoed until a reader audit proves it isolated.
 value_only_prds = {
   'agent/test/sdk-executor.test.ts' => ['prds/done/72-prd-lifecycle-in-run.md'],
   'api/internal/prdpath/prdpath_test.go' => ['prds/done/72-prd-lifecycle-in-run.md'],
-  'api/internal/workersvc/prd_done_path_test.go' => ['prds/done/72-prd-lifecycle-in-run.md']
+  'api/internal/workersvc/prd_done_path_test.go' => ['prds/done/72-prd-lifecycle-in-run.md'],
+  'agent/test/code-cross-check-replay-corpus.test.ts' => ['prds/done/4814-evals-tab.md']
 }
 test_paths, test_err, test_status = Open3.capture3('git', '-C', root, '-c', 'core.fsmonitor=false', 'ls-files', '--', 'api', 'controller', 'web', 'agent')
 assert.call(test_status.success?, true, "component test inventory is readable: #{test_err}")
@@ -358,6 +359,7 @@ audited_prd_refs = %w[
   agent/templates/base/Dockerfile.dockerignore
   agent/templates/jvm/Dockerfile.dockerignore
   agent/test/chat-executor.test.ts
+  agent/test/code-cross-check-replay-corpus.test.ts
   agent/test/codex-pins.ts
   agent/test/credential-switch-validation.md
   agent/test/executor.test.ts
