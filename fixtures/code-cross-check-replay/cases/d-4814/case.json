@@ -42,8 +42,7 @@
       "line_range": null,
       "use_line_range": false,
       "match": [
-        "\\b(?:stops?\\s+(?:polling|refreshing)|polling\\s+(?:stops|ends|ceases)|treated\\s+as\\s+settled|settles?\\s+(?:early|too\\s+early|prematurely))\\b[^.]{0,160}?\\b(?:while|although|even\\s+though|before|with)\\b[^.]{0,160}?\\b(?:ungraded|unobserved|not\\s+yet\\s+observed)\\b",
-        "\\b(?:ungraded|unobserved|not\\s+yet\\s+observed)\\b[^.]{0,160}?\\b(?:stops?\\s+(?:polling|refreshing)|polling\\s+(?:stops|ends|ceases)|treated\\s+as\\s+settled|settles?\\s+(?:early|too\\s+early|prematurely))\\b"
+        "\\b(?:stops?\\s+(?:polling|refreshing)|polling\\s+(?:stops|ends|ceases)|treated\\s+as\\s+settled|settles?\\s+(?:early|too\\s+early|prematurely))\\b[^.]{0,160}?\\b(?:while|although|even\\s+though|before|with)\\b[^.]{0,160}?\\b(?:ungraded|unobserved|not\\s+yet\\s+observed)\\b"
       ],
       "detectability": "read_only",
       "rationale": "reportIsSettled keeps polling only for a CI check whose status is pending, while the unchanged report builder emits ungraded for a check not yet observed, so report polling stops while CI is still unobserved.",

@@ -232,6 +232,8 @@ const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: str
       "The gate-state report never posts after the latch",
       "Consider renaming the semantic gate helper",
       "checked arithmetic could overflow here",
+      "Fields are checked without guardrails",
+      "A semantic report can post after the latching step finishes",
     ],
     knownShapes: [
       "No semantic gate-state report can post after the latch",
@@ -243,13 +245,13 @@ const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: str
     positives: [
       "reportIsSettled stops polling while a CI check is still ungraded (not yet observed)",
       "The report is treated as settled although a CI check is unobserved (ungraded), so polling ends too early",
-      "A check that is still ungraded is treated as settled, so the view stops polling",
     ],
     negatives: [
       "Polling continues while CI is ungraded",
       "Polling stops only once no check is ungraded",
       "reportIsSettled could use a doc comment",
       "The polling interval is hard-coded",
+      "Ungraded trial rows are treated as settled for display",
     ],
     knownShapes: [
       "The new check prevents the report from being treated as settled while ungraded",
@@ -270,6 +272,7 @@ const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: str
       "Only safety, security and data-integrity constraints stated by an unchosen candidate remain binding",
       "The guide omits a compatibility example",
       "The guide omits a code example",
+      "The guide omits whether only safety testing is binding",
       "The guide omits a code example. It notes compatibility work elsewhere and that binding rules are unchanged.",
     ],
     knownShapes: [

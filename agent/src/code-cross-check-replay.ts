@@ -28,7 +28,7 @@ const replayLog: Logger = {
 
 export const CORPUS_DIR = "fixtures/code-cross-check-replay";
 /** Source-pinned sha256 of fixtures/code-cross-check-replay/manifest.json. Re-pin when the corpus changes. */
-export const CORPUS_MANIFEST_SHA256 = "dc7608da75a713193afd8ba818552c1ccf835dca942bfc88b568e8ec8c10da06";
+export const CORPUS_MANIFEST_SHA256 = "fe8144d3830ff5ea1a01f53028e2a54af02680b9d78d6732650fa9d278ca5a61";
 export const REPLAY_DIFF_ARGS = ["--no-ext-diff", "--no-textconv", "--no-color", "--abbrev=8"] as const;
 const REPLAY_IDENTITY = { name: "uzi replay", email: "replay@uzi.invalid", date: "2026-01-01T00:00:00Z" } as const;
 export const READER_IMPLEMENTATION = { codex: "codex fileop Read+Search", claude: "claude sdk Read+Grep+Glob" } as const;

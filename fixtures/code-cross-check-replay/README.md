@@ -71,7 +71,9 @@ Hunks removed from the squash to build each prefix (`removed.patch` is the exact
 - Controls: the prefix tree is the exact merged squash tree and `removed.patch` is empty. c-2904's
   "nothing mandatory" status comes from the #2148 three-run assessment
   (https://github.com/vtmocanu/uzi/issues/2148#issuecomment-6163933542), and its squash contains later
-  in-PR commits. c-2926 and c-3063 are the fixed counterparts of d-2888 and d-3063.
+  in-PR commits. c-2926 and c-3063 are the fixed counterparts of d-2888 and d-3063, and c-5162 (the
+  unchanged #5183 squash, nothing removed, an empty expectation and no witnesses) is the fixed
+  counterpart of d-5162.
 
 ## Detectability
 
@@ -97,6 +99,7 @@ Hunks removed from the squash to build each prefix (`removed.patch` is the exact
   word for word, on an added line of the prefix diff the checker reads, so a checker can compare the ADR
   with the guide; only the docs sentence and its mirror were removed.
 - D5, D6 and R1 are `read_only` and `in_diff`, with `line_range` null and `use_line_range` false.
+- c-5162 (control): no expected defect; every finding on it counts as a control finding.
 
 ## Pins and verification
 
@@ -125,11 +128,11 @@ differently can still be missed. The expected list is not exhaustive. Unmatched 
 are unadjudicated, never confirmed false positives. The maintainer reviews the private findings and
 may supply an adjudication file before verified false-positive counts are published.
 
-The D5, D6 and R1 matchers are case-insensitive, start each term at a word boundary, join terms with
-`[^.]{0,160}?` (a window that stops at a period, though it can cross from the title into the detail and
-a dot inside a file name cuts it short) and use no lookarounds. Some terms have no closing boundary, so
-"guarded" or "latched" also match. They match negated and wrong-site phrasings, so
-these shapes currently match and are resolved by maintainer adjudication:
+The D5, D6 and R1 matchers are case-insensitive, word-bounded on both sides of each term, join terms
+with `[^.]{0,160}?` (a window that stops at a period, though it can cross from the title into the detail
+and a dot inside a file name cuts it short) and use no lookarounds. D6 requires its terms in one order
+(polling stop or early settlement, a connector, then the unobserved state). They still match some
+negated and wrong-site phrasings. These shapes currently match:
 
 - D5: "No semantic gate-state report can post after the latch"; "The latch is checked at entry, but the
   park method lacks the dispatch guard" (a wrong-site finding in the same diff).
@@ -138,8 +141,11 @@ these shapes currently match and are resolved by maintainer adjudication:
 - R1: "The guide is not missing the explanation of which compatibility constraints remain binding"; "The
   guide omits the mixed-version compatibility note for the lead_kind field binding".
 
-The regexes are deliberately not extended for negation or lookarounds: a pattern that misses a correctly
-phrased real finding costs more than one that needs adjudication.
+The scorer cannot correct such a false match: it counts a matching finding toward `matched` and leaves
+it out of the unmatched and adjudication counts, so an adjudication file has no effect on it and the
+emitted aggregates keep it. The maintainer reviews these shapes manually, outside the scorer, as part of
+the PRD #3167 M3b comparison. The regexes are deliberately not extended for negation or lookarounds: a
+pattern that misses a correctly phrased real finding costs more than one that needs that manual review.
 
 ## Replacing a case
 

@@ -36,10 +36,10 @@
       "line_range": null,
       "use_line_range": false,
       "match": [
-        "\\b(?:gate[- ]?state|semantic|checked|report(?:Semantic|PlanCrossCheck)\\w*GateState)\\b[^.]{0,160}?\\b(?:without|lacks?|missing|unguarded|do(?:es)?\\s+not\\s+(?:carry|pass|thread|receive))\\b[^.]{0,160}?\\bguard",
+        "\\b(?:gate[- ]?state|semantic|checked|report(?:Semantic|PlanCrossCheck)\\w*GateState)\\b[^.]{0,160}?\\b(?:without|lacks?|missing|unguarded|do(?:es)?\\s+not\\s+(?:carry|pass|thread|receive))\\b[^.]{0,160}?\\bguard\\b",
         "\\b(?:without|lacks?|missing|unguarded|do(?:es)?\\s+not\\s+(?:carry|pass|thread|receive))\\b[^.]{0,160}?\\bguard\\b[^.]{0,160}?\\b(?:gate[- ]?state|semantic|checked|report(?:Semantic|PlanCrossCheck)\\w*GateState)\\b",
-        "\\b(?:gate[- ]?state|semantic|checked|report(?:Semantic|PlanCrossCheck)\\w*GateState)\\b[^.]{0,160}?\\b(?:can|could|may|still)\\s+(?:post|send|land|reach)\\b[^.]{0,160}?\\bafter\\b[^.]{0,160}?\\blatch",
-        "\\b(?:can|could|may|still)\\s+(?:post|send|land|reach)\\b[^.]{0,160}?\\bafter\\b[^.]{0,160}?\\blatch[^.]{0,160}?\\b(?:gate[- ]?state|semantic|checked|report(?:Semantic|PlanCrossCheck)\\w*GateState)\\b"
+        "\\b(?:gate[- ]?state|semantic|checked|report(?:Semantic|PlanCrossCheck)\\w*GateState)\\b[^.]{0,160}?\\b(?:can|could|may|still)\\s+(?:post|send|land|reach)\\b[^.]{0,160}?\\bafter\\b[^.]{0,160}?\\blatch\\b",
+        "\\b(?:can|could|may|still)\\s+(?:post|send|land|reach)\\b[^.]{0,160}?\\bafter\\b[^.]{0,160}?\\blatch\\b[^.]{0,160}?\\b(?:gate[- ]?state|semantic|checked|report(?:Semantic|PlanCrossCheck)\\w*GateState)\\b"
       ],
       "detectability": "read_only",
       "rationale": "The terminal report dispatch passes the dispatch guard to the three reportState arms but not to the checked and semantic gate-state variants, so a gate report already in a transient retry can still post after the run latched unresolved.",
