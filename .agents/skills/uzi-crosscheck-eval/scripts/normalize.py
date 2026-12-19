@@ -42,13 +42,16 @@ def cap(text, n=CAP):
 
 
 def kept(body, boundary, n):
-    """Text before a vendor template boundary. When the boundary leaves almost
-    nothing of a substantial body, the finding sits behind it or the markup
-    changed: say so instead of emitting an empty finding."""
-    text = cap(strip(re.split(boundary, body)[0]), n)
+    """Text before a vendor template boundary, with what the boundary removed
+    made visible. When it leaves almost nothing of a substantial body, the
+    finding sits behind it or the markup changed: say so instead of emitting
+    an empty finding."""
+    head, *rest = re.split(boundary, body, maxsplit=1)
+    text = cap(strip(head), n)
     if len(text) < 40 and len(strip(body)) > 200:
         return "PARSER MISS: the template boundary left almost nothing of a long body; read the raw comment"
-    return text
+    hidden = len(strip(rest[0])) if rest else 0
+    return text + (f" [CUT: {hidden} more chars behind a template boundary in the raw body]" if hidden else "")
 
 
 def checker(d, out):
@@ -107,10 +110,13 @@ def qodo(body, out):
     parts = re.split(r"<summary>\s*(\d+)\.\s*", body)
     # The header declares counts per category; a mismatch means the markup
     # changed and findings were dropped. Go to the raw comment.
-    declared = sum(int(x) for x in re.findall(r"<code>[^<]*?\((\d+)\)</code>", body.split("<details>")[0]))
+    counts = re.findall(r"<code>[^<]*?\((\d+)\)</code>", body.split("<details>")[0])
+    declared = sum(int(x) for x in counts)
     # The header counts open findings only; resolved ones stay listed below it.
     parsed = sum(1 for i in range(2, len(parts), 2) if "<s>" not in parts[i].partition("</summary>")[0])
-    if declared != parsed:
+    if not counts:
+        out.append("  PARSER MISS: no finding counts in the header; the layout changed, read the raw comment")
+    elif declared != parsed:
         out.append(f"  PARSER MISS: header declares {declared} open findings, parsed {parsed}; read the raw comment")
     for i in range(1, len(parts) - 1, 2):
         chunk = parts[i + 1]
@@ -154,7 +160,7 @@ def bots(d, out):
     for r in load_list(os.path.join(d, "bot-reviews.json")):
         body = r.get("body") or ""
         text = kept(body, r"Prompt to fix all issues|Prompt for AI Agents|Review details|Walkthrough", 1200) if body.strip() else ""
-        cut = " (TRUNCATED: read the raw review)" if text.endswith("[…]") else ""
+        cut = " (TRUNCATED: read the raw review)" if "[…]" in text else ""
         out.append(f"- R[{r['user'].split('[')[0]}] id={r['id']} {r['state']} on {str(r['commit'])[:9]} {r['submitted_at']}{cut}"
                    f"{chr(10) + '  ' + text if body.strip() else ''}")
     cut_threads = [t for t in threads if (t["comments"].get("totalCount") or 0) > 20]
@@ -171,9 +177,11 @@ def bots(d, out):
             out.append(f"- Qodo summary {c['created_at']} (skipped: description, not findings)")
         elif who.startswith("qodo"):
             out.append(f"- Qodo comment {c['created_at']} PARSER MISS: unrecognized layout; read the raw comment")
-        else:
-            m = re.search(r"(rate limit|Review skipped|review paused|Reviews paused|skip)[^\n]{0,200}", strip(body), flags=re.I)
+        elif re.search(r"walkthrough|rate limit|review skipped|reviews? paused|summary by coderabbit", body, flags=re.I):
+            m = re.search(r"(rate limit|review skipped|reviews? paused)[^\n]{0,200}", strip(body), flags=re.I)
             out.append(f"- {who} summary comment {c['created_at']} (walkthrough skipped){' — ' + cap(m.group(0), 200) if m else ''}")
+        else:
+            out.append(f"- {who} comment {c['created_at']} UNRECOGNIZED layout, excerpt only; read the raw comment\n  {cap(strip(body), 600)}")
 
 
 def render(d):

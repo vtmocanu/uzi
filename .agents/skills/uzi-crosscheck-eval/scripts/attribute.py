@@ -11,10 +11,11 @@ Revision evidence governs. An attempt is a candidate only when its checked head
 is the commented commit or an ancestor of it; among candidates the latest one
 wins, whatever its outcome, so a newer failed attempt is never skipped for an
 older completed one. Timestamps only shortlist: with no ancestry proof the row
-says `lineage-unknown` and names the attempts that preceded the comment.
+says `lineage-unknown` and names the attempts that preceded the comment. A
+proven attempt that ended after the comment is still used, and lineage says so.
 
 hint is a starting point for a human read, never a score:
-  none              no attempt preceded the finding
+  none              no attempt is ancestry-proven and none preceded the finding
   no-verdict        the governing attempt produced no verdict
   lineage-unknown   ancestry between checked head and commented commit unproven
   edited            the comment was edited after posting; its text has no single revision
@@ -78,22 +79,24 @@ def attempts(pr_dir):
 def attribute_comment(repo, comment, tries):
     """Return (attempt, checked_head, lineage, file_drift, coverage, hint)."""
     sha = comment.get("original_commit") or comment.get("commit")
-    before = [t for t in tries if t["at"] and t["at"] <= comment["created_at"]]
-    if not before:
-        return "-", "-", "-", "-", "-", "none"
-    proven = [t for t in before if is_ancestor(repo, t["code"]["head_commit"], sha)]
+    proven = [t for t in tries if is_ancestor(repo, t["code"]["head_commit"], sha)]
     if not proven:
+        before = [t for t in tries if t["at"] and t["at"] <= comment["created_at"]]
+        if not before:
+            return "-", "-", "-", "-", "-", "none"
         names = ",".join(f"{t['run']}:{t['code'].get('outcome')}" for t in before)
         return names, "-", "unknown", "-", "-", "lineage-unknown"
     chosen = proven[-1]
     code = chosen["code"]
     head = code["head_commit"]
+    # A check that ended after the bot posted still examined that revision.
+    lineage = "ancestor" if chosen["at"] <= comment["created_at"] else "ancestor, check ended after the comment"
     if code.get("outcome") != "completed":
-        return chosen["run"], head[:9], "ancestor", "-", "-", f"no-verdict ({code.get('reason_class')})"
+        return chosen["run"], head[:9], lineage, "-", "-", f"no-verdict ({code.get('reason_class')})"
     cov = next((e.get("status") for e in (code.get("coverage") or {}).get("entries") or []
                 if e.get("path") == comment["path"]), "no changed-path entry")
     if comment.get("updated_at") and comment["updated_at"] != comment["created_at"]:
-        return chosen["run"], head[:9], "ancestor", "-", cov, "edited"
+        return chosen["run"], head[:9], lineage, "-", cov, "edited"
     dr = drift(repo, head, sha, comment["path"])
     if dr == "diff-failed":
         hint = "diff-failed"
@@ -101,7 +104,7 @@ def attribute_comment(repo, comment, tries):
         hint = "same-file"
     else:
         hint = "changed-after-check"
-    return chosen["run"], head[:9], "ancestor", dr, cov, hint
+    return chosen["run"], head[:9], lineage, dr, cov, hint
 
 
 def rows(root, repo):

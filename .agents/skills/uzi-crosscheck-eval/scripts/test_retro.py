@@ -13,6 +13,8 @@ import sys
 import tempfile
 import unittest
 
+# Every git call here and in attribute.py ignores host and system git config.
+os.environ.update(GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_SYSTEM="/dev/null")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import attribute  # noqa: E402
 import normalize  # noqa: E402
@@ -71,6 +73,32 @@ class NormalizeTest(unittest.TestCase):
                                         "updated_at": "2026-01-01T00:00:00Z", "in_reply_to_id": None, "body": body}])
         self.assertIn("PARSER MISS: the template boundary left almost nothing", text)
 
+    def test_content_behind_a_boundary_is_marked_cut(self):
+        body = "A long enough introduction that reads like a complete finding on its own.\n<details>\nThe actual defect is described only in here.\n</details>"
+        text = self.render(bot_inline=[{"id": 5, "user": "b[bot]", "path": "f", "line": 1, "original_line": 1, "commit": "a" * 40,
+                                        "original_commit": "a" * 40, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+                                        "in_reply_to_id": None, "body": body}])
+        self.assertIn("A long enough introduction", text)
+        self.assertRegex(text, r"\[CUT: \d+ more chars")
+
+    def test_qodo_count_and_item_layout_both_changed_is_flagged(self):
+        self.assertIn("PARSER MISS", self.qodo("<h3>Code Review by Qodo</h3>\n<b>Bugs: 2</b>\n<h4>First defect</h4>text\n<h4>Second defect</h4>text"))
+
+    def test_qodo_zero_findings_is_not_a_parser_miss(self):
+        self.assertNotIn("PARSER MISS", self.qodo(QODO_HEADER.format(bugs=0, rules=0)))
+
+    def test_other_bot_pr_comment_with_a_finding_is_shown(self):
+        text = self.render(bot_issue_comments=[{"id": 2, "user": "other[bot]", "created_at": "2026-01-01T00:00:00Z",
+                                                "body": "The retry loop never resets its counter, so the second failure aborts."}])
+        self.assertIn("UNRECOGNIZED", text)
+        self.assertIn("never resets its counter", text)
+
+    def test_recognized_walkthrough_comment_is_skipped(self):
+        text = self.render(bot_issue_comments=[{"id": 3, "user": "coderabbitai[bot]", "created_at": "2026-01-01T00:00:00Z",
+                                                "body": "## Walkthrough\nThis PR changes things at length."}])
+        self.assertIn("walkthrough skipped", text)
+        self.assertNotIn("changes things", text)
+
     def test_coderabbit_finding_before_boundary_survives(self):
         body = "**Major** **Guard the sibling path too.** The second route skips the check.\n<!-- ai-agent-prompt:start -->\nprompt"
         text = self.render(bot_inline=[{"id": 5, "user": "coderabbitai[bot]", "path": "a.go", "line": 3, "original_line": 3,
@@ -123,7 +151,7 @@ class AttributeTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.repo = os.path.join(self.tmp.name, "repo")
         os.makedirs(self.repo)
-        env = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "PATH": os.environ["PATH"],
+        env = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null", "PATH": os.environ["PATH"],
                "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
                "GIT_COMMITTER_EMAIL": "t@example.com"}
 
@@ -189,9 +217,16 @@ class AttributeTest(unittest.TestCase):
                  self.attempt(self.later, run="rework", at="2026-01-01T12:00:00Z")]
         self.assertEqual(self.hint(self.comment(self.same), tries)[0], "first")
 
-    def test_no_attempt_before_the_finding_is_none(self):
-        row = self.hint(self.comment(self.same, created="2025-12-01T00:00:00Z"), [self.attempt(self.checked)])
+    def test_no_attempt_at_all_is_none(self):
+        self.assertEqual(self.hint(self.comment(self.same), [])[5], "none")
+
+    def test_unproven_attempt_after_the_finding_is_none(self):
+        row = self.hint(self.comment(self.side, created="2025-12-01T00:00:00Z"), [self.attempt(self.checked)])
         self.assertEqual(row[5], "none")
+
+    def test_check_that_ended_after_the_comment_is_still_attributed(self):
+        row = self.hint(self.comment(self.same, created="2025-12-01T00:00:00Z"), [self.attempt(self.checked)])
+        self.assertEqual((row[0], row[2], row[5]), ("run1", "ancestor, check ended after the comment", "same-file"))
 
     def test_edited_comment_gets_no_drift_hint(self):
         row = self.hint(self.comment(self.same, updated="2026-01-03T00:00:00Z"), [self.attempt(self.checked)])
