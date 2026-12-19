@@ -117,7 +117,7 @@ To publish false-positive counts, the maintainer reads the private records file 
 ]
 ```
 
-Any adjudicated unmatched or control finding leaves `unadjudicated_findings` (an adjudication of a finding that matched an expected defect is accepted but has no effect); only `false_positive` verdicts count in `verified_false_positives`. A malformed file gives `adjudication_invalid`, a repeated pair `adjudication_duplicate` and an unknown record or finding `adjudication_unknown_finding`. A stale or foreign records file gives `records_invalid`, or `score_unknown_case` when a record names a case id that is not in this corpus.
+Any adjudicated unmatched or control finding leaves `unadjudicated_findings` (an adjudication of a finding that matched an expected defect is accepted but has no effect); only `false_positive` verdicts count in `verified_false_positives`. A malformed file gives `adjudication_invalid`, a repeated pair `adjudication_duplicate` and an unknown record or finding `adjudication_unknown_finding`. A records file whose profile, brief hash or corpus version disagrees with the loaded corpus gives `records_invalid`, and a record naming a case id that is not in this corpus gives `score_unknown_case`; a record made before a case input changed under the same corpus version is not detected (see the profile note above).
 
 ## Publish
 
