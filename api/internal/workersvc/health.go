@@ -1969,8 +1969,8 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 	// clause. A profile-bound run never reaches this rung (isolatedLaneReason answers it first), and its
 	// reason surfaces only past the queued threshold when no earlier reason answered (the gated early Docker
 	// probe may evaluate it but keeps only a Docker reason). A zero count proves ClaimRun
-	// refuses every current worker; a positive one proves nothing more and falls through. A failed lease or
-	// count read also falls through.
+	// refuses every worker currently marked online; a positive one proves nothing more and falls through. A
+	// failed lease or count read also falls through.
 	if reason := s.planningWallFreshReason(ctx, r); reason != "" {
 		return reason
 	}

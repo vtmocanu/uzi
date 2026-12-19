@@ -320,7 +320,9 @@ The rollout leaves these limits:
   worker and let `WORKER_AFFINITY_CEILING` release the pin, or set
   `UZI_WORKER_FORCE_ROLL` (chart `workers.forceRoll`), the global emergency
   override. It may interrupt runs and lose all capacity; it is neither
-  targeted nor a recovery guarantee. See
+  targeted nor a recovery guarantee. Updating or replacing that worker in
+  place therefore waits until the run is cancelled or another worker claims
+  it, unless the force-roll override rolls it. See
   [Draining and cordoned](hosted-workers.md#draining-and-cordoned).
 - **A publication run needs its custodian.** A run waiting on publication
   resume with no handoff can be claimed only by its custodian worker, so
@@ -346,6 +348,10 @@ The rollout leaves these limits:
   only by a current hosted destination. If none takes it before its
   admission deadline, the existing sweep refuses it and the run stays at its
   held `recovery_wait`.
+- **Readoption is unchanged.** The capability does not gate it: it only
+  restores the status of a run at the same claim generation for the worker
+  that still lists it, and it seeds no checkpoint. Readoption from the
+  parked flight stays refused while the resumed run is queued.
 - An older API handling resume or claim can still miss the conversation
   reset, and an API without this gate (for example after a rollback) can
   still hand such a claim to an older worker, which can set the checkpoint

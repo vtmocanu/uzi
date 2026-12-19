@@ -210,11 +210,12 @@ func (f *gateFix) openCustodyHolds(id uuid.UUID) int {
 func TestPlanningWallFreshClaimGateLiveDB(t *testing.T) {
 	const ownedTip = "5207520752075207520752075207520752075207"
 
-	// (a) A worker-side wall park keeps the owner on the run. The owner is the sole online worker, so the
-	// older owner has nobody to defer to and is the case the gate exists for.
+	// (a) A worker-side wall park keeps the owner on the run. A capable owner parks and the run is extended;
+	// the owner is then downgraded to an older build. It is the sole online worker, so the older owner has
+	// nobody to defer to and is the case the gate exists for.
 	t.Run("a_owner_refused_without_capability", func(t *testing.T) {
 		f := newGateFix(t, 3)
-		f.setCaps(planningWallFreshOlderCaps()...)
+		f.setCaps(planningWallFreshCapableCaps()...)
 		f.liveWorker()
 		f.seedPlanningWallFreshCooldown(f.wkr.ID)
 		id := f.newRun("issue")
@@ -232,6 +233,8 @@ func TestPlanningWallFreshClaimGateLiveDB(t *testing.T) {
 			t.Fatalf("premise: online workers = %d (err %v), want the owner alone", online, err)
 		}
 
+		// The rollout downgrade: the owner that parked and was extended now runs an older build.
+		f.setCaps(planningWallFreshOlderCaps()...)
 		f.requirePlanningWallFreshRefused("older owner", id, f.wkr)
 		if got := f.openCustodyHolds(id); got != 0 {
 			t.Fatalf("older owner's refused poll left %d open custody holds", got)
@@ -257,7 +260,8 @@ func TestPlanningWallFreshClaimGateLiveDB(t *testing.T) {
 		f.obReport(t, id, StateRequest{State: "running", ClaimGeneration: i64(1)})
 		f.recordOwnedTip(id, ownedTip)
 		f.exec(`UPDATE runs SET started_at = now() - interval '2 hours', budget_wall_seconds = 60 WHERE id = $1`, id)
-		f.exec(`UPDATE workers SET last_heartbeat_at = now() - interval '1 hour' WHERE id = $1`, owner.ID)
+		// The owner goes stale and, as the stale-worker sweep would, is marked offline.
+		f.exec(`UPDATE workers SET last_heartbeat_at = now() - interval '1 hour', status = 'offline' WHERE id = $1`, owner.ID)
 		now := time.Now().UTC()
 		parked, err := f.q.ParkRunsAtWall(f.ctx, store.ParkRunsAtWallParams{
 			Now: pgconv.Time(now), GlobalTimeoutSeconds: 7200,
@@ -287,6 +291,12 @@ func TestPlanningWallFreshClaimGateLiveDB(t *testing.T) {
 		}
 
 		older := f.planningWallFreshPeer(planningWallFreshOlderCaps(), 0)
+		var onlineID uuid.UUID
+		var onlineCount int
+		if err := f.pool.QueryRow(f.ctx, `SELECT count(*), (array_agg(id))[1] FROM workers WHERE user_id = $1 AND status = 'online'`, f.userID).
+			Scan(&onlineCount, &onlineID); err != nil || onlineCount != 1 || onlineID != older.ID {
+			t.Fatalf("premise: online workers = %d (first %v, err %v), want the older peer %v alone", onlineCount, onlineID, err, older.ID)
+		}
 		f.requirePlanningWallFreshRefused("older peer", id, older)
 		if got := f.openCustodyHolds(id); got != 0 {
 			t.Fatalf("older peer's refused poll left %d open custody holds", got)

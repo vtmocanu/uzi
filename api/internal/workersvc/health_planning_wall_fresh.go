@@ -19,9 +19,10 @@ var _ planningWallFreshCounter = (*store.Queries)(nil)
 
 // reasonNoPlanningWallFreshCapableWorker (issue #5207) is emitted for a queued run whose claim would
 // carry planning_wall_fresh (ListActiveRunsForHealthRow.PlanningWallFreshRequired) when no online worker
-// of a shape ClaimRun admits for it advertises planning_wall_fresh_v1: ClaimRun then refuses every current
-// worker (its planning_wall_fresh_v1 claimant clause refuses the workers of those shapes, and its other
-// claimant clauses refuse the rest), so the run stays queued until a current worker is online.
+// of a shape ClaimRun admits for it advertises planning_wall_fresh_v1: ClaimRun then refuses every worker
+// currently marked online (its planning_wall_fresh_v1 claimant clause refuses the workers of those shapes,
+// and its other claimant clauses refuse the rest), so the run stays queued until a current worker is
+// online.
 const reasonNoPlanningWallFreshCapableWorker = "no eligible online worker advertises planning_wall_fresh_v1, which this fresh-context planning resume requires; update or provision a current worker"
 
 // planningWallFreshReason answers reasonNoPlanningWallFreshCapableWorker for a queued run, or "" when
@@ -29,8 +30,9 @@ const reasonNoPlanningWallFreshCapableWorker = "no eligible online worker advert
 //
 // It runs only for a run with PlanningWallFreshRequired, the SQL projection of the predicate ClaimRun's
 // planning_wall_fresh_v1 clause gates on, so the pill and the claim agree. The count is
-// CountOnlineWorkersSatisfyingPlanningWallFresh. A ZERO proves no online worker of a claimant shape
-// ClaimRun admits for this run advertises the capability, which is why the run cannot be claimed. A
+// CountOnlineWorkersSatisfyingPlanningWallFresh. A ZERO proves no worker marked online of a claimant shape
+// ClaimRun admits for this run advertises the capability, so no such worker can claim it (a capable worker
+// marked offline is not counted). A
 // POSITIVE count proves nothing about whether a worker can take custody now (the count omits ClaimRun's
 // other conjuncts), so it only withholds this reason and the run falls through to the rungs below.
 //
