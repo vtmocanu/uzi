@@ -47,8 +47,13 @@ npm run --silent eval:code-cross-check -- score <records.jsonl> --profile revise
 For authorized model calls, add the same `--profile revised` to the replay
 command below; it does not replace the separate spend-authorization flag.
 The executing brief must match the selected source-pinned profile. Records and
-aggregates identify that profile and the actual brief hash; mixed or stale
-records are rejected. Profiles leave the baseline brief pins and the existing
+aggregates identify that profile and the actual brief hash; records with a
+mixed or stale profile, brief hash or corpus version are rejected. A record is
+not bound to the manifest or to a case's input hashes, so a case input changed
+without a corpus version change is not detected: score only records produced
+from the current corpus (for example, the #5226 rework narrowed the r-5168
+issue text under the same corpus version, so earlier r-5168 records are not
+comparable). Profiles leave the baseline brief pins and the existing
 case directories unchanged; the corpus version and manifest pins advance when
 cases are added (#5226). Profiles do not let this checkout execute the old
 brief under the new hash, or override prompts arbitrarily.
