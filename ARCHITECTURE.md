@@ -1780,10 +1780,13 @@ also enter `running`.
   lineage and starts Claude in a fresh conversation, retaining the submitted
   plan for re-presentation or revision. Claims carrying the field require
   `planning_wall_fresh_v1`: an older worker is refused before any claim
-  mutation (the run stays queued, its claim generation and custody are
-  unchanged) and run health reports the new wait reason. Placement,
-  provisioning and wake are unchanged. An older API handling resume or claim
-  remains a rollout gap. See [ADR-5205](adr/5205-planning-wall-session-provenance.md).
+  mutation (a queued run stays queued and a pending fresh-resume transfer
+  stays pending, with claim generation and custody unchanged), and run
+  health names the wait when no eligible online worker advertises the
+  capability. Placement, provisioning and wake are unchanged. An older API
+  handling resume or claim remains a rollout gap: one without this gate can
+  hand the claim to an older worker, which can set the checkpoint aside.
+  See [ADR-5205](adr/5205-planning-wall-session-provenance.md).
 
   Both workers suspend their local wall for owner revisions. Server gate
   writes bank the elapsed `awaiting_approval` or `awaiting_input` interval

@@ -277,11 +277,11 @@ preserves the session for normal implementation recovery.
 
 A claim that starts the fresh conversation goes only to a worker that
 advertises `planning_wall_fresh_v1`. An older worker is refused before any
-claim change: the run stays `queued`, its claim generation and custody do
-not change, and the older worker does not take a pending
+claim change: the run stays `queued`, and its claim generation and custody
+do not change. An older destination likewise does not take a pending
 [fresh-resume transfer](run-recovery.md#fresh-resume-on-a-separate-hosted-worker)
-for it. A current worker claims the run once the usual affinity and custody
-rules allow it.
+for such a run, which stays in `recovery_wait`. A current worker claims the
+run once the usual affinity and custody rules allow it.
 
 When no eligible online worker advertises the capability, the run shows
 **⚠ waiting for worker** with this reason:
@@ -292,9 +292,9 @@ The reason says only that. While an eligible online worker advertises the
 capability, it is withheld, even if that worker cannot take the run yet
 (pinned elsewhere, held or full), and the run shows its usual reason. It
 appears only after the run passes **Stuck queued after**, and only when no
-earlier reason explains the wait: a hold, a pin, a cordon, a hibernation
-wake, a forge-origin wait, a roll or drain wait, or no worker online. A run
-bound to an isolated lane keeps its lane reasons.
+earlier reason explains the wait, for example a hold, a pin, a cordon, a
+hibernation wake, a forge-origin wait, a roll or drain wait, or no worker
+online. A run bound to an isolated lane keeps its lane reasons.
 
 The rollout leaves these limits:
 
@@ -310,30 +310,39 @@ The rollout leaves these limits:
   claiming the run, so the worker does not roll to the new image on its
   own. `WORKER_AFFINITY_CEILING` (default 2h) releases the pin, which helps
   only when a different current worker exists; a sole hosted worker waits
-  for an operator. The operator can cancel the run, update or replace the
-  worker, or set `UZI_WORKER_FORCE_ROLL` (chart `workers.forceRoll`), the
-  global emergency override. It may interrupt runs and lose all capacity;
-  it is neither targeted nor a recovery guarantee. See
+  for an operator. While the run stays assigned, the busy worker is neither
+  rolled nor deleted. The owner can cancel the run; otherwise add a current
+  worker and let `WORKER_AFFINITY_CEILING` release the pin, or set
+  `UZI_WORKER_FORCE_ROLL` (chart `workers.forceRoll`), the global emergency
+  override. It may interrupt runs and lose all capacity; it is neither
+  targeted nor a recovery guarantee. See
   [Draining and cordoned](hosted-workers.md#draining-and-cordoned).
 - **A publication run needs its custodian.** A run waiting on publication
   resume with no handoff can be claimed only by its custodian worker, so
   that worker must gain the capability. The reason above is withheld for
   it while any other eligible online worker advertises the capability.
-- **Some diagnostics ignore the capability.** The worker counts behind the
-  forge-origin wait and the restart-worker hint ("waiting for another
-  worker, or restart worker …", shown when a park released a worker's
-  previous process) still treat an older worker as able to claim the run.
-  When an older worker counts that way, neither is shown. The run shows the
-  reason above if no eligible online worker advertises the capability, and
-  otherwise falls through to the generic reason: **waiting for a worker to
-  pick up this run**, or **all your workers are busy; this run is waiting
-  for a free slot** when no online worker has a free slot.
+- **Other wait reasons ignore the capability.** The worker counts behind
+  the other waiting reasons, including the cordon, hold, roll and drain
+  waits, the forge-origin wait and the restart-worker hint ("waiting for
+  another worker, or restart worker …", shown when a park released a
+  worker's previous process), still treat an older worker as able to claim
+  the run. So an older worker can hide one of those reasons: the run then
+  shows the reason above if no eligible online worker advertises the
+  capability, and otherwise a later reason, usually **waiting for a worker
+  to pick up this run** or **all your workers are busy; this run is waiting
+  for a free slot**. An older worker can also make one of them show when it
+  does not apply: the forge-origin wait can be shown for an older worker
+  that would still be refused once the wait ends, and the restart hint can
+  name an older worker that would still be refused after a restart on the
+  same version.
 - **Fresh-resume transfers.** A pending transfer for such a run can be taken
   only by a current hosted destination. If none takes it before its
   admission deadline, the existing sweep refuses it and the run stays at its
   held `recovery_wait`.
 - An older API handling resume or claim can still miss the conversation
-  reset. That remains a rollout gap.
+  reset, and an API without this gate (for example after a rollback) can
+  still hand such a claim to an older worker, which can set the checkpoint
+  aside if `main` advanced. That remains a rollout gap.
 
 ### Wall time for owner plan revisions
 
