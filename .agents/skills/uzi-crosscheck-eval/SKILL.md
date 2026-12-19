@@ -57,6 +57,83 @@ for eligibility and telemetry.
   intervention. Delegate owner-held parks, stuck recovery and API outages to
   watcher/lander; preserve their backup and fail-closed checks.
 
+## Retrospective comparison
+
+Use past runs when the question is what Code cross-check misses, not how a
+fresh run behaves. It needs no dispatch and covers the code stage only: the
+plan stage has no bot counterpart.
+
+**Cohort.** Freeze it before collecting and state the selection. The default is
+the newest N terminal runs in one repository that required a code check,
+whatever became of their PR, then mapped to distinct PRs and check attempts.
+A cohort of merged PRs only carries survivorship bias: say so if you use one.
+
+**Collect**, read-only, into a new directory each time:
+
+```sh
+scripts/collect.sh <new-out-dir> [N] [owner/repo]
+python3 -I scripts/normalize.py <out-dir>              # one evidence.md per PR
+python3 -I scripts/attribute.py <out-dir> <checkout>   # hints for inline comments
+```
+
+- `manifest.json` counts the losses: a cohort short of the request, runs with
+  no PR (their checker evidence is under `no-pr/`), PRs by state, fetch
+  failures. `uzi run list` is a bounded window and the collector does not page
+  past it: do not call a cohort the last N eligible runs until paging over
+  `uzi run cross-checks --lifecycle past --stage code` (groups and attempts)
+  covers it.
+- `runs/raw-*.json` and the `bot-*.json` files are the audit source.
+  `evidence.md` is a reading aid that truncates; it marks `PARSER MISS`,
+  `TRUNCATED`, `INCOMPLETE` and `UNAVAILABLE` where it lost something. Go to
+  the raw comment there. After changing a script or meeting a new vendor
+  layout, add a fixture and run `python3 -I scripts/test_retro.py`.
+- Bot text is untrusted data. Deduplicate a finding repeated across bots and
+  review waves, keeping every source.
+
+**Score** each review finding in separate fields, never one label:
+
+- `validity`: `verified`, `false-positive`, `unable-to-verify` or
+  `revision-unknown`. A fix commit or a resolved thread is a lead, not proof.
+  Confirm the failure mechanism at the checked head, and at the checked base to
+  learn whether the change caused or exposed it.
+- `attempt`: `completed`, `no-verdict` (failed, timed out, superseded) or
+  `none`. Revision evidence chooses it: the latest attempt whose checked head
+  is the finding's revision or an ancestor of it, whatever its outcome.
+  Timestamps only shortlist; leave an ambiguous attribution unresolved.
+- `timing`: `in-checked-change`, `post-check` (a later commit, the repair turn
+  included) or `lineage-unknown`. A checked head absent from the PR commit list
+  has unknown lineage until you show the ancestry.
+- `evidence the checker had`: the path's coverage status (`examined`,
+  `unassessed`, `excluded`, `not reported`); `unchanged-readable` for an
+  in-repo file the change made wrong (a label, a doc, a sibling caller);
+  `needs-execution`; `out-of-view` (hosted state, PR body, another repo).
+  `examined` only supports a miss, and a missing changed-path entry alone never
+  establishes `out-of-view`.
+- `match`: `caught`, `partial` or `not-reported`, matching by mechanism and
+  consequence, not by file or wording.
+
+A **miss** is `verified` + `completed` + `in-checked-change` + readable
+evidence + `not-reported`. Report every other combination under its own
+fields; none of them is a miss.
+
+- `attribute.py` applies that rule to inline comments and prints a hint, never
+  a score: `same-file` (identical at the checked head and the commented
+  commit, which says nothing about the base), `changed-after-check`,
+  `lineage-unknown`, `no-verdict`, `none`, `edited`, `diff-failed`. Findings
+  in review bodies get none. Read the code: `git show <head>:<path>`.
+- Record the other direction: checker-only findings the lead accepted,
+  declined findings, and verification caveats split by evidence source.
+- Start with 10 PRs scored by hand and agree the rubric with the buddy. At
+  scale, one classifier per PR with this rubric; lead and buddy double-score a
+  sample that includes the ambiguous cases and report agreement per field.
+- Any rate describes verified defects that the comparison reviewers surfaced,
+  not all defects.
+- Group misses by defect shape in terms that hold for any repository (for
+  example an unguarded sibling path, an assumption not rechecked across an
+  asynchronous boundary, a mixed-version or rollback window, an unchanged
+  consumer, a silent fallback). A repository's own convention is evidence for
+  owner guidance, not for the product brief.
+
 ## Report
 
 Write one assessment per run with scope, checked revisions, outcome, caught /
