@@ -1115,6 +1115,59 @@ func TestPlanningWallFollowupParkProofLiveDB(t *testing.T) {
 		requireNoPlanningWallSessionProof(t, after)
 	})
 
+	// A worker wall park keeps worker_id, the claim and claim_generation, so a late follow-up
+	// park report from the same flight at the same generation passes SetRunAwaitingFollowup's
+	// fences. With an older marker (1) below that generation (2), only the proof CASE's
+	// hold_reason condition stops it proving the wall-cut session. The report is sent twice:
+	// the retry lands on an awaiting_followup row that still carries hold_reason
+	// 'budget_exhausted', so a guard scoped to status 'paused' would leak there.
+	t.Run("wall_parked_late_report_no_proof", func(t *testing.T) {
+		f := newGateFix(t, 3)
+		id, _ := f.followupWallFixture(t)
+		running := f.planningWallRow(t, id)
+		if !running.StartedAt.Valid {
+			t.Fatal("premise: generation-2 row has no started_at")
+		}
+		// RunDeadline is nil for an interactive run; probe well past any extended deadline.
+		late2 := running.StartedAt.Time.Add(f.svc.p.RunTimeout + 24*time.Hour)
+		if !f.obWallParkAt(t, id, 2, late2) {
+			t.Fatal("ReportWallPark refused the generation-2 flight after the deadline")
+		}
+		parked := f.planningWallRow(t, id)
+		if parked.Status != "paused" || parked.HoldReason.String != "budget_exhausted" ||
+			!parked.PlanningWallGeneration.Valid || parked.PlanningWallGeneration.Int64 != 1 || parked.ClaimGeneration != 2 {
+			t.Fatalf("premise: status=%q hold=%v marker=%v claim_generation=%d, want paused/budget_exhausted, marker 1, generation 2",
+				parked.Status, parked.HoldReason, parked.PlanningWallGeneration, parked.ClaimGeneration)
+		}
+		requireNoPlanningWallSessionProof(t, parked)
+		for _, attempt := range []string{"first", "retry"} {
+			row := f.obReport(t, id, StateRequest{State: "awaiting_followup", SessionID: ptr(session), ClaimGeneration: i64(2)})
+			if row.Status != "awaiting_followup" || row.SessionID.String != session || row.HoldReason.String != "budget_exhausted" {
+				t.Fatalf("%s late follow-up park: status=%q session=%v hold=%v, want awaiting_followup/%q/budget_exhausted",
+					attempt, row.Status, row.SessionID, row.HoldReason, session)
+			}
+			after := f.planningWallRow(t, id)
+			if after.PlanningWallSessionProofGeneration.Valid || after.PlanningWallSessionProofID.Valid {
+				t.Fatalf("%s late follow-up park recorded proof: generation=%v id=%v", attempt,
+					after.PlanningWallSessionProofGeneration, after.PlanningWallSessionProofID)
+			}
+		}
+		f.requeuePlanningWall(t, id)
+		requirePlanningWallOffer(t, "claim after wall-parked late report", f.claimPlanningWall(t, id, 3), "", true)
+
+		// Positive control: the next flight's running report clears the stale hold, and its own
+		// follow-up park then proves the session, so the guard does not over-block.
+		cleared := f.obReport(t, id, StateRequest{State: "running", ClaimGeneration: i64(3)})
+		if cleared.HoldReason.Valid {
+			t.Fatalf("running report at generation 3 left hold_reason=%v, want NULL", cleared.HoldReason)
+		}
+		row := f.obReport(t, id, StateRequest{State: "awaiting_followup", SessionID: ptr(session), ClaimGeneration: i64(3)})
+		if row.Status != "awaiting_followup" || row.SessionID.String != session {
+			t.Fatalf("generation-3 follow-up park: status=%q session=%v", row.Status, row.SessionID)
+		}
+		requirePlanningWallSessionProof(t, f.planningWallRow(t, id), session, 3)
+	})
+
 	t.Run("generationless_legacy_report_no_proof", func(t *testing.T) {
 		f := newGateFix(t, 3)
 		id, _ := f.followupWallFixture(t)

@@ -6250,8 +6250,12 @@ WHERE id = @id AND worker_id = @worker_id
   AND (NOT (plan_cross_check_required AND auto_approve) OR plan_md IS NOT NULL);
 
 -- name: SetRunAwaitingFollowup :execrows
--- Issue #5205 planning-wall proof: this writer records the planning-wall session proof exactly
--- like SetRunAwaitingInput (the proof CASE only; its status fences differ, see ADR-5205). An interactive Claude task is planless, can be wall-parked and
+-- Issue #5205 planning-wall proof: this writer records the planning-wall session proof with
+-- SetRunAwaitingInput's proof CASE plus one extra condition: no proof while hold_reason is
+-- 'budget_exhausted'. This query has no wall-park status fence and leaves hold_reason intact, so a
+-- late report from a wall-parked flight (worker park keeps the claim and its generation), or its
+-- retry after the row moved to awaiting_followup, must not prove the wall-cut session. The
+-- condition is status-independent on purpose (see ADR-5205). An interactive Claude task is planless, can be wall-parked and
 -- extended, and its follow-up park report can be the first explicit save of the session id at
 -- the current claim generation when the best-effort running save was lost.
 -- PRD #517 M2/M3: the interactive-task park. On signal_done an interactive task run
@@ -6281,11 +6285,13 @@ UPDATE runs SET
         WHEN sqlc.narg('session_id')::text IS NOT NULL
          AND sqlc.narg('session_report_generation')::bigint = runs.claim_generation
          AND sqlc.narg('session_report_generation')::bigint > runs.planning_wall_generation
+         AND runs.hold_reason IS DISTINCT FROM 'budget_exhausted'
         THEN sqlc.narg('session_report_generation')::bigint ELSE runs.planning_wall_session_proof_generation END,
     planning_wall_session_proof_id = CASE
         WHEN sqlc.narg('session_id')::text IS NOT NULL
          AND sqlc.narg('session_report_generation')::bigint = runs.claim_generation
          AND sqlc.narg('session_report_generation')::bigint > runs.planning_wall_generation
+         AND runs.hold_reason IS DISTINCT FROM 'budget_exhausted'
         THEN sqlc.narg('session_id')::text ELSE runs.planning_wall_session_proof_id END,
     -- Issue #552 M1 / #559 M1: the park-scoped follow_up watermark. The value is now
     -- WORKER-PROVIDED — the highest follow_up id the worker has ALREADY DELIVERED/applied
