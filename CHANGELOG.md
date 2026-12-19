@@ -36,6 +36,20 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Plan cross-check judges a self-improvement plan against its chosen candidate ([#5168](https://github.com/vtmocanu/uzi/pull/5168), [#5182](https://github.com/vtmocanu/uzi/pull/5182)).**
   The plan checker is now instructed not to report unchosen candidates as requirement gaps, while a safety, security or data-integrity constraint on code the plan touches stays an error defect.
 
+- **A refused terminal report sent past the full outbox reserve is no longer treated as delivered ([#5162](https://github.com/vtmocanu/uzi/pull/5162), [#5183](https://github.com/vtmocanu/uzi/pull/5183)).**
+  The worker holds such an outcome unresolved, keeps the clone and custody, and keeps the finalize record until the api reports the run terminal. It logs a completion only when the api confirms the submitted status, and sends no competing failed report. A 200 or 409 answer whose body cannot be read is held the same way and not resent; a 503 keeps the bounded retry.
+
+- **Claude planning can resume after reaching its time limit ([#5155](https://github.com/vtmocanu/uzi/pull/5155), [#5165](https://github.com/vtmocanu/uzi/pull/5165)).**
+  Resuming a Claude planning park starts a fresh conversation when the plan is still unapproved. Owner-requested revisions preserve the worker’s run time budget on Claude and Codex.
+
+### Changed
+
+- **A `uza_` CLI token can make the owner's own eval writes ([#5185](https://github.com/vtmocanu/uzi/pull/5185), [#5189](https://github.com/vtmocanu/uzi/pull/5189)).**
+  Extending an eval, saving comparison weights, attaching or verifying a holdout, and configuring a repository's eval publication policy now accept your `uza_` token like a `uzc_` token. A valid request for another user's eval or repository answers 404, as it does for a `uzc_` token.
+
+- **Cross-check logs when a self-improvement plan claim drops `lead_kind` for size ([#5184](https://github.com/vtmocanu/uzi/pull/5184), [#5187](https://github.com/vtmocanu/uzi/pull/5187)).**
+  The server now warns once per claim response, with the run ids, stage and a fixed reason, when the field does not fit.
+
 ## [0.87.1] - 2026-12-18
 
 ### Added
