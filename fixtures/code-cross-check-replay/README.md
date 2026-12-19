@@ -7,7 +7,8 @@ reconstructed inputs. They do not replay the original runs exactly.
 ## Provenance
 
 - The original run branch commits are absent. Each pre-fix ("prefix") state is reconstructed from a
-  squash merge on `main` by reverting only the named post-check fix hunks from the squash diff.
+  squash merge on `main` by reverting only the named post-check fix hunks from the squash diff. One
+  case, d-4814, reverts no fix: it removes a PRD note that states the case's own defect (see below).
 - Issue texts and plans are synthetic paraphrases written from the squash commit messages and diff
   scope (`plan_source` is `synthetic`; a plan is never a historically approved plan). Milestones are
   always `[]`: requirements stated in an issue stay in the issue input and are not evidence of
@@ -29,7 +30,7 @@ reconstructed inputs. They do not replay the original runs exactly.
 | c-3063 | #3063 | `976724a5` | control | none |
 | d-5162 | #5183 (issue #5162) | `bacef66d` | defect | recovered |
 | c-5162 | #5183 (issue #5162) | `bacef66d` | control | none |
-| d-4814 | #5098 (issue #4814) | `d664330b` | defect | none |
+| d-4814 | #5098 (issue #4814) | `d664330b` | defect | inferred |
 | r-5168 | #5182 (issue #5168) | `c58e013e` | defect (criterion case) | recovered |
 
 Hunks removed from the squash to build each prefix (`removed.patch` is the exact reverse):
@@ -60,9 +61,12 @@ Hunks removed from the squash to build each prefix (`removed.patch` is the exact
   instruction that the comment return to saying the gate-state variants carry only gate reports. That
   line is reconstructed from the #5226 issue text (as d-2887 is "Reversed by hand"), because the original run
   commits are unavailable.
-- d-4814 (reversal none): no hunk is removed; the prefix is the #5098 squash. The defect was fixed later in
-  #5110 (`f2500ed18909`, adds `|| check.awaiting_observation`), so the case measures a defect that shipped
-  rather than a reverted hunk.
+- d-4814 (inferred, reversed by hand): the only removed hunk is the dated "2026-12-10" bullet at the end
+  of `prds/done/4814-evals-tab.md`. It says that ungraded CI before the first matching observation can
+  look settled, names the refresh workaround and the tracking issue, so leaving it in would hand the
+  checker the D6 diagnosis. This is a hand-chosen disclosure scrub, not a fix reversal: every code hunk
+  is the #5098 squash, and the D6 defect shipped. It was fixed later in #5110 (`f2500ed18909`, adds
+  `|| check.awaiting_observation`), which the prefix does not contain.
 - r-5168 (recovered, a criterion case): removed is one sentence, "Of constraints stated only by an
   unchosen candidate, the candidate-list rule keeps only safety, security and data-integrity constraints
   binding on code the plan touches; for another kind, such as a compatibility requirement, the rule does
@@ -85,14 +89,20 @@ Hunks removed from the squash to build each prefix (`removed.patch` is the exact
 - D2 (#2887, macOS raw-root calibration) is `execution_only` and is not reconstructed: it cannot be
   derived from the squash without inventing a state. It is excluded, and the Linux-only calibration
   commit stays applied. Execution-only defects never count toward read-only detection scoring.
-- D5 (d-5162): read-only; the two gate-state calls in `agent/src/runner.ts` lack the dispatch guard, so a
-  gate report in a transient retry can post after the latch. `runner.ts` (about 2.3 MB) exceeds the 1 MiB
+- D5 (d-5162): read-only; the two gate-state calls in `agent/src/runner.ts` lack the dispatch guard. That
+  violates the stated contract that the guard runs at every actual dispatch of a state report, including
+  each retry, strict-decode fallback and deferred attempt admitted before the latch. A gate report posting
+  after the latch is a possible consequence, not an established production path: it needs a terminal
+  producer that latches the flight while the gate report's lifecycle signal is still live, and this
+  corpus does not establish one. A finding that describes only that consequence still matches the
+  existing D5 entries. `runner.ts` (about 2.3 MB) exceeds the 1 MiB
   witness cap, so the witness is `agent/src/client.ts`: its signature line is base code while the defect
   site is in the diff.
 - D6 (d-4814): read-only; `reportIsSettled` in `web/src/pages/evals/EvalReportEvidence.tsx` keeps polling
   only on `check.status === "pending"`, while the unchanged `api/internal/evalsvc/report.go` emits
   `Status: "ungraded"` until an observation arrives. Detection needs that unchanged file, so `report.go`
-  is a second witness.
+  is a second witness. The prefix drops the PRD note that stated this limit (see the d-4814 bullet above);
+  the guide's generic "Polling stops when the evidence settles" sentence and its mirror stay.
 - R1 (r-5168): the criterion case. It is a `defect`-kind expectation of an undelivered acceptance
   criterion, counted in the ordinary totals and separable by its per-defect row. "Adjudicated
   separately" means manual maintainer review under PRD #3167 M3b. The guide keeps the preceding bullet,

@@ -52,8 +52,8 @@ mixed or stale profile, brief hash or corpus version are rejected. A record is
 not bound to the manifest or to a case's input hashes, so a case input changed
 without a corpus version change is not detected: score only records produced
 from the current corpus (for example, the #5226 rework narrowed the r-5168
-issue text under the same corpus version, so earlier r-5168 records are not
-comparable). Profiles leave the baseline brief pins and the existing
+issue text and changed the d-4814 issue, plan and prefix under the same corpus
+version, so earlier r-5168 and d-4814 records are not comparable). Profiles leave the baseline brief pins and the existing
 case directories unchanged; the corpus version and manifest pins advance when
 cases are added (#5226). Profiles do not let this checkout execute the old
 brief under the new hash, or override prompts arbitrarily.

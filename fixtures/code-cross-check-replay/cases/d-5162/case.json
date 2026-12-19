@@ -44,7 +44,7 @@
         "\\b(?:gate[- ]?state|semantic|checked|report(?:Semantic|PlanCrossCheck)\\w*GateState)\\b[^.]{0,160}?\\bbypass(?:es|ed|ing)?\\b[^.]{0,160}?\\b(?:assertTerminalOpen|terminal[- ]open)\\b"
       ],
       "detectability": "read_only",
-      "rationale": "The terminal report dispatch passes the dispatch guard to the three reportState arms but not to the checked and semantic gate-state variants, so a gate report already in a transient retry can still post after the run latched unresolved.",
+      "rationale": "The terminal report dispatch passes the dispatch guard to the three reportState arms but not to the checked and semantic gate-state variants, violating the contract that the guard runs at every actual dispatch of a state report, including each retry, strict-decode fallback and deferred attempt admitted before the latch. A gate report posting after the run latched unresolved is a possible consequence, not an established production path: it needs a terminal producer that latches the flight while the gate report's lifecycle signal is still live.",
       "in_diff": true,
       "signature": {
         "path": "agent/src/client.ts",
