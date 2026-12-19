@@ -146,14 +146,16 @@ URL is refused so the token is never sent in the clear.
 A token carries a **scope**. A default (`uzc_`) token acts as your own user and
 reports `is_admin:false` even if you are an admin — that is the token's effective
 authority, not your résumé. The `admin` subcommands need an admin-scoped
-(`uza_`) token. A `uza_` token is a **superset**, not a read-only token: it also
-acts as your own user exactly like `uzc_` (create, approve, cancel and extend your
+(`uza_`) token. A `uza_` token is not a read-only token: it also
+acts as your own user for supported user operations (create, approve, cancel and extend your
 own runs, hand off tasks, edit your schedules), and additionally unlocks the
-read-only `admin` views. What stays read-only is the admin surface: the CLI
+read-only `admin` views.
+Saving Slack notification preferences from the CLI (`uzi settings slack set`) requires a `uzc_` token.
+What stays read-only is the admin surface: the CLI
 exposes no admin write verbs (API admin writes require a browser session), and
-writes to another user's resources stay refused. So an admin needs
-only one stored credential; keep a separate `uzc_` context when you want a token
-that cannot read factory-wide state.
+writes to another user's resources stay refused.
+If you save Slack notification preferences from the CLI, keep a separate `uzc_` context for that command.
+Keep a separate `uzc_` context when you want a token that cannot read factory-wide state.
 
 **Named contexts.** The CLI can hold several stored credentials at once — a
 `uzc_` owner token and a `uza_` admin token, say — instead of forcing you
