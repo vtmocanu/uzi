@@ -270,6 +270,19 @@ as appropriate. An uninspectable instruction claim must be explicitly unverified
 it alone cannot establish an exception to an inspectable requirement. Actual
 instruction precedence is unchanged.
 
+Rounds should converge rather than grow. An automatic plan revision closes each
+finding with the smallest change that resolves it: narrowing the stated claim
+or scope, or a decline supported by inspectable evidence, is preferred over
+adding new mechanism, and any mechanism the lead does add is new review surface
+for a later check, so it stays minimal. This applies to automatic plan
+revisions only; the code-stage repair prompt is unchanged. In any round, when
+the plan makes an unsupported guarantee, the checker names in that item's
+rationale the smallest remedy the evidence supports and recommends narrowing the
+claim when the narrowed claim still satisfies the governing requirements. Its
+severity and verdict rules are unchanged, and it does not infer in which round
+or revision a defect was introduced. Neither narrowing nor a supported decline
+waives a mandatory requirement or any safety, security or data-integrity rule.
+
 Lead and checker plan prompts share a bounded, static worker fact: temporary
 file-tool and shell artifacts, including test logs and review exports, belong
 under `.uzi/scratch/` in the worktree. Environment overrides are evaluated by
