@@ -2484,6 +2484,7 @@ export function buildAutomaticRevisionPrompt(
           "Reject overrides that skip, select, narrow or otherwise weaken required validation, or violate an applicable explicit restriction.",
           "Temporary relocation into permitted scratch, including inherited Go build and test child temporary files, is not alone a bypass.",
           "Neither a variable name nor its destination proves harmlessness. Effects on configuration, credentials and test behavior need inspectable evidence.",
+          "Close each finding with the smallest change that resolves it. Prefer narrowing the stated claim or scope, or a decline supported by inspectable evidence, over adding new mechanism. Any mechanism you add is new review surface for any later check, so keep it minimal. Narrowing or declining never waives a mandatory requirement or any safety, security or data-integrity rule.",
           "In the COMPLETE revised plan_md, include the exact heading Cross-check dispositions.",
           "Cover each of the immediately preceding check's delivered items: addressed (where and how in the plan), or declined (rationale and inspectable evidence). Older disposition entries are optional.",
           "Coverage notes use Requirement gap: or Coverage uncertainty:. Disposition them where useful; missing or declined coverage dispositions alone never justify REVISE or BLOCK or another round. Defect disposition rules above remain unchanged.",

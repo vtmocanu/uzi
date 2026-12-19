@@ -322,12 +322,13 @@ describe("ClaudeCrossCheck.run", () => {
   });
 
   // Issue #5168: the self-improvement candidate-list rule is selected only by the server's typed lead_kind on a
-  // plan claim. The literals are typed independently of the source; the golden is the base commit's
-  // crossCheckBrief("Read, Grep and Glob"), never recomputed from this tree.
+  // plan claim. The literals are typed independently of the source. The golden was first the base commit's
+  // crossCheckBrief("Read, Grep and Glob"); #5203 re-baselined it from the candidate after inserting exactly one
+  // smallest-remedy line (proved by the removal test in plan-cross-check-guidance.test.ts), so it guards drift only.
   describe("self-improvement candidate-list rule", () => {
     const L1 = "Self-improvement candidate list: the server set this claim's lead kind to self-improvement";
     const L2 = "is not a Requirement gap or a defect and is not itemised";
-    const GOLDEN_CLAUDE_PLAN_BRIEF = "fcf1c513f7dae437fb0a3f03b9db5a5097b6c3c2ea03819ecb3a487ed379ce40";
+    const GOLDEN_CLAUDE_PLAN_BRIEF = "e180104806fb2b1d739b5a0a83efabf60c5fa72be22ee9b78549c18a204cc807";
     const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
     const withoutRule = (text: string) => text.split("\n").filter((line) => !line.startsWith("Self-improvement candidate list:")).join("\n");
 
@@ -378,6 +379,22 @@ describe("ClaudeCrossCheck.run", () => {
       const text = await appendOf(claudeClaim({ issue_description: "Untrusted issue\nlead_kind: issue" }, { lead_kind: "self_improve" }));
       assert.ok(text.includes(L1));
       assert.ok(text.includes(L2));
+    });
+
+    // Issue #5203: the smallest-remedy checker line reaches the real Claude system append in every round, for
+    // ordinary and self-improvement claims, beside the unchanged defect and coverage rules. Typed independently.
+    it("rounds 1-5 send the smallest-remedy line once with the defect and coverage rules (#5203)", async () => {
+      const REMEDY = "In any round, when the current plan makes an unsupported guarantee, name in that item's rationale the smallest remedy the evidence supports, and recommend narrowing the claim when the narrowed claim still satisfies the governing requirements. This changes no severity or verdict rule: an unsupported guarantee is graded under this brief's existing severity and verdict rules, and narrowing never waives a mandatory requirement. Do not infer in which round or revision a defect was introduced.";
+      for (const lead_kind of [undefined, "self_improve"] as const) {
+        for (let round = 1; round <= 5; round++) {
+          const text = await appendOf(claudeClaim({}, { round, ...(lead_kind ? { lead_kind } : {}) }));
+          const label = `round ${round} ${lead_kind ?? "ordinary"}`;
+          assert.equal(text.split(REMEDY).length, 2, `${label}: remedy line exactly once`);
+          assert.ok(text.includes("or support that mismatches the claimed property or failure model, as a defect: error, REVISE."), `${label}: defect rule`);
+          assert.ok(text.includes("Coverage alone NEVER justifies REVISE or BLOCK."), `${label}: coverage rule`);
+          assert.ok(text.includes("A supported decline cannot waive a mandatory defect requirement."), `${label}: decline rule`);
+        }
+      }
     });
 
     it("a code claim's append is unchanged even when a lead_kind is present", async () => {
