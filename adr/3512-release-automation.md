@@ -167,9 +167,11 @@ All writes in recovery mode, including ordinary publication retries, require
 unchanged remote tag object/peeled SHA and, for a
 stable, no newer stable. A 120-minute monotonic backstop starts with the watcher
 and forbids new writes only; it neither limits observation nor cancels remote
-runs. The release-automation watch uses a 90-tick publication loop inside the
-125-minute job ceiling; no subprocess timeout is introduced. A hung transport is bounded only
-by that enclosing job ceiling.
+runs. The release-automation watch polls for at most 100 ticks and at most
+105 minutes (`--max-seconds 6300`, read from the backstop's clock) inside the
+125-minute job ceiling; no subprocess timeout is introduced. The wall-clock
+bound is checked between ticks, so a hung transport is still bounded only by
+that enclosing job ceiling.
 
 KinD retries require the tagged KinD workflow blob to equal the trusted
 controller's KinD blob. Assertion recovery requires both KinD and release blobs
@@ -272,12 +274,15 @@ requires the same tag's successful Release workflow.
 
 ## Watch budget (2026-12-19)
 
-The release-automation watch loop moved from 60 to 90 one-minute ticks. On
+The release-automation watch loop moved from 60 one-minute ticks to at most
+100 ticks and 105 minutes of polling. On
 the v0.88.0-rc.2 nightly cut, runner queueing behind concurrent main CI, KinD
 and CodeQL runs stretched `release.yml` to 72 minutes. The 60-tick watcher
 reported a failure six minutes before the release finished green. At the
-observed pace of the 60-tick run (about 65 seconds per tick), 90 ticks would
-take about 98 minutes. At a slower 76 seconds per tick they would take about
-114 minutes, which still leaves time inside the unchanged 125-minute job
-ceiling for setup, `release-verify.sh` and the watch-log handoff to the report
-job. The 120-minute write backstop is unchanged.
+observed pace of the 60-tick run (about 65 seconds per tick), the tick count
+would allow about 108 minutes, so slower ticks would reach the 125-minute job
+ceiling before the watch-log handoff to the report job. The wall-clock bound
+stops polling with the same pending exit as an exhausted tick count once the
+next tick would pass 105 minutes, whatever each tick costs, leaving the rest of
+the ceiling for setup, the watch-log export and `release-verify.sh`. The
+120-minute write backstop is unchanged.

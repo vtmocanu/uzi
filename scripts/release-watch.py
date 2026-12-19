@@ -147,12 +147,16 @@ def terminal_jobs(jobs):
 
 
 class Watcher:
-    def __init__(self, version, max_reruns=2, interval=60, max_ticks=60, sleep=time.sleep, *, clock=time.monotonic):
+    def __init__(self, version, max_reruns=2, interval=60, max_ticks=60, sleep=time.sleep, *, clock=time.monotonic,
+                 max_seconds=None):
         self.version = version.removeprefix('v')
         self.tag = 'v' + self.version
         self.max_reruns = max_reruns
         self.interval = interval
         self.max_ticks = max_ticks
+        # Optional wall-clock bound on polling, read from the same clock as the write
+        # backstop: a caller's job ceiling needs time left for its own handoff.
+        self.max_seconds = max_seconds
         self.sleep = sleep
         self.remaining = dict.fromkeys(WORKFLOWS, max_reruns)
         self.gh_errors = 0
@@ -668,6 +672,10 @@ class Watcher:
                 used = sum(self.max_reruns - value for value in self.remaining.values())
                 print(f'=== {self.tag}: {" ".join(WORKFLOWS)} all-green after {tick * self.interval}s (reruns used: {used}) ===')
                 return 0
+            elapsed = self.clock() - self.started
+            if self.max_seconds is not None and elapsed + self.interval > self.max_seconds:
+                print(f'=== {self.tag}: still pending after {int(elapsed)}s (max-seconds reached) ===')
+                return 2
             self.sleep(self.interval)
         print(f'=== {self.tag}: still pending after {self.max_ticks * self.interval}s (max-ticks reached) ===')
         return 2
@@ -681,6 +689,7 @@ def main():
     parser.add_argument('--max-reruns', type=int, default=2)
     parser.add_argument('--interval', type=int, default=60)
     parser.add_argument('--max-ticks', type=int, default=60)
+    parser.add_argument('--max-seconds', type=int)
     parser.add_argument('--journal')
     parser.add_argument('--operation')
     parser.add_argument('--repository')
@@ -696,7 +705,10 @@ def main():
     if root.returncode:
         print('release-watch: not in a git checkout', file=sys.stderr)
         return 3
-    watch = Watcher(args.version, args.max_reruns, args.interval, args.max_ticks)
+    if args.max_seconds is not None and args.max_seconds <= 0:
+        print('release-watch: --max-seconds must be positive', file=sys.stderr)
+        return 3
+    watch = Watcher(args.version, args.max_reruns, args.interval, args.max_ticks, max_seconds=args.max_seconds)
     if args.journal:
         try:
             watch.repository, watch.sha, watch.kind = args.repository, args.sha, args.kind
