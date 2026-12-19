@@ -74,6 +74,8 @@ func (s *Service) ReportWallPark(ctx context.Context, wkr store.Worker, runID uu
 	// field uses; hold_captured_head accepts arbitrary worker input and a NUL would raise 22021.
 	clean, _ := stripNUL(capturedHead)
 	head := pgconv.TextOrNull(strings.TrimSpace(clean))
+	// SessionID is deliberately omitted so the stored id is kept; passing one would need the
+	// planning-wall proof CASE (see SetRunAwaitingInput).
 	run, err := s.q.SetRunWallPark(ctx, store.SetRunWallParkParams{
 		ID:               runID,
 		WorkerID:         pgconv.UUID(wkr.ID),

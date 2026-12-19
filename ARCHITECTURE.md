@@ -1781,7 +1781,7 @@ also enter `running`.
   plan for re-presentation or revision. An older worker ignores the field.
   If `main` advanced and the lineage hint is missing, checkpoint selection
   can set the checkpoint aside. An older API handling resume or claim remains
-  a rollout gap.
+  a rollout gap. See [ADR-5205](adr/5205-planning-wall-session-provenance.md).
 
   Both workers suspend their local wall for owner revisions. Server gate
   writes bank the elapsed `awaiting_approval` or `awaiting_input` interval
