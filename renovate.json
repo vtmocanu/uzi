@@ -267,6 +267,12 @@
     {
       "matchDepTypes": ["postgres-floating"],
       "pinDigests": false
+    },
+    {
+      "description": "npm overrides: bump the override range itself. With the default 'auto' strategy an in-range update is lockfile-only, and npm refuses to install a package that exists only as an override (EOVERRIDE), so the lockfile PR can never be created.",
+      "matchManagers": ["npm"],
+      "matchDepTypes": ["overrides"],
+      "rangeStrategy": "bump"
     }
   ]
 }

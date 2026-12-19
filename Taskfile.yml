@@ -1173,7 +1173,7 @@ tasks:
       - node ./scripts/renovate-postgres.test.mjs
 
   test:renovate-schedule-groups:
-    desc: hermetic weekly Renovate window and oasdiff / npm lint-tooling grouping
+    desc: hermetic weekly Renovate window, oasdiff / npm lint-tooling grouping and npm overrides range strategy
     cmds:
       - node ./scripts/renovate-schedule-groups.test.mjs
 
