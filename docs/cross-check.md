@@ -1402,6 +1402,15 @@ credential and test effects need inspectable evidence. Flag overrides that skip,
 select, narrow or otherwise weaken required validation, or violate an applicable
 explicit restriction.
 
+When a change modifies a guard, a state transition or a data contract, the brief
+asks the checker to trace it to its nearest callers, alternate paths and
+consumers, including unchanged files, and to check that it still holds after an
+intervening operation and on the failure path. The tracing is bounded to the
+nearest callers and consumers, not a repository-wide sweep or an inspection of
+every new call. When it finds a defect, the checker checks the nearest sibling
+for the same mechanism and reports instances that share a cause and consequence
+as one finding (#5227).
+
 These are review instructions, not a guarantee of detection or completeness.
 Criterion findings remain advisory under the same one-check, one-repair process,
 without recheck or publication block.

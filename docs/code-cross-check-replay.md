@@ -27,8 +27,10 @@ checkout's lockfile dependencies and matching pinned worker binary, as described
 in the maintainer follow-up below.
 
 A checkout's revised profile pins that checkout's code brief; since
-2026-11-09 it includes the worker run-evidence rule as well as M3a, so a
-comparison against the baseline names every brief change it spans. Since
+2026-11-09 it includes the worker run-evidence rule as well as M3a, and since
+#5227 the bounded trace of changed guards, state and contracts with its
+nearest-sibling and group-as-one rule, so a comparison against the baseline
+names every brief change it spans. Since
 #5040 the Codex revised profile pins the brief the Codex checker actually
 receives: the code brief plus its Codex-only tool-budget note. Revised Codex
 records made before that change carry the old hash and are rejected as stale.

@@ -6,7 +6,7 @@ export const REPLAY_PROFILES = {
     claude: "27f677678fbf3ffb78c08ec6d5549ca4ceaf722b6997e8599a5fe03092413192",
   },
   revised: {
-    codex: "b239dfa44c7ac25609b2bb2665b29cb791deaabbacd92ae39afa6a9e9682d556",
-    claude: "74a5d66bbdf4471ac75b5363191c37cfd74706dcf3cd5f76e28d9449f8fae879",
+    codex: "9d8f80c385e8714666017d614b05fcad92efb43e73c865c70af4e0a407e46e85",
+    claude: "10e427ea79f4e521b739e603193156857a0f62f5de0f7445c8d6718f77108403",
   },
 } as const;
