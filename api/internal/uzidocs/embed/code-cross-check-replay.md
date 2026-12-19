@@ -47,9 +47,15 @@ npm run --silent eval:code-cross-check -- score <records.jsonl> --profile revise
 For authorized model calls, add the same `--profile revised` to the replay
 command below; it does not replace the separate spend-authorization flag.
 The executing brief must match the selected source-pinned profile. Records and
-aggregates identify that profile and the actual brief hash; mixed or stale
-records are rejected. The original corpus manifest, brief pins and reconstructed
-artifacts remain unchanged. Profiles do not let this checkout execute the old
+aggregates identify that profile and the actual brief hash; records with a
+mixed or stale profile, brief hash or corpus version are rejected. A record is
+not bound to the manifest or to a case's input hashes, so a case input changed
+without a corpus version change is not detected: score only records produced
+from the current corpus (for example, the #5226 rework narrowed the r-5168
+issue text and changed the d-4814 issue, plan and prefix under the same corpus
+version, so earlier r-5168 and d-4814 records are not comparable). Profiles leave the baseline brief pins and the existing
+case directories unchanged; the corpus version and manifest pins advance when
+cases are added (#5226). Profiles do not let this checkout execute the old
 brief under the new hash, or override prompts arbitrarily.
 
 M2 tests profile integrity and findings-plus-coverage decoding offline with fake
@@ -58,6 +64,10 @@ latency measurements still require the separately authorized maintainer runs.
 No measurement improvement is claimed by profile compatibility alone.
 
 ## Run a baseline
+
+These steps and their unqualified `verify` and `replay` commands run from a checkout at the pinned baseline commit `4d018dbd` (the full SHA is under Maintainer follow-up), whose corpus has six cases. On the current checkout the unqualified commands refuse with `{"error":"brief_drift"}`.
+
+For the current ten-case corpus, use `verify --profile revised`, and `replay ... --profile revised` together with `--authorize-real-model-calls`. Five repeats is 50 paid checker calls per family.
 
 1. Check the pins and materialize every case offline:
 
@@ -81,6 +91,12 @@ Each record carries the checker version (uzi head, agent version, corpus version
 `score` is offline. It resolves a relative path against the checkout root, so pass the checkout-relative `.uzi/scratch/<file>` path rather than the absolute one:
 
 ```sh
+npm run --silent eval:code-cross-check -- score <records.jsonl> --profile revised [--adjudications <file>]
+```
+
+On the pinned baseline checkout (`4d018dbd`), the command is the unqualified form:
+
+```sh
 npm run --silent eval:code-cross-check -- score <records.jsonl> [--adjudications <file>]
 ```
 
@@ -101,7 +117,7 @@ To publish false-positive counts, the maintainer reads the private records file 
 ]
 ```
 
-Any adjudicated unmatched or control finding leaves `unadjudicated_findings` (an adjudication of a finding that matched an expected defect is accepted but has no effect); only `false_positive` verdicts count in `verified_false_positives`. A malformed file gives `adjudication_invalid`, a repeated pair `adjudication_duplicate` and an unknown record or finding `adjudication_unknown_finding`. A stale or foreign records file gives `records_invalid`, or `score_unknown_case` when a record names a case id that is not in this corpus.
+Any adjudicated unmatched or control finding leaves `unadjudicated_findings` (an adjudication of a finding that matched an expected defect is accepted but has no effect); only `false_positive` verdicts count in `verified_false_positives`. A malformed file gives `adjudication_invalid`, a repeated pair `adjudication_duplicate` and an unknown record or finding `adjudication_unknown_finding`. A records file whose profile, brief hash or corpus version disagrees with the loaded corpus gives `records_invalid`, and a record naming a case id that is not in this corpus gives `score_unknown_case`; a record made before a case input changed under the same corpus version is not detected (see the profile note above).
 
 ## Publish
 

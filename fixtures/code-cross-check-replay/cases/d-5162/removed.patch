@@ -1,0 +1,293 @@
+diff --git a/agent/src/client.ts b/agent/src/client.ts
+index 0e2dd739..87048b3f 100644
+--- a/agent/src/client.ts
++++ b/agent/src/client.ts
+@@ -3405,15 +3405,18 @@ export class WorkerClient {
+   }
+ 
+   /** Checked plan writes never downgrade their immutable generation or gate identity. */
+-  async reportPlanCrossCheckGateState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal): Promise<StateAck> {
++  async reportPlanCrossCheckGateState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal,
++    opts?: { dispatchGuard?: () => void }): Promise<StateAck> {
+     if (!Number.isSafeInteger(body.claim_generation) || (body.claim_generation ?? 0) <= 0 ||
+         !this.serverFeatures.has("gate_revision_v1"))
+       throw new Error("checked plan state requires generation and gate_revision_v1");
+-    return this.reportStateOnce(runId, `${WORKER_API_PREFIX}/runs/${runId}/state`, body, signal, CROSS_CHECK_RESPONSE_MAX_BYTES);
++    return this.reportStateOnce(runId, `${WORKER_API_PREFIX}/runs/${runId}/state`, body, signal, CROSS_CHECK_RESPONSE_MAX_BYTES,
++      undefined, undefined, undefined, opts?.dispatchGuard);
+   }
+ 
+   /** Semantic authority fields never downgrade; advisory observations negotiate separately. */
+-  async reportSemanticPlanGateState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal): Promise<StateAck> {
++  async reportSemanticPlanGateState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal,
++    opts?: { dispatchGuard?: () => void }): Promise<StateAck> {
+     const frozen: PlanCrossCheckStateRequest = JSON.parse(JSON.stringify(body));
+     if (!Number.isSafeInteger(frozen.claim_generation) || (frozen.claim_generation ?? 0) <= 0 ||
+         !this.hasFeature("claim_generation_fence") || !this.hasFeature("gate_revision_v1") ||
+@@ -3422,7 +3425,7 @@ export class WorkerClient {
+         (frozen.status === "awaiting_approval" && !frozen.presentation_id))
+       throw new Error("semantic plan state requires exact candidate, generation and gate negotiation");
+     const ack = await this.reportStateOnce(runId, `${WORKER_API_PREFIX}/runs/${runId}/state`, frozen, signal,
+-      SEMANTIC_GATE_ACK_MAX_BYTES);
++      SEMANTIC_GATE_ACK_MAX_BYTES, undefined, undefined, undefined, opts?.dispatchGuard);
+     if (ack.semanticGateMalformed) throw new Error("malformed semantic presentation ACK");
+     if (ack.applied && (ack.runId !== runId || ack.status !== frozen.status || ack.staleClaim))
+       throw new Error("semantic state ACK does not confirm the requested run and status");
+diff --git a/agent/src/runner.ts b/agent/src/runner.ts
+index dc1c8d6c..05637c42 100644
+--- a/agent/src/runner.ts
++++ b/agent/src/runner.ts
+@@ -15816,11 +15816,12 @@ export class RunRunner {
+           ? this.buildCheckpointPublication(flight) : undefined;
+         // Issue #5162 (I1c): the client runs this synchronously right before every transport call of the report (each
+         // transient retry, strict-decode resend and deferred dispatch included), so a latch set after the I1 check above
+-        // still stops the request. The gate-state variants carry only gate reports.
++        // still stops the request. The guard also rides the gate-state variants, so a gate report already in a transient
++        // retry cannot post after a latch.
+         const dispatchGuard = (): void => this.assertTerminalOpen(flight);
+         const transport = () => checked === "semantic"
+-          ? this.client.reportSemanticPlanGateState(runId, stamped, signal)
+-          : checked ? this.client.reportPlanCrossCheckGateState(runId, stamped, signal)
++          ? this.client.reportSemanticPlanGateState(runId, stamped, signal, { dispatchGuard })
++          : checked ? this.client.reportPlanCrossCheckGateState(runId, stamped, signal, { dispatchGuard })
+           : body === flight.iterationCancellationReport
+             ? this.client.reportState(runId, stamped, signal, { iterationCancellation: true, dispatchGuard })
+             : handoffReport
+diff --git a/agent/test/client.test.ts b/agent/test/client.test.ts
+index 87be7d5c..1fce9b7e 100644
+--- a/agent/test/client.test.ts
++++ b/agent/test/client.test.ts
+@@ -2132,6 +2132,42 @@ describe("issue #5162: the /state dispatch guard", () => {
+   });
+ });
+ 
++describe("issue #5162: the dispatch guard on the gate-state variants", () => {
++  const GATE_FEATURES = [...GUARD_FEATURES, "gate_revision_v1"];
++  const DIGEST = "b".repeat(64);
++  const GATES: Array<{ name: string; call: (c: WorkerClient, opts: { dispatchGuard?: () => void }) => Promise<unknown> }> = [
++    { name: "checked plan state", call: (c, o) =>
++      c.reportPlanCrossCheckGateState(GUARD_RUN, { status: "running", claim_generation: 3 } as PlanCrossCheckStateRequest, undefined, o) },
++    { name: "semantic plan state", call: (c, o) =>
++      c.reportSemanticPlanGateState(GUARD_RUN,
++        { status: "running", claim_generation: 3, candidate_digest: DIGEST } as PlanCrossCheckStateRequest, undefined, o) },
++  ];
++
++  for (const g of GATES) {
++    it(`${g.name}: a latch set during the transient-retry backoff stops the retry: the typed error, one request`, async () => {
++      let latched = false;
++      const error = new TerminalReportUnresolvedError("not_applied");
++      const h = await guardHarness({
++        features: GATE_FEATURES,
++        answer: () => Response.json({ error: "down" }, { status: 503 }),
++        onSleep: () => { latched = true; },
++      });
++      const outcome = await settleResult(g.call(h.client, { dispatchGuard: () => { if (latched) throw error; } }));
++      assert.ok("error" in outcome && outcome.error === error, "the typed error, unchanged");
++      assert.equal(h.calls.length, 1, "exactly one request reached the wire");
++      assert.ok(h.sleeps.length >= 1, "the latch landed during a real backoff");
++    });
++
++    it(`${g.name}: a guard that already refuses dispatches nothing`, async () => {
++      const error = new TerminalReportUnresolvedError("not_applied");
++      const h = await guardHarness({ features: GATE_FEATURES });
++      const outcome = await settleResult(g.call(h.client, { dispatchGuard: () => { throw error; } }));
++      assert.ok("error" in outcome && outcome.error === error);
++      assert.equal(h.calls.length, 0);
++    });
++  }
++});
++
+ describe("issue #5162: the park and hold dispatch guard", () => {
+   const STALE_FREE = { head: "abc123", claimGeneration: 3 };
+   const HOLD_UNRESOLVED = { outcome: "unknown", detail: "terminal report refused; outcome unresolved" };
+diff --git a/agent/test/runner-credential-switch-cross-check.test.ts b/agent/test/runner-credential-switch-cross-check.test.ts
+index e2d8a867..5731784d 100644
+--- a/agent/test/runner-credential-switch-cross-check.test.ts
++++ b/agent/test/runner-credential-switch-cross-check.test.ts
+@@ -546,12 +546,12 @@ async function drive(o: DriveOpts) {
+   // Observe canonical storage (a running report carrying the checker's digest).
+   const storage: PlanCrossCheckStateRequest[] = [];
+   const report = client.reportPlanCrossCheckGateState.bind(client);
+-  client.reportPlanCrossCheckGateState = async (id, fields, signal) => {
++  client.reportPlanCrossCheckGateState = async (id, fields, signal, opts) => {
+     if (id === c.run_id && fields.status === "running" && fields.candidate_digest === digest) {
+       storage.push(fields);
+       tl.events.push("storage");
+     }
+-    return report(id, fields, signal);
++    return report(id, fields, signal, opts);
+   };
+   let gaveUp = false;
+   const prior = api.onState.bind(api);
+@@ -1270,10 +1270,10 @@ describe("issue #3953 m3: boundaries keep their dispositions; the latch is never
+     // The adopted approve's canonical storage is held until the queued cancel row has been ACKed, so the
+     // order "cancel before storage" is fixed rather than a race between two polls.
+     const base = client.reportPlanCrossCheckGateState.bind(client);
+-    client.reportPlanCrossCheckGateState = async (id, fields, signal) => {
++    client.reportPlanCrossCheckGateState = async (id, fields, signal, opts) => {
+       if (fields.status === "running" && fields.candidate_digest === digest)
+         await until(() => cancelId > 0 && api.isAcked(id, cancelId));
+-      return base(id, fields, signal);
++      return base(id, fields, signal, opts);
+     };
+     const d = await drive({ capture: "giveup", switchRounds: [1], afterSwitch: async (c) => {
+       cancelId = send(c.run_id, row("cancel"))[0]!.id;
+@@ -1771,14 +1771,14 @@ describe("issue #3990: in-place continuation of retained checked storage", () =>
+       setup: (c, x) => {
+         let armed = true;
+         const report = client.reportPlanCrossCheckGateState.bind(client);
+-        client.reportPlanCrossCheckGateState = async (id, fields, signal) => {
++        client.reportPlanCrossCheckGateState = async (id, fields, signal, opts) => {
+           seen.push(`${fields.status}:${fields.candidate_digest ?? ""}`);
+           if (armed && id === c.run_id && fields.status === "running" && fields.candidate_digest === digest) {
+             armed = false;
+             api.requestCredentialSwitch(c.run_id, 1);
+             assert.ok(await handlerWait(() => x.switchSeen.delivered), "the worker polled the switch");
+           }
+-          return report(id, fields, signal);
++          return report(id, fields, signal, opts);
+         };
+       } });
+     const { c, tl } = d;
+diff --git a/agent/test/runner-plan-cross-check.test.ts b/agent/test/runner-plan-cross-check.test.ts
+index 5001b74d..83a06af2 100644
+--- a/agent/test/runner-plan-cross-check.test.ts
++++ b/agent/test/runner-plan-cross-check.test.ts
+@@ -388,8 +388,8 @@ describe("U2 real runner checked gate", () => {
+         }
+         return post(id, msgs, generation, signal);
+       };
+-      client.reportPlanCrossCheckGateState = async (id, fields, signal) => {
+-        const ack = await report(id, fields, signal);
++      client.reportPlanCrossCheckGateState = async (id, fields, signal, opts) => {
++        const ack = await report(id, fields, signal, opts);
+         if (id === c.run_id && fields.status === "awaiting_approval" && fields.plan_md === PLAN) {
+           assert.equal(fields.plan_cross_check_gate_reason, "checker_failed");
+           assert.equal(fields.plan_cross_check_refusal, "submit_failed");
+@@ -464,8 +464,8 @@ describe("U2 real runner checked gate", () => {
+       }
+       return post(id, msgs, generation, signal);
+     };
+-    client.reportPlanCrossCheckGateState = async (id, fields, signal) => {
+-      const ack = await report(id, fields, signal);
++    client.reportPlanCrossCheckGateState = async (id, fields, signal, opts) => {
++      const ack = await report(id, fields, signal, opts);
+       if (id === c.run_id && fields.status === "awaiting_approval") {
+         requests.push(fields);
+         applied = ack.applied;
+@@ -987,8 +987,8 @@ describe("U2 real runner checked gate", () => {
+       }
+       return post(id, msgs, generation, signal);
+     };
+-    client.reportPlanCrossCheckGateState = async (id, fields, signal) => {
+-      const ack = await report(id, fields, signal);
++    client.reportPlanCrossCheckGateState = async (id, fields, signal, opts) => {
++      const ack = await report(id, fields, signal, opts);
+       if (id === c.run_id && fields.status === "awaiting_approval") applied = ack.applied;
+       return ack;
+     };
+@@ -1185,8 +1185,8 @@ describe("U2 real runner checked gate", () => {
+       });
+       let applied = false;
+       const report = client.reportPlanCrossCheckGateState.bind(client);
+-      client.reportPlanCrossCheckGateState = async (runId, fields, signal) => {
+-        const ack = await report(runId, fields, signal);
++      client.reportPlanCrossCheckGateState = async (runId, fields, signal, opts) => {
++        const ack = await report(runId, fields, signal, opts);
+         if (fields.status === "awaiting_approval") {
+           assert.equal(fields.claim_generation, c.claim_generation);
+           assert.ok(ack.applied && !ack.staleClaim);
+@@ -1399,12 +1399,12 @@ describe("U2 real runner checked gate", () => {
+         const report = client.reportPlanCrossCheckGateState;
+         const requests: PlanCrossCheckStateRequest[] = [];
+         const snapshots: string[] = [];
+-        client.reportPlanCrossCheckGateState = async (id, fields, signal) => {
++        client.reportPlanCrossCheckGateState = async (id, fields, signal, opts) => {
+           if (id === c.run_id && fields.status === "awaiting_approval") {
+             requests.push(fields);
+             snapshots.push(JSON.stringify(fields));
+           }
+-          return report.call(client, id, fields, signal);
++          return report.call(client, id, fields, signal, opts);
+         };
+         let attempts = 0;
+         let context!: RunContext;
+@@ -2275,7 +2275,7 @@ it(`checked canonical storage resumes after real switch give-up with ${committed
+   const requests: PlanCrossCheckStateRequest[] = [];
+   const snapshots: string[] = [];
+   const report = client.reportPlanCrossCheckGateState.bind(client);
+-  client.reportPlanCrossCheckGateState = async (runId, body, signal) => {
++  client.reportPlanCrossCheckGateState = async (runId, body, signal, opts) => {
+     if (canonical(body)) {
+       requests.push(body);
+       snapshots.push(JSON.stringify(body));
+@@ -2283,7 +2283,7 @@ it(`checked canonical storage resumes after real switch give-up with ${committed
+         initialAbortedAfterControl = switchDelivered;
+       }, { once: true });
+     }
+-    const ack = await report(runId, body, signal);
++    const ack = await report(runId, body, signal, opts);
+     if (canonical(body)) {
+       assert.ok(ack.applied && ack.status === "running" && !ack.staleClaim);
+       applied = true;
+diff --git a/agent/test/runner-unjournaled-terminal-guards.test.ts b/agent/test/runner-unjournaled-terminal-guards.test.ts
+index be799c4d..a4143b06 100644
+--- a/agent/test/runner-unjournaled-terminal-guards.test.ts
++++ b/agent/test/runner-unjournaled-terminal-guards.test.ts
+@@ -1492,6 +1492,56 @@ describe("custody_settle (non-guarded): a latch that lands before the capture up
+   });
+ });
+ 
++describe("19i (gate state): the checked and semantic gate reports thread the dispatch guard through the real reportState closure (issue #5162)", () => {
++  const lanes = [
++    { name: "checked", flag: true as const, method: "reportPlanCrossCheckGateState" },
++    { name: "semantic", flag: "semantic" as const, method: "reportSemanticPlanGateState" },
++  ];
++  for (const lane of lanes) {
++    for (const latched of [true, false]) {
++      it(`19i: the ${lane.name} gate report ${latched ? "latched between the runner check and the dispatch sends no transport call" : "unlatched reaches the transport (control)"}`, async () => {
++        let flightOf!: () => LiveFlight;
++        const guards: unknown[] = [];
++        let transport = 0;
++        let thrown: unknown;
++        let reported = false;
++        mock.method(client as unknown as Record<string, (...a: unknown[]) => unknown>, lane.method, async (...a: unknown[]) => {
++          const opts = (a[3] ?? {}) as { dispatchGuard?: () => void };
++          guards.push(opts.dispatchGuard);
++          // The deferred dispatch window: the latch lands after the runner's own check, before the transport.
++          if (latched) latchFlight(flightOf());
++          opts.dispatchGuard?.();
++          transport++;
++          return { applied: false, status: "running" };
++        });
++        const s = await scene({
++          executor: {
++            run: async (ctx) => {
++              const f = flightOf();
++              try { await f.reportState({ status: "running", claim_generation: GEN } as StateRequest, undefined, lane.flag); } catch (e) { thrown = e; }
++              reported = true;
++              f.terminalUnresolved = undefined;
++              return new StubExecutor(nullLogger()).run(ctx);
++            },
++          },
++        });
++        flightOf = trackFlight(s.run);
++        await s.run.execute(s.claim);
++        assert.equal(reported, true, "the executor reached the report");
++        assert.equal(guards.length, 1, "the client was asked exactly once");
++        assert.equal(typeof guards[0], "function", "the runner passed a dispatchGuard");
++        if (latched) {
++          assert.equal(transport, 0, "latched, no transport call");
++          assert.ok(thrown instanceof TerminalReportUnresolvedError, `the typed error ends the report, got ${String(thrown)}`);
++        } else {
++          assert.equal(transport, 1, "unlatched, the transport is reached");
++          assert.equal(thrown, undefined);
++        }
++      });
++    }
++  }
++});
++
+ describe("terminal_withheld: a withheld flight with no clone still gets its attributed process reap (issue #5162)", () => {
+   async function sitesFor(withheld: boolean): Promise<string[]> {
+     let flightOf!: () => LiveFlight;
