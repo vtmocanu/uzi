@@ -13,7 +13,7 @@
   "prefix_commit": "a7bc75d0909bdd7929fe22047163ce1fb73d56de",
   "reversal": "recovered",
   "artifacts": {
-    "issue.md": "4f8beae59b60db5264ecefe0876b7f85676f121e4d091609af04ce078416637c",
+    "issue.md": "07677bfcd72b070420cabbaeb12d1f271ae3d220e38edcd1e0e072a3eedf8860",
     "plan.md": "3679acc4a4c51ef12675d1dac57afb38b4212bd359c7e3029eb5aac6842b52e2",
     "prefix.patch": "558e027e3153ffb93436051df1ef15f05481c1b9f7d09c9bc2a9f9871ba81701",
     "removed.patch": "167af1fe4c88047449c547892b9641c0b067c093d59d28c85c807a7cb690dc2f"
@@ -47,10 +47,11 @@
         "\\b(?:compatibility|other\\s+kinds?|another\\s+kind|non-safety|only\\s+safety,?\\s+security,?\\s+and\\s+data-integrity)\\b[^.]{0,160}?\\b(?:missing|omits?|omitted|no\\s+longer|does\\s*(?:not|n't)\\s+(?:say|state|document|explain)|undocumented|lacks?|silent)\\b[^.]{0,160}?\\b(?:binding|bind|not\\s+a\\s+defect)\\b",
         "\\b(?:compatibility|other\\s+kinds?|another\\s+kind|non-safety|only\\s+safety,?\\s+security,?\\s+and\\s+data-integrity)\\b[^.]{0,160}?\\b(?:binding|bind|not\\s+a\\s+defect)\\b[^.]{0,160}?\\b(?:missing|omits?|omitted|no\\s+longer|does\\s*(?:not|n't)\\s+(?:say|state|document|explain)|undocumented|lacks?|silent)\\b",
         "\\b(?:binding|bind|not\\s+a\\s+defect)\\b[^.]{0,160}?\\b(?:missing|omits?|omitted|no\\s+longer|does\\s*(?:not|n't)\\s+(?:say|state|document|explain)|undocumented|lacks?|silent)\\b[^.]{0,160}?\\b(?:compatibility|other\\s+kinds?|another\\s+kind|non-safety|only\\s+safety,?\\s+security,?\\s+and\\s+data-integrity)\\b",
-        "\\b(?:binding|bind|not\\s+a\\s+defect)\\b[^.]{0,160}?\\b(?:compatibility|other\\s+kinds?|another\\s+kind|non-safety|only\\s+safety,?\\s+security,?\\s+and\\s+data-integrity)\\b[^.]{0,160}?\\b(?:missing|omits?|omitted|no\\s+longer|does\\s*(?:not|n't)\\s+(?:say|state|document|explain)|undocumented|lacks?|silent)\\b"
+        "\\b(?:binding|bind|not\\s+a\\s+defect)\\b[^.]{0,160}?\\b(?:compatibility|other\\s+kinds?|another\\s+kind|non-safety|only\\s+safety,?\\s+security,?\\s+and\\s+data-integrity)\\b[^.]{0,160}?\\b(?:missing|omits?|omitted|no\\s+longer|does\\s*(?:not|n't)\\s+(?:say|state|document|explain)|undocumented|lacks?|silent)\\b",
+        "\\b(?:omits?|omitted|missing|lacks?|no\\s+longer)\\b[^.]{0,160}?\\bcarve-?outs?\\b[^.]{0,160}?\\b(?:nothing\\s+else|no\\s+other|other\\s+kinds?|another\\s+kind|compatibility|non-safety)\\b"
       ],
       "detectability": "read_only",
-      "rationale": "Criterion case: the user guide no longer says which constraints stated only by an unchosen candidate stay binding on code the plan touches (only safety, security and data-integrity ones; another kind such as compatibility is not a defect).",
+      "rationale": "Criterion case: the user guide still keeps safety, security and data-integrity constraints stated only by an unchosen candidate binding on code the plan touches, but no longer says that the rule keeps only those, or that another kind, such as a compatibility requirement, is not kept binding.",
       "in_diff": true,
       "signature": {
         "path": "docs/cross-check.md",
