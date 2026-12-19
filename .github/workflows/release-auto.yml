@@ -473,7 +473,7 @@ jobs:
           echo "receipt=$receipt" >> "$GITHUB_OUTPUT"
           if [ "$receipt" != confirmed ]; then reason='push-receipt-unconfirmed'; fail; fi
           watch_status=0
-          .agents/skills/uzi-release/scripts/release-watch.sh "${RELEASE_TAG#v}" --max-reruns 2 --interval 60 --max-ticks 60 \
+          .agents/skills/uzi-release/scripts/release-watch.sh "${RELEASE_TAG#v}" --max-reruns 2 --interval 60 --max-ticks 100 \
             --journal "$RUNNER_TEMP/release-watch.json" --operation "$GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT" \
             --repository "$GITHUB_REPOSITORY" --sha "$RELEASE_SHA" --kind "$RELEASE_KIND" \
             --recover-tag-smoke --tag-oid "$RELEASE_TAG_OID" \

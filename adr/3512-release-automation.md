@@ -167,8 +167,8 @@ All writes in recovery mode, including ordinary publication retries, require
 unchanged remote tag object/peeled SHA and, for a
 stable, no newer stable. A 120-minute monotonic backstop starts with the watcher
 and forbids new writes only; it neither limits observation nor cancels remote
-runs. The existing shared 60-tick publication loop and 125-minute job ceiling
-remain; no subprocess timeout is introduced. A hung transport is bounded only
+runs. The release-automation watch uses a 100-tick publication loop inside the
+125-minute job ceiling; no subprocess timeout is introduced. A hung transport is bounded only
 by that enclosing job ceiling.
 
 KinD retries require the tagged KinD workflow blob to equal the trusted
@@ -269,3 +269,12 @@ promotion. [ADR-2957](2957-changelog-fragments.md) retains fragment assembly and
 oracle boundaries. PR #2718's bounded metadata inheritance supersedes waiting
 for the release commit's own full CI before tagging. Brew publication separately
 requires the same tag's successful Release workflow.
+
+## Watch budget (2026-12-19)
+
+The release-automation watch loop moved from 60 to 100 one-minute ticks. On
+the v0.88.0-rc.2 nightly cut, runner queueing behind concurrent main CI, KinD
+and CodeQL runs stretched `release.yml` to 72 minutes. The 60-tick watcher
+reported a failure six minutes before the release finished green. One hundred
+ticks (about 108 minutes observed) plus verification fit the unchanged
+125-minute job ceiling. The 120-minute write backstop is unchanged.
