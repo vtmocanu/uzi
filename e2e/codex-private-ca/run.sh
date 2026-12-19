@@ -60,6 +60,10 @@ else
     --iidfile "$scratch/image-id" . || rc=$?
   printf 'BUILD_DURATION_SECONDS=%s BUILD_EXIT=%s\n' "$(($(date +%s) - build_started))" "$rc"
   if [[ "$rc" -ne 0 ]]; then
+    # Static triage hint only: no automatic Docker call. Best effort, and written from a
+    # subshell, so neither a failed stderr write under set -e nor SIGPIPE on a reader-less
+    # stderr pipe can replace the build's exit status.
+    ( printf 'PRIVATE_CA_BUILD_ADVISORY: %s\n' "the image build step exited $rc (124 can indicate the launcher's 1200 s build bound). Read the build output above first to find the failing step. agent/templates/base/Dockerfile's first RUN is compound (package install plus several assertions); its root-ownership assertion (stat of / must report uid 0 gid 0) is one possible cause, which a worker host's Docker can trip. A manual runtime check of the base image cannot identify which builder step failed. See e2e/codex-private-ca/README.md section 'Build failure triage'." >&2 ) || true
     exit "$rc"
   fi
   IMAGE=$(cat "$scratch/image-id")
