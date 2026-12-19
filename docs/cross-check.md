@@ -270,7 +270,7 @@ as appropriate. An uninspectable instruction claim must be explicitly unverified
 it alone cannot establish an exception to an inspectable requirement. Actual
 instruction precedence is unchanged.
 
-Rounds should converge rather than grow. An automatic plan revision closes each
+The aim is for rounds to converge rather than grow. An automatic plan revision closes each
 finding with the smallest change that resolves it: narrowing the stated claim
 or scope, or a decline supported by inspectable evidence, is preferred over
 adding new mechanism, and any mechanism the lead does add is new review surface
@@ -431,10 +431,13 @@ against its chosen candidate instead (#5168).
   as before; tests pin it by sha256 for both tool families. The field is
   stripped from the candidate JSON the model reads. The code-stage checker
   brief, the dormant semantic coverage reviewer, verdict parsing, the round cap,
-  the human gate and the lead's prompts are unchanged.
+  the human gate and the lead's prompts are unchanged by this rule. (#5203 later
+  added one smallest-remedy line to every plan brief and to the lead's automatic
+  plan revision prompt; see
+  [Automatic plan revision contract](#automatic-plan-revision-contract).)
 - **Mixed versions.** A claim whose lead is not a self-improvement run, and any
-  code claim, never carries the field, so those prompts are identical on old and
-  new workers. A worker image without this change does not recognise the field
+  code claim, never carries the field, so this rule never changes those prompts
+  on old or new workers. A worker image without this change does not recognise the field
   on a self-improvement claim: the image each stable release from v0.86.0 on
   pins (v0.86.0, the first stable release with a cross-check runner, pins worker
   image `0.86.0-rc.32`) and every later image up to this change. Such a worker
