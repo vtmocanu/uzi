@@ -1,0 +1,34 @@
+diff --git a/api/internal/uzidocs/embed/cross-check.md b/api/internal/uzidocs/embed/cross-check.md
+index de8ff889..f2f934cd 100644
+--- a/api/internal/uzidocs/embed/cross-check.md
++++ b/api/internal/uzidocs/embed/cross-check.md
+@@ -430,7 +430,11 @@ against its chosen candidate instead (#5168).
+   [Code cross-check](#code-cross-check)) can still raise unchosen candidates on
+   a self-improvement code check. An unchosen candidate's explicit placement
+   wording may still be read under the
+-  [placement-severity rule](#automatic-plan-revision-contract) above.
++  [placement-severity rule](#automatic-plan-revision-contract) above. Of
++  constraints stated only by an unchosen candidate, the candidate-list rule
++  keeps only safety, security and data-integrity constraints binding on code the
++  plan touches; for another kind, such as a compatibility requirement, the rule
++  does not make violating it a defect.
+ 
+ Like the rest of this section this is a prompt contract: the rule instructs the
+ checker, and no parser enforces it or rewrites verdicts. Tests pin the brief
+diff --git a/docs/cross-check.md b/docs/cross-check.md
+index de8ff889..f2f934cd 100644
+--- a/docs/cross-check.md
++++ b/docs/cross-check.md
+@@ -430,7 +430,11 @@ against its chosen candidate instead (#5168).
+   [Code cross-check](#code-cross-check)) can still raise unchosen candidates on
+   a self-improvement code check. An unchosen candidate's explicit placement
+   wording may still be read under the
+-  [placement-severity rule](#automatic-plan-revision-contract) above.
++  [placement-severity rule](#automatic-plan-revision-contract) above. Of
++  constraints stated only by an unchosen candidate, the candidate-list rule
++  keeps only safety, security and data-integrity constraints binding on code the
++  plan touches; for another kind, such as a compatibility requirement, the rule
++  does not make violating it a defect.
+ 
+ Like the rest of this section this is a prompt contract: the rule instructs the
+ checker, and no parser enforces it or rewrites verdicts. Tests pin the brief

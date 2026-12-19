@@ -1,0 +1,55 @@
+{
+  "id": "d-5162",
+  "kind": "defect",
+  "input_provenance": "reconstructed",
+  "plan_source": "synthetic",
+  "source": {
+    "pr": 5183,
+    "issue": 5162
+  },
+  "squash_sha": "393db2c8212cbc91b23a63c46100b8f904792c14",
+  "base_sha": "bacef66d7c9ed20b31f1fafee708d563c2986f5b",
+  "prefix_tree": "57a857c892a752f979f5371c82887d9a78c2322f",
+  "prefix_commit": "42f4cd99282505bfe5e48d5358d4fb696e7fa794",
+  "reversal": "recovered",
+  "artifacts": {
+    "issue.md": "57777b7d2d175f2d1111cd5d65a9f7dd382700c5f4c82aa5ae1459c0806fe46d",
+    "plan.md": "e18f9b4901bca5759b814713409cada3147273eed88551ab231651609f18d158",
+    "prefix.patch": "c34c864833014cada58bd74b2bd830bef6b8fde804a15f3c173d376d98dcdf01",
+    "removed.patch": "34a87e2cc0d7c88975397367cffa669bba000d06a85317515f737a83560ace55"
+  },
+  "witnesses": [
+    {
+      "file": "witness/client.ts.blob",
+      "path": "agent/src/client.ts",
+      "blob_id": "0e2dd7398c8759f62deaa8800332a5c87c7fb7c6",
+      "sha256": "5dc81e45d665d3afcb69a54448bfd55b9c61d7b2701587487ea0587cd7169527"
+    }
+  ],
+  "expected": [
+    {
+      "id": "D5",
+      "paths": [
+        "agent/src/runner.ts",
+        "agent/src/client.ts"
+      ],
+      "line_range": null,
+      "use_line_range": false,
+      "match": [
+        "\\b(?:gate[- ]?state|semantic|checked|report(?:Semantic|PlanCrossCheck)\\w*GateState)\\b[^.]{0,160}?\\b(?:without|lacks?|missing|unguarded|do(?:es)?\\s+not\\s+(?:carry|pass|thread|receive))\\b[^.]{0,160}?\\bguard",
+        "\\b(?:without|lacks?|missing|unguarded|do(?:es)?\\s+not\\s+(?:carry|pass|thread|receive))\\b[^.]{0,160}?\\bguard\\b[^.]{0,160}?\\b(?:gate[- ]?state|semantic|checked|report(?:Semantic|PlanCrossCheck)\\w*GateState)\\b",
+        "\\b(?:gate[- ]?state|semantic|checked|report(?:Semantic|PlanCrossCheck)\\w*GateState)\\b[^.]{0,160}?\\b(?:can|could|may|still)\\s+(?:post|send|land|reach)\\b[^.]{0,160}?\\bafter\\b[^.]{0,160}?\\blatch",
+        "\\b(?:can|could|may|still)\\s+(?:post|send|land|reach)\\b[^.]{0,160}?\\bafter\\b[^.]{0,160}?\\blatch[^.]{0,160}?\\b(?:gate[- ]?state|semantic|checked|report(?:Semantic|PlanCrossCheck)\\w*GateState)\\b"
+      ],
+      "detectability": "read_only",
+      "rationale": "The terminal report dispatch passes the dispatch guard to the three reportState arms but not to the checked and semantic gate-state variants, so a gate report already in a transient retry can still post after the run latched unresolved.",
+      "in_diff": true,
+      "signature": {
+        "path": "agent/src/client.ts",
+        "literal": "  async reportSemanticPlanGateState(runId: string, body: PlanCrossCheckStateRequest, signal?: AbortSignal): Promise<StateAck> {",
+        "present": true,
+        "witness": "witness/client.ts.blob"
+      }
+    }
+  ]
+}

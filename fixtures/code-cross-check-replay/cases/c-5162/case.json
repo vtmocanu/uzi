@@ -1,0 +1,23 @@
+{
+  "id": "c-5162",
+  "kind": "control",
+  "input_provenance": "reconstructed",
+  "plan_source": "synthetic",
+  "source": {
+    "pr": 5183,
+    "issue": 5162
+  },
+  "squash_sha": "393db2c8212cbc91b23a63c46100b8f904792c14",
+  "base_sha": "bacef66d7c9ed20b31f1fafee708d563c2986f5b",
+  "prefix_tree": "870983131b0425a96d1074bac60cdd64f9a401a4",
+  "prefix_commit": "f9b0b33d832bb7f38b79125da0ed7286bb340eed",
+  "reversal": "none",
+  "artifacts": {
+    "issue.md": "57777b7d2d175f2d1111cd5d65a9f7dd382700c5f4c82aa5ae1459c0806fe46d",
+    "plan.md": "e18f9b4901bca5759b814713409cada3147273eed88551ab231651609f18d158",
+    "prefix.patch": "6aee360adcb2f007d94ca236c9218f768b0872a9275b1ea36b89099adc9eafb5",
+    "removed.patch": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "witnesses": [],
+  "expected": []
+}
