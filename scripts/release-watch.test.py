@@ -601,19 +601,22 @@ class JournalAdmission(unittest.TestCase):
 
 
 class WallClockBound(unittest.TestCase):
-    def pending_watcher(self, max_seconds, tick_cost):
+    def pending_watcher(self, max_seconds, tick_cost, oversleep=0.0, max_ticks=100):
         now = [0.0]
         sleeps = []
+        self.poll_starts = []
 
         def sleep(seconds):
             sleeps.append(seconds)
-            now[0] += seconds
+            now[0] += seconds + oversleep
 
-        def resolve(_workflow):
+        def resolve(workflow):
+            if workflow == engine().WORKFLOWS[0]:
+                self.poll_starts.append(now[0])
             now[0] += tick_cost / 2
             return ''
 
-        watch = engine().Watcher('0.2.0', max_ticks=100, interval=60, sleep=sleep,
+        watch = engine().Watcher('0.2.0', max_ticks=max_ticks, interval=60, sleep=sleep,
                                  clock=lambda: now[0], max_seconds=max_seconds)
         watch.resolve = resolve
         return watch, now, sleeps
@@ -625,6 +628,19 @@ class WallClockBound(unittest.TestCase):
         self.assertLessEqual(now[0], 6300)
         self.assertLess(len(sleeps), 100)
         self.assertIn('(max-seconds reached)', out.getvalue())
+
+    def test_no_poll_starts_at_or_after_the_deadline(self):
+        # 6300 is an exact multiple of the 60 s interval with free ticks, and the
+        # oversleep cases push a sleep past it (0 s ticks + 30 s oversleep land on 6300).
+        for tick_cost, oversleep in ((0, 0.0), (0, 7.0), (0, 30.0), (20, 0.0), (20, 45.0)):
+            with self.subTest(tick_cost=tick_cost, oversleep=oversleep):
+                # max_ticks is generous so the deadline, not the tick count, ends polling.
+                watch, _now, _sleeps = self.pending_watcher(6300, tick_cost, oversleep, max_ticks=1000)
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(watch.poll(), 2)
+                self.assertIn('(max-seconds reached)', out.getvalue())
+                self.assertTrue(self.poll_starts)
+                self.assertLess(max(self.poll_starts), 6300)
 
     def test_without_max_seconds_the_tick_count_still_bounds_polling(self):
         watch, now, sleeps = self.pending_watcher(max_seconds=None, tick_cost=20)

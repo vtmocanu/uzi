@@ -154,8 +154,8 @@ class Watcher:
         self.max_reruns = max_reruns
         self.interval = interval
         self.max_ticks = max_ticks
-        # Optional wall-clock bound on polling, read from the same clock as the write
-        # backstop: a caller's job ceiling needs time left for its own handoff.
+        # Optional soft deadline on polling, read from the same clock as the write
+        # backstop: no new tick starts at or after it (see deadline_passed).
         self.max_seconds = max_seconds
         self.sleep = sleep
         self.remaining = dict.fromkeys(WORKFLOWS, max_reruns)
@@ -556,10 +556,21 @@ class Watcher:
             self.classify_main()
         return result
 
+    def deadline_passed(self, ahead):
+        # Soft deadline: decides only whether to start (or sleep toward) another
+        # tick; a tick already in flight runs to completion.
+        return self.max_seconds is not None and self.clock() - self.started + ahead >= self.max_seconds
+
+    def deadline_pending(self):
+        print(f'=== {self.tag}: still pending after {int(self.clock() - self.started)}s (max-seconds reached) ===')
+        return 2
+
     def poll(self):
         mode = 'rc' if '-' in self.version else 'stable'
         print(f'release-watch: {self.tag} is a {mode} release; watching: {" ".join(WORKFLOWS)}')
         for tick in range(self.max_ticks):
+            if self.deadline_passed(0):
+                return self.deadline_pending()
             all_green = True
             smoke_state = self.recovery_tick() if self.recovering else 'green'
             if smoke_state != 'green':
@@ -672,10 +683,8 @@ class Watcher:
                 used = sum(self.max_reruns - value for value in self.remaining.values())
                 print(f'=== {self.tag}: {" ".join(WORKFLOWS)} all-green after {tick * self.interval}s (reruns used: {used}) ===')
                 return 0
-            elapsed = self.clock() - self.started
-            if self.max_seconds is not None and elapsed + self.interval > self.max_seconds:
-                print(f'=== {self.tag}: still pending after {int(elapsed)}s (max-seconds reached) ===')
-                return 2
+            if self.deadline_passed(self.interval):
+                return self.deadline_pending()
             self.sleep(self.interval)
         print(f'=== {self.tag}: still pending after {self.max_ticks * self.interval}s (max-ticks reached) ===')
         return 2
