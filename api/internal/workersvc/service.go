@@ -5992,7 +5992,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			// fallback recomputes the server-derived max-consumed watermark. A present
 			// value is clamped to ≤ max-consumed by the query's LEAST.
 			OpenFollowupID: pgconv.Int8Ptr(req.OpenFollowupID),
-			SessionID:      sessionID, ID: runID, WorkerID: pgconv.UUID(wkr.ID),
+			// Issue #5205: lets the query record the planning-wall session proof.
+			SessionReportGeneration: pgconv.Int8Ptr(req.ClaimGeneration),
+			SessionID:               sessionID, ID: runID, WorkerID: pgconv.UUID(wkr.ID),
 		})
 	case "completed":
 		// PRD #1391 Run B M3c (D3): the terminal fence, BEFORE any mutating write (the
