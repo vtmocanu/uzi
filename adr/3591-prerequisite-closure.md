@@ -3,7 +3,7 @@
 **Status**: Implemented locally through C1b M4 at
 `db652da5ffb7139ce421dae88eb6c6f3a2d3437f`; M5 validation/hosted timing and
 exact-head acceptance pending. This is an API-only child of
-[PRD-2506](../prds/2506-prerequisite-closure.md), not completion of that parent.
+[PRD-2506](../prds/done/2506-prerequisite-closure.md), not completion of that parent.
 C2 release, C3 owner visibility, #2969 integration and producer FINAL remain
 separate. No feature advertisement, agent change or thin FINAL release is
 included.
@@ -178,7 +178,7 @@ history/privacy purge authorization or permission to erase server evidence.
 
 C1b merged in [PR #3655](https://github.com/vtmocanu/uzi/pull/3655) on
 2026-10-31, with final exact-head hosted checks and timing collected at landing.
-The [PRD landing record](../prds/2506-prerequisite-closure.md#c1b-current-execution-2026-10-29-child-3591)
+The [PRD landing record](../prds/done/2506-prerequisite-closure.md#c1b-current-execution-2026-10-29-child-3591)
 distinguishes that M5 evidence from unperformed M6 operator observation and the
 remaining child/parent acceptance. The M1–M4 reports below are historical local
 race/count=1 checks, scoped reviews and isolated mutations/restored greens;
@@ -207,7 +207,7 @@ Broker evidence records zero new skips; two inherited bridge skips are not
 claimed as new proof.
 
 M5 documentation/embeds and focused local checks are recorded in the
-[PRD execution evidence](../prds/2506-prerequisite-closure.md#c1b-m5-local-validation-and-remaining-hosted-acceptance).
+[PRD execution evidence](../prds/done/2506-prerequisite-closure.md#c1b-m5-local-validation-and-remaining-hosted-acceptance).
 The fresh-database repair isolates new immutable-closure fixtures without
 weakening old guards; three database-identity mutations fail and restore green.
 Pinned uncapped lint is clean through `60a94c89`. Earlier failed checks remain
@@ -223,7 +223,7 @@ reporting only. No source-disposal, rollout or parent-completion claim follows.
 
 ## Amendment (2026-11-01, #3727 C2): release consumes the pin
 
-**Status**: Implemented by C2 of [PRD #2506](../prds/2506-prerequisite-closure.md). The ADR's C1b text above describes the state at C1b and is not rewritten.
+**Status**: Implemented by C2 of [PRD #2506](../prds/done/2506-prerequisite-closure.md). The ADR's C1b text above describes the state at C1b and is not rewritten.
 
 C1b granted no release. C2 reads the pin at FINAL time: the API lists `refs/uzi-prereq/<capture-id>` once per request, outside any transaction, and releases the hold only on a present pin at the recorded tip; absence is recorded and refused, and a foreign tip is refused ([ADR-1296](1296-durable-run-recovery.md), 2026-11-01 amendment). The pin lifecycle, T1-T5 proof, cleanup, audit and O10 boundaries are unchanged. The proof is archive-only. A released hold is still retained by its pin while the archive is available, and external deletion of the pin after release defeats restore.
 
@@ -270,7 +270,7 @@ selects the exact capture, exports with the existing command, fetches a validate
 UUID-derived fixed ref into the same namespace and compares its full recorded tip
 before native bundle verification/import. It then checks source SHA/tree/content;
 a synthetic coverage commit is distinct from an attempted publication head.
-The [local E5 record](../prds/2506-prerequisite-closure.md#c3-local-e5-measurement-2026-11-01-3728)
+The [local E5 record](../prds/done/2506-prerequisite-closure.md#c3-local-e5-measurement-2026-11-01-3728)
 covers owned native transport, full 2,405-commit input and a generated 26-byte
 file; it is not hosted GitHub latency, a C2 FINAL or parent release acceptance.
 C3 local validation is recorded in the PRD; required exact-head landing checks,

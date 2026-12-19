@@ -189,7 +189,7 @@ No new worker ACK protocol is required. See
 
 Archive export is an option when an archive is available, not a consequence
 of a forge park. Local protected-source admission is unchanged.
-Active [#2506](../prds/2506-prerequisite-closure.md) owns prerequisite closure;
+[#2506](../prds/done/2506-prerequisite-closure.md) owned prerequisite closure (active then; completed 2026-12-19);
 [#2746](../prds/2746-automatic-hold-settlement.md) owns the automatic-settlement
 programme. The #3585 delivery implements neither programme and no publication recovery;
 the publication phase is the 2026-11-01 amendment below.

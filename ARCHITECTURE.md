@@ -2296,10 +2296,10 @@ also enter `running`.
   T1–T5 is a conditional trusted-worker preservation proof; native omission
   negatives demonstrate that pinning does not verify bundle validity.
   External pin deletion/history rewrite remains ADR-1296's accepted residual.
-  C1b advertises no feature, changes no agent and still refuses pinned thin
-  FINALs. C2 release, C3 visibility and hosted exact-head/timing acceptance
-  remain pending. See [ADR-3591](adr/3591-prerequisite-closure.md),
-  [PRD-2506 current execution](prds/2506-prerequisite-closure.md#c1b-current-execution-2026-10-29-child-3591)
+  C1b itself advertised no feature and refused pinned thin FINALs; C2 (#3748)
+  added the thin FINAL release and C3 (#3778) owner pin visibility, and the
+  parent PRD completed on 2026-12-19. See [ADR-3591](adr/3591-prerequisite-closure.md),
+  [PRD-2506 current execution](prds/done/2506-prerequisite-closure.md#c1b-current-execution-2026-10-29-child-3591)
   and the [O10 runbook](docs/run-recovery.md#operating-an-o10-backlog).
 - **Milestone tracker reconciliation** (PRD #122/#265/#390) — a milestone-structured
   `issue` run shows a *reported-complete* tracker (`runs.milestones_completed`,
