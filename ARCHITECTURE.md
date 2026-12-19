@@ -1781,9 +1781,9 @@ also enter `running`.
   plan for re-presentation or revision. Claims carrying the field require
   `planning_wall_fresh_v1`: an older worker is refused before any claim
   mutation (a queued run stays queued and a pending fresh-resume transfer
-  stays pending, with claim generation and custody unchanged), and run
-  health names the wait when no eligible online worker advertises the
-  capability. Placement, provisioning and wake are unchanged. An older API
+  stays pending, with claim generation and custody unchanged). For a queued
+  run past its health threshold, run health can name the wait when no
+  eligible online worker advertises the capability. Placement, provisioning and wake are unchanged. An older API
   handling resume or claim remains a rollout gap: one without this gate can
   hand the claim to an older worker, which can set the checkpoint aside.
   See [ADR-5205](adr/5205-planning-wall-session-provenance.md).

@@ -283,8 +283,13 @@ do not change. An older destination likewise does not take a pending
 for such a run, which stays in `recovery_wait`. A current worker claims the
 run once the usual affinity and custody rules allow it.
 
-When no eligible online worker advertises the capability, the run shows
-**⚠ waiting for worker** with this reason:
+Here an eligible online worker is an online worker of yours that is not on
+an isolated lane, not maintenance-fenced and not hibernating, and that
+either accepts new work or is the run's own assigned worker, so a manually
+cordoned or draining worker counts only when it is the assigned one. An
+ephemeral worker counts only when it is bound to this run or its lease
+admits the run. When no eligible online worker advertises the capability,
+the run shows **⚠ waiting for worker** with this reason:
 
 > no eligible online worker advertises planning_wall_fresh_v1, which this fresh-context planning resume requires; update or provision a current worker
 
@@ -309,9 +314,9 @@ The rollout leaves these limits:
   hosted worker keeps that worker busy, and the refusal stops it from
   claiming the run, so the worker does not roll to the new image on its
   own. `WORKER_AFFINITY_CEILING` (default 2h) releases the pin, which helps
-  only when a different current worker exists; a sole hosted worker waits
-  for an operator. While the run stays assigned, the busy worker is neither
-  rolled nor deleted. The owner can cancel the run; otherwise add a current
+  only when a different current worker exists. While the run stays
+  assigned, the busy worker is not deleted and is not rolled short of the
+  force-roll override. The owner can cancel the run; otherwise add a current
   worker and let `WORKER_AFFINITY_CEILING` release the pin, or set
   `UZI_WORKER_FORCE_ROLL` (chart `workers.forceRoll`), the global emergency
   override. It may interrupt runs and lose all capacity; it is neither
@@ -326,13 +331,16 @@ The rollout leaves these limits:
   waits, the forge-origin wait and the restart-worker hint ("waiting for
   another worker, or restart worker …", shown when a park released a
   worker's previous process), still treat an older worker as able to claim
-  the run. So an older worker can hide one of those reasons: the run then
-  shows the reason above if no eligible online worker advertises the
-  capability, and otherwise a later reason, usually **waiting for a worker
+  the run. So an older worker can hide one of those reasons: the run can
+  then show the reason above if no eligible online worker advertises the
+  capability (for example when the only current worker is cordoned), and
+  otherwise a later reason, usually **waiting for a worker
   to pick up this run** or **all your workers are busy; this run is waiting
   for a free slot**. An older worker can also make one of them show when it
-  does not apply: the forge-origin wait can be shown for an older worker
-  that would still be refused once the wait ends, and the restart hint can
+  does not apply. For example, the cordon wait can name older workers that
+  would still be refused once uncordoned, the forge-origin wait can be shown
+  for an older worker that would still be refused once the wait ends, and
+  the restart hint can
   name an older worker that would still be refused after a restart on the
   same version.
 - **Fresh-resume transfers.** A pending transfer for such a run can be taken
