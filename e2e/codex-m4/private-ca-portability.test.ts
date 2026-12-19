@@ -136,7 +136,8 @@ test("private CA launcher: gate entry carries the build-failure advisory and exi
     assert.ok(result.stderr.includes(ADVISORY(23) + "\n"), "advisory line reaches the gate's stderr");
     assert.match(result.stderr, /\bcode: 23\b/, "launcher exit status 23 reaches the gate");
     assert.ok(result.stderr.includes("BUILD_EXIT=23"), "launcher stdout carries BUILD_EXIT=23");
-    assert.notEqual(result.status, 0);
+    assert.equal(result.signal, null);
+    assert.equal(result.status, 1, "run-private-ca.ts sets exitCode 1 on the rejection");
     const rows = readFileSync(evidence, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
     assert.deepEqual(rows.filter(row => row.title === PRIVATE_CA_TITLE).map(row => row.result), ["fail"]);
     assert.deepEqual(callShape(dockerCalls(env)), ["build", "rm -f cdr-private-ca-<pid>"]);
@@ -156,6 +157,29 @@ test("private CA launcher: a failed stderr write keeps the build exit status",
       } finally {
         closeSync(full);
       }
+    });
+  });
+
+// A stderr pipe whose read end is already closed, with SIGPIPE at its default disposition in
+// the launcher: python's subprocess restores default signals in the child (restore_signals).
+const PIPE_NO_READER = `import os, subprocess, sys
+r, w = os.pipe()
+os.close(r)
+p = subprocess.run(["bash", sys.argv[1]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=w)
+print(p.returncode)
+`;
+
+test("private CA launcher: a stderr pipe with no reader keeps the build exit status",
+  { skip: process.platform !== "linux" }, () => {
+    withFakes(env => {
+      const result = spawnSync("python3", ["-c", PIPE_NO_READER, launcher], {
+        cwd: repo, env: { ...env, FAKE_BUILD_RC: "23" }, encoding: "utf8", timeout: 30000, killSignal: "SIGKILL",
+      });
+      assert.equal(result.error, undefined);
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(dockerCalls(env).some(call => call.startsWith("build ")), "fake build was reached");
+      assert.equal(result.stdout.trim(), "23", "launcher exit status (-13 means SIGPIPE killed it)");
+      assert.deepEqual(callShape(dockerCalls(env)), ["build", "rm -f cdr-private-ca-<pid>"]);
     });
   });
 
