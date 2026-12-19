@@ -1778,10 +1778,12 @@ also enter `running`.
   parked flight while the resumed run is queued. A compatible worker uses
   `planning_wall_fresh` as evidence of prior execution for checkpoint
   lineage and starts Claude in a fresh conversation, retaining the submitted
-  plan for re-presentation or revision. An older worker ignores the field.
-  If `main` advanced and the lineage hint is missing, checkpoint selection
-  can set the checkpoint aside. An older API handling resume or claim remains
-  a rollout gap. See [ADR-5205](adr/5205-planning-wall-session-provenance.md).
+  plan for re-presentation or revision. Claims carrying the field require
+  `planning_wall_fresh_v1`: an older worker is refused before any claim
+  mutation (the run stays queued, its claim generation and custody are
+  unchanged) and run health reports the new wait reason. Placement,
+  provisioning and wake are unchanged. An older API handling resume or claim
+  remains a rollout gap. See [ADR-5205](adr/5205-planning-wall-session-provenance.md).
 
   Both workers suspend their local wall for owner revisions. Server gate
   writes bank the elapsed `awaiting_approval` or `awaiting_input` interval

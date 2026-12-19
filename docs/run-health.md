@@ -275,10 +275,65 @@ the submitted plan can be shown again in the new conversation or revised
 using pending feedback. An approval already applied before resuming
 preserves the session for normal implementation recovery.
 
-During a mixed-version rollout, an older API handling resume or claim can
-miss the conversation reset. An older worker ignores the fresh-context
-status field. If `main` advanced and the worker has no hint that a prior
-attempt ran, it can set aside the checkpoint.
+A claim that starts the fresh conversation goes only to a worker that
+advertises `planning_wall_fresh_v1`. An older worker is refused before any
+claim change: the run stays `queued`, its claim generation and custody do
+not change, and the older worker does not take a pending
+[fresh-resume transfer](run-recovery.md#fresh-resume-on-a-separate-hosted-worker)
+for it. A current worker claims the run once the usual affinity and custody
+rules allow it.
+
+When no eligible online worker advertises the capability, the run shows
+**⚠ waiting for worker** with this reason:
+
+> no eligible online worker advertises planning_wall_fresh_v1, which this fresh-context planning resume requires; update or provision a current worker
+
+The reason says only that. While an eligible online worker advertises the
+capability, it is withheld, even if that worker cannot take the run yet
+(pinned elsewhere, held or full), and the run shows its usual reason. It
+appears only after the run passes **Stuck queued after**, and only when no
+earlier reason explains the wait: a hold, a pin, a cordon, a hibernation
+wake, a forge-origin wait, a roll or drain wait, or no worker online. A run
+bound to an isolated lane keeps its lane reasons.
+
+The rollout leaves these limits:
+
+- **Placement and wake are unchanged.** An idle older worker can still
+  suppress ephemeral provisioning and hibernation wake for such a run. The
+  marker alone creates no provisioning or wake demand. An older worker that
+  is provisioned or woken for the run is refused. A woken worker's wake
+  request blocks further wakes for the run until the run leaves `queued` or
+  that worker hibernates again. An ephemeral worker provisioned from an
+  older pinned image is refused and is not replaced.
+- **Image rollout can stall.** A queued run still assigned to an older
+  hosted worker keeps that worker busy, and the refusal stops it from
+  claiming the run, so the worker does not roll to the new image on its
+  own. `WORKER_AFFINITY_CEILING` (default 2h) releases the pin, which helps
+  only when a different current worker exists; a sole hosted worker waits
+  for an operator. The operator can cancel the run, update or replace the
+  worker, or set `UZI_WORKER_FORCE_ROLL` (chart `workers.forceRoll`), the
+  global emergency override. It may interrupt runs and lose all capacity;
+  it is neither targeted nor a recovery guarantee. See
+  [Draining and cordoned](hosted-workers.md#draining-and-cordoned).
+- **A publication run needs its custodian.** A run waiting on publication
+  resume with no handoff can be claimed only by its custodian worker, so
+  that worker must gain the capability. The reason above is withheld for
+  it while any other eligible online worker advertises the capability.
+- **Some diagnostics ignore the capability.** The worker counts behind the
+  forge-origin wait and the restart-worker hint ("waiting for another
+  worker, or restart worker …", shown when a park released a worker's
+  previous process) still treat an older worker as able to claim the run.
+  When an older worker counts that way, neither is shown. The run shows the
+  reason above if no eligible online worker advertises the capability, and
+  otherwise falls through to the generic reason: **waiting for a worker to
+  pick up this run**, or **all your workers are busy; this run is waiting
+  for a free slot** when no online worker has a free slot.
+- **Fresh-resume transfers.** A pending transfer for such a run can be taken
+  only by a current hosted destination. If none takes it before its
+  admission deadline, the existing sweep refuses it and the run stays at its
+  held `recovery_wait`.
+- An older API handling resume or claim can still miss the conversation
+  reset. That remains a rollout gap.
 
 ### Wall time for owner plan revisions
 
