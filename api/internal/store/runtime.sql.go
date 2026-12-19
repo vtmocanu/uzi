@@ -4088,6 +4088,61 @@ func (q *Queries) CountOnlineWorkersSatisfyingPhaseModels(ctx context.Context, a
 	return count, err
 }
 
+const countOnlineWorkersSatisfyingPlanningWallFresh = `-- name: CountOnlineWorkersSatisfyingPlanningWallFresh :one
+WITH target_run AS (
+  SELECT r.id, r.worker_id, r.repo_id, r.kind, r.branch, r.pipeline_ref, r.issue_iid, r.failure_snapshot, r.egress_profile_id
+  FROM runs r
+  WHERE r.id = $3::uuid AND r.user_id = $1
+)
+SELECT count(*)::bigint AS count FROM workers w CROSS JOIN target_run tr
+WHERE w.user_id = $1
+  AND w.status = 'online'
+  AND NOT w.isolated_lane
+  AND NOT w.maintenance_fenced
+  AND w.hibernation_state = 'none'
+  AND (fn_worker_accepts_new_intake(w) OR w.id = tr.worker_id)
+  AND (NOT w.ephemeral
+       OR w.ephemeral_run_id = tr.id
+       OR fn_ephemeral_lease_admits(
+              w.lease_since, w.lease_repo_id, w.lease_branch, NOT fn_worker_accepts_new_intake(w),
+              $2::interval, now(),
+              tr.repo_id, tr.kind, tr.branch, tr.pipeline_ref, tr.issue_iid, tr.failure_snapshot, tr.egress_profile_id))
+  AND 'planning_wall_fresh_v1' = ANY(w.protocol_capabilities)
+`
+
+type CountOnlineWorkersSatisfyingPlanningWallFreshParams struct {
+	UserID         uuid.UUID       `json:"user_id"`
+	EphemeralLease pgtype.Interval `json:"ephemeral_lease"`
+	RunID          uuid.UUID       `json:"run_id"`
+}
+
+// Issue #5207: how many of the run's owner's online workers hold a claimant shape ClaimRun admits for
+// THIS run and advertise 'planning_wall_fresh_v1'. It drives the queued-reason resolver's
+// planning-wall-fresh rung (reasonNoPlanningWallFreshCapableWorker), for a run whose
+// planning_wall_fresh_required projection (fn_planning_wall_fresh_claim) is true.
+//
+// The claimant shapes are the ones ClaimRun's own clauses admit: the claimant EXISTS
+// (NOT c.maintenance_fenced AND c.hibernation_state = 'none' AND (fn_worker_accepts_new_intake(c)
+// OR r.worker_id = c.id)), the bound ephemeral arm (r.id = sqlc.narg('ephemeral_run_id')) and the lease
+// arm (fn_ephemeral_lease_admits, with the claimant draining read as NOT fn_worker_accepts_new_intake,
+// as Service.claimLane passes ClaimantDraining: !store.WorkerAcceptsNewIntake(wkr)). An isolated-lane
+// worker (it never claims an unbound run) and a fenced or hibernated one are not counted. A NULL
+// runs.worker_id leaves only the intake arm, and a NULL @ephemeral_lease admits no lease.
+//
+// A ZERO proves no online, non-lane, unfenced worker of those shapes advertises the capability, so
+// ClaimRun's planning_wall_fresh_v1 clause refuses every current worker for this run. A POSITIVE count
+// is NOT proof that a worker can take custody now: it omits ClaimRun's other conjuncts (the affinity pin,
+// the released incarnation, fleet spread, free slots, custody holds, the docker preference, and the
+// already-bound and custodian guards), so it over-counts. It only suppresses this one reason, and the
+// run falls through to the rungs below it. Reads workers.protocol_capabilities DIRECTLY, like its
+// siblings. Only called for a queued run already past its health threshold, so it is off the hot path.
+func (q *Queries) CountOnlineWorkersSatisfyingPlanningWallFresh(ctx context.Context, arg CountOnlineWorkersSatisfyingPlanningWallFreshParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countOnlineWorkersSatisfyingPlanningWallFresh, arg.UserID, arg.EphemeralLease, arg.RunID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const countOnlineWorkersSatisfyingProtocol = `-- name: CountOnlineWorkersSatisfyingProtocol :one
 SELECT count(*) FROM workers w
 WHERE w.user_id = $1
@@ -13720,6 +13775,10 @@ SELECT id, runs.user_id, status, auto_approve,
         AND runs.review_target_run_id IS NULL
         AND runs.egress_profile_id IS NULL
         AND EXISTS (SELECT 1 FROM users pu WHERE pu.id = runs.user_id AND (CASE runs.harness WHEN 'claude' THEN pu.planning_claude_model IS NOT NULL OR pu.planning_claude_effort IS NOT NULL WHEN 'codex' THEN pu.planning_codex_model IS NOT NULL OR pu.planning_codex_effort IS NOT NULL ELSE false END)))::boolean AS phase_models_required,
+       -- Issue #5207: planning_wall_fresh_required is the same predicate ClaimRun's planning_wall_fresh_v1
+       -- claimant clause gates on (fn_planning_wall_fresh_claim), so the health queued-reason rung and the
+       -- claim gate agree.
+       fn_planning_wall_fresh_claim(runs.kind, runs.planning_wall_generation, runs.session_id, runs.planning_wall_session_proof_id, runs.planning_wall_session_proof_generation)::boolean AS planning_wall_fresh_required,
        (EXISTS (
            SELECT 1 FROM runs r
            WHERE r.id = runs.id
@@ -13839,6 +13898,7 @@ type ListActiveRunsForHealthRow struct {
 	TerminalPendingSince           pgtype.Timestamptz `json:"terminal_pending_since"`
 	CodexCustomRoot                bool               `json:"codex_custom_root"`
 	PhaseModelsRequired            bool               `json:"phase_models_required"`
+	PlanningWallFreshRequired      bool               `json:"planning_wall_fresh_required"`
 	CodexAccountGated              bool               `json:"codex_account_gated"`
 	IntakePauseHeld                bool               `json:"intake_pause_held"`
 	ReserveHoldReason              string             `json:"reserve_hold_reason"`
@@ -13985,6 +14045,7 @@ func (q *Queries) ListActiveRunsForHealth(ctx context.Context, codexCuratedModel
 			&i.TerminalPendingSince,
 			&i.CodexCustomRoot,
 			&i.PhaseModelsRequired,
+			&i.PlanningWallFreshRequired,
 			&i.CodexAccountGated,
 			&i.IntakePauseHeld,
 			&i.ReserveHoldReason,

@@ -574,7 +574,7 @@ const ProviderModelEffortV1 = "provider_model_effort_v1"
 // ClaimRun's claimant clause never selects such a queued run for an older worker, so the run stays queued
 // with its claim generation and custody untouched. The fresh resume locked-target step (LockFreshClaimTarget)
 // skips such a recovery_wait run for an older claimant: the run stays in recovery_wait and its transfer stays
-// pending. ClaimRun's peer clause refuses nothing: it only stops fleet spread from deferring a marked run to
+// pending. ClaimRun's peer clause refuses nothing: it only stops fleet spread from deferring such a run to
 // an older peer. A protocol capability and a NON-BYPASSABLE claim clause (fn_planning_wall_fresh_claim),
 // standalone outside fn_worker_can_claim and @capability_aware. It is advertised unconditionally by every
 // worker that carries it, so only an older worker image lacks it.
