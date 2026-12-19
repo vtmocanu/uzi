@@ -211,8 +211,7 @@ test("code checker brief carries none of the plan placement-severity guidance", 
   }
 });
 test("plan checker brief carries none of the code-brief trace and sibling guidance (#5227)", () => {
-  for (const tools of ["Read and Search", "Read, Grep and Glob"]) {
-    const plan = crossCheckBrief(tools);
+  for (const tools of ["Read and Search", "Read, Grep and Glob"]) for (const plan of [crossCheckBrief(tools), crossCheckBrief(tools, "self_improve")]) {
     assert.ok(codeCrossCheckBrief(tools).includes("trace it to its nearest callers, alternate paths and consumers"));
     for (const phrase of ["trace it to its nearest callers", "intervening operation", "nearest sibling for the same mechanism", "share a cause and consequence as one finding", "repository-wide sweep"]) {
       assert.ok(!plan.includes(phrase), `plan brief gained: ${phrase}`);
