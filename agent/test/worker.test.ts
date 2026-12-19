@@ -1045,6 +1045,7 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
     "codex_refresh_recovery_v1",
     "codex_account_park_v1",
     "wall_park_v1",
+    "planning_wall_fresh_v1",
     "park_run_v1",
     "input_receipts_v1",
     "input_inclusion_v1",
@@ -1248,6 +1249,7 @@ describe("Worker — codex_harness_v1 conditional advertisement (PRD #1332 D3 / 
       assert.ok(caps?.includes("codex_account_park_v1"), "W7 account park is advertised on registration");
       assert.ok(caps?.includes("codex_refresh_recovery_v1"), "refresh recovery is advertised even when register returns no protocol_features");
       assert.ok(caps?.includes("wall_park_v1"), "wall_park_v1 always present (PRD #1497 M2)");
+      assert.ok(caps?.includes("planning_wall_fresh_v1"), "planning_wall_fresh_v1 always present (issue #5207): the api refuses a planning_wall_fresh claim to a worker without it");
       assert.ok(caps?.includes("advice_claim_fence_v1"), "advice_claim_fence_v1 always present (issue #1423)");
     }
   });
