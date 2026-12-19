@@ -25463,6 +25463,8 @@ describe("Codex overflow scheduling M1", () => {
       await ready(() => rig.transport.turnStartCount === 1, running);
       assert.equal(rig.transport.turnStartCount, 1);
       rig.transport.push(signalDone()).push(turnCompleted());
+      // Bounded on the real clock so a stalled run reaches the bounded cleanup; the re-await keeps its outcome.
+      assert.ok(await joinBounded([running]), "M1 delayed-launch run did not settle after completion");
       await running;
     } catch (e) {
       failed = true;
@@ -25520,6 +25522,7 @@ describe("Codex overflow scheduling M1", () => {
       const b = bounded(() => rig.transport.turnStartCount === 1);
       let readyDone = false;
       const outcome = ready(b.predicate, running, { budgetMs: 60_000 }).then(() => "resolved" as unknown, e => e as unknown).finally(() => { readyDone = true; });
+      assert.ok(await joinBounded([running]), "M1 sentinel run did not settle after its launch failure");
       const runError = await running.then(() => undefined, e => e as unknown);
       for (let i = 0; i < 3 && !readyDone; i++) await tick();
       assert.equal(readyDone, true, "readiness ended once the run settled");
@@ -25599,7 +25602,14 @@ describe("Codex overflow scheduling M1", () => {
       assert.equal(b.escaped(), false, "the real-time escape hatch did not fire");
       assert.equal(rig.providerLaunches(), 0, "the original launcher has not been called while held");
       assert.equal(rig.transport.turnStartCount, 0);
-      assert.equal(await joinBounded([running], 100), false, "the run is still unsettled while the launch is held");
+      // An independent real-clock escape: a joinBounded that lost its own deadline fails here distinctly,
+      // and the gate is still released in finally.
+      const escape = new AbortController();
+      try {
+        const held = await Promise.race([joinBounded([running], 100), realDelay(2_000, "escape" as const, { signal: escape.signal })]);
+        assert.notEqual(held, "escape", "joinBounded did not expire within its 100 ms bound");
+        assert.equal(held, false, "the run is still unsettled while the launch is held");
+      } finally { escape.abort(); }
     } catch (e) {
       failed = true;
       throw e;
