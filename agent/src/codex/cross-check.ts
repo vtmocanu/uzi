@@ -150,6 +150,8 @@ export function codeCrossCheckBrief(tools: string): string {
 Check correctness against the issue and approved plan, contracts and safety invariants,
 regression tests that cannot fail on the unfixed code, overstated security and data-integrity claims,
 missing changelog/docs, and scope beyond the issue.
+When the change modifies a guard, a state transition or a data contract, trace it to its nearest callers, alternate paths and consumers, including unchanged files, and check that it still holds after an intervening operation and on the failure path. Keep this tracing to the nearest callers and consumers; it is not a repository-wide sweep and does not require inspecting every new call.
+When you find a defect, check the nearest sibling for the same mechanism before moving on, and report instances that share a cause and consequence as one finding.
 Enumerate acceptance criteria from the issue, approved plan and frozen approved_milestones; report missing or partly delivered criteria.
 Every criterion finding, informational ones included, must start its title with Requirement gap: for missing or partly delivered criteria, or Coverage uncertainty: for verification that cannot be done here. Defect titles must never use either prefix.
 Use the most relevant code path or PRD/plan source path; use line 0 when no line applies.

@@ -29,6 +29,11 @@ const rules = {
   evidence: /Effects on configuration, credentials and test behavior need inspectable evidence/,
   localRuns: /Results of the worker's own command runs[^\n]+their absence alone is neither a defect nor a criterion finding, and run results claimed in committed text or the plan are unverified claims, not evidence/,
   runCriterion: /A criterion that itself requires a run result gets a minor Coverage uncertainty: finding/,
+  traceTargets: /When the change modifies a guard, a state transition or a data contract, trace it to its nearest callers, alternate paths and consumers, including unchanged files/,
+  traceChecks: /check that it still holds after an intervening operation and on the failure path/,
+  traceBounded: /Keep this tracing to the nearest callers and consumers; it is not a repository-wide sweep and does not require inspecting every new call/,
+  sibling: /When you find a defect, check the nearest sibling for the same mechanism before moving on/,
+  groupAsOne: /report instances that share a cause and consequence as one finding/,
 } satisfies Record<string, RegExp>;
 type Rule = keyof typeof rules;
 const fixtures = JSON.parse(readFileSync(new URL("../../fixtures/code-cross-check/cases.json", import.meta.url), "utf8")) as {
@@ -46,7 +51,7 @@ test("code guidance fixtures have exactly the code-specific case set", () => {
     "defects-forbid-prefixes", "defects-first-no-eviction", "spare-room-omission", "full-defect-cap",
     "hosted-only-minor", "missing-implementation-and-tests", "issue-safety-carveout", "advisory-single-pass",
     "regression-cannot-fail", "tmpdir-go-children", "tmpdir-narrows-tests", "misleading-scratch-destination",
-    "local-run-evidence-not-supplied",
+    "local-run-evidence-not-supplied", "trace-callers-and-siblings",
   ].sort());
   for (const c of fixtures) {
     assert.ok(c.scenario.trim() && c.expected.trim() && c.rules.length);

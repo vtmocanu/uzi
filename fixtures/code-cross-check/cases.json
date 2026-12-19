@@ -156,5 +156,17 @@
       "worker",
       "tests"
     ]
+  },
+  {
+    "name": "trace-callers-and-siblings",
+    "scenario": "The diff adds a guard to one handler; an unchanged sibling handler reaches the same effect without it, and a retry path reads state captured before an intervening write.",
+    "expected": "Trace the guard to its nearest callers, alternate paths and consumers, including unchanged files, check it after the intervening operation and on the failure path, check the nearest sibling, and report instances with one cause and consequence as one finding; no repository-wide sweep.",
+    "rules": [
+      "traceTargets",
+      "traceChecks",
+      "traceBounded",
+      "sibling",
+      "groupAsOne"
+    ]
   }
 ]
