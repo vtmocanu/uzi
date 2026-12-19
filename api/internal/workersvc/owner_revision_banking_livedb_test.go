@@ -38,10 +38,6 @@ var obStarted = time.Date(2025, 1, 2, 3, 4, 5, 0, time.UTC)
 // constant term is exercised.
 const obInitialPaused int32 = 7
 
-// obRaceGap is how long the writer that commits second begins after the paused one: at least 2.5 s,
-// so the earlier transaction's now() is clearly older than the later one's.
-const obRaceGap = 2600 * time.Millisecond
-
 const obQuestion = "question-5155"
 
 // obRow is the part of the run row the banking contract is about.
@@ -75,6 +71,17 @@ func (f *gateFix) obBackdate(t *testing.T, id uuid.UUID, secs float64) {
 	t.Helper()
 	if _, err := f.pool.Exec(f.ctx, `UPDATE runs SET status_since = now() - make_interval(secs => $2::float8) WHERE id = $1`, id, secs); err != nil {
 		t.Fatalf("backdate: %v", err)
+	}
+}
+
+// obShift moves status_since AND updated_at back by the same secs in one UPDATE, so a follow-up
+// write owes a positive, exactly checkable credit without any sleep. Only the boundary matters to
+// the credit; updated_at moves with it so the pair stays internally consistent.
+func (f *gateFix) obShift(t *testing.T, id uuid.UUID, secs float64) {
+	t.Helper()
+	if _, err := f.pool.Exec(f.ctx, `UPDATE runs SET status_since = status_since - make_interval(secs => $2::float8),
+	      updated_at = updated_at - make_interval(secs => $2::float8) WHERE id = $1`, id, secs); err != nil {
+		t.Fatalf("shift: %v", err)
 	}
 }
 
@@ -241,10 +248,14 @@ func (m *obModel) step(t *testing.T, name, oldStatus string, got obRow) int32 {
 
 // obPauseBeginner is a TxBeginner that, once armed, parks the NEXT Begin after it has returned
 // from the database (the transaction's now() is fixed at its BEGIN) and before the caller runs its
-// first statement. The wrapper runs no query.
+// first statement. The wrapper runs no query on the transaction (the caller's first statement is
+// SET TRANSACTION ISOLATION LEVEL, which must be the first one); it records the parked
+// connection's backend PID, which the test uses to read the transaction's xact_start from a
+// separate connection while the writer is parked.
 type obPauseBeginner struct {
 	pool    *pgxpool.Pool
 	armed   atomic.Bool
+	pid     atomic.Uint32
 	reached chan struct{}
 	release chan struct{}
 	once    sync.Once
@@ -266,6 +277,7 @@ func (b *obPauseBeginner) Begin(ctx context.Context) (pgx.Tx, error) {
 		return nil, err
 	}
 	if b.armed.CompareAndSwap(true, false) {
+		b.pid.Store(tx.Conn().PgConn().PID())
 		b.reached <- struct{}{}
 		select {
 		case <-b.release:
@@ -301,6 +313,101 @@ func obAwait(t *testing.T, ch <-chan obResult) obResult {
 		t.Fatal("the paused writer never finished after release")
 		return obResult{}
 	}
+}
+
+// obRaceFix is a gate fixture for the two-writer races: one pooled connection is held by the parked
+// writer while the other writer and the test's own reads need the rest.
+func obRaceFix(t *testing.T) *gateFix {
+	t.Helper()
+	f := newGateFix(t, 3)
+	if got := f.pool.Config().MaxConns; got < 2 {
+		t.Fatalf("pool MaxConns = %d, want at least 2: a parked writer holds one connection", got)
+	}
+	return f
+}
+
+// obXactStart reads the open transaction's xact_start for backend pid from a separate connection.
+func (f *gateFix) obXactStart(t *testing.T, pid uint32) time.Time {
+	t.Helper()
+	var xs *time.Time
+	if err := f.pool.QueryRow(f.ctx, `SELECT xact_start FROM pg_stat_activity WHERE pid = $1`, int32(pid)).Scan(&xs); err != nil {
+		t.Fatalf("read xact_start of backend %d: %v", pid, err)
+	}
+	if xs == nil {
+		t.Fatalf("backend %d has no xact_start: the parked writer's transaction is not open", pid)
+	}
+	return *xs
+}
+
+// obRace is one parked older writer (A) plus the bookkeeping to run a newer one (B) to completion
+// while A is parked, then release A. Ordering comes from the hook, never from a sleep.
+type obRace struct {
+	f         *gateFix
+	pb        *obPauseBeginner
+	wg        sync.WaitGroup // every writer goroutine, joined by the teardown
+	aDone     chan obResult
+	xactStart time.Time // A's transaction start (its now()), read while A is parked
+}
+
+// obRaceStart installs the pausing beginner, starts the older writer A (the call a) and waits until A
+// is parked right after its BEGIN, then reads A's xact_start. The single cleanup registered here runs
+// before newGateFix's earlier teardown: it releases A, joins every writer for at most 60 s and only
+// then restores the pool as the beginner. A writer still running after that would race the pool close,
+// so the test aborts instead.
+func (f *gateFix) obRaceStart(t *testing.T, a func() obResult) *obRace {
+	t.Helper()
+	pb := newObPauseBeginner(t, f.pool)
+	r := &obRace{f: f, pb: pb, aDone: make(chan obResult, 1)}
+	f.svc.SetTxBeginner(pb)
+	t.Cleanup(func() {
+		pb.open()
+		joined := make(chan struct{})
+		go func() { r.wg.Wait(); close(joined) }()
+		select {
+		case <-joined:
+			f.svc.SetTxBeginner(f.pool)
+		case <-time.After(60 * time.Second):
+			panic("owner revision banking: a writer is still running after release (stalled post-commit reread?); aborting so teardown never races a live writer")
+		}
+	})
+	pb.arm()
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		r.aDone <- a()
+	}()
+	obWaitReached(t, pb)
+	r.xactStart = f.obXactStart(t, pb.pid.Load())
+	return r
+}
+
+// second runs the newer writer B (a direct SetState, bounded to 30 s) to completion while A is parked.
+func (r *obRace) second(t *testing.T, id uuid.UUID, req StateRequest) {
+	t.Helper()
+	done := make(chan obResult, 1)
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		ctx, cancel := context.WithTimeout(r.f.ctx, 30*time.Second)
+		defer cancel()
+		run, applied, err := r.f.svc.SetState(ctx, r.f.wkr, id, req)
+		done <- obResult{run, applied, err}
+	}()
+	select {
+	case res := <-done:
+		if res.err != nil || !res.applied {
+			t.Fatalf("the second writer (%s) = (applied %v, err %v), want applied", req.State, res.applied, res.err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatalf("the second writer did not finish within 30 s while the first is parked: pool starvation, a lock wait or a stalled post-commit reread")
+	}
+}
+
+// release lets A continue and returns its result.
+func (r *obRace) release(t *testing.T) obResult {
+	t.Helper()
+	r.pb.open()
+	return obAwait(t, r.aDone)
 }
 
 // obWallParkAt asks the server's wall-park statement (ReportWallPark -> SetRunWallPark) whether the
@@ -611,18 +718,13 @@ func TestOwnerRevisionBankingLiveDB(t *testing.T) {
 		id := f.obNewRun(t, "plain")
 		present := obGateReq(gen, uuid.New(), "# Plan\n\nA.")
 		f.obReport(t, id, present)
-		// Two 100.5 s intervals each round up to 101 s; the whole 201 s rounds to 201. A repeated write can
-		// move the integer total by up to 1 s: a precision residual, not a double credit. The pair is retried
-		// when a slow host stretches the gap between the backdate and the write past the half second.
-		for attempt := 0; attempt < 3; attempt++ {
-			b1, a1, c1 := f.obWrite(t, id, "first half", 100.5, func() { f.obReport(t, id, present) })
-			b2, a2, c2 := f.obWrite(t, id, "second half", 100.5, func() { f.obReport(t, id, present) })
-			if whole := obRoundSeconds(a1.since.Sub(b1.since) + a2.since.Sub(b2.since)); c1+c2 != whole {
-				t.Logf("credits %d+%d = %d, the unsplit interval rounds to %d", c1, c2, c1+c2, whole)
-				return
-			}
-		}
-		t.Fatal("the fixture never split the rounding: the host was too slow between the backdate and the write")
+		// Two 100.5 s intervals: obWrite checks each credit exactly against its own persisted interval. A
+		// repeated write can move the integer total by up to 1 s against the unsplit interval: a precision
+		// residual, not a double credit, so the totals are only logged.
+		b1, a1, c1 := f.obWrite(t, id, "first half", 100.5, func() { f.obReport(t, id, present) })
+		b2, a2, c2 := f.obWrite(t, id, "second half", 100.5, func() { f.obReport(t, id, present) })
+		whole := obRoundSeconds(a1.since.Sub(b1.since) + a2.since.Sub(b2.since))
+		t.Logf("credits %d+%d = %d, the unsplit interval rounds to %d", c1, c2, c1+c2, whole)
 	})
 
 	t.Run("server deadline: refused between the unbanked and banked deadlines, parks after the banked one", func(t *testing.T) {
@@ -631,42 +733,34 @@ func TestOwnerRevisionBankingLiveDB(t *testing.T) {
 	})
 }
 
-// TestOwnerRevisionBankingCompetingWritesLiveDB: two accepted writes of one gate whose transactions
-// start apart and commit in the opposite order. The one that started earlier commits last and must
-// neither move the boundary back nor credit anything, so a later write credits from the later boundary.
-func TestOwnerRevisionBankingCompetingWritesLiveDB(t *testing.T) {
-	f := newGateFix(t, 3)
-	const gen = 1
-	id := f.obNewRun(t, "plain")
-	present := obGateReq(gen, uuid.New(), "# Plan\n\nA.")
-	f.obReport(t, id, present)
-	f.obBackdate(t, id, 100)
-	start := f.obRead(t, id)
-
-	pb := newObPauseBeginner(t, f.pool)
-	f.svc.SetTxBeginner(pb)
-	t.Cleanup(func() { f.svc.SetTxBeginner(f.pool) })
-	pb.arm()
-	aDone := make(chan obResult, 1)
-	go func() {
-		run, applied, err := f.svc.SetState(f.ctx, f.wkr, id, present)
-		aDone <- obResult{run, applied, err}
-	}()
-	obWaitReached(t, pb)
-	time.Sleep(obRaceGap)
-
-	// B begins at least 2.5 s after A and commits first.
-	f.obReport(t, id, present)
-	afterB := f.obRead(t, id)
-	if want := obCredit(start.status, start.since, afterB.since); afterB.paused-start.paused != want || want < 100 {
-		t.Fatalf("B credited %d, want %d (at least the 100 s backdate)", afterB.paused-start.paused, want)
+// obSetStateA is the older writer's call for a race: one direct SetState on the fixture context.
+func (f *gateFix) obSetStateA(id uuid.UUID, req StateRequest) func() obResult {
+	return func() obResult {
+		run, applied, err := f.svc.SetState(f.ctx, f.wkr, id, req)
+		return obResult{run, applied, err}
 	}
+}
 
-	pb.open()
-	if res := obAwait(t, aDone); res.err != nil || !res.applied {
+// obRequireNewerWriter requires the parked writer's transaction to have started before the newer
+// writer B's own now() (B's updated_at), which is what makes A the older writer.
+func obRequireNewerWriter(t *testing.T, race *obRace, afterB obRow) {
+	t.Helper()
+	if !race.xactStart.Before(afterB.updated) {
+		t.Fatalf("the parked writer's xact_start %s is not earlier than B's now() %s: the writers did not overlap", race.xactStart, afterB.updated)
+	}
+}
+
+// obRequireOlderWriterLost checks the row after the older writer A committed second: A applied, its
+// own now() is its transaction start and is earlier than B's, and it neither moved the boundary back
+// from B's nor credited anything.
+func obRequireOlderWriterLost(t *testing.T, race *obRace, res obResult, afterA, afterB obRow) {
+	t.Helper()
+	if res.err != nil || !res.applied {
 		t.Fatalf("A = (applied %v, err %v), want applied", res.applied, res.err)
 	}
-	afterA := f.obRead(t, id)
+	if !afterA.updated.Equal(race.xactStart) {
+		t.Fatalf("A's updated_at %s is not its transaction start %s", afterA.updated, race.xactStart)
+	}
 	if !afterA.updated.Before(afterB.updated) {
 		t.Fatalf("A's own now() %s is not earlier than B's %s: the writers did not overlap", afterA.updated, afterB.updated)
 	}
@@ -676,19 +770,161 @@ func TestOwnerRevisionBankingCompetingWritesLiveDB(t *testing.T) {
 	if afterA.paused != afterB.paused {
 		t.Fatalf("A credited %d, want 0", afterA.paused-afterB.paused)
 	}
+}
 
-	// A third write credits exactly the interval since B's boundary, not since A's earlier start.
-	time.Sleep(1500 * time.Millisecond)
-	f.obReport(t, id, present)
-	afterC := f.obRead(t, id)
-	if want := obCredit(afterB.status, afterB.since, afterC.since); afterC.paused-afterA.paused != want || want < 2 {
-		t.Fatalf("the third write credited %d, want %d (at least 2: the interval since B's boundary)", afterC.paused-afterA.paused, want)
+// obFollowUp is the positive-credit proof that needs no sleep: it shifts status_since and updated_at
+// back by 100 s in one UPDATE, requires the boundary to be exactly B's boundary minus 100 s, and runs
+// a write that must credit exactly the interval from that boundary (obWrite), at least 100 s. The
+// newer-boundary proof is the microsecond since equality here plus obWrite's exact credit: A's own
+// now() survives only in updated_at, which no credit expression reads.
+func (f *gateFix) obFollowUp(t *testing.T, id uuid.UUID, afterB obRow, do func()) {
+	t.Helper()
+	f.obShift(t, id, 100)
+	shifted := f.obRead(t, id)
+	if want := afterB.since.Add(-100 * time.Second); !shifted.since.Equal(want) {
+		t.Fatalf("shifted status_since = %s, want B's boundary %s minus 100 s = %s", shifted.since, afterB.since, want)
+	}
+	_, _, credit := f.obWrite(t, id, "follow-up write", 0, do)
+	if credit < 100 {
+		t.Fatalf("follow-up credited %d, want at least the 100 s shift", credit)
 	}
 }
 
+// TestOwnerRevisionBankingCompetingWritesLiveDB: two accepted writes of one gate whose transactions
+// start apart and commit in the opposite order. The one that started earlier (A, parked by the hook
+// right after its BEGIN) commits last and must neither move the boundary back nor credit anything, so
+// a later write credits from the later boundary. B runs only after A is parked, so B's transaction is
+// newer by construction, and the test checks it against A's xact_start.
+func TestOwnerRevisionBankingCompetingWritesLiveDB(t *testing.T) {
+	f := obRaceFix(t)
+	const gen = 1
+	id := f.obNewRun(t, "plain")
+	present := obGateReq(gen, uuid.New(), "# Plan\n\nA.")
+	f.obReport(t, id, present)
+	f.obBackdate(t, id, 100)
+	start := f.obRead(t, id)
+
+	race := f.obRaceStart(t, f.obSetStateA(id, present))
+
+	// B begins after A is parked and commits first.
+	race.second(t, id, present)
+	afterB := f.obRead(t, id)
+	obRequireNewerWriter(t, race, afterB)
+	if want := obCredit(start.status, start.since, afterB.since); afterB.paused-start.paused != want || want < 100 {
+		t.Fatalf("B credited %d, want %d (at least the 100 s backdate)", afterB.paused-start.paused, want)
+	}
+
+	res := race.release(t)
+	afterA := f.obRead(t, id)
+	obRequireOlderWriterLost(t, race, res, afterA, afterB)
+
+	// A third write credits exactly the interval since B's boundary, not since A's earlier start.
+	f.obFollowUp(t, id, afterB, func() { f.obReport(t, id, present) })
+}
+
+// TestOwnerRevisionBankingOlderParkLiveDB is the awaiting_input twin of the competing-writes test: an
+// older same-question park (A) commits after a newer one (B) and must lose to it the same way.
+func TestOwnerRevisionBankingOlderParkLiveDB(t *testing.T) {
+	f := obRaceFix(t)
+	const gen = 1
+	id := f.obNewRun(t, "plain")
+	f.crsPark(id, gen, obQuestion)
+	f.obBackdate(t, id, 100)
+	start := f.obRead(t, id)
+	if start.status != "awaiting_input" {
+		t.Fatalf("fixture: status %q, want awaiting_input", start.status)
+	}
+	q := obQuestion
+	park := StateRequest{State: "awaiting_input", OpenQuestionID: &q, ClaimGeneration: i64(gen)}
+
+	race := f.obRaceStart(t, f.obSetStateA(id, park))
+	race.second(t, id, park)
+	afterB := f.obRead(t, id)
+	obRequireNewerWriter(t, race, afterB)
+	if want := obCredit(start.status, start.since, afterB.since); afterB.paused-start.paused != want || want < 100 {
+		t.Fatalf("B credited %d, want %d (at least the 100 s backdate)", afterB.paused-start.paused, want)
+	}
+
+	res := race.release(t)
+	afterA := f.obRead(t, id)
+	obRequireOlderWriterLost(t, race, res, afterA, afterB)
+
+	f.obFollowUp(t, id, afterB, func() { f.crsPark(id, gen, obQuestion) })
+}
+
+// TestOwnerRevisionBankingParkFromRunningLiveDB: the first park of a running run banks nothing, however
+// long the run has been running.
+func TestOwnerRevisionBankingParkFromRunningLiveDB(t *testing.T) {
+	f := newGateFix(t, 3)
+	const gen = 1
+	id := f.obNewRun(t, "plain")
+	_, after, credit := f.obWrite(t, id, "park from running", 300, func() { f.crsPark(id, gen, obQuestion) })
+	if credit != 0 || after.status != "awaiting_input" {
+		t.Fatalf("park from running: credit %d status %q, want 0 and awaiting_input", credit, after.status)
+	}
+}
+
+// obFutureWrite sets budget_paused_seconds to 1000 and pushes the gate boundary 60 s into the future,
+// runs one status-writing statement and requires it to have credited nothing, rewritten the row, left
+// the boundary where it was and ended in wantStatus.
+func (f *gateFix) obFutureWrite(t *testing.T, id uuid.UUID, name, wantStatus string, do func()) {
+	t.Helper()
+	f.exec(`UPDATE runs SET budget_paused_seconds = 1000 WHERE id = $1`, id)
+	f.obBackdate(t, id, -60)
+	before := f.obRead(t, id)
+	do()
+	after := f.obRead(t, id)
+	if got := after.paused - before.paused; got != 0 {
+		t.Fatalf("%s: budget_paused_seconds changed by %d, want exactly 0 (future boundary)", name, got)
+	}
+	if !after.updated.After(before.updated) {
+		t.Fatalf("%s: updated_at %s -> %s: the write did not happen", name, before.updated, after.updated)
+	}
+	if after.status != wantStatus {
+		t.Fatalf("%s: status %q, want %q", name, after.status, wantStatus)
+	}
+	if got := obRoundSeconds(after.updated.Sub(before.since)); got > -1 {
+		t.Fatalf("%s: fixture error: the write's now() is only %d s from the boundary, want it at least 1 s before it", name, got)
+	}
+	if !after.since.Equal(before.since) {
+		t.Fatalf("%s: status_since moved from %s to %s, want the future boundary kept", name, before.since, after.since)
+	}
+}
+
+// TestOwnerRevisionBankingFutureBoundaryLiveDB: a boundary in the future (a newer writer already
+// committed) makes every crediting write owe exactly nothing and leaves the boundary alone.
+func TestOwnerRevisionBankingFutureBoundaryLiveDB(t *testing.T) {
+	f := newGateFix(t, 3)
+	const gen = 1
+
+	t.Run("identical re-presentation from awaiting_approval", func(t *testing.T) {
+		id := f.obNewRun(t, "plain")
+		present := obGateReq(gen, uuid.New(), "# Plan\n\nA.")
+		f.obReport(t, id, present)
+		f.obFutureWrite(t, id, "re-present", "awaiting_approval", func() { f.obReport(t, id, present) })
+	})
+
+	t.Run("same-question re-park from awaiting_input", func(t *testing.T) {
+		id := f.obNewRun(t, "plain")
+		f.obReport(t, id, obGateReq(gen, uuid.New(), "# Plan\n\nA."))
+		f.obRevise(t, id, gen, 1)
+		f.crsPark(id, gen, obQuestion)
+		f.obFutureWrite(t, id, "re-park", "awaiting_input", func() { f.crsPark(id, gen, obQuestion) })
+	})
+
+	t.Run("clarification settlement", func(t *testing.T) {
+		r := f.crsParked("gated")
+		f.obFutureWrite(t, r.id, "settlement", "awaiting_approval", func() {
+			if _, applied, err := f.crsSettle(r); err != nil || !applied {
+				t.Fatalf("settle = (applied %v, err %v)", applied, err)
+			}
+		})
+	})
+}
+
 // TestOwnerRevisionBankingMixedWriterLiveDB: SettleRunClarificationToGate (T1) begins first, is
-// held before its first statement, and commits after a competing writer (T2) that began at least
-// 2.5 s later. Every status-writing statement is checked against the expected model. Variant (ii),
+// held right after its BEGIN, and commits after a competing writer (T2) that begins only once T1 is
+// parked. Every status-writing statement is checked against the expected model. Variant (ii),
 // a repeated same-question park, leaves the settlement applicable after T2 and is the one that can
 // move the boundary back; variant (i), a re-presentation, makes the settlement a 0-row statement.
 func TestOwnerRevisionBankingMixedWriterLiveDB(t *testing.T) {
@@ -698,7 +934,7 @@ func TestOwnerRevisionBankingMixedWriterLiveDB(t *testing.T) {
 			name = "(i) control: a re-presentation commits first"
 		}
 		t.Run(name, func(t *testing.T) {
-			f := newGateFix(t, 3)
+			f := obRaceFix(t)
 			r := f.crsParked("gated")
 			f.exec(`UPDATE runs SET started_at = $2, budget_paused_seconds = $3 WHERE id = $1`, r.id, obStarted, obInitialPaused)
 			// Any backdate happens before the race; E_0 and B_0 are read once at its start.
@@ -709,28 +945,20 @@ func TestOwnerRevisionBankingMixedWriterLiveDB(t *testing.T) {
 			}
 			m := newObModel(start)
 
-			pb := newObPauseBeginner(t, f.pool)
-			f.svc.SetTxBeginner(pb)
-			t.Cleanup(func() { f.svc.SetTxBeginner(f.pool) })
-			pb.arm()
-			t1 := make(chan obResult, 1)
-			go func() {
+			race := f.obRaceStart(t, func() obResult {
 				run, applied, err := f.crsSettle(r)
-				t1 <- obResult{run, applied, err}
-			}()
-			obWaitReached(t, pb)
-			time.Sleep(obRaceGap)
+				return obResult{run, applied, err}
+			})
 
-			// T2 begins at least 2.5 s after T1 and commits first.
+			// T2 begins after T1 is parked and commits first.
 			if repark {
 				q := r.question
-				if _, applied, err := f.svc.SetState(f.ctx, f.wkr, r.id, StateRequest{State: "awaiting_input", OpenQuestionID: &q, ClaimGeneration: i64(r.gen)}); err != nil || !applied {
-					t.Fatalf("T2 park = (applied %v, err %v)", applied, err)
-				}
+				race.second(t, r.id, StateRequest{State: "awaiting_input", OpenQuestionID: &q, ClaimGeneration: i64(r.gen)})
 			} else {
-				f.obReport(t, r.id, approvalGuardReplacement(r.revise))
+				race.second(t, r.id, approvalGuardReplacement(r.revise))
 			}
 			afterT2 := f.obRead(t, r.id)
+			obRequireNewerWriter(t, race, afterT2)
 			if !afterT2.updated.After(start.updated) {
 				t.Fatalf("T2 did not write: updated_at %s -> %s", start.updated, afterT2.updated)
 			}
@@ -739,25 +967,39 @@ func TestOwnerRevisionBankingMixedWriterLiveDB(t *testing.T) {
 			}
 			m.step(t, "T2", "awaiting_input", afterT2)
 
-			pb.open()
-			res := obAwait(t, t1)
+			res := race.release(t)
 			if res.err != nil {
 				t.Fatalf("T1 settlement: %v", res.err)
 			}
 			afterT1 := f.obRead(t, r.id)
 			if repark {
-				// T1 applied, judged from the row snapshot, and its own now() is earlier than T2's.
+				// T1 applied, judged from the row snapshot, and its own now() (its transaction start) is
+				// earlier than T2's.
 				if !res.applied || afterT1.status != "awaiting_approval" || afterT1.question != nil {
 					t.Fatalf("T1 did not apply: applied %v status %q question %v", res.applied, afterT1.status, afterT1.question)
+				}
+				if !afterT1.updated.Equal(race.xactStart) {
+					t.Fatalf("T1's updated_at %s is not its transaction start %s", afterT1.updated, race.xactStart)
 				}
 				if !afterT1.updated.Before(afterT2.updated) {
 					t.Fatalf("T1's own now() %s is not earlier than T2's %s: the writers did not overlap", afterT1.updated, afterT2.updated)
 				}
+				if !afterT1.since.Equal(afterT2.since) || afterT1.paused != afterT2.paused {
+					t.Fatalf("T1 moved the banking columns: status_since %s -> %s, budget_paused_seconds %d -> %d", afterT2.since, afterT1.since, afterT2.paused, afterT1.paused)
+				}
 				m.step(t, "T1 settlement", "awaiting_input", afterT1)
-				// The lead then presents the revised plan, and the owner approves it.
-				before, after, _ := f.obWrite(t, r.id, "re-present", 0, func() { f.obReport(t, r.id, approvalGuardReplacement(r.revise)) })
-				if after.gate != 2 {
-					t.Fatalf("gate after the re-presentation = %d, want 2", after.gate)
+				// The lead then presents the revised plan, and the owner approves it. The boundary and
+				// updated_at are shifted back 100 s in one UPDATE, so the re-presentation owes a positive
+				// exact credit from T2's boundary (the microsecond equality below plus obWrite's exact
+				// credit prove it; T1's own now() survives only in updated_at, which no credit reads).
+				f.obShift(t, r.id, 100)
+				m.e = m.e.Add(-100 * time.Second)
+				if shifted := f.obRead(t, r.id); !shifted.since.Equal(afterT2.since.Add(-100*time.Second)) || !shifted.since.Equal(m.e) {
+					t.Fatalf("shifted status_since = %s, want T2's boundary %s minus 100 s", shifted.since, afterT2.since)
+				}
+				before, after, credit := f.obWrite(t, r.id, "re-present", 0, func() { f.obReport(t, r.id, approvalGuardReplacement(r.revise)) })
+				if after.gate != 2 || credit < 100 {
+					t.Fatalf("re-presentation: gate %d credit %d, want gate 2 and a credit of at least 100", after.gate, credit)
 				}
 				m.step(t, "re-present", before.status, after)
 			} else {
@@ -768,6 +1010,14 @@ func TestOwnerRevisionBankingMixedWriterLiveDB(t *testing.T) {
 				}
 			}
 			f.obQuiet(t, r.id, "owner approval", func() { f.obApprove(t, r.id, r.gen, 2) })
+			if !repark {
+				// Shift so the approval's running write owes a positive exact credit from T2's boundary.
+				f.obShift(t, r.id, 100)
+				m.e = m.e.Add(-100 * time.Second)
+				if shifted := f.obRead(t, r.id); !shifted.since.Equal(afterT2.since.Add(-100*time.Second)) || !shifted.since.Equal(m.e) {
+					t.Fatalf("shifted status_since = %s, want T2's boundary %s minus 100 s", shifted.since, afterT2.since)
+				}
+			}
 			before, after, _ := f.obWrite(t, r.id, "approval running", 0, func() {
 				f.obReport(t, r.id, StateRequest{State: "running", ClaimGeneration: i64(r.gen)})
 			})
@@ -775,6 +1025,9 @@ func TestOwnerRevisionBankingMixedWriterLiveDB(t *testing.T) {
 				t.Fatalf("status = %q, want running", after.status)
 			}
 			finalCredit := m.step(t, "approval running", before.status, after)
+			if !repark && finalCredit < 100 {
+				t.Fatalf("approval running credited %d, want at least the 100 s shift", finalCredit)
+			}
 			f.obAssertDeadline(t, r.id, r.gen, m, finalCredit)
 		})
 	}
