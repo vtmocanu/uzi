@@ -1,0 +1,65 @@
+# ADR-5205: Planning-wall session provenance: who may re-establish a session after a fresh resume
+
+**Status**: Implemented (store, server); exact-head CI pending
+**Date**: 2026-12-19
+**Issue**: [vtmocanu/uzi#5205](https://github.com/vtmocanu/uzi/issues/5205)
+**Related**: [ADR-4628](4628-fresh-resume-durable-evidence.md), [#5155](https://github.com/vtmocanu/uzi/issues/5155), [#5165](https://github.com/vtmocanu/uzi/issues/5165)
+
+## Context
+
+[#5155](https://github.com/vtmocanu/uzi/issues/5155) made Extend or Resume after a confirmed Claude planning wall park start a fresh conversation on the next claim. [#5165](https://github.com/vtmocanu/uzi/issues/5165) added three `runs` columns (migration `00620_planning_wall_session_proof.sql`): `planning_wall_generation` (the marker), and the proof pair `planning_wall_session_proof_generation` / `planning_wall_session_proof_id`. The user-facing rule is in `specs/human.md` ("The next offer of a session requires the exact ID to have been explicitly saved by a strictly newer authenticated claim") and in [ARCHITECTURE.md](../ARCHITECTURE.md) next to the wall park.
+
+The proof only holds if every writer that can change `session_id` on a marked row either records proof under the same conditions or cannot record it at all. #5205 audited those writers and found one gap, `SetRunAwaitingFollowup`. This ADR records the invariant, the audit and the rule for future writers.
+
+## Decision
+
+### The marker
+
+`planning_wall_generation` is stamped from the old row on Resume (`ResumePausedRun`, `planning_wall_generation = CASE`, when `hold_reason = 'budget_exhausted'`) and on Extend (`ExtendAndResumeWallPark`), for `harness = 'claude'`, non-`cross_check` runs without an approved plan (no non-blank plan with auto-approve, a seeded plan, or an applied, non-superseded `approve_plan` input bound to the presented gate).
+
+### The eligibility gate
+
+`planningWallNeedsFreshSession` (`api/internal/workersvc/reconciled_claim_session.go`) applies only to marked rows. A marked row's stored session is eligible only when `session_id = planning_wall_session_proof_id` and `planning_wall_session_proof_generation > planning_wall_generation`. It has two consumers:
+
+- **Claim assembly** (`claim_assembly.go`, `planningWallFresh := planningWallNeedsFreshSession(run)`). Passing the gate does not guarantee an offer: `reconciledClaimSession` can still withhold a reconciliation predecessor's transcript.
+- **Retained handoff** (`retained_handoff.go`): both the admission check and the locked recheck refuse a row that needs a fresh session.
+
+The precise property: a proof-less write cannot create proof; a write of a different ID is withheld, because the stored ID no longer equals the proven one; restoring an ID equal to a still-retained proof makes it eligible again, and that ID was explicitly saved by a strictly newer authenticated claim. The gate proves an explicit save. It does not prove which conversation is the "correct" one.
+
+### Who may establish proof
+
+A writer establishes proof only through the proof CASE: a non-NULL reported `session_id`, and an authenticated report generation (`session_report_generation`) equal to `runs.claim_generation` and greater than `runs.planning_wall_generation`. `SetRunAwaitingInput` is the reference shape. The service passes `SessionReportGeneration` from the report's claim generation; gate reports that retain or adopt an existing presentation are excluded (`service.go`, `decision.class != gateClassRetain && decision.class != gateClassAdopt`), because they can echo an earlier session.
+
+Writers carrying the CASE: `SetRunRunning`, `SetRunAwaitingApproval`, `SetRunLimitWait`, `SetRunRecoveryWait`, `ParkRunForgeUnreachable`, `HoldRunForgeUnreachable`, `HoldRunDataVolumeFull`, `ParkRunDataVolumeFull`, `SetRunProviderRecoveryWait`, `SetRunProviderHold`, `SetRunPaused`, `SetRunAwaitingInput`, `ParkRunRetainedRecovery` (all `runtime.sql`), `ParkWorkerMemoryPressure` (`memory.sql`), `ParkRunPublicationForgeUnreachable` (`publication_resume.sql`) and, after #5205, `SetRunAwaitingFollowup`. `RestoreFreshResumeTuple` (`fresh_resume.sql`) restores `session_id` together with the saved proof pair, so a restore cannot separate them.
+
+### Writer audit (#5205)
+
+Writers that can set `session_id` without the proof CASE:
+
+| Writer | Why no marked Claude row gains proof there |
+|---|---|
+| `SetRunWallPark` | Its caller (`wall_park.go`) never passes `SessionID`; the COALESCE keeps the stored ID. |
+| `SetRunCompletionHold` | Same: its caller (`completion_permit.go`) omits `SessionID`. |
+| `ApplyPolicyHold` | Codex only: `policy_hold.go` returns `ineligible_lane` unless `r.Harness == "codex"` and non-interactive; the SQL requires `harness='codex'`. |
+| `ParkRunningCodexAccountUnavailable` | Codex only: `codex_account_runpark.go` requires `run.Harness == harnessCodex` and subscription auth. |
+| `SetRunCompleted`, `SetRunFailed`, `SetRunFailedPlanRejected`, `FailJobRunWithoutResult` (`jobs.sql`) | Terminal; no later claim offers the session. |
+| `ResumePolicyHold` | Only clears the ID (`fresh_from_saved_work`, `fresh_one_claim`) or keeps it. |
+| `SetRunAwaitingFollowup` | **Gap, fixed in #5205** by adding the proof CASE and passing `SessionReportGeneration`. |
+
+The reachable follow-up path: an interactive Claude task is planless, so its wall park is marked on Extend. A worker can wall-park it (the pre-attempt `REASON_WALL` boundary in `agent/src/sdk-executor.ts`, `parkForWall` in `agent/src/runner.ts`). After Extend, the next flight's best-effort running save (`onSessionId`, whose `reportState({ status: "running" })` failure is only logged in `.catch`) can be lost. The follow-up park report (`status: "awaiting_followup"`, stamped by `reportState` with `claim_generation` and the observed `session_id`) is then the first explicit save of that session, and without the CASE the row would withhold a legitimately saved session forever.
+
+**Rule for future writers.** A new non-terminal writer that sets `session_id` from a worker report must either carry the proof CASE, with the service passing `SessionReportGeneration` only for reports that are not echoes, or document in its query comment why no marked Claude row can reach it.
+
+### Gate-interval banking
+
+Gate writes credit the elapsed `awaiting_approval` / `awaiting_input` interval to `budget_paused_seconds`, computed from the OLD row's `status_since`. Three writers advance the boundary monotonically with `status_since = GREATEST(runs.status_since, now())`, so a transaction that began earlier but commits later cannot move the boundary backwards and let a later write count the same seconds twice: `SetRunAwaitingApproval`, `SetRunAwaitingInput` and `SettleRunClarificationToGate`. `SetRunRunning` is different: it banks the old gate interval on exit to `running` and stamps plain `now()` on entry. Credits round to whole seconds per write. Known edges: a transition from a question to a completion hold can leave the question interval unbanked, and a lost answer state report can let a later presentation over-credit. This ADR records the arithmetic; #5205 does not change it.
+
+## Accepted limits
+
+- **`SetRunAwaitingFollowup` lacks `SetRunAwaitingInput`'s planning-wall status fences** (`NOT (status = 'paused' AND hold_reason = 'budget_exhausted')` and `NOT (status = 'queued' AND planning_wall_generation = claim_generation)`). A late follow-up park from the parked flight can therefore move a wall-parked or resumed-queued row to `awaiting_followup`. It writes no proof there, since its generation is not greater than the marker, so the gate still withholds the session. `TestProviderHoldAwaitingGuardLiveDB`'s control case in `providerpark_livedb_test.go` pins the `budget_exhausted` move (it expects one row). Adding the fences changes interactive park semantics and is out of #5205's scope.
+- **The worker-report wall park admits interactive runs, while `ParkRunsAtWall` (`r.interactive = false`) and `RunDeadline` exclude them.** That inconsistency is recorded as an incidental finding, not changed here.
+- **Rollout.** An older API handling Resume, Extend or the claim can miss the marker or the gate, and an older worker ignores `planning_wall_fresh`; [ARCHITECTURE.md](../ARCHITECTURE.md) already names this as a rollout gap.
+
+## Consequences
+
+A planless interactive Claude task that is wall-parked, extended and loses its running save can again be offered its explicitly saved session. The proof invariant now has a written writer audit, and new session writers have a rule to follow. The cost is one more CASE pair to keep in step with `SetRunAwaitingInput`, and the follow-up park's missing status fences stay a documented limit.
