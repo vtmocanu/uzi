@@ -270,6 +270,20 @@ as appropriate. An uninspectable instruction claim must be explicitly unverified
 it alone cannot establish an exception to an inspectable requirement. Actual
 instruction precedence is unchanged.
 
+The aim is for rounds to converge rather than grow. The lead's automatic plan
+revision prompt asks it to close each finding with the smallest change that
+resolves it: narrowing the stated claim or scope, or a decline supported by
+inspectable evidence, is preferred over adding new mechanism, and any mechanism
+the lead does add is new review surface for a later check, so it should stay
+minimal. This applies to automatic plan revisions only; the code-stage repair
+prompt is unchanged. In any round, when the plan makes an unsupported
+guarantee, the checker brief asks the checker to name in that item's rationale
+the smallest remedy the evidence supports and to recommend narrowing the claim
+when the narrowed claim still satisfies the governing requirements. Its
+severity and verdict rules are unchanged, and it is told not to infer in which
+round or revision a defect was introduced. Neither narrowing nor a supported decline
+waives a mandatory requirement or any safety, security or data-integrity rule.
+
 Lead and checker plan prompts share a bounded, static worker fact: temporary
 file-tool and shell artifacts, including test logs and review exports, belong
 under `.uzi/scratch/` in the worktree. Environment overrides are evaluated by
@@ -413,16 +427,20 @@ against its chosen candidate instead (#5168).
     exceptions, as for any other issue, and does the same for a plan that
     misstates what its chosen candidate requires. Work that implements an
     unchosen candidate beyond what the chosen one requires counts as choosing it.
-- **Unchanged.** The plan brief for every other lead kind (issue, prompt, CI
-  fix, MR rework), and for a claim without the field, is byte-for-byte the same
-  as before; tests pin it by sha256 for both tool families. The field is
+- **Unchanged.** This rule leaves the plan brief for every other lead kind
+  (issue, prompt, CI fix, MR rework), and for a claim without the field,
+  byte-for-byte unchanged; tests pin it by sha256 for both tool families
+  (re-baselined for #5203). The field is
   stripped from the candidate JSON the model reads. The code-stage checker
   brief, the dormant semantic coverage reviewer, verdict parsing, the round cap,
-  the human gate and the lead's prompts are unchanged.
+  the human gate and the lead's prompts are unchanged by this rule. (#5203 later
+  added one smallest-remedy line to every plan brief and to the lead's automatic
+  plan revision prompt; see
+  [Automatic plan revision contract](#automatic-plan-revision-contract).)
 - **Mixed versions.** A claim whose lead is not a self-improvement run, and any
-  code claim, never carries the field, so those prompts are identical on old and
-  new workers. A worker image without this change does not recognise the field
-  on a self-improvement claim: the image each stable release from v0.86.0 on
+  code claim, never carries the field, so this rule never changes those prompts
+  on old or new workers. A worker image without this change does not recognise
+  the field on a self-improvement claim: the image each stable release from v0.86.0 on
   pins (v0.86.0, the first stable release with a cross-check runner, pins worker
   image `0.86.0-rc.32`) and every later image up to this change. Such a worker
   uses the ordinary brief, and the field is visible in the candidate DATA the

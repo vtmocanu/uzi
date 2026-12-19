@@ -334,8 +334,13 @@ it("plan checker wires the shared brief into trusted developer instructions, sep
 const SELF_IMPROVE_L1 = "Self-improvement candidate list: the server set this claim's lead kind to self-improvement";
 const SELF_IMPROVE_L2 = "is not a Requirement gap or a defect and is not itemised";
 // sha256 of the ordinary plan developerInstructions (shared plan brief, newline, budget note), computed on the
-// base commit before issue #5168 and never recomputed from this tree.
-const GOLDEN_CODEX_PLAN_DEVELOPER_INSTRUCTIONS = "7362beec6a5a17ef66ae48a65aa44d95cfa88ae2af8dff36534c84602da1bcae";
+// base commit before issue #5168 and never recomputed from this tree; #5203's removal test below recovers it.
+const PRE_5203_CODEX_PLAN_DEVELOPER_INSTRUCTIONS = "7362beec6a5a17ef66ae48a65aa44d95cfa88ae2af8dff36534c84602da1bcae";
+// The same instructions after #5203, re-baselined from the candidate: it guards against drift only. That it
+// differs from PRE_5203 by exactly the smallest-remedy line is proved by the removal test below.
+const GOLDEN_CODEX_PLAN_DEVELOPER_INSTRUCTIONS = "23c46a11c1681f6582385a2d0f87b2cd65b38e975bf6f49792146d5a2fadbd6c";
+// The approved #5203 checker line, typed independently of the source.
+const SMALLEST_REMEDY_CHECKER = "In any round, when the current plan makes an unsupported guarantee, name in that item's rationale the smallest remedy the evidence supports, and recommend narrowing the claim when the narrowed claim still satisfies the governing requirements. This changes no severity or verdict rule: an unsupported guarantee is graded under this brief's existing severity and verdict rules, and narrowing never waives a mandatory requirement. Do not infer in which round or revision a defect was introduced.";
 
 async function planDeveloperInstructions(c: ClaimResponse): Promise<string> {
  const r = rig({ claim: c });
@@ -366,6 +371,29 @@ it("an ordinary plan claim without lead_kind sends the unchanged instructions", 
  assert.ok(!text.includes(SELF_IMPROVE_L1));
  assert.ok(!text.includes(SELF_IMPROVE_L2));
  assert.equal(sha256(text), GOLDEN_CODEX_PLAN_DEVELOPER_INSTRUCTIONS);
+});
+
+// Issue #5203: the real Codex developer instructions carry the smallest-remedy line exactly once; removing it
+// recovers the pre-#5203 bytes, and every round of ordinary and self-improvement claims keeps it beside the
+// unchanged defect and coverage rules.
+it("ordinary plan instructions differ from the pre-#5203 base by exactly the smallest-remedy line", async () => {
+ const text = await planDeveloperInstructions(planClaimWith({}));
+ assert.equal(text.split(SMALLEST_REMEDY_CHECKER).length, 2, "remedy line exactly once");
+ assert.equal(sha256(text.replace(SMALLEST_REMEDY_CHECKER + "\n", "")), PRE_5203_CODEX_PLAN_DEVELOPER_INSTRUCTIONS);
+ assert.equal(sha256(text), GOLDEN_CODEX_PLAN_DEVELOPER_INSTRUCTIONS);
+});
+
+it("rounds 1-5 send the smallest-remedy line once with the defect and coverage rules (#5203)", async () => {
+ for (const lead_kind of [undefined, "self_improve"] as const) {
+  for (let round = 1; round <= 5; round++) {
+   const text = await planDeveloperInstructions(planClaimWith({ round, ...(lead_kind ? { lead_kind } : {}) }));
+   const label = `round ${round} ${lead_kind ?? "ordinary"}`;
+   assert.equal(text.split(SMALLEST_REMEDY_CHECKER).length, 2, `${label}: remedy line exactly once`);
+   assert.ok(text.includes("or support that mismatches the claimed property or failure model, as a defect: error, REVISE."), `${label}: defect rule`);
+   assert.ok(text.includes("Coverage alone NEVER justifies REVISE or BLOCK."), `${label}: coverage rule`);
+   assert.ok(text.includes("A supported decline cannot waive a mandatory defect requirement."), `${label}: decline rule`);
+  }
+ }
 });
 
 it("a plan claim with any other lead_kind value sends the unchanged instructions", async () => {
