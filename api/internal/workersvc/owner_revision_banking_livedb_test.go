@@ -82,13 +82,14 @@ func (f *gateFix) obBackdate(t *testing.T, id uuid.UUID, secs float64) {
 	}
 }
 
-// obShift moves status_since AND updated_at back by the same secs in one UPDATE, so a follow-up
-// write owes a positive, exactly checkable credit without any sleep. Only the boundary matters to
-// the credit; updated_at moves with it so the pair stays internally consistent.
+// obShift moves status_since back by secs and updated_at back by secs+3 in one UPDATE, so a follow-up
+// write owes a positive, exactly checkable credit without any sleep. Only the boundary may feed the
+// credit; updated_at lands at least 3 s further back, so a credit read from updated_at (the older
+// writer's now() after a race) would differ by at least 3 s and fail obWrite's exact check.
 func (f *gateFix) obShift(t *testing.T, id uuid.UUID, secs float64) {
 	t.Helper()
 	if _, err := f.pool.Exec(f.ctx, `UPDATE runs SET status_since = status_since - make_interval(secs => $2::float8),
-	      updated_at = updated_at - make_interval(secs => $2::float8) WHERE id = $1`, id, secs); err != nil {
+	      updated_at = updated_at - make_interval(secs => $2::float8 + 3) WHERE id = $1`, id, secs); err != nil {
 		t.Fatalf("shift: %v", err)
 	}
 }
@@ -790,11 +791,11 @@ func obRequireOlderWriterLost(t *testing.T, race *obRace, res obResult, afterA, 
 	}
 }
 
-// obFollowUp is the positive-credit proof that needs no sleep: it shifts status_since and updated_at
-// back by 100 s in one UPDATE, requires the boundary to be exactly B's boundary minus 100 s, and runs
-// a write that must credit exactly the interval from that boundary (obWrite), at least 100 s. The
+// obFollowUp is the positive-credit proof that needs no sleep: it shifts status_since back by 100 s
+// and updated_at by 103 s (obShift), requires the boundary to be exactly B's boundary minus 100 s, and
+// runs a write that must credit exactly the interval from that boundary (obWrite), at least 100 s. The
 // newer-boundary proof is the microsecond since equality here plus obWrite's exact credit: A's own
-// now() survives only in updated_at, which no credit expression reads.
+// now() survives only in updated_at, now at least 3 s further back, so a credit read from it fails.
 func (f *gateFix) obFollowUp(t *testing.T, id uuid.UUID, afterB obRow, do func()) {
 	t.Helper()
 	f.obShift(t, id, 100)
@@ -1010,10 +1011,10 @@ func TestOwnerRevisionBankingMixedWriterLiveDB(t *testing.T) {
 					t.Fatalf("T1 credited %d, want 0", afterT1.paused-afterT2.paused)
 				}
 				m.step(t, "T1 settlement", "awaiting_input", afterT1)
-				// The lead then presents the revised plan, and the owner approves it. The boundary and
-				// updated_at are shifted back 100 s in one UPDATE, so the re-presentation owes a positive
+				// The lead then presents the revised plan, and the owner approves it. The boundary is
+				// shifted back 100 s and updated_at 103 s (obShift), so the re-presentation owes a positive
 				// exact credit from T2's boundary (the microsecond equality below plus obWrite's exact
-				// credit prove it; T1's own now() survives only in updated_at, which no credit reads).
+				// credit prove it; T1's own now() survives only in updated_at, which no credit may read).
 				f.obShift(t, r.id, 100)
 				m.e = m.e.Add(-100 * time.Second)
 				if shifted := f.obRead(t, r.id); !shifted.since.Equal(afterT2.since.Add(-100*time.Second)) || !shifted.since.Equal(m.e) {
