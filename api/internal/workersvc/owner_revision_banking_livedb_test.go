@@ -3,7 +3,10 @@ package workersvc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
+	"os"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -330,7 +333,7 @@ func obRaceFix(t *testing.T) *gateFix {
 func (f *gateFix) obXactStart(t *testing.T, pid uint32) time.Time {
 	t.Helper()
 	var xs *time.Time
-	if err := f.pool.QueryRow(f.ctx, `SELECT xact_start FROM pg_stat_activity WHERE pid = $1`, int32(pid)).Scan(&xs); err != nil {
+	if err := f.pool.QueryRow(f.ctx, `SELECT xact_start FROM pg_stat_activity WHERE pid = $1`, int64(pid)).Scan(&xs); err != nil {
 		t.Fatalf("read xact_start of backend %d: %v", pid, err)
 	}
 	if xs == nil {
@@ -350,10 +353,13 @@ type obRace struct {
 }
 
 // obRaceStart installs the pausing beginner, starts the older writer A (the call a) and waits until A
-// is parked right after its BEGIN, then reads A's xact_start. The single cleanup registered here runs
+// is parked right after its BEGIN, then reads A's xact_start. The race cleanup registered here runs
 // before newGateFix's earlier teardown: it releases A, joins every writer for at most 60 s and only
-// then restores the pool as the beginner. A writer still running after that would race the pool close,
-// so the test aborts instead.
+// then restores the pool as the beginner. A writer still running after that would race the pool close
+// (and pgxpool.Close would block on its connection), so the cleanup prints the reason and every
+// goroutine's stack and exits the test binary at once. A panic is not enough: the testing package
+// still runs the remaining cleanups while unwinding, and the pool close then hangs until the package
+// timeout without ever printing the message.
 func (f *gateFix) obRaceStart(t *testing.T, a func() obResult) *obRace {
 	t.Helper()
 	pb := newObPauseBeginner(t, f.pool)
@@ -367,7 +373,10 @@ func (f *gateFix) obRaceStart(t *testing.T, a func() obResult) *obRace {
 		case <-joined:
 			f.svc.SetTxBeginner(f.pool)
 		case <-time.After(60 * time.Second):
-			panic("owner revision banking: a writer is still running after release (stalled post-commit reread?); aborting so teardown never races a live writer")
+			buf := make([]byte, 1<<20)
+			n := runtime.Stack(buf, true)
+			fmt.Fprintf(os.Stderr, "FAIL %s: owner revision banking: a writer is still running after release (stalled post-commit reread?); aborting so teardown never races a live writer\n%s\n", t.Name(), buf[:n])
+			os.Exit(2)
 		}
 	})
 	pb.arm()
@@ -858,9 +867,10 @@ func TestOwnerRevisionBankingParkFromRunningLiveDB(t *testing.T) {
 	f := newGateFix(t, 3)
 	const gen = 1
 	id := f.obNewRun(t, "plain")
-	_, after, credit := f.obWrite(t, id, "park from running", 300, func() { f.crsPark(id, gen, obQuestion) })
-	if credit != 0 || after.status != "awaiting_input" {
-		t.Fatalf("park from running: credit %d status %q, want 0 and awaiting_input", credit, after.status)
+	// obWrite requires the persisted growth to equal obCredit, which is 0 for a row read as running.
+	before, after, _ := f.obWrite(t, id, "park from running", 300, func() { f.crsPark(id, gen, obQuestion) })
+	if before.status != "running" || after.status != "awaiting_input" {
+		t.Fatalf("park from running: status %q -> %q, want running -> awaiting_input", before.status, after.status)
 	}
 }
 
