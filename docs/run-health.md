@@ -284,11 +284,11 @@ for such a run, which stays in `recovery_wait`. A current worker claims the
 run once the usual affinity and custody rules allow it.
 
 Here an eligible online worker is an online worker of yours that is not on
-an isolated lane, not maintenance-fenced and not hibernating, and that
-either accepts new work or is the run's own assigned worker, so a manually
-cordoned or draining worker counts only when it is the assigned one. An
-ephemeral worker counts only when it is bound to this run or its lease
-admits the run. When no eligible online worker advertises the capability,
+an isolated lane, not maintenance-fenced and not hibernating, hibernated or
+waking, and that either accepts new work or is the run's own assigned
+worker. So a cordoned or draining worker, or one in an unfenced maintenance
+phase, counts only when it is the assigned one. An ephemeral worker counts
+only when it is bound to this run or its lease admits the run. When no eligible online worker advertises the capability,
 the run shows **⚠ waiting for worker** with this reason:
 
 > no eligible online worker advertises planning_wall_fresh_v1, which this fresh-context planning resume requires; update or provision a current worker
@@ -334,15 +334,14 @@ The rollout leaves these limits:
   the run. So an older worker can hide one of those reasons: the run can
   then show the reason above if no eligible online worker advertises the
   capability (for example when the only current worker is cordoned), and
-  otherwise a later reason, usually **waiting for a worker
-  to pick up this run** or **all your workers are busy; this run is waiting
-  for a free slot**. An older worker can also make one of them show when it
-  does not apply. For example, the cordon wait can name older workers that
-  would still be refused once uncordoned, the forge-origin wait can be shown
-  for an older worker that would still be refused once the wait ends, and
-  the restart hint can
-  name an older worker that would still be refused after a restart on the
-  same version.
+  otherwise a later reason, usually **waiting for a worker to pick up this
+  run** or **all your workers are busy; this run is waiting for a free
+  slot**. An older worker can also make one of them show when it does not
+  apply. For example, the cordon wait can be shown when the cordoned
+  workers are older ones that would still be refused once uncordoned, the
+  forge-origin wait can be shown for an older worker that would still be
+  refused once the wait ends, and the restart hint can name an older worker
+  that would still be refused after a restart on the same version.
 - **Fresh-resume transfers.** A pending transfer for such a run can be taken
   only by a current hosted destination. If none takes it before its
   admission deadline, the existing sweep refuses it and the run stays at its
