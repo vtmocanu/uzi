@@ -275,6 +275,7 @@ requires the same tag's successful Release workflow.
 The release-automation watch loop moved from 60 to 100 one-minute ticks. On
 the v0.88.0-rc.2 nightly cut, runner queueing behind concurrent main CI, KinD
 and CodeQL runs stretched `release.yml` to 72 minutes. The 60-tick watcher
-reported a failure six minutes before the release finished green. One hundred
-ticks (about 108 minutes observed) plus verification fit the unchanged
-125-minute job ceiling. The 120-minute write backstop is unchanged.
+reported a failure six minutes before the release finished green. At the
+observed pace of the 60-tick run, 100 ticks would take about 108 minutes,
+leaving roughly 17 minutes within the unchanged 125-minute job ceiling for
+setup and verification. The 120-minute write backstop is unchanged.
