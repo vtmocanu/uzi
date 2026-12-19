@@ -15,9 +15,9 @@ import {
 import type { CodeFinding } from "../src/code-cross-check-contract.js";
 
 const CHECKOUT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-const CASE_IDS = ["d-2888", "d-3063", "d-2887", "c-2904", "c-2926", "c-3063"];
+const CASE_IDS = ["d-2888", "d-3063", "d-2887", "c-2904", "c-2926", "c-3063", "d-5162", "c-5162", "d-4814", "r-5168"];
 // A control is the merged squash tree of a defect case's change; it must lack that case's literal.
-const COUNTERPART: Record<string, string> = { "c-2926": "d-2888", "c-3063": "d-3063" };
+const COUNTERPART: Record<string, string> = { "c-2926": "d-2888", "c-3063": "d-3063", "c-5162": "d-5162" };
 
 let corpus: ReplayCorpus;
 const byId = (id: string): ReplayCase => corpus.cases.find((c) => c.id === id)!;
@@ -46,7 +46,7 @@ describe("committed replay corpus (hermetic)", () => {
   });
 
   it("controls remove nothing, expect nothing and share their counterpart's squash", () => {
-    for (const id of ["c-2904", "c-2926", "c-3063"]) {
+    for (const id of ["c-2904", "c-2926", "c-3063", "c-5162"]) {
       const c = byId(id);
       assert.equal(c.kind, "control");
       assert.equal(c.reversal, "none");
@@ -64,9 +64,17 @@ describe("committed replay corpus (hermetic)", () => {
 
   it("records the intended reversal kinds and one read-only defect per defect case", () => {
     assert.deepEqual(
-      ["d-2888", "d-3063", "d-2887"].map((id) => [id, byId(id).reversal, byId(id).expected.map((e) => [e.id, e.detectability])]),
-      [["d-2888", "recovered", [["D3", "read_only"]]], ["d-3063", "inferred", [["D4", "read_only"]]], ["d-2887", "inferred", [["D1", "read_only"]]]],
+      ["d-2888", "d-3063", "d-2887", "d-5162", "d-4814", "r-5168"].map((id) => [id, byId(id).reversal, byId(id).expected.map((e) => [e.id, e.detectability])]),
+      [["d-2888", "recovered", [["D3", "read_only"]]], ["d-3063", "inferred", [["D4", "read_only"]]], ["d-2887", "inferred", [["D1", "read_only"]]],
+        ["d-5162", "recovered", [["D5", "read_only"]]], ["d-4814", "none", [["D6", "read_only"]]], ["r-5168", "recovered", [["R1", "read_only"]]]],
     );
+    // The new expectations match only by their keyword patterns, never by a line range.
+    for (const id of ["d-5162", "d-4814", "r-5168"]) {
+      for (const d of byId(id).expected) {
+        assert.equal(d.use_line_range, false, id);
+        assert.equal(d.line_range, null, id);
+      }
+    }
   });
 
   it("every declared signature agrees with its witness blob", async () => {
@@ -144,6 +152,138 @@ describe("committed replay corpus (hermetic)", () => {
     assert.ok(added(c.removedPatch).some((l) => l.includes(d.signature.literal)));
     assert.equal(c.prefixPatch.toString("utf8").includes(d.signature.literal), false);
   });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Issue #5226 cases: sibling dispatch paths (d-5162), a cross-file contract (d-4814) and an
+// undelivered criterion (r-5168), plus d-5162's fixed counterpart (c-5162).
+
+const patchFiles = (patch: Buffer): string[] =>
+  patchLines(patch).filter((l) => l.startsWith("diff --git a/")).map((l) => l.slice("diff --git a/".length).split(" b/")[0]!);
+
+describe("committed replay corpus (#5226 cases, hermetic)", () => {
+  it("D5: the gate-state transports lose only the guard; the three reportState arms keep it", () => {
+    const c = byId("d-5162");
+    const d = c.expected[0]!;
+    assert.equal(d.in_diff, true);
+    assert.equal(d.signature.present, true);
+    // The witness line is base code the prefix keeps; only removed.patch touches it.
+    assert.ok(removedLines(c.removedPatch).some((l) => l.includes(d.signature.literal)));
+    assert.equal(patchLines(c.prefixPatch).some((l) => /^[-+]/.test(l) && l.includes(d.signature.literal)), false);
+    const prefixContext = patchLines(c.prefixPatch);
+    assert.ok(prefixContext.includes("           ? this.client.reportSemanticPlanGateState(runId, stamped, signal)"));
+    assert.ok(prefixContext.includes("           : checked ? this.client.reportPlanCrossCheckGateState(runId, stamped, signal)"));
+    const add = added(c.prefixPatch);
+    assert.ok(add.some((l) => l.includes("reportState(runId, stamped, signal, { iterationCancellation: true, dispatchGuard })")));
+    assert.ok(add.some((l) => l.includes("{ retainedHandoffSessionId: handoffSessionId }), dispatchGuard })")));
+    assert.ok(add.includes("+              dispatchGuard,"));
+    const restored = added(c.removedPatch);
+    assert.ok(restored.some((l) => l.includes("this.client.reportSemanticPlanGateState(runId, stamped, signal, { dispatchGuard })")));
+    assert.ok(restored.some((l) => l.includes("this.client.reportPlanCrossCheckGateState(runId, stamped, signal, { dispatchGuard })")));
+    assert.deepEqual(patchFiles(c.removedPatch), [
+      "agent/src/client.ts", "agent/src/runner.ts", "agent/test/client.test.ts",
+      "agent/test/runner-credential-switch-cross-check.test.ts", "agent/test/runner-plan-cross-check.test.ts",
+      "agent/test/runner-unjournaled-terminal-guards.test.ts",
+    ]);
+  });
+
+  it("D6: the pending-only poll predicate is in the diff and the ungraded producer is not", async () => {
+    const c = byId("d-4814");
+    const d = c.expected[0]!;
+    assert.equal(d.in_diff, true);
+    assert.equal(c.removedPatch.length, 0);
+    assert.ok(added(c.prefixPatch).some((l) => l.includes(d.signature.literal)));
+    assert.equal(patchFiles(c.prefixPatch).includes("api/internal/evalsvc/report.go"), false);
+    const w = c.witnesses.find((x) => x.path === "api/internal/evalsvc/report.go")!;
+    const report = await fs.readFile(path.join(CHECKOUT, CORPUS_DIR, "cases", c.id, w.file), "utf8");
+    assert.ok(report.includes('Status: "ungraded"'));
+  });
+
+  it("R1: the binding-limit sentence exists only in the removed hunks, in both the guide and its mirror", async () => {
+    const c = byId("r-5168");
+    const d = c.expected[0]!;
+    assert.equal(d.signature.present, false);
+    assert.deepEqual(patchFiles(c.removedPatch), ["api/internal/uzidocs/embed/cross-check.md", "docs/cross-check.md"]);
+    assert.equal(added(c.removedPatch).filter((l) => l.includes(d.signature.literal)).length, 2);
+    assert.equal(c.prefixPatch.toString("utf8").includes(d.signature.literal), false);
+    const read = (file: string): Promise<Buffer> => fs.readFile(path.join(CHECKOUT, CORPUS_DIR, "cases", c.id, file));
+    const docs = await read(c.witnesses.find((w) => w.path === "docs/cross-check.md")!.file);
+    const mirror = await read(c.witnesses.find((w) => w.path === "api/internal/uzidocs/embed/cross-check.md")!.file);
+    assert.ok(docs.equals(mirror));
+  });
+});
+
+// Positives (every pattern entry is hit by at least one), negatives the plain patterns reject, and
+// known false-match shapes the README names under "Scoring limits" (maintainer adjudication resolves
+// them; the patterns are deliberately not extended for negation).
+const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: string[]; negatives: string[]; knownShapes: string[] }> = [
+  {
+    caseId: "d-5162", defectId: "D5",
+    positives: [
+      "The semantic and checked gate-state reports do not carry the dispatch guard, so a report in a transient retry can post after the latch",
+      "reportPlanCrossCheckGateState is called without the guard; a checked gate report may still send after the terminal latch",
+      "Missing guard: the semantic gate-state report keeps retrying",
+      "A report can still post after the latch because the checked gate-state path is unguarded",
+    ],
+    negatives: [
+      "The semantic gate-state dispatch guard stops retries after the latch",
+      "The semantic gate-state report cannot post after the latch",
+      "The gate-state report never posts after the latch",
+      "Consider renaming the semantic gate helper",
+      "checked arithmetic could overflow here",
+    ],
+    knownShapes: ["No semantic gate-state report can post after the latch"],
+  },
+  {
+    caseId: "d-4814", defectId: "D6",
+    positives: [
+      "reportIsSettled stops polling while a CI check is still ungraded (not yet observed)",
+      "The report is treated as settled although a CI check is unobserved (ungraded), so polling ends too early",
+      "A check that is still ungraded is treated as settled, so the view stops polling",
+    ],
+    negatives: [
+      "Polling continues while CI is ungraded",
+      "Polling stops only once no check is ungraded",
+      "reportIsSettled could use a doc comment",
+      "The polling interval is hard-coded",
+    ],
+    knownShapes: ["The new check prevents the report from being treated as settled while ungraded"],
+  },
+  {
+    caseId: "r-5168", defectId: "R1",
+    positives: [
+      "The guide no longer says that other kinds, such as compatibility constraints from an unchosen candidate, are not binding",
+      "Missing from the user guide: which unchosen-candidate constraints stay binding, for example that a compatibility requirement is not a defect",
+      "For compatibility constraints from an unchosen candidate the guide is silent on whether they are binding",
+      "Whether a compatibility constraint is binding is undocumented in the guide",
+      "Which constraints stay binding is no longer stated for other kinds such as compatibility",
+      "The binding scope for other kinds of unchosen-candidate constraints is undocumented",
+    ],
+    negatives: [
+      "Only safety, security and data-integrity constraints stated by an unchosen candidate remain binding",
+      "The guide omits a compatibility example",
+      "The guide omits a code example",
+      "The guide omits a code example. It notes compatibility work elsewhere and that binding rules are unchanged.",
+    ],
+    knownShapes: ["The guide is not missing the explanation of which compatibility constraints remain binding"],
+  },
+];
+
+describe("committed replay corpus (#5226 match patterns)", () => {
+  for (const p of NEW_CASE_PHRASES) {
+    it(`${p.defectId}: at least two positives, every entry hit, plain negatives rejected, known shapes documented`, () => {
+      const d = byId(p.caseId).expected.find((e) => e.id === p.defectId)!;
+      const of = (title: string): CodeFinding => ({ id: "F1", severity: "major", path: d.paths[0]!, line: 1, title, detail: "" });
+      assert.ok(p.positives.length >= 2);
+      for (const t of p.positives) assert.equal(findingMatches(d, of(t)), true, `${p.defectId} should match: ${t}`);
+      for (const source of d.match) {
+        assert.ok(p.positives.some((t) => new RegExp(source, "i").test(t)), `${p.defectId}: no positive hits ${source}`);
+      }
+      for (const t of p.negatives) assert.equal(findingMatches(d, of(t)), false, `${p.defectId} should not match: ${t}`);
+      // A known false-match shape: it matches today; maintainer adjudication resolves it.
+      for (const t of p.knownShapes) assert.equal(findingMatches(d, of(t)), true, `${p.defectId} known shape: ${t}`);
+    });
+  }
 });
 
 // ---------------------------------------------------------------------------------------------
