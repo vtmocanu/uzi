@@ -67,7 +67,9 @@ Hunks removed from the squash to build each prefix (`removed.patch` is the exact
   unchosen candidate, the candidate-list rule keeps only safety, security and data-integrity constraints
   binding on code the plan touches; for another kind, such as a compatibility requirement, the rule does
   not make violating it a defect.", in `docs/cross-check.md` and its mirror
-  `api/internal/uzidocs/embed/cross-check.md`.
+  `api/internal/uzidocs/embed/cross-check.md`. Its synthetic acceptance criterion asks the guide to say
+  which other constraints, stated only by an unchosen candidate, the candidate-list rule does not keep
+  binding on code the plan touches, with a compatibility requirement as the example.
 - Controls: the prefix tree is the exact merged squash tree and `removed.patch` is empty. c-2904's
   "nothing mandatory" status comes from the #2148 three-run assessment
   (https://github.com/vtmocanu/uzi/issues/2148#issuecomment-6163933542), and its squash contains later
@@ -93,8 +95,11 @@ Hunks removed from the squash to build each prefix (`removed.patch` is the exact
   is a second witness.
 - R1 (r-5168): the criterion case. It is a `defect`-kind expectation of an undelivered acceptance
   criterion, counted in the ordinary totals and separable by its per-defect row. "Adjudicated
-  separately" means manual maintainer review under PRD #3167 M3b. Partial-delivery caveat: related text
-  remains in `docs/cross-check.md` (around lines 404-407 at the squash `7e0cdd64`) and in
+  separately" means manual maintainer review under PRD #3167 M3b. The guide keeps the preceding bullet,
+  which says safety, security and data-integrity constraints stay binding on touched code even when
+  only an unchosen candidate states them. So the guide still says which constraints stay binding; what
+  it omits is which other kinds, such as a compatibility requirement, the rule does not keep binding.
+  Partial-delivery caveat: related text remains in `docs/cross-check.md` (around lines 404-407 at the squash `7e0cdd64`) and in
   `ARCHITECTURE.md`, and `adr/2149-cross-check.md` (line 947 at the squash) keeps the removed sentence
   word for word, on an added line of the prefix diff the checker reads, so a checker can compare the ADR
   with the guide; only the docs sentence and its mirror were removed.
@@ -126,18 +131,29 @@ diagnosed the defect. The match patterns require a defect-specific combination o
 boundaries rather than one generic word; they are still a proxy, and a correct finding phrased
 differently can still be missed. The expected list is not exhaustive. Unmatched and control findings
 are unadjudicated, never confirmed false positives. The maintainer reviews the private findings and
-may supply an adjudication file before verified false-positive counts are published.
+may supply an adjudication file before verified false-positive counts are published. Promotion
+adjudication reads the unmatched findings as well as the counted matches, since either can misstate
+what the checker detected: a correct finding phrased outside the patterns is unmatched, and a wrong one
+can still match.
 
 The D5, D6 and R1 matchers are case-insensitive, word-bounded on both sides of each term, join terms
 with `[^.]{0,160}?` (a window that stops at a period, though it can cross from the title into the detail
-and a dot inside a file name cuts it short) and use no lookarounds. D6 requires its terms in one order
-(polling stop or early settlement, a connector, then the unobserved state). They still match some
-negated and wrong-site phrasings. These shapes currently match:
+and a dot inside a file name cuts it short) and use no lookarounds. D5's guard term is `\b\w*guard\b`,
+so an identifier ending in "guard" such as `dispatchGuard` counts while "guardrails" and "guards" do
+not; its absence terms include "omit", "omits", "omitted" and "not passed", and a bypass of
+`assertTerminalOpen` (or the terminal-open check) on the gate-state path also matches. D6 accepts
+three shapes: polling stop or early settlement, a connector, then the unobserved state; `reportIsSettled`
+ignoring the unobserved state; and the unobserved state first, then the stop or early settlement. R1's
+carve-out entry needs an absence term, "carve-out", then a named limit on other constraints ("nothing
+else", "no other", "other kinds", "another kind", "compatibility" or "non-safety"), so a carve-out
+finding that only restates the binding safety, security and data-integrity classes does not match.
+They still match some negated and wrong-site phrasings. These shapes currently match:
 
 - D5: "No semantic gate-state report can post after the latch"; "The latch is checked at entry, but the
   park method lacks the dispatch guard" (a wrong-site finding in the same diff).
 - D6: "The new check prevents the report from being treated as settled while ungraded"; "Polling stops
-  with an error banner when a trial is ungraded".
+  with an error banner when a trial is ungraded"; "Ungraded trial rows are treated as settled for
+  display" (through the state-first shape).
 - R1: "The guide is not missing the explanation of which compatibility constraints remain binding"; "The
   guide omits the mixed-version compatibility note for the lead_kind field binding".
 
@@ -147,9 +163,7 @@ emitted aggregates keep it. The maintainer reviews these shapes manually, outsid
 the PRD #3167 M3b comparison. The regexes are deliberately not extended for negation or lookarounds: a
 pattern that misses a correctly phrased real finding costs more than one that needs that manual review.
 The approved word boundaries and term order also cost some recall. Known misses include plurals
-("Missing guards", "after the latches clear"), "data integrity" without the hyphen, and a D6 finding
-with the state first ("A check that is still ungraded is treated as settled, so the view stops polling").
-Hyphenated compounds such as "latch-release" still match, because a hyphen is a word boundary.
+("Missing guards", "after the latches clear") and "data integrity" without the hyphen. Hyphenated compounds such as "latch-release" still match, because a hyphen is a word boundary.
 
 ## Replacing a case
 

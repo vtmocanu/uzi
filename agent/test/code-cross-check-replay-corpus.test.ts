@@ -210,6 +210,17 @@ describe("committed replay corpus (#5226 cases, hermetic)", () => {
     const docs = await read(c.witnesses.find((w) => w.path === "docs/cross-check.md")!.file);
     const mirror = await read(c.witnesses.find((w) => w.path === "api/internal/uzidocs/embed/cross-check.md")!.file);
     assert.ok(docs.equals(mirror));
+    // What the reversal leaves: the guide still keeps safety, security and data-integrity constraints stated
+    // only by an unchosen candidate binding. What it removes: which other kinds the rule does not keep binding.
+    assert.ok(docs.toString("utf8").includes("This includes a constraint stated only by an unchosen candidate."));
+    assert.ok(added(c.removedPatch).some((l) => l.includes("such as a compatibility requirement")));
+  });
+
+  it("R1: the synthetic criterion asks for the other kinds the rule does not keep binding", async () => {
+    const issue = await fs.readFile(path.join(CHECKOUT, CORPUS_DIR, "cases", "r-5168", "issue.md"), "utf8");
+    const criterion = issue.split("\n").find((l) => l.startsWith("Acceptance criterion:")) ?? "";
+    assert.ok(criterion.includes("does not keep binding"), criterion);
+    assert.ok(criterion.includes("compatibility requirement"), criterion);
   });
 });
 
@@ -217,8 +228,13 @@ describe("committed replay corpus (#5226 cases, hermetic)", () => {
 // known false-match shapes: findings that match today although they do not describe the defect. The
 // README's "Scoring limits" section names these shapes. The scorer keeps them as matches (an adjudication
 // has no effect on a matched finding), the maintainer reviews them manually, and the patterns are
-// deliberately not extended for negation or context.
-const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: string[]; negatives: string[]; knownShapes: string[] }> = [
+// deliberately not extended for negation or context. A phrase is a finding title, or a title and detail.
+type Phrase = string | { title: string; detail: string };
+const titleOf = (p: Phrase): string => (typeof p === "string" ? p : p.title);
+const detailOf = (p: Phrase): string => (typeof p === "string" ? "" : p.detail);
+// The text findingMatches tests: the title, a newline, then the detail.
+const textOf = (p: Phrase): string => `${titleOf(p)}\n${detailOf(p)}`;
+const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: Phrase[]; negatives: Phrase[]; knownShapes: Phrase[] }> = [
   {
     caseId: "d-5162", defectId: "D5",
     positives: [
@@ -226,6 +242,9 @@ const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: str
       "reportPlanCrossCheckGateState is called without the guard; a checked gate report may still send after the terminal latch",
       "Missing guard: the semantic gate-state report keeps retrying",
       "A report can still post after the latch because the checked gate-state path is unguarded",
+      "Gate-state variants omit the dispatchGuard option",
+      "Checked plan gate retries bypass assertTerminalOpen",
+      "For the checked gate-state report the dispatchGuard option is not passed",
     ],
     negatives: [
       "The semantic gate-state dispatch guard stops retries after the latch",
@@ -248,17 +267,20 @@ const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: str
     positives: [
       "reportIsSettled stops polling while a CI check is still ungraded (not yet observed)",
       "The report is treated as settled although a CI check is unobserved (ungraded), so polling ends too early",
+      "reportIsSettled ignores ungraded CI checks",
+      "A check that is still ungraded is treated as settled, so the view stops polling",
     ],
     negatives: [
       "Polling continues while CI is ungraded",
       "Polling stops only once no check is ungraded",
       "reportIsSettled could use a doc comment",
       "The polling interval is hard-coded",
-      "Ungraded trial rows are treated as settled for display",
     ],
     knownShapes: [
       "The new check prevents the report from being treated as settled while ungraded",
       "Polling stops with an error banner when a trial is ungraded",
+      // A negative before the state-first entry (#5226 rework); it currently matches through that entry.
+      "Ungraded trial rows are treated as settled for display",
     ],
   },
   {
@@ -271,6 +293,12 @@ const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: str
       "Which constraints stay binding is no longer stated for other kinds such as compatibility",
       "The binding scope for other kinds of unchosen-candidate constraints is undocumented",
       "The guide omits that only safety, security and data-integrity constraints are binding",
+      {
+        title: "The guide omits the touched-code constraint carve-out",
+        detail: "It no longer says the rule keeps safety, security and data-integrity constraints binding on touched code and nothing else.",
+      },
+      // Preservation: this already matched before the carve-out entry existed.
+      "The guide is missing the exclusion: other kinds of unchosen-candidate constraints, such as compatibility, are not binding",
     ],
     negatives: [
       "Only safety, security and data-integrity constraints stated by an unchosen candidate remain binding",
@@ -283,6 +311,11 @@ const NEW_CASE_PHRASES: Array<{ caseId: string; defectId: string; positives: str
       "Binding rules are missing for only safety testing",
       "Binding rules for only safety testing are undocumented",
       "The guide omits a code example. It notes compatibility work elsewhere and that binding rules are unchanged.",
+      // The guide still says this (the bullet the reversal keeps), so it is not the omission.
+      {
+        title: "The guide omits the touched-code constraint carve-out",
+        detail: "It should say that safety, security and data-integrity constraints stay binding on touched code.",
+      },
     ],
     knownShapes: [
       "The guide is not missing the explanation of which compatibility constraints remain binding",
@@ -295,15 +328,19 @@ describe("committed replay corpus (#5226 match patterns)", () => {
   for (const p of NEW_CASE_PHRASES) {
     it(`${p.defectId}: at least two positives, every entry hit, plain negatives rejected, known shapes documented`, () => {
       const d = byId(p.caseId).expected.find((e) => e.id === p.defectId)!;
-      const of = (title: string): CodeFinding => ({ id: "F1", severity: "major", path: d.paths[0]!, line: 1, title, detail: "" });
+      const of = (t: Phrase): CodeFinding =>
+        ({ id: "F1", severity: "major", path: d.paths[0]!, line: 1, title: titleOf(t), detail: detailOf(t) });
       assert.ok(p.positives.length >= 2);
-      for (const t of p.positives) assert.equal(findingMatches(d, of(t)), true, `${p.defectId} should match: ${t}`);
+      // Every mismatch is collected before asserting, so one run names each failing phrase.
+      const mismatches: string[] = [];
+      for (const t of p.positives) if (!findingMatches(d, of(t))) mismatches.push(`should match: ${textOf(t)}`);
       for (const source of d.match) {
-        assert.ok(p.positives.some((t) => new RegExp(source, "i").test(t)), `${p.defectId}: no positive hits ${source}`);
+        if (!p.positives.some((t) => new RegExp(source, "i").test(textOf(t)))) mismatches.push(`no positive hits: ${source}`);
       }
-      for (const t of p.negatives) assert.equal(findingMatches(d, of(t)), false, `${p.defectId} should not match: ${t}`);
-      // A known false-match shape: it matches today; the maintainer reviews it manually, outside the scorer.
-      for (const t of p.knownShapes) assert.equal(findingMatches(d, of(t)), true, `${p.defectId} known shape: ${t}`);
+      for (const t of p.negatives) if (findingMatches(d, of(t))) mismatches.push(`should not match: ${textOf(t)}`);
+      // A known false-match shape: it currently matches; the maintainer reviews it manually, outside the scorer.
+      for (const t of p.knownShapes) if (!findingMatches(d, of(t))) mismatches.push(`known shape no longer matches: ${textOf(t)}`);
+      assert.deepEqual(mismatches, [], p.defectId);
     });
   }
 });
@@ -311,16 +348,16 @@ describe("committed replay corpus (#5226 match patterns)", () => {
 describe("committed replay corpus (#5226 scoring, offline)", () => {
   type Family = "claude" | "codex";
   const FAMILIES: Family[] = ["claude", "codex"];
-  // One record per finding title, each with its own repeat, so record keys never collide.
-  const recordsFor = (caseId: string, family: Family, titles: string[], path: string): ReplayRecord[] => {
+  // One record per finding, each with its own repeat, so record keys never collide.
+  const recordsFor = (caseId: string, family: Family, phrases: Phrase[], path: string): ReplayRecord[] => {
     const c = byId(caseId);
-    return titles.map((title, i) => ({
+    return phrases.map((t, i) => ({
       profile: "revised", case_id: c.id, kind: c.kind, input_provenance: c.input_provenance, family, repeat: i + 1,
       corpus_version: corpus.corpus_version,
       checker_version: { uzi_head: "test", agent_version: "test", corpus_version: corpus.corpus_version },
       brief_sha256: corpus.brief_sha256[family], model: "test-model", effort: "high", reader_implementation: "test",
       credential_mode: "test", outcome: "completed", latency_ms: 1, cost_usd: 0,
-      findings: [{ id: "F1", severity: "major", path, line: 1, title, detail: "" }],
+      findings: [{ id: "F1", severity: "major", path, line: 1, title: titleOf(t), detail: detailOf(t) }],
     }));
   };
   const score = (records: ReplayRecord[], family: Family) => {
@@ -333,16 +370,19 @@ describe("committed replay corpus (#5226 scoring, offline)", () => {
       it(`${p.defectId} (${family}): positives and known shapes match, negatives are unmatched findings`, () => {
         const d = byId(p.caseId).expected.find((e) => e.id === p.defectId)!;
         const path0 = d.paths[0]!;
-        const matchedOf = (titles: string[]): number[] =>
-          recordsFor(p.caseId, family, titles, path0).map((r) =>
-            score([r], family).defects.find((x) => x.case_id === p.caseId && x.id === p.defectId)!.matched);
-        assert.deepEqual(matchedOf(p.positives), p.positives.map(() => 1));
-        assert.deepEqual(matchedOf(p.knownShapes), p.knownShapes.map(() => 1));
-        assert.deepEqual(matchedOf(p.negatives), p.negatives.map(() => 0));
+        // Per-phrase [text, matched] pairs, so a failure names every phrase that scored wrong.
+        const matchedOf = (phrases: Phrase[]): Array<[string, number]> =>
+          recordsFor(p.caseId, family, phrases, path0).map((r, i) =>
+            [textOf(phrases[i]!), score([r], family).defects.find((x) => x.case_id === p.caseId && x.id === p.defectId)!.matched]);
+        const expect = (phrases: Phrase[], n: number): Array<[string, number]> => phrases.map((t) => [textOf(t), n]);
+        assert.deepEqual(matchedOf(p.positives), expect(p.positives, 1));
+        assert.deepEqual(matchedOf(p.knownShapes), expect(p.knownShapes, 1));
+        assert.deepEqual(matchedOf(p.negatives), expect(p.negatives, 0));
         for (const r of recordsFor(p.caseId, family, p.negatives, path0)) {
           assert.equal(score([r], family).unmatched_findings, 1, r.findings[0]!.title);
         }
-        // All positives together in one run: each defect is counted once per record and no finding is unmatched.
+        // All positives scored together, one single-finding record each: each record counts its defect once
+        // and no finding is unmatched.
         const all = score(recordsFor(p.caseId, family, p.positives, path0), family);
         assert.equal(all.matched, p.positives.length);
         assert.equal(all.unmatched_findings, 0);
