@@ -48,8 +48,9 @@ For authorized model calls, add the same `--profile revised` to the replay
 command below; it does not replace the separate spend-authorization flag.
 The executing brief must match the selected source-pinned profile. Records and
 aggregates identify that profile and the actual brief hash; mixed or stale
-records are rejected. The original corpus manifest, brief pins and reconstructed
-artifacts remain unchanged. Profiles do not let this checkout execute the old
+records are rejected. Profiles leave the baseline brief pins and the existing
+case directories unchanged; the corpus version and manifest pins advance when
+cases are added (#5226). Profiles do not let this checkout execute the old
 brief under the new hash, or override prompts arbitrarily.
 
 M2 tests profile integrity and findings-plus-coverage decoding offline with fake
@@ -58,6 +59,10 @@ latency measurements still require the separately authorized maintainer runs.
 No measurement improvement is claimed by profile compatibility alone.
 
 ## Run a baseline
+
+These steps and their unqualified `verify` and `replay` commands run from a checkout at the pinned baseline commit `4d018dbd` (the full SHA is under Maintainer follow-up), whose corpus has six cases. On the current checkout the unqualified commands refuse with `{"error":"brief_drift"}`.
+
+For the current ten-case corpus, use `verify --profile revised`, and `replay ... --profile revised` together with `--authorize-real-model-calls`. Five repeats is 50 paid checker calls per family.
 
 1. Check the pins and materialize every case offline:
 
@@ -79,6 +84,12 @@ Each record carries the checker version (uzi head, agent version, corpus version
 ## Score
 
 `score` is offline. It resolves a relative path against the checkout root, so pass the checkout-relative `.uzi/scratch/<file>` path rather than the absolute one:
+
+```sh
+npm run --silent eval:code-cross-check -- score <records.jsonl> --profile revised [--adjudications <file>]
+```
+
+On the pinned baseline checkout (`4d018dbd`), the command is the unqualified form:
 
 ```sh
 npm run --silent eval:code-cross-check -- score <records.jsonl> [--adjudications <file>]
