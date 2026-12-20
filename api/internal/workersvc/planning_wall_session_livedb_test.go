@@ -519,6 +519,13 @@ func TestPlanningWallDirectLateReportsLiveDB(t *testing.T) {
 				ClaimGeneration: gen, SessionID: pgconv.TextOrNull(session), SessionReportGeneration: gen,
 			})
 		}},
+		// Issue #5233: the follow-up park writer carries the same queued-marker fence.
+		{"SetRunAwaitingFollowup", "awaiting_followup", func(f *gateFix, r store.Run) (int64, error) {
+			return f.q.SetRunAwaitingFollowup(f.ctx, store.SetRunAwaitingFollowupParams{
+				ID: r.ID, WorkerID: pgconv.UUID(f.wkr.ID),
+				SessionID: pgconv.TextOrNull(session), SessionReportGeneration: pgconv.Int8Ptr(&r.ClaimGeneration),
+			})
+		}},
 	} {
 		t.Run(tc.name+"_after_extend", func(t *testing.T) {
 			f, parked := newPlanningWallFenceFixture(t, false)
@@ -1115,61 +1122,6 @@ func TestPlanningWallFollowupParkProofLiveDB(t *testing.T) {
 		requireNoPlanningWallSessionProof(t, after)
 	})
 
-	// A worker wall park keeps worker_id, the claim and claim_generation, so a late follow-up
-	// park report from the same flight at the same generation passes SetRunAwaitingFollowup's
-	// fences. With an older marker (1) below that generation (2), only the proof CASE's
-	// hold_reason condition stops it proving the wall-cut session. The report is sent twice:
-	// the retry lands on an awaiting_followup row that still carries hold_reason
-	// 'budget_exhausted', so a guard scoped to status 'paused' would leak there.
-	t.Run("wall_parked_late_report_no_proof", func(t *testing.T) {
-		f := newGateFix(t, 3)
-		id, _ := f.followupWallFixture(t)
-		running := f.planningWallRow(t, id)
-		if !running.StartedAt.Valid {
-			t.Fatal("premise: generation-2 row has no started_at")
-		}
-		// RunDeadline is nil for an interactive run; probe past the wall budget the row carries
-		// (run timeout + granted extension + banked pause), with an hour of margin.
-		late2 := running.StartedAt.Time.Add(f.svc.p.RunTimeout +
-			time.Duration(running.BudgetExtensionSeconds+running.BudgetPausedSeconds)*time.Second + time.Hour)
-		if !f.obWallParkAt(t, id, 2, late2) {
-			t.Fatal("ReportWallPark refused the generation-2 flight after the deadline")
-		}
-		parked := f.planningWallRow(t, id)
-		if parked.Status != "paused" || parked.HoldReason.String != "budget_exhausted" ||
-			!parked.PlanningWallGeneration.Valid || parked.PlanningWallGeneration.Int64 != 1 || parked.ClaimGeneration != 2 {
-			t.Fatalf("premise: status=%q hold=%v marker=%v claim_generation=%d, want paused/budget_exhausted, marker 1, generation 2",
-				parked.Status, parked.HoldReason, parked.PlanningWallGeneration, parked.ClaimGeneration)
-		}
-		requireNoPlanningWallSessionProof(t, parked)
-		for _, attempt := range []string{"first", "retry"} {
-			row := f.obReport(t, id, StateRequest{State: "awaiting_followup", SessionID: ptr(session), ClaimGeneration: i64(2)})
-			if row.Status != "awaiting_followup" || row.SessionID.String != session || row.HoldReason.String != "budget_exhausted" {
-				t.Fatalf("%s late follow-up park: status=%q session=%v hold=%v, want awaiting_followup/%q/budget_exhausted",
-					attempt, row.Status, row.SessionID, row.HoldReason, session)
-			}
-			after := f.planningWallRow(t, id)
-			if after.PlanningWallSessionProofGeneration.Valid || after.PlanningWallSessionProofID.Valid {
-				t.Fatalf("%s late follow-up park recorded proof: generation=%v id=%v", attempt,
-					after.PlanningWallSessionProofGeneration, after.PlanningWallSessionProofID)
-			}
-		}
-		f.requeuePlanningWall(t, id)
-		requirePlanningWallOffer(t, "claim after wall-parked late report", f.claimPlanningWall(t, id, 3), "", true)
-
-		// Positive control: the next flight's running report clears the stale hold, and its own
-		// follow-up park then proves the session, so the guard does not over-block.
-		cleared := f.obReport(t, id, StateRequest{State: "running", ClaimGeneration: i64(3)})
-		if cleared.HoldReason.Valid {
-			t.Fatalf("running report at generation 3 left hold_reason=%v, want NULL", cleared.HoldReason)
-		}
-		row := f.obReport(t, id, StateRequest{State: "awaiting_followup", SessionID: ptr(session), ClaimGeneration: i64(3)})
-		if row.Status != "awaiting_followup" || row.SessionID.String != session {
-			t.Fatalf("generation-3 follow-up park: status=%q session=%v", row.Status, row.SessionID)
-		}
-		requirePlanningWallSessionProof(t, f.planningWallRow(t, id), session, 3)
-	})
-
 	t.Run("generationless_legacy_report_no_proof", func(t *testing.T) {
 		f := newGateFix(t, 3)
 		id, _ := f.followupWallFixture(t)
@@ -1247,5 +1199,513 @@ func TestPlanningWallFollowupParkProofLiveDB(t *testing.T) {
 			t.Fatalf("store park: status=%q session=%v, want awaiting_followup/%q", after.Status, after.SessionID, session)
 		}
 		requireNoPlanningWallSessionProof(t, after)
+	})
+
+	// Direct store call: the follow-up park's own fences now keep a wall-parked flight out, but a
+	// row can still carry a stale budget_exhausted hold at a non-paused status (an escaped row from
+	// before the fence). The proof CASE's hold_reason condition is kept as defence in depth: the
+	// write is admitted, and the escaped wall-cut session is still not proven.
+	t.Run("store_escaped_wall_hold_no_proof", func(t *testing.T) {
+		f := newGateFix(t, 3)
+		f.liveWorker()
+		id := f.newRun("issue")
+		f.exec(`UPDATE runs SET kind='task', issue_iid=NULL, branch='uzi/interactive-test', interactive=true,
+		        status='running', hold_reason='budget_exhausted', planning_wall_generation = 1, claim_generation = 2 WHERE id=$1`, id)
+		before := f.planningWallRow(t, id)
+		if before.Status != "running" || before.HoldReason.String != "budget_exhausted" || before.ClaimGeneration != 2 ||
+			!before.PlanningWallGeneration.Valid || before.PlanningWallGeneration.Int64 != 1 {
+			t.Fatalf("premise: status=%q hold=%v marker=%v claim_generation=%d", before.Status, before.HoldReason, before.PlanningWallGeneration, before.ClaimGeneration)
+		}
+		rows, err := f.q.SetRunAwaitingFollowup(f.ctx, store.SetRunAwaitingFollowupParams{
+			ID: id, WorkerID: pgconv.UUID(f.wkr.ID),
+			SessionID:               pgconv.TextOrNull(session),
+			SessionReportGeneration: pgconv.Int8Ptr(&before.ClaimGeneration),
+		})
+		if err != nil || rows != 1 {
+			t.Fatalf("SetRunAwaitingFollowup on an escaped row: rows=%d err=%v, want 1 row", rows, err)
+		}
+		after := f.planningWallRow(t, id)
+		if after.Status != "awaiting_followup" || after.SessionID.String != session {
+			t.Fatalf("store park: status=%q session=%v", after.Status, after.SessionID)
+		}
+		requireNoPlanningWallSessionProof(t, after)
+	})
+}
+
+// wallParkFlight wall-parks the running interactive flight at gen through the server's own
+// ReportWallPark statement, probing past the wall budget the row carries (run timeout plus granted
+// extension plus banked pause, with an hour of margin; RunDeadline is nil for an interactive run).
+func (f *gateFix) wallParkFlight(t *testing.T, id uuid.UUID, gen int64) store.Run {
+	t.Helper()
+	running := f.planningWallRow(t, id)
+	if !running.StartedAt.Valid {
+		t.Fatal("wall park setup: the flight has no started_at")
+	}
+	late := running.StartedAt.Time.Add(f.svc.p.RunTimeout +
+		time.Duration(running.BudgetExtensionSeconds+running.BudgetPausedSeconds)*time.Second + time.Hour)
+	if !f.obWallParkAt(t, id, gen, late) {
+		t.Fatalf("wall park setup: ReportWallPark refused the generation-%d flight after the deadline", gen)
+	}
+	parked := f.planningWallRow(t, id)
+	if parked.Status != "paused" || parked.HoldReason.String != "budget_exhausted" || parked.ClaimGeneration != gen || parked.ClaimReleasedAt.Valid {
+		t.Fatalf("wall park setup: status=%q hold=%v generation=%d released=%v, want paused/budget_exhausted at %d with the claim kept",
+			parked.Status, parked.HoldReason, parked.ClaimGeneration, parked.ClaimReleasedAt, gen)
+	}
+	return parked
+}
+
+// wallFlight builds an interactive task whose generation-2 flight is wall-parked ("paused") or
+// wall-parked and then extended ("queued", marker 2). It returns the row in that shape.
+func (f *gateFix) wallFlight(t *testing.T, shape string) store.Run {
+	t.Helper()
+	id, _ := f.followupWallFixture(t)
+	parked := f.wallParkFlight(t, id, 2)
+	if shape == "paused" {
+		return parked
+	}
+	f.extendPlanningWall(t, parked)
+	queued := f.planningWallRow(t, id)
+	f.requirePlanningWallFenceRow(t, queued, "queued", 2, 2)
+	return queued
+}
+
+// Issue #5233: an interactive follow-up park from the wall-parked flight (or the same flight after
+// the owner's Extend) is refused, answered stale_claim, and writes nothing. A shipped worker maps
+// the answer to its quiet stop instead of failing the run.
+func TestPlanningWallFollowupLateReportLiveDB(t *testing.T) {
+	const session = "followup-park-session"
+
+	// Positive control shared by the refusal subtests: the next flight's own report proves.
+	nextFlight := func(t *testing.T, f *gateFix, id uuid.UUID) {
+		t.Helper()
+		requirePlanningWallOffer(t, "claim after the refused late report", f.claimPlanningWall(t, id, 3), "", true)
+		cleared := f.obReport(t, id, StateRequest{State: "running", ClaimGeneration: i64(3)})
+		if cleared.HoldReason.Valid {
+			t.Fatalf("running report at generation 3 left hold_reason=%v, want NULL", cleared.HoldReason)
+		}
+		row := f.obReport(t, id, StateRequest{State: "awaiting_followup", SessionID: ptr(session), ClaimGeneration: i64(3)})
+		if row.Status != "awaiting_followup" || row.SessionID.String != session {
+			t.Fatalf("generation-3 follow-up park: status=%q session=%v", row.Status, row.SessionID)
+		}
+		requirePlanningWallSessionProof(t, f.planningWallRow(t, id), session, 3)
+	}
+
+	// A worker wall park keeps worker_id, the claim and claim_generation, so a late follow-up park
+	// from the same flight at the same generation reaches the service. It is sent twice: the retry
+	// must meet the same refusal, not a row that moved on.
+	t.Run("wall_parked", func(t *testing.T) {
+		f := newGateFix(t, 3)
+		parked := f.wallFlight(t, "paused")
+		requireNoPlanningWallSessionProof(t, parked)
+		for _, attempt := range []string{"first", "retry"} {
+			row, applied, err := f.svc.SetState(f.ctx, f.wkr, parked.ID, StateRequest{State: "awaiting_followup", SessionID: ptr(session), ClaimGeneration: i64(2)})
+			if applied || !errors.Is(err, ErrStaleClaim) {
+				t.Fatalf("%s late follow-up park: applied=%t err=%v, want ErrStaleClaim", attempt, applied, err)
+			}
+			if row.Status != "paused" || row.HoldReason.String != "budget_exhausted" {
+				t.Fatalf("%s late follow-up park answered status=%q hold=%v, want paused/budget_exhausted", attempt, row.Status, row.HoldReason)
+			}
+			f.requirePlanningWallRowUnchanged(t, parked)
+			requireNoPlanningWallSessionProof(t, f.planningWallRow(t, parked.ID))
+		}
+		f.extendPlanningWall(t, parked)
+		f.requirePlanningWallFenceRow(t, f.planningWallRow(t, parked.ID), "queued", 2, 2)
+		nextFlight(t, f, parked.ID)
+	})
+
+	t.Run("after_extend", func(t *testing.T) {
+		f := newGateFix(t, 3)
+		queued := f.wallFlight(t, "queued")
+		requireNoPlanningWallSessionProof(t, queued)
+		for _, attempt := range []string{"first", "retry"} {
+			row, applied, err := f.svc.SetState(f.ctx, f.wkr, queued.ID, StateRequest{State: "awaiting_followup", SessionID: ptr(session), ClaimGeneration: i64(2)})
+			if applied || !errors.Is(err, ErrStaleClaim) {
+				t.Fatalf("%s late follow-up park: applied=%t err=%v, want ErrStaleClaim", attempt, applied, err)
+			}
+			if row.Status != "queued" || row.HoldReason.Valid {
+				t.Fatalf("%s late follow-up park answered status=%q hold=%v, want queued", attempt, row.Status, row.HoldReason)
+			}
+			f.requirePlanningWallRowUnchanged(t, queued)
+		}
+		nextFlight(t, f, queued.ID)
+	})
+
+	// A stamped report with no generation never reaches the early refusal: a worker that
+	// advertises credential_switch_v1 is refused for it, and a legacy worker's report meets the SQL
+	// fences, which refuse both wall shapes with no write.
+	t.Run("missing_generation", func(t *testing.T) {
+		for _, shape := range []string{"paused", "queued"} {
+			t.Run(shape+"_capability_worker", func(t *testing.T) {
+				f := newGateFix(t, 3)
+				before := f.wallFlight(t, shape)
+				f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1, capability.CredentialSwitchV1)
+				_, applied, err := f.svc.SetState(f.ctx, f.wkr, before.ID, StateRequest{State: "awaiting_followup", SessionID: ptr(session)})
+				if applied || !errors.Is(err, ErrMissingClaimGeneration) {
+					t.Fatalf("generation-less follow-up park from a capability worker: applied=%t err=%v, want ErrMissingClaimGeneration", applied, err)
+				}
+				f.requirePlanningWallRowUnchanged(t, before)
+			})
+			t.Run(shape+"_legacy_worker", func(t *testing.T) {
+				f := newGateFix(t, 3)
+				before := f.wallFlight(t, shape)
+				f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1) // no CredentialSwitchV1
+				_, applied, err := f.svc.SetState(f.ctx, f.wkr, before.ID, StateRequest{State: "awaiting_followup", SessionID: ptr(session)})
+				if applied || err != nil {
+					t.Fatalf("generation-less follow-up park from a legacy worker: applied=%t err=%v, want a refusal with a nil error", applied, err)
+				}
+				f.requirePlanningWallRowUnchanged(t, before)
+			})
+		}
+	})
+
+	// Control: a pending owner stop keeps the generic refusal (applied=false, nil error), not
+	// stale_claim: the stop settles the run.
+	t.Run("stopped_followup_generic", func(t *testing.T) {
+		f := newGateFix(t, 3)
+		queued := f.wallFlight(t, "queued")
+		if _, err := f.submit(queued.ID, "stop", nil, SubmitInputOptions{}); err != nil {
+			t.Fatalf("owner stop on the queued interactive flight: %v", err)
+		}
+		before := f.planningWallRow(t, queued.ID)
+		if before.Status != "queued" || before.StopKind.String != "stopped" {
+			t.Fatalf("stop premise: status=%q stop_kind=%v, want queued/stopped", before.Status, before.StopKind)
+		}
+		row, applied, err := f.svc.SetState(f.ctx, f.wkr, queued.ID, StateRequest{State: "awaiting_followup", SessionID: ptr(session), ClaimGeneration: i64(2)})
+		if applied || err != nil {
+			t.Fatalf("follow-up park onto a stopped row: applied=%t err=%v, want the generic refusal (false, nil error)", applied, err)
+		}
+		if row.Status != "queued" {
+			t.Fatalf("answered status=%q, want queued", row.Status)
+		}
+		f.requirePlanningWallRowUnchanged(t, before)
+	})
+}
+
+// oldWorkerFailed is the failed report a shipped worker sends after the generic follow-up
+// refusal: the same body journalAndSendTerminal writes, stamped with the flight's generation.
+func oldWorkerFailed(gen int64, through *int64) StateRequest {
+	return StateRequest{
+		State:              "failed",
+		ClaimGeneration:    &gen,
+		FailureReason:      ptr("could not park the interactive task to await a follow-up (server reports paused)"),
+		FailOrigin:         ptr("agent_failure"),
+		MessagesThroughSeq: through,
+	}
+}
+
+// seedWallJournal models the old worker's snapshot row for a journaled terminal outcome: a
+// terminal_pending listing at the run's generation whose lease and last refresh are given in
+// seconds relative to now() (a negative lease is an expired lease).
+func (f *gateFix) seedWallJournal(t *testing.T, run store.Run, leaseSeconds, reportedSeconds float64) {
+	t.Helper()
+	f.exec(`UPDATE workers SET snapshot_register_nonce = $2, snapshot_epoch = 1 WHERE id = $1`, f.wkr.ID, "wall-journal-"+run.ID.String())
+	f.exec(`INSERT INTO worker_active_runs (worker_id, run_id, claim_generation, phase, terminal_pending, terminal_pending_until, snapshot_epoch, reported_at)
+	        VALUES ($1, $2, $3, 'running', true, now() + make_interval(secs => $4::float8), 1, now() + make_interval(secs => $5::float8))`,
+		f.wkr.ID, run.ID, run.ClaimGeneration, leaseSeconds, reportedSeconds)
+}
+
+func (f *gateFix) wallJournalRows(t *testing.T, id uuid.UUID) int {
+	t.Helper()
+	var n int
+	if err := f.pool.QueryRow(f.ctx, `SELECT count(*) FROM worker_active_runs WHERE run_id = $1`, id).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// seedWallCustody opens one custody hold at the run's generation, as the claim that started the
+// flight would have, and returns a reader of its row as JSON for byte-for-byte comparison.
+func (f *gateFix) seedWallCustody(t *testing.T, run store.Run) func() string {
+	t.Helper()
+	hold := uuid.New()
+	f.exec(`INSERT INTO recovery_custody_holds(id,user_id,repo_id,run_id,generation,state,original_worker_id,original_worker_identity,live_worker_id,live_run_id)
+	        VALUES($1,$2,$3,$4,$5,'open',$6,'wall-journal',$6,$4)`, hold, f.userID, f.repoID, run.ID, run.ClaimGeneration, f.wkr.ID)
+	read := func() string {
+		var row string
+		if err := f.pool.QueryRow(f.ctx, `SELECT row_to_json(h)::text FROM recovery_custody_holds h WHERE id = $1`, hold).Scan(&row); err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	return read
+}
+
+// retireWallJournal is the old worker's next heartbeat after it settled the journal: a full
+// replacement snapshot that lists nothing, which drops its worker_active_runs rows.
+func (f *gateFix) retireWallJournal(t *testing.T) {
+	t.Helper()
+	nonce := uuid.NewString()
+	f.exec(`UPDATE workers SET snapshot_register_nonce = $2, snapshot_epoch = 1 WHERE id = $1`, f.wkr.ID, nonce)
+	if _, err := f.svc.Heartbeat(f.ctx, f.wkr, nil, nil, &ActiveSnapshot{SnapshotEpoch: 2, RegisterNonce: nonce, Active: nil}); err != nil {
+		t.Fatalf("retirement Heartbeat: %v", err)
+	}
+}
+
+// requireOldFailedRefused sends the old worker's failed report twice and requires ErrStaleClaim
+// both times with the row byte-identical.
+func (f *gateFix) requireOldFailedRefused(t *testing.T, before store.Run) {
+	t.Helper()
+	for _, attempt := range []string{"first", "replay"} {
+		row, applied, err := f.svc.SetState(f.ctx, f.wkr, before.ID, oldWorkerFailed(before.ClaimGeneration, i64(0)))
+		if applied || !errors.Is(err, ErrStaleClaim) {
+			t.Fatalf("%s old failed report: applied=%t err=%v status=%q, want ErrStaleClaim", attempt, applied, err, row.Status)
+		}
+		f.requirePlanningWallRowUnchanged(t, before)
+	}
+}
+
+// Issue #5233: a journaled failed report from the interactive flight that was wall-parked (or
+// extended after the park) must not fail the run. It is answered stale_claim, so the old worker
+// retires its journal and the run becomes claimable at the next generation (owner criteria 1-3).
+func TestPlanningWallOldWorkerFailedReportLiveDB(t *testing.T) {
+	const hour = 3600.0
+
+	t.Run("refused_paused", func(t *testing.T) {
+		f := newGateFix(t, 3)
+		parked := f.wallFlight(t, "paused")
+		f.seedWallJournal(t, parked, hour, 0)
+		custody := f.seedWallCustody(t, parked)
+		held := custody()
+		f.requireOldFailedRefused(t, parked)
+		if custody() != held {
+			t.Fatal("the refused failed report changed custody")
+		}
+	})
+
+	t.Run("refused_queued_after_extend", func(t *testing.T) {
+		f := newGateFix(t, 3)
+		queued := f.wallFlight(t, "queued")
+		f.seedWallJournal(t, queued, hour, 0)
+		custody := f.seedWallCustody(t, queued)
+		held := custody()
+		f.requireOldFailedRefused(t, queued)
+		if got := f.planningWallRow(t, queued.ID); got.Status != "queued" || !got.PlanningWallGeneration.Valid || got.PlanningWallGeneration.Int64 != 2 {
+			t.Fatalf("row after the refusals: status=%q marker=%v, want queued at marker 2", got.Status, got.PlanningWallGeneration)
+		}
+		if custody() != held {
+			t.Fatal("the refused failed report changed custody")
+		}
+	})
+
+	// The worker-side limit_wait report that decides not to park fails the run through SetRunFailed
+	// too; the same opt-in keeps the owner-extended interactive row queued.
+	t.Run("limit_wait_no_park", func(t *testing.T) {
+		f := newGateFix(t, 3)
+		queued := f.wallFlight(t, "queued")
+		f.exec(`UPDATE runs SET wait_on_limit = false WHERE id = $1`, queued.ID)
+		before := f.planningWallRow(t, queued.ID)
+		if before.WaitOnLimit {
+			t.Fatal("premise: wait_on_limit must be false so the report decides not to park")
+		}
+		resets := time.Now().Add(2 * time.Hour).UnixMilli()
+		_, applied, err := f.svc.SetState(f.ctx, f.wkr, queued.ID, StateRequest{
+			State: "limit_wait", ClaimGeneration: i64(2), RateLimitType: ptr("seven_day"), LimitResetsAt: &resets,
+		})
+		if applied {
+			t.Fatalf("limit_wait non-park applied (err=%v), want the interactive wall-queued row left alone", err)
+		}
+		f.requirePlanningWallRowUnchanged(t, before)
+	})
+
+	t.Run("legacy_nil_generation_failed", func(t *testing.T) {
+		f := newGateFix(t, 3)
+		queued := f.wallFlight(t, "queued")
+		f.setCaps(capability.InputReceiptsV1, capability.GateRevisionV1) // no CredentialSwitchV1: legacy
+		_, applied, err := f.svc.SetState(f.ctx, f.wkr, queued.ID, StateRequest{
+			State: "failed", FailureReason: ptr("legacy failure"), FailOrigin: ptr("agent_failure"),
+		})
+		if applied || err != nil {
+			t.Fatalf("legacy generation-less failed: applied=%t err=%v, want a refusal with a nil error", applied, err)
+		}
+		f.requirePlanningWallRowUnchanged(t, queued)
+	})
+
+	// Path (a): the live old worker settles its journal (a stale_claim stop or a retirement), its
+	// next full-replacement snapshot drops the row, and the run is claimable at G+1.
+	for _, shape := range []string{"paused", "queued"} {
+		t.Run("reclaim_after_retire_"+shape, func(t *testing.T) {
+			f := newGateFix(t, 3)
+			row := f.wallFlight(t, shape)
+			f.seedWallJournal(t, row, hour, 0)
+			custody := f.seedWallCustody(t, row)
+			held := custody()
+			f.requireOldFailedRefused(t, row)
+			if shape == "paused" {
+				f.extendPlanningWall(t, row)
+			}
+			// Control: the journal's lease and fresh listing keep the run unclaimable (exclusion 1).
+			if claim, err := f.svc.Claim(f.ctx, f.wkr, nil); err != nil || claim != nil {
+				t.Fatalf("claim before the journal is retired: delivered=%t err=%v, want no claim", claim != nil, err)
+			}
+			f.retireWallJournal(t)
+			if n := f.wallJournalRows(t, row.ID); n != 0 {
+				t.Fatalf("retirement heartbeat left %d worker_active_runs rows, want 0", n)
+			}
+			claim := f.claimPlanningWall(t, row.ID, 3)
+			requirePlanningWallOffer(t, "claim after the old flight retired its journal", claim, "", true)
+			if got := f.planningWallRow(t, row.ID); got.Status == "failed" || got.ClaimGeneration != 3 {
+				t.Fatalf("row after the claim: status=%q generation=%d, want a live generation-3 claim", got.Status, got.ClaimGeneration)
+			}
+			if custody() != held {
+				t.Fatal("the generation-2 custody hold changed across the reclaim")
+			}
+		})
+	}
+
+	// Path (b): the old worker is gone with its journal left. The run waits for the terminal-pending
+	// lease to expire, then a live peer claims it at G+1.
+	for _, shape := range []string{"paused", "queued"} {
+		t.Run("reclaim_after_lease_expiry_"+shape, func(t *testing.T) {
+			f := newGateFix(t, 3)
+			row := f.wallFlight(t, shape)
+			// An unexpired lease on a listing whose own refresh is an hour old: only the lease holds the run.
+			f.seedWallJournal(t, row, hour, -hour)
+			custody := f.seedWallCustody(t, row)
+			held := custody()
+			f.requireOldFailedRefused(t, row)
+			if shape == "paused" {
+				f.extendPlanningWall(t, row)
+			}
+			f.staleWorker()
+			peer := f.planningWallFreshPeer(planningWallFreshCapableCaps(), 0)
+			if claim, err := f.svc.Claim(f.ctx, peer, nil); err != nil || claim != nil {
+				t.Fatalf("peer claim under an unexpired lease: delivered=%t err=%v, want no claim", claim != nil, err)
+			}
+			f.exec(`UPDATE worker_active_runs SET terminal_pending_until = now() - interval '1 second' WHERE run_id = $1`, row.ID)
+			claim, err := f.svc.Claim(f.ctx, peer, nil)
+			if err != nil || claim == nil || claim.RunID != row.ID.String() || claim.ClaimGeneration != 3 {
+				t.Fatalf("peer claim after the lease expired: claim=%+v err=%v, want run %s at generation 3", claim, err, row.ID)
+			}
+			if n := f.wallJournalRows(t, row.ID); n != 1 {
+				t.Fatalf("expired journal rows=%d, want the row left in place", n)
+			}
+			if custody() != held {
+				t.Fatal("the generation-2 custody hold changed across the reclaim")
+			}
+			claimed := f.planningWallRow(t, row.ID)
+			if claimed.Status == "failed" || claimed.ClaimGeneration != 3 {
+				t.Fatalf("row after the peer claim: status=%q generation=%d, want a live generation-3 claim", claimed.Status, claimed.ClaimGeneration)
+			}
+			// A generation-2 replay from the old worker no longer owns the run.
+			if _, applied, err := f.svc.SetState(f.ctx, f.wkr, row.ID, oldWorkerFailed(2, i64(0))); applied || !errors.Is(err, ErrRunNotOwned) {
+				t.Fatalf("generation-2 replay from the old worker: applied=%t err=%v, want ErrRunNotOwned", applied, err)
+			}
+			f.requirePlanningWallRowUnchanged(t, claimed)
+		})
+	}
+
+	// Controls: these pass on base and on the candidate alike.
+	t.Run("owner_stop_settles", func(t *testing.T) {
+		f := newGateFix(t, 3)
+		queued := f.wallFlight(t, "queued")
+		// The owner stamp is `stop` on the queued row after Extend (submit.go enqueues it with
+		// stop_kind='stopped'); the paused wall row refuses `stop`, and stopping before the park
+		// would not leave the flight in the shape under test.
+		if _, err := f.submit(queued.ID, "stop", nil, SubmitInputOptions{}); err != nil {
+			t.Fatalf("owner stop: %v", err)
+		}
+		stopped := f.planningWallRow(t, queued.ID)
+		if stopped.StopKind.String != "stopped" {
+			t.Fatalf("stop premise: stop_kind=%v, want stopped", stopped.StopKind)
+		}
+		row, applied, err := f.svc.SetState(f.ctx, f.wkr, queued.ID, oldWorkerFailed(2, i64(0)))
+		if errors.Is(err, ErrStaleClaim) {
+			t.Fatalf("a failed report onto an owner stop was answered stale_claim: the stop must settle the run")
+		}
+		if err != nil || !applied || row.Status != "cancelled" {
+			t.Fatalf("failed report onto an owner stop: applied=%t err=%v status=%q, want the stop to cancel the run", applied, err, row.Status)
+		}
+	})
+
+	t.Run("non_interactive_queued_unchanged", func(t *testing.T) {
+		f, parked := newPlanningWallFenceFixture(t, false)
+		f.extendPlanningWall(t, parked)
+		f.requirePlanningWallFenceRow(t, f.planningWallRow(t, parked.ID), "queued", 1, 1)
+		row, applied, err := f.svc.SetState(f.ctx, f.wkr, parked.ID, oldWorkerFailed(1, i64(0)))
+		if err != nil || !applied || row.Status != "failed" {
+			t.Fatalf("failed report onto a non-interactive wall-queued row: applied=%t err=%v status=%q, want the base outcome (failed)", applied, err, row.Status)
+		}
+		f2, parked2 := newPlanningWallFenceFixture(t, false)
+		f2.extendPlanningWall(t, parked2)
+		f2.exec(`UPDATE runs SET wait_on_limit = false WHERE id = $1`, parked2.ID)
+		resets := time.Now().Add(2 * time.Hour).UnixMilli()
+		row, applied, err = f2.svc.SetState(f2.ctx, f2.wkr, parked2.ID, StateRequest{
+			State: "limit_wait", ClaimGeneration: i64(1), RateLimitType: ptr("seven_day"), LimitResetsAt: &resets,
+		})
+		if err != nil || !applied || row.Status != "failed" || row.FailOrigin.String != "rate_limited" {
+			t.Fatalf("limit_wait non-park onto a non-interactive wall-queued row: applied=%t err=%v status=%q fail_origin=%v, want failed/rate_limited",
+				applied, err, row.Status, row.FailOrigin)
+		}
+	})
+
+	t.Run("non_interactive_task_queued_unchanged", func(t *testing.T) {
+		f, parked := newPlanningWallFenceFixture(t, false)
+		f.exec(`UPDATE runs SET kind='task', issue_iid=NULL, branch='uzi/ni-test', interactive=false,
+		        auto_approve=true, dispatched_at=now() WHERE id=$1`, parked.ID)
+		f.extendPlanningWall(t, f.planningWallRow(t, parked.ID))
+		row, applied, err := f.svc.SetState(f.ctx, f.wkr, parked.ID, oldWorkerFailed(1, i64(0)))
+		if err != nil || !applied || row.Status != "failed" {
+			t.Fatalf("failed report onto a non-interactive task wall-queued row: applied=%t err=%v status=%q, want the base outcome (failed)", applied, err, row.Status)
+		}
+		f2, parked2 := newPlanningWallFenceFixture(t, false)
+		f2.exec(`UPDATE runs SET kind='task', issue_iid=NULL, branch='uzi/ni-test', interactive=false,
+		        auto_approve=true, dispatched_at=now(), wait_on_limit=false WHERE id=$1`, parked2.ID)
+		f2.extendPlanningWall(t, f2.planningWallRow(t, parked2.ID))
+		resets := time.Now().Add(2 * time.Hour).UnixMilli()
+		row, applied, err = f2.svc.SetState(f2.ctx, f2.wkr, parked2.ID, StateRequest{
+			State: "limit_wait", ClaimGeneration: i64(1), RateLimitType: ptr("seven_day"), LimitResetsAt: &resets,
+		})
+		if err != nil || !applied || row.Status != "failed" || row.FailOrigin.String != "rate_limited" {
+			t.Fatalf("limit_wait non-park onto a non-interactive task wall-queued row: applied=%t err=%v status=%q fail_origin=%v, want failed/rate_limited",
+				applied, err, row.Status, row.FailOrigin)
+		}
+	})
+
+	t.Run("stamped_queued_limit_wait_unchanged", func(t *testing.T) {
+		f := newGateFix(t, 3)
+		queued := f.wallFlight(t, "queued")
+		if _, err := f.submit(queued.ID, "stop", nil, SubmitInputOptions{}); err != nil {
+			t.Fatalf("owner stop: %v", err)
+		}
+		f.exec(`UPDATE runs SET wait_on_limit = false WHERE id = $1`, queued.ID)
+		resets := time.Now().Add(2 * time.Hour).UnixMilli()
+		row, applied, err := f.svc.SetState(f.ctx, f.wkr, queued.ID, StateRequest{
+			State: "limit_wait", ClaimGeneration: i64(2), RateLimitType: ptr("seven_day"), LimitResetsAt: &resets,
+		})
+		if err != nil || !applied || row.Status != "failed" || row.FailOrigin.String != "rate_limited" {
+			t.Fatalf("limit_wait non-park onto a stopped interactive wall-queued row: applied=%t err=%v status=%q fail_origin=%v, want failed/rate_limited",
+				applied, err, row.Status, row.FailOrigin)
+		}
+	})
+
+	// The terminal message fence runs before the new refusal, so no transcript is discarded.
+	for _, shape := range []string{"paused", "queued"} {
+		t.Run("message_frontier_first_"+shape, func(t *testing.T) {
+			f := newGateFix(t, 3)
+			before := f.wallFlight(t, shape)
+			_, applied, err := f.svc.SetState(f.ctx, f.wkr, before.ID, oldWorkerFailed(2, i64(1)))
+			if applied || !errors.Is(err, ErrMessagesPending) {
+				t.Fatalf("failed report with an undrained message: applied=%t err=%v, want ErrMessagesPending", applied, err)
+			}
+			f.requirePlanningWallRowUnchanged(t, before)
+		})
+	}
+
+	t.Run("non_interactive_paused_unchanged", func(t *testing.T) {
+		f, parked := newPlanningWallFenceFixture(t, false)
+		_, applied, err := f.svc.SetState(f.ctx, f.wkr, parked.ID, oldWorkerFailed(1, i64(0)))
+		if applied || err != nil {
+			t.Fatalf("failed report onto a non-interactive wall park: applied=%t err=%v, want the base refusal (false, nil error)", applied, err)
+		}
+		f.requirePlanningWallRowUnchanged(t, parked)
+		f.exec(`UPDATE runs SET wait_on_limit = false WHERE id = $1`, parked.ID)
+		unchanged := f.planningWallRow(t, parked.ID)
+		resets := time.Now().Add(2 * time.Hour).UnixMilli()
+		if _, applied, _ := f.svc.SetState(f.ctx, f.wkr, parked.ID, StateRequest{
+			State: "limit_wait", ClaimGeneration: i64(1), RateLimitType: ptr("seven_day"), LimitResetsAt: &resets,
+		}); applied {
+			t.Fatal("limit_wait non-park applied onto a wall-parked row")
+		}
+		f.requirePlanningWallRowUnchanged(t, unchanged)
 	})
 }

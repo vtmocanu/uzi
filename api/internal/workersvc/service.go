@@ -5137,6 +5137,11 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		if req.ClaimGeneration != nil && (owned.ClaimGeneration != *req.ClaimGeneration || owned.ClaimReleasedAt.Valid) {
 			return owned, false, ErrStaleClaim
 		}
+		// Issue #5233: the wall-parked interactive flight's own follow-up park is a stale claim,
+		// so a shipped worker stops quietly instead of taking its generic failure path.
+		if wallParkedFollowupStale(owned, req) {
+			return owned, false, ErrStaleClaim
+		}
 		return owned, false, nil
 	}
 	// Issue #4479: a superseded or released followup_finalize flight is told stale_claim, never a
@@ -5471,6 +5476,11 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			return locked, false, ErrStaleClaim
 		}
 		if ownerHoldRefusesReport(locked, req) {
+			// Issue #5233: the same stale_claim answer as the unlocked pre-check, for a flight whose
+			// own wall-park report committed between the two reads.
+			if wallParkedFollowupStale(locked, req) {
+				return locked, false, ErrStaleClaim
+			}
 			return locked, false, nil
 		}
 		if locked.Status == "paused" && locked.HoldReason.String == IterationBudgetExhausted {
@@ -6240,6 +6250,13 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		if ferr := s.terminalMessageFence(ctx, q, runID, owned, req); ferr != nil {
 			return owned, false, ferr
 		}
+		// Issue #5233: an ordinary failed report from the interactive flight that is wall-parked
+		// or queued at its planning-wall marker (a journal an older worker wrote after a generic
+		// follow-up refusal) is a stale claim: it must not end an owner-extended run. A stop kind
+		// is exempt and reaches the switch below. Nothing is written.
+		if wallParkedFlightFailure(owned, req) {
+			return owned, false, ErrStaleClaim
+		}
 		// PRD #634 follow-up: a scope-directed run that terminates abnormally (failed/cancelled/
 		// stopped/plan-rejected) never applied the scope cap, so settle its pending audit row
 		// 'declined' — otherwise `run inputs`/the web card render it "active" for a terminal run.
@@ -6351,6 +6368,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 				// Issue #4838: a late same-generation failed report must not end a
 				// publication_forge_auth_rejected hold; the statement matches no row under the fence.
 				RefusePublicationAuthHold: pgtype.Bool{Bool: true, Valid: true},
+				// Issue #5233: nor may it end an interactive task that the owner's Extend left
+				// queued at its planning-wall marker (the paused shape is refused in SQL).
+				RefusePlanningWallQueued: pgtype.Bool{Bool: true, Valid: true},
 			})
 			// #5157: an issues-mode prompt run whose diff could not be computed stops before
 			// push/MR, so its run summary would otherwise be lost (SetRunFailed writes no

@@ -442,7 +442,7 @@ func TestProviderHoldNeverFailedByLateReportLiveDB(t *testing.T) {
 
 // TestProviderHoldAwaitingGuardLiveDB (R3): a late same-generation awaiting_input / awaiting_followup
 // write cannot turn the provider hold into a question park. A budget_exhausted wall park refuses a
-// late awaiting_input too (issue #5155) and still takes awaiting_followup.
+// late awaiting_input too (issue #5155) and, since issue #5233, a late awaiting_followup too.
 func TestProviderHoldAwaitingGuardLiveDB(t *testing.T) {
 	e := setupInterlockLiveDB(t)
 	svc, clock := e.providerParkService(t, ppBound)
@@ -469,8 +469,11 @@ func TestProviderHoldAwaitingGuardLiveDB(t *testing.T) {
 	if r := e.ppRun(t, wall); r.status != "paused" || r.holdReason.String != "budget_exhausted" {
 		t.Fatalf("wall park changed: status=%q hold=%v", r.status, r.holdReason)
 	}
-	if n, err := e.q.SetRunAwaitingFollowup(e.ctx, store.SetRunAwaitingFollowupParams{ID: wall, WorkerID: wid}); err != nil || n != 1 {
-		t.Fatalf("control: SetRunAwaitingFollowup on a budget_exhausted park: rows=%d err=%v, want 1", n, err)
+	if n, err := e.q.SetRunAwaitingFollowup(e.ctx, store.SetRunAwaitingFollowupParams{ID: wall, WorkerID: wid}); err != nil || n != 0 {
+		t.Fatalf("SetRunAwaitingFollowup on a budget_exhausted park: rows=%d err=%v, want 0 (issue #5233)", n, err)
+	}
+	if r := e.ppRun(t, wall); r.status != "paused" || r.holdReason.String != "budget_exhausted" {
+		t.Fatalf("wall park changed by a follow-up park write: status=%q hold=%v", r.status, r.holdReason)
 	}
 }
 
