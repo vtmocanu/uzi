@@ -111,18 +111,32 @@ LINES=()
 declare -A SEEN=()
 
 query() {
-  local filter=$1 out rc=0 line
-  out=$(timeout -k 5 "$secs" docker ps -a --no-trunc --filter "$filter" --format '{{.ID}} {{.Names}}' 2>/dev/null) || rc=$?
-  ((rc == 0)) || fail "docker ps failed or timed out"
-  if [[ -n $out ]]; then
-    while IFS= read -r line; do
-      [[ $line =~ $line_re ]] || fail "malformed docker ps output"
-      if [[ -z ${SEEN[$line]+x} ]]; then
-        SEEN[$line]=1
-        LINES+=("$line")
-      fi
-    done <<<"$out"
-  fi
+  local filter=$1 raw rc out line
+  local -a rows=()
+  # The raw output keeps its record boundaries: command substitution would strip trailing newlines (so a blank-only
+  # reply would read as "nothing remains") and drop NUL bytes, so NULs become newlines here (a malformed row) and
+  # the exit status travels after a final sentinel newline, past anything docker printed.
+  raw=$(
+    trap - ERR
+    set +e -o pipefail
+    timeout -k 5 "$secs" docker ps -a --no-trunc --filter "$filter" --format '{{.ID}} {{.Names}}' 2>/dev/null | tr '\0' '\n'
+    printf '\n%s' "$?"
+  )
+  rc=${raw##*$'\n'}
+  out=${raw%$'\n'*}
+  [[ $rc == 0 ]] || fail "docker ps failed or timed out"
+  # Empty output means no container. Otherwise one trailing newline ends the last row; every row, including any
+  # blank one left by an extra newline, must be "<64 lowercase hex> <name>".
+  [[ -z $out ]] && return 0
+  out=${out%$'\n'}
+  mapfile -t rows <<<"$out"
+  for line in "${rows[@]}"; do
+    [[ $line =~ $line_re ]] || fail "malformed docker ps output"
+    if [[ -z ${SEEN[$line]+x} ]]; then
+      SEEN[$line]=1
+      LINES+=("$line")
+    fi
+  done
 }
 
 run_queries() {

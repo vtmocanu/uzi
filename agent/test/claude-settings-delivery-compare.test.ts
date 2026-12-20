@@ -42,6 +42,9 @@ describe("classifySettingsTransport", () => {
       ["split --settings with no value", ["--output-format", "stream-json", "--settings"]],
       ["split --initialize-fields with no value", ["--initialize-fields"]],
       ["settings value consumed as the value, not as a flag", ["--settings", "--initialize-fields=settings"]],
+      ["argv with a repeated --initialize-fields naming other fields", ["--settings", SETTINGS_JSON, "--initialize-fields=hooks", "--initialize-fields=agents"]],
+      ["argv with a split --initialize-fields followed by an option", ["--settings", SETTINGS_JSON, "--initialize-fields", "--await-initialize"]],
+      ["split --initialize-fields followed by an option", ["--initialize-fields", "--settings=x"]],
     ];
     for (const [name, args] of cases) assert.equal(classifySettingsTransport(args), "mismatch", name);
   });
@@ -82,6 +85,9 @@ interface FakeSpec {
   /** After the frames: hang until the abort controller fires, instead of ending the stream. */
   hang?: boolean;
   returnStalls?: boolean;
+  returnRejects?: boolean;
+  /** During return(), attempt a CLI launch through the wrapped spawn (a launch racing the teardown). */
+  spawnOnReturn?: boolean;
 }
 
 function initFrame(over: Record<string, unknown> = {}): Record<string, unknown> {
@@ -92,6 +98,9 @@ function harness(spec: FakeSpec, mutate: Partial<RunArmDeps> = {}) {
   const calls: string[] = [];
   const received: SpawnOptions[] = [];
   const passed: SpawnOptions[] = [];
+  /** Each spawn's args, copied before the wrapped callback ran: an in-place mutation shows up against these. */
+  const snapshots: string[][] = [];
+  const refused: unknown[] = [];
   const abort = new AbortController();
   abort.signal.addEventListener("abort", () => calls.push("abort"));
   const base = (o: SpawnOptions): SpawnedProcess => {
@@ -110,6 +119,7 @@ function harness(spec: FakeSpec, mutate: Partial<RunArmDeps> = {}) {
           for (const s of spec.spawns ?? []) {
             const o: SpawnOptions = { command: "claude", args: s.args, env: {}, signal: new AbortController().signal };
             passed.push(o);
+            snapshots.push([...o.args]);
             options.spawnClaudeCodeProcess!(o);
           }
           if (spec.delayMs) await new Promise((resolve) => setTimeout(resolve, spec.delayMs));
@@ -121,7 +131,12 @@ function harness(spec: FakeSpec, mutate: Partial<RunArmDeps> = {}) {
       },
       async return(): Promise<IteratorResult<unknown>> {
         calls.push("return");
+        if (spec.spawnOnReturn) {
+          try { options.spawnClaudeCodeProcess!({ command: "claude", args: [...ARGV_ARGS], env: {}, signal: new AbortController().signal }); }
+          catch (err) { refused.push(err); }
+        }
         if (spec.returnStalls) await new Promise<never>(() => {});
+        if (spec.returnRejects) throw new Error("iterator teardown failed");
         return { done: true, value: undefined };
       },
     };
@@ -134,7 +149,7 @@ function harness(spec: FakeSpec, mutate: Partial<RunArmDeps> = {}) {
     present: () => !killed,
     abort, deadlineAt: Date.now() + 5000, cleanupBudgetMs: 150, pollIntervalMs: 5, ...mutate,
   };
-  return { deps, calls, received, passed, abort, run: () => runArm(deps) };
+  return { deps, calls, received, passed, snapshots, refused, abort, run: () => runArm(deps) };
 }
 
 const ONE_SPAWN = [{ args: ARGV_ARGS, pid: 4242 }];
@@ -147,7 +162,8 @@ describe("runArm", () => {
     assert.equal(h.received.length, 1);
     assert.equal(h.received[0], h.passed[0]);
     assert.equal(h.received[0]!.args, h.passed[0]!.args);
-    assert.deepEqual(h.received[0]!.args, ARGV_ARGS);
+    // Against a copy taken before the callback ran, so an in-place edit of the shared array cannot pass.
+    assert.deepEqual(h.received[0]!.args, h.snapshots[0]);
   });
 
   it("accepts the production surface over argv, then tears down in order", async () => {
@@ -178,6 +194,9 @@ describe("runArm", () => {
   it("treats an init that arrives after the deadline as a timeout", async () => {
     const h = harness({ spawns: ONE_SPAWN, frames: [initFrame()] }, { deadlineAt: Date.now() - 1 });
     assert.deepEqual(await h.run(), { ok: false, reason: "timeout" });
+    // A deadline that passed during setup starts no session and launches nothing.
+    assert.equal(h.received.length, 0);
+    assert.ok(!h.calls.includes("spawn"));
     const late = harness({ spawns: ONE_SPAWN, frames: [initFrame()], delayMs: 60 }, { deadlineAt: Date.now() + 20 });
     assert.deepEqual(await late.run(), { ok: false, reason: "timeout" });
   });
@@ -187,6 +206,20 @@ describe("runArm", () => {
     assert.deepEqual(await h.run(), { ok: false, reason: "cleanup_unconfirmed" });
     const from = h.calls.indexOf("abort");
     assert.ok(from >= 0 && h.calls.indexOf("kill:4242") > from && h.calls.indexOf("return") > h.calls.indexOf("kill:4242"), h.calls.join(","));
+  });
+
+  it("reports cleanup_unconfirmed when the iterator return rejects, even after an accepted init", async () => {
+    const h = harness({ spawns: ONE_SPAWN, frames: [initFrame()], returnRejects: true });
+    assert.deepEqual(await h.run(), { ok: false, reason: "cleanup_unconfirmed" });
+    assert.ok(h.calls.includes("kill:4242"));
+  });
+
+  it("refuses a first CLI launch attempted during teardown, so nothing escapes the cleanup", async () => {
+    const h = harness({ hang: true, spawnOnReturn: true }, { deadlineAt: Date.now() + 30 });
+    assert.deepEqual(await h.run(), { ok: false, reason: "timeout" });
+    assert.equal(h.refused.length, 1, "the launch attempt reached the wrapped spawn and was refused");
+    assert.equal(h.received.length, 0, "nothing was forwarded to the base spawn");
+    assert.ok(!h.calls.includes("spawn"));
   });
 
   it("reports cleanup_unconfirmed while the group survives the abort and the kill", async () => {

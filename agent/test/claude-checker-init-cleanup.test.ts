@@ -331,6 +331,14 @@ describe("claude-checker-init-cleanup: malformed docker output", () => {
     ["a double space separator", (p) => `${ID}  ${p.name}\n`],
     ["a tab separator", (p) => `${ID}\t${p.name}\n`],
     ["whitespace only", () => " \n"],
+    // Raw record boundaries are kept: command substitution would strip these trailing newlines and drop the NULs.
+    ["a blank-only reply", () => "\n"],
+    ["a reply of several blank lines", () => "\n\n\n"],
+    ["a matching row followed by a blank line", (p) => `${pair(p)}\n`],
+    ["a NUL inside the row", (p) => `${ID}\0 ${p.name}\n`],
+    ["a NUL that would join two fields", (p) => `${ID}\0${p.name}\n`],
+    ["a NUL after the matching row", (p) => `${pair(p)}\0`],
+    ["a NUL-only reply", () => "\0"],
   ];
   for (const [label, build] of cases) {
     it(`fails on ${label} in the name query`, () => {
@@ -461,6 +469,12 @@ describe("claude-checker-init-cleanup: failures after the removal", () => {
     const out = runScript(p, [{ stdout: pair(p) }, {}, {}, { hang: true }]);
     assertFailed(out, p, [nameQuery(p), idQuery(), removal(), nameQuery(p)]);
     assert.ok(out.elapsedMs < 15_000, `took ${out.elapsedMs} ms`);
+  });
+
+  it("keeps the dir when the re-query returns a blank-only reply", () => {
+    const p = makeProbe();
+    const out = runScript(p, [{ stdout: pair(p) }, {}, {}, { stdout: "\n" }]);
+    assertFailed(out, p, [nameQuery(p), idQuery(), removal(), nameQuery(p)]);
   });
 
   it("keeps the dir when the re-query returns malformed output", () => {

@@ -3,7 +3,8 @@
 // that, and only that, into the verdict.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import path from "node:path";
 import {
@@ -40,9 +41,12 @@ describe("the expected sequence", () => {
     assert.deepEqual([...SCHEMA_NAMES], ["none", "plan", "code", "grade"]);
     assert.deepEqual([...CONTROLS], ["production", "plugin-authoring", "verbs"]);
     assert.deepEqual(REMOVED_BUILTIN, { production: undefined, "plugin-authoring": "cc-plugin-plugin-authoring@builtin", verbs: "cc-plugin-verbs@builtin" });
-    assert.deepEqual(MATRIX.slice(0, 4), [
-      { schema: "none", control: "production" }, { schema: "none", control: "plugin-authoring" },
-      { schema: "none", control: "verbs" }, { schema: "plan", control: "production" }]);
+    // The complete ordered matrix, written out independently of how MATRIX is built.
+    assert.deepEqual(MATRIX, ["none", "plan", "code", "grade"].flatMap((schema) =>
+      [{ schema, control: "production" }, { schema, control: "plugin-authoring" }, { schema, control: "verbs" }]));
+    assert.equal(MATRIX.length, 12);
+    assert.deepEqual(expectedSequence("original", VERSIONS).at(-1), { probe: "ok", legs: 12, cliVersion: VERSIONS.cliVersion, sdkPackageVersion: VERSIONS.sdkVersion });
+    assert.deepEqual(expectedSequence("compare", VERSIONS).at(-1), { probe: "compare-ok", arms: 24, pairs: 12, cliVersion: VERSIONS.cliVersion, sdkPackageVersion: VERSIONS.sdkVersion });
   });
 
   it("derives every count from the matrix: legs plus a terminal, or two arms and a pair per cell plus a terminal", () => {
@@ -234,6 +238,18 @@ describe("the plain-node entry", () => {
     }
     // Nothing was launched, so nothing (not even a tsx cache) was written under the relative TMPDIR.
     assert.equal(existsSync(path.join(AGENT_DIR, relative)), false);
+  });
+
+  it("keeps stderr empty when the reader has already closed stdout", async () => {
+    const child = spawn(process.execPath, ["test/claude-checker-init.probe.ts", "relative/cli", "1.2.3", "4.5.6"], {
+      cwd: AGENT_DIR, env: { PATH: process.env.PATH ?? "" }, stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout!.destroy();
+    let stderr = "";
+    child.stderr!.on("data", (chunk: Buffer) => { stderr += chunk.toString(); });
+    const [code] = await once(child, "close") as [number | null];
+    assert.equal(stderr, "");
+    assert.equal(code, 1);
   });
 
   it("runs under plain node and rejects bad arguments before spawning anything", () => {

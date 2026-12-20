@@ -348,6 +348,8 @@ async function main(): Promise<void> {
   } catch {
     result = { lines: [failLine("child_failed")], exitCode: 1 };
   }
+  // A reader that closed the pipe early must not surface a raw EPIPE stack on stderr: any stdout error ends the run with exit 1.
+  process.stdout.on("error", () => process.exit(1));
   process.stdout.write(result.lines.map((line) => `${line}\n`).join(""), () => process.exit(result.exitCode));
 }
 

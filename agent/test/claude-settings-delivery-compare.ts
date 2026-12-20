@@ -10,12 +10,17 @@ import type { Counts, FailReason, Mode } from "./claude-checker-init.probe.js";
 
 export type Transport = Mode | "mismatch";
 
-/** `--flag value` (split) and `--flag=value`; undefined entries mean the split form had no value. */
+/** `--flag value` (split) and `--flag=value`; undefined entries mean the split form had no value (or was followed by an option). */
 function flagValues(args: readonly string[], flag: string): Array<string | undefined> {
   const values: Array<string | undefined> = [];
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
-    if (arg === flag) values.push(i + 1 < args.length ? args[++i] : undefined);
+    if (arg === flag) {
+      // The SDK writes a split value only when it does not start with "-", so a following option is never a value here.
+      const next = args[i + 1];
+      if (next === undefined || next.startsWith("-")) values.push(undefined);
+      else { values.push(next); i++; }
+    }
     else if (arg.startsWith(`${flag}=`)) values.push(arg.slice(flag.length + 1));
   }
   return values;
@@ -29,8 +34,8 @@ function isJsonObject(text: string): boolean {
 }
 
 /**
- * How the CLI was told its settings. argv: exactly one --settings whose value is a JSON object and no --initialize-fields
- * list naming `settings`. initialize: exactly one --initialize-fields whose list names `settings` exactly once and no
+ * How the CLI was told its settings. argv: exactly one --settings whose value is a JSON object, at most one --initialize-fields,
+ * and no list naming `settings`. initialize: exactly one --initialize-fields whose list names `settings` exactly once and no
  * --settings. Anything else (duplicates, both, neither, a bare --await-initialize, a flag missing its value) is a mismatch.
  */
 export function classifySettingsTransport(args: readonly string[]): Transport {
@@ -39,7 +44,7 @@ export function classifySettingsTransport(args: readonly string[]): Transport {
   if (settings.includes(undefined) || fields.includes(undefined)) return "mismatch";
   const lists = (fields as string[]).map((value) => value.split(","));
   const namesSettings = lists.map((list) => list.filter((field) => field === "settings").length);
-  if (settings.length === 1 && namesSettings.every((n) => n === 0)) return isJsonObject(settings[0]!) ? "argv" : "mismatch";
+  if (settings.length === 1 && lists.length <= 1 && namesSettings.every((n) => n === 0)) return isJsonObject(settings[0]!) ? "argv" : "mismatch";
   if (settings.length === 0 && lists.length === 1 && namesSettings[0] === 1) return "initialize";
   return "mismatch";
 }
@@ -119,6 +124,7 @@ export async function runArm(deps: RunArmDeps): Promise<ArmResult> {
     release();
   };
   let spawns = 0;
+  let closed = false;
   let pid: number | undefined;
   let transport: Transport | undefined;
   const base = deps.options.spawnClaudeCodeProcess;
@@ -126,6 +132,12 @@ export async function runArm(deps: RunArmDeps): Promise<ArmResult> {
     ...deps.options,
     abortController: deps.abort,
     spawnClaudeCodeProcess: (o: SpawnOptions): SpawnedProcess => {
+      // Nothing is launched once the arm's deadline has passed or its teardown has begun: a launch that late would
+      // start a process group the teardown has already stopped looking for.
+      if (closed || Date.now() >= deps.deadlineAt) {
+        fail(closed ? "spawn_unexpected" : "timeout");
+        throw new Error("a Claude CLI spawn after the arm's deadline or teardown was refused");
+      }
       spawns++;
       if (spawns > 1) {
         fail("spawn_unexpected");
@@ -162,6 +174,7 @@ export async function runArm(deps: RunArmDeps): Promise<ArmResult> {
     const end = Date.now() + (deps.cleanupBudgetMs ?? 5000);
     const poll = deps.pollIntervalMs ?? 25;
     let confirmed = true;
+    closed = true;
     try { deps.abort.abort(); } catch { /* an abort listener threw; teardown continues */ }
     if (pid !== undefined) {
       try { deps.kill(pid); } catch { /* the presence poll decides */ }
@@ -174,7 +187,8 @@ export async function runArm(deps: RunArmDeps): Promise<ArmResult> {
       }
     }
     if (iterator?.return) {
-      const returned = Promise.resolve().then(() => iterator!.return!()).then(() => true, () => true);
+      // A rejected return is not a confirmed teardown, any more than a stalled one.
+      const returned = Promise.resolve().then(() => iterator!.return!()).then(() => true, () => false);
       let timer: ReturnType<typeof setTimeout> | undefined;
       const budget = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, end - Date.now())); });
       if (!(await Promise.race([returned, budget]))) confirmed = false;
@@ -190,7 +204,9 @@ export async function runArm(deps: RunArmDeps): Promise<ArmResult> {
   });
   let result: ArmSuccess | undefined;
   try {
-    try {
+    // An arm whose deadline passed during setup never starts a session.
+    if (Date.now() >= deps.deadlineAt) fail("timeout");
+    else try {
       iterator = deps.query({ prompt: deps.prompt ?? promptStream('Return {"findings":[]}'), options })[Symbol.asyncIterator]();
     } catch { fail("init_missing"); }
     while (iterator && !failure) {
