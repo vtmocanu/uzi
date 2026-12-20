@@ -7,8 +7,10 @@ import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import path from "node:path";
+import { Writable } from "node:stream";
 import {
   CONTROLS, MATRIX, REMOVED_BUILTIN, SCHEMA_NAMES, expectedSequence, parseProbeArgs, serializeRecord, supervise, validateRecord,
+  writeReport,
 } from "./claude-checker-init.probe.js";
 import type { FailReason, ProbeRecord, RunMode, SuperviseResult } from "./claude-checker-init.probe.js";
 import { countsFor, fullLines } from "./fixtures/checker-init-supervisor/sequence.js";
@@ -250,6 +252,24 @@ describe("the plain-node entry", () => {
     const [code] = await once(child, "close") as [number | null];
     assert.equal(stderr, "");
     assert.equal(code, 1);
+  });
+
+  it("exits 1 when a passing report cannot be written, and with the verdict's code once it is", async () => {
+    const ok: SuperviseResult = { lines: ['{"probe":"ok"}'], exitCode: 0 };
+    const exits = async (stream: Writable): Promise<number[]> => {
+      const codes: number[] = [];
+      writeReport(ok, stream, (code) => { codes.push(code); });
+      await new Promise((resolve) => setImmediate(resolve));
+      return codes;
+    };
+    const lost = new Writable({
+      write(_chunk, _enc, cb) { cb(Object.assign(new Error("write EPIPE"), { code: "EPIPE" })); },
+    });
+    assert.equal((await exits(lost))[0], 1);
+    let written = "";
+    const kept = new Writable({ write(chunk: Buffer, _enc, cb) { written += chunk.toString(); cb(); } });
+    assert.deepEqual(await exits(kept), [0]);
+    assert.equal(written, '{"probe":"ok"}\n');
   });
 
   it("runs under plain node and rejects bad arguments before spawning anything", () => {

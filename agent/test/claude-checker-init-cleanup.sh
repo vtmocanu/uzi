@@ -29,7 +29,8 @@
 #      a failure by itself, it only forbids removing a remaining container.
 #   2. Query `docker ps -a --no-trunc` by anchored name and, only with a valid
 #      recorded ID, by id. Every query must exit 0 within the timeout and every
-#      output line must be "<64 lowercase hex> <name>" with one space.
+#      output line must be "<64 lowercase hex> <name>" with one space. A reply
+#      over 64 KiB fails, and a NUL byte reads as '?', so it never passes.
 #      Anything else fails. The remaining set is the distinct union of lines.
 #   3. Nothing remains: chmod the tree writable (the CLI leaves
 #      .uzi-claude-config read-only), remove <T>, exit 0.

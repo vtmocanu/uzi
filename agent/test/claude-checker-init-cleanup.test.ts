@@ -347,6 +347,7 @@ describe("claude-checker-init-cleanup: malformed docker output", () => {
       const p = makeProbe();
       const out = runScript(p, [{ stdout: build(p) }]);
       assertFailed(out, p, [nameQuery(p)]);
+      if (label.startsWith("an oversized")) assert.equal(out.stderr, "claude-checker-init-cleanup: docker ps output too large\n");
     });
   }
 

@@ -348,10 +348,14 @@ async function main(): Promise<void> {
   } catch {
     result = { lines: [failLine("child_failed")], exitCode: 1 };
   }
-  // A report that could not be written is a failed run: the write callback sees the error (EPIPE from a reader that closed
-  // early) before any 'error' event, so it decides the exit code there, and the listener keeps a later error off stderr.
-  process.stdout.on("error", () => process.exit(1));
-  process.stdout.write(result.lines.map((line) => `${line}\n`).join(""), (err) => process.exit(err ? 1 : result.exitCode));
+  writeReport(result, process.stdout, (code) => process.exit(code));
+}
+
+// A report that could not be written is a failed run: the write callback sees the error (EPIPE from a reader that closed
+// early) before any 'error' event, so it decides the exit code there, and the listener keeps a later error off stderr.
+export function writeReport(result: SuperviseResult, stream: NodeJS.WritableStream, exit: (code: number) => void): void {
+  stream.on("error", () => exit(1));
+  stream.write(result.lines.map((line) => `${line}\n`).join(""), (err) => exit(err ? 1 : result.exitCode));
 }
 
 if (import.meta.main) await main();
