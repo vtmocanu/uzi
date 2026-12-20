@@ -15,6 +15,7 @@ import { dependencyWaitQuestion, dependencyWaitAnswer, dependencyWaitProgress, s
 import assert from "node:assert/strict";
 import { commitDependencySlice, exerciseDependencyWaitRunner, exerciseExpiredWallRunner } from "./dependency-wait-runner-fixture.js";
 import { PassThrough } from "node:stream";
+import { setTimeout as realDelay } from "node:timers/promises";
 import { createHash, randomUUID } from "node:crypto";
 import { getEventListeners } from "node:events";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -25214,10 +25215,48 @@ describe("M3 Codex bounded park controls", () => {
 
 // M1 uses bounded readiness and selective native delivery; unrelated idle watchdogs do not fire.
 describe("Codex overflow scheduling M1", () => {
-  async function ready(predicate: () => boolean) {
-    for (let i = 0; i < 1000 && !predicate(); i++) await tick();
-    assert.ok(predicate(), "M1 rig reached requested public seam");
+  const M1_READY_BUDGET_MS = 30_000;
+  // Polled once per setImmediate turn. Exits are: the predicate holding, run settlement (rethrowing its
+  // outcome, since a settled run cannot reach a later seam), and an hrtime deadline that overflowClock
+  // never replaces (it fakes only timers, Date.now and performance.now), so the bound is real time, not a
+  // turn count (#3740). Advances no fake timer.
+  async function ready(predicate: () => boolean, running: Promise<unknown>, opts: { budgetMs?: number } = {}) {
+    const deadline = process.hrtime.bigint() + BigInt(opts.budgetMs ?? M1_READY_BUDGET_MS) * 1_000_000n;
+    let settled: { ok: true } | { ok: false; e: unknown } | undefined;
+    running.then(() => { settled = { ok: true }; }, e => { settled = { ok: false, e }; });
+    for (;;) {
+      await tick();
+      if (settled) {
+        if (!settled.ok) throw settled.e;
+        throw new Error("M1 rig run settled before requested public seam");
+      }
+      if (process.hrtime.bigint() >= deadline) assert.fail("M1 rig reached requested public seam");
+      if (predicate()) break;
+    }
     await drain();
+  }
+  // Resolves true only when every promise settled within the real-time bound.
+  async function joinBounded(promises: Promise<unknown>[], ms = 5_000): Promise<boolean> {
+    const c = new AbortController();
+    try {
+      return await Promise.race([Promise.allSettled(promises).then(() => true), realDelay(ms, false, { signal: c.signal })]);
+    } finally { c.abort(); }
+  }
+  // A predicate wrapper that records whether a 10 s real-time escape hatch ever fired.
+  // release() makes the predicate hold at once, so cleanup can end a still-polling ready().
+  function bounded(p: () => boolean) {
+    const escapeAt = process.hrtime.bigint() + 10_000n * 1_000_000n;
+    let escaped = false;
+    let released = false;
+    return {
+      predicate: () => {
+        if (released) return true;
+        if (process.hrtime.bigint() >= escapeAt) { escaped = true; return true; }
+        return p();
+      },
+      escaped: () => escaped,
+      release: () => { released = true; },
+    };
   }
   for (const mode of ["initial", "resumed", "ACK"] as const) it(`Codex oversized ${mode} wall rearms then parks`, async t => {
     const clock = overflowClock(t);
@@ -25231,8 +25270,9 @@ describe("Codex overflow scheduling M1", () => {
       parkForWall: async () => { parks++; return "parked"; },
     });
     const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx);
+    let failed = false;
     try {
-      await ready(() => rig.transport.turnStartCount === 1);
+      await ready(() => rig.transport.turnStartCount === 1, running);
       clock.move(1); clock.deliver(); await drain();
       assert.equal(parks, 0, "no 1ms overflow park");
       clock.assertSafe();
@@ -25246,10 +25286,14 @@ describe("Codex overflow scheduling M1", () => {
       assert.ok(result.walled);
       assert.equal(parks, 1);
       clock.assertSafe();
+    } catch (e) {
+      failed = true;
+      throw e;
     } finally {
       // A failed assertion must still drain the public run.
       rig.transport.push(signalDone()).push(turnCompleted());
-      await running.catch(() => undefined);
+      const joined = await joinBounded([running]);
+      if (!failed) assert.ok(joined, "M1 rig run did not settle after cleanup");
     }
   });
 
@@ -25265,8 +25309,9 @@ describe("Codex overflow scheduling M1", () => {
         parkForWall: async () => { parks++; return "parked"; },
       });
       const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx);
+      let failed = false;
       try {
-        await ready(() => rig.transport.turnStartCount === 1);
+        await ready(() => rig.transport.turnStartCount === 1, running);
         clock.move(NATIVE_LIMIT); clock.deliver(d => d >= NATIVE_LIMIT); await drain();
         assert.ok(clock.pending().some(r => r.delay === REPRO_DELAY - NATIVE_LIMIT), "second chunk is live");
         if (mode === "cancel") {
@@ -25282,10 +25327,14 @@ describe("Codex overflow scheduling M1", () => {
         assert.equal(abortCalls.mock.callCount(), 0, "old remainder cannot abort after cleanup");
         assert.equal(parks, 0, "cancel or finish cannot become a stale wall park");
         clock.assertSafe();
+      } catch (e) {
+        failed = true;
+        throw e;
       } finally {
         controller.abort();
         rig.transport.push(signalDone()).push(turnCompleted());
-        await running.catch(() => undefined);
+        const joined = await joinBounded([running]);
+        if (!failed) assert.ok(joined, "M1 rig run did not settle after cleanup");
       }
     },
   );
@@ -25305,11 +25354,13 @@ describe("Codex overflow scheduling M1", () => {
     } };
     rig.transport.push(threadStarted());
     const executor = makeExecutor(rig, bindingOf(SUBSCRIPTION));
-    const running = executor.run(makeCtx({ signal: controller.signal, planApproved: false, approvedPlan: undefined }).ctx).catch(() => undefined);
+    const run = executor.run(makeCtx({ signal: controller.signal, planApproved: false, approvedPlan: undefined }).ctx);
+    const running = run.catch(() => undefined);
     let returned = false;
     let capture: ReturnType<typeof executor.settleForCredentialFreeCapture> | undefined;
+    let failed = false;
     try {
-      await ready(() => invoked);
+      await ready(() => invoked, run);
       capture = executor.settleForCredentialFreeCapture(REPRO_DELAY).then(value => { returned = true; return value; });
       await drain();
       assert.equal(aborted, true, "capture aborts installer but must join it");
@@ -25323,10 +25374,17 @@ describe("Codex overflow scheduling M1", () => {
       const result = await capture;
       assert.equal(result.kind, "incomplete", "still-pending install reaches its real deadline");
       assert.match(JSON.stringify(result), /dependency install did not settle/);
+    } catch (e) {
+      failed = true;
+      throw e;
     } finally {
       controller.abort(); finish({ results: [], truncated: false });
-      await capture;
-      await running;
+      const joined = await joinBounded([capture ?? Promise.resolve(), running]);
+      if (!failed) {
+        assert.ok(joined, "M1 rig run did not settle after cleanup");
+        await capture;
+        await running;
+      }
     }
   });
 
@@ -25356,8 +25414,9 @@ describe("Codex overflow scheduling M1", () => {
       value => { returned = true; return value; },
       error => { returned = true; throw error; },
     );
+    let failed = false;
     try {
-      await ready(() => approved && clock.pending().some(r => r.interval && r.delay === 25));
+      await ready(() => approved && clock.pending().some(r => r.interval && r.delay === 25), running);
       clock.move(1); clock.deliver(); await drain();
       assert.equal(aborted, false, "overflow wake alone does not trip the absolute wall predicate");
       assert.equal(returned, false);
@@ -25382,9 +25441,190 @@ describe("Codex overflow scheduling M1", () => {
       clock.move(98_999_354); clock.deliver(); await drain();
       assert.equal(parks, 1, "old remainder cannot park again");
       clock.assertSafe();
+    } catch (e) {
+      failed = true;
+      throw e;
     } finally {
       finish({ results: [], truncated: false });
-      await running.catch(() => undefined);
+      const joined = await joinBounded([running]);
+      if (!failed) assert.ok(joined, "M1 rig run did not settle after cleanup");
+    }
+  });
+
+  it("M1 readiness waits past 1000 event-loop turns ahead of the seam (#3740)", async t => {
+    const clock = overflowClock(t);
+    const rig = makeRig();
+    rig.deps = { ...rig.deps, timeoutNow: clock.now };
+    const launch = rig.deps.launchProviderRoot!;
+    rig.deps = { ...rig.deps, launchProviderRoot: async (spec, authMode) => {
+      for (let i = 0; i < 3000; i++) await tick();
+      return launch(spec, authMode);
+    } };
+    rig.transport.push(threadStarted());
+    const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(makeCtx().ctx);
+    let failed = false;
+    try {
+      await ready(() => rig.transport.turnStartCount === 1, running);
+      assert.equal(rig.transport.turnStartCount, 1);
+      rig.transport.push(signalDone()).push(turnCompleted());
+      // Bounded on the real clock so a stalled run reaches the bounded cleanup; the re-await keeps its outcome.
+      assert.ok(await joinBounded([running]), "M1 delayed-launch run did not settle after completion");
+      await running;
+    } catch (e) {
+      failed = true;
+      throw e;
+    } finally {
+      rig.transport.push(signalDone()).push(turnCompleted());
+      const joined = await joinBounded([running]);
+      if (!failed) assert.ok(joined, "M1 rig run did not settle after cleanup");
+    }
+  });
+
+  it("M1 readiness that never reaches its seam fails at the real-time budget without touching fake timers (#3740)", async t => {
+    const clock = overflowClock(t);
+    clock.defaultClock();
+    const controller = new AbortController();
+    const rig = makeRig();
+    rig.deps = { ...rig.deps, timeoutNow: clock.now };
+    rig.transport.push(threadStarted());
+    const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(makeCtx({ signal: controller.signal }).ctx);
+    let runSettled = false;
+    running.then(() => { runSettled = true; }, () => { runSettled = true; });
+    let failed = false;
+    try {
+      await ready(() => rig.transport.turnStartCount === 1, running);
+      const before = clock.requests.length;
+      const b = bounded(() => false);
+      const start = process.hrtime.bigint();
+      await assert.rejects(ready(b.predicate, running, { budgetMs: 200 }), /M1 rig reached requested public seam/);
+      const elapsedMs = Number((process.hrtime.bigint() - start) / 1_000_000n);
+      assert.ok(elapsedMs >= 200, `budget elapsed in real time: ${elapsedMs}ms`);
+      assert.ok(elapsedMs <= 10_000, `budget failure was prompt: ${elapsedMs}ms`);
+      assert.equal(b.escaped(), false, "the real-time escape hatch did not fire");
+      assert.equal(clock.requests.length, before, "readiness polling requested no fake timer");
+      assert.equal(runSettled, false, "the run is still unsettled");
+    } catch (e) {
+      failed = true;
+      throw e;
+    } finally {
+      controller.abort();
+      rig.transport.push(signalDone()).push(turnCompleted());
+      const joined = await joinBounded([running]);
+      if (!failed) assert.ok(joined, "M1 rig run did not settle after cleanup");
+    }
+  });
+
+  it("M1 readiness rethrows the original rejection as soon as the run settles by rejecting (#3740)", async t => {
+    const clock = overflowClock(t);
+    const sentinel = new Error("M1 sentinel launch failure");
+    const rig = makeRig();
+    rig.deps = { ...rig.deps, timeoutNow: clock.now, launchProviderRoot: async () => { throw sentinel; } };
+    rig.transport.push(threadStarted());
+    const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(makeCtx().ctx);
+    let failed = false;
+    const b = bounded(() => rig.transport.turnStartCount === 1);
+    let outcome: Promise<unknown> = Promise.resolve();
+    try {
+      let readyDone = false;
+      outcome = ready(b.predicate, running, { budgetMs: 60_000 }).then(() => "resolved" as unknown, e => e as unknown).finally(() => { readyDone = true; });
+      assert.ok(await joinBounded([running]), "M1 sentinel run did not settle after its launch failure");
+      const runError = await running.then(() => undefined, e => e as unknown);
+      for (let i = 0; i < 3 && !readyDone; i++) await tick();
+      assert.equal(readyDone, true, "readiness ended once the run settled");
+      assert.strictEqual(runError, sentinel, "the run rejected with the sentinel");
+      assert.strictEqual(await outcome, sentinel, "readiness rethrew the original rejection value");
+      assert.equal(b.escaped(), false, "the real-time escape hatch did not fire");
+      assert.equal(rig.transport.turnStartCount, 0);
+    } catch (e) {
+      failed = true;
+      throw e;
+    } finally {
+      rig.transport.push(signalDone()).push(turnCompleted());
+      b.release();
+      const joined = await joinBounded([running, outcome]);
+      if (!failed) assert.ok(joined, "M1 rig run did not settle after cleanup");
+    }
+  });
+
+  it("M1 readiness fails as soon as the run settles by resolving before the seam (#3740)", async () => {
+    let resolveRun!: (value: string) => void;
+    const running = new Promise<string>(resolve => { resolveRun = resolve; });
+    let failed = false;
+    let outcome: Promise<unknown> = Promise.resolve();
+    const b = bounded(() => false);
+    try {
+      let readyDone = false;
+      outcome = ready(b.predicate, running, { budgetMs: 60_000 }).then(() => "resolved" as unknown, e => e as unknown).finally(() => { readyDone = true; });
+      for (let i = 0; i < 5; i++) await tick();
+      assert.equal(readyDone, false, "readiness keeps polling while the run is pending");
+      resolveRun("early");
+      for (let i = 0; i < 3 && !readyDone; i++) await tick();
+      assert.equal(readyDone, true, "readiness ended once the run settled");
+      const error = await outcome;
+      assert.ok(error instanceof Error, "readiness failed with an error");
+      assert.match((error as Error).message, /settled before requested public seam/);
+      assert.equal(b.escaped(), false, "the real-time escape hatch did not fire");
+    } catch (e) {
+      failed = true;
+      throw e;
+    } finally {
+      resolveRun("cleanup");
+      b.release();
+      const joined = await joinBounded([outcome]);
+      if (!failed) assert.ok(joined, "M1 readiness did not settle after cleanup");
+    }
+  });
+
+  it("M1 readiness holds at a launch that has not returned and the run stays unsettled (#3740)", async t => {
+    const clock = overflowClock(t);
+    let signalEntered!: () => void;
+    const entered = new Promise<void>(resolve => { signalEntered = resolve; });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const rig = makeRig();
+    rig.deps = { ...rig.deps, timeoutNow: clock.now };
+    const launch = rig.deps.launchProviderRoot!;
+    rig.deps = { ...rig.deps, launchProviderRoot: async (spec, authMode) => {
+      signalEntered();
+      await gate;
+      return launch(spec, authMode);
+    } };
+    rig.transport.push(threadStarted());
+    const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(makeCtx().ctx);
+    let failed = false;
+    try {
+      const c = new AbortController();
+      try {
+        await Promise.race([
+          entered,
+          running.then(
+            () => { throw new Error("M1 held-launch run settled before launch entry"); },
+            e => { throw new Error("M1 held-launch run failed before launch entry", { cause: e }); },
+          ),
+          realDelay(10_000, undefined, { signal: c.signal }).then(() => { throw new Error("M1 held-launch launch entry not observed within 10 s"); }),
+        ]);
+      } finally { c.abort(); }
+      const b = bounded(() => rig.transport.turnStartCount === 1);
+      await assert.rejects(ready(b.predicate, running, { budgetMs: 200 }), /M1 rig reached requested public seam/);
+      assert.equal(b.escaped(), false, "the real-time escape hatch did not fire");
+      assert.equal(rig.providerLaunches(), 0, "the original launcher has not been called while held");
+      assert.equal(rig.transport.turnStartCount, 0);
+      // An independent real-clock escape: a joinBounded that lost its own deadline fails here distinctly,
+      // and the gate is still released in finally.
+      const escape = new AbortController();
+      try {
+        const held = await Promise.race([joinBounded([running], 100), realDelay(2_000, "escape" as const, { signal: escape.signal })]);
+        assert.notEqual(held, "escape", "joinBounded did not expire within its 100 ms bound");
+        assert.equal(held, false, "the run is still unsettled while the launch is held");
+      } finally { escape.abort(); }
+    } catch (e) {
+      failed = true;
+      throw e;
+    } finally {
+      rig.transport.push(signalDone()).push(turnCompleted());
+      release();
+      const joined = await joinBounded([running]);
+      if (!failed) assert.ok(joined, "M1 held-launch run did not settle after release");
     }
   });
 });
