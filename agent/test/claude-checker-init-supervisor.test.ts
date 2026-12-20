@@ -4,6 +4,7 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import path from "node:path";
 import {
   CONTROLS, MATRIX, REMOVED_BUILTIN, SCHEMA_NAMES, expectedSequence, parseProbeArgs, serializeRecord, supervise, validateRecord,
@@ -220,6 +221,20 @@ describe("the plain-node entry", () => {
     cwd: AGENT_DIR, encoding: "utf8", env: { PATH: process.env.PATH ?? "" }, timeout: 20_000,
   });
   const BAD = `${failLine("bad_arguments")}\n`;
+
+  it("refuses a missing or relative TMPDIR with bad_environment before spawning the driver", () => {
+    const relative = `rel-tmp-${process.pid}`;
+    for (const env of [{ PATH: process.env.PATH ?? "" }, { PATH: process.env.PATH ?? "", TMPDIR: relative }]) {
+      const result = spawnSync(process.execPath, ["test/claude-checker-init.probe.ts", "/abs/cli", "1.2.3", "4.5.6"], {
+        cwd: AGENT_DIR, encoding: "utf8", env, timeout: 20_000,
+      });
+      assert.equal(result.stdout, `${failLine("bad_environment")}\n`, JSON.stringify(env.TMPDIR));
+      assert.equal(result.stderr, "");
+      assert.equal(result.status, 1);
+    }
+    // Nothing was launched, so nothing (not even a tsx cache) was written under the relative TMPDIR.
+    assert.equal(existsSync(path.join(AGENT_DIR, relative)), false);
+  });
 
   it("runs under plain node and rejects bad arguments before spawning anything", () => {
     const cases: string[][] = [

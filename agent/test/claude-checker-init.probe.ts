@@ -225,6 +225,10 @@ export function supervise(opts: SuperviseOptions): Promise<SuperviseResult> {
   const deadlineMs = opts.deadlineMs ?? (opts.mode === "compare" ? 1_230_000 : 630_000);
   const originalArgs = [...(opts.mode === "compare" ? [COMPARE_FLAG] : []), opts.cli, opts.cliVersion, opts.sdkVersion];
   const validated: string[] = [];
+  // The driver's files, its HOME and every CLI home live under TMPDIR, so a missing or relative one is refused here, before
+  // any spawn: without it the SDK import fails on a passwd-less uid, and tsx would write its cache relative to the cwd.
+  const tmpdir = process.env.TMPDIR;
+  if (!tmpdir || !path.isAbsolute(tmpdir)) return Promise.resolve({ lines: [failLine("bad_environment")], exitCode: 1 });
   return new Promise<SuperviseResult>((resolve) => {
     let settled = false;
     let stopped = false;
