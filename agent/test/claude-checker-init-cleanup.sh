@@ -107,6 +107,8 @@ fi
 # ---- 2. queries ------------------------------------------------------------
 name_re=${name//./\\.}
 line_re='^[0-9a-f]{64} [^[:space:]]+$'
+# A real reply is at most a few rows of about 100 bytes; anything past this is refused, never parsed.
+MAX_PS_BYTES=65536
 LINES=()
 declare -A SEEN=()
 
@@ -114,17 +116,21 @@ query() {
   local filter=$1 raw rc out line
   local -a rows=()
   # The raw output keeps its record boundaries: command substitution would strip trailing newlines (so a blank-only
-  # reply would read as "nothing remains") and drop NUL bytes, so NULs become newlines here (a malformed row) and
-  # the exit status travels after a final sentinel newline, past anything docker printed.
+  # reply would read as "nothing remains") and silently drop NUL bytes. A NUL becomes '?', which no well-formed row
+  # can contain (an id is hex, NAME is [A-Za-z0-9._-]), so any row carrying one fails as malformed or as a name
+  # mismatch. The read is capped one byte past MAX_PS_BYTES so an oversized reply is refused, and the exit status
+  # travels after a final sentinel newline, past anything docker printed.
   raw=$(
     trap - ERR
     set +e -o pipefail
-    timeout -k 5 "$secs" docker ps -a --no-trunc --filter "$filter" --format '{{.ID}} {{.Names}}' 2>/dev/null | tr '\0' '\n'
+    timeout -k 5 "$secs" docker ps -a --no-trunc --filter "$filter" --format '{{.ID}} {{.Names}}' 2>/dev/null \
+      | head -c "$((MAX_PS_BYTES + 1))" | tr '\0' '?'
     printf '\n%s' "$?"
   )
   rc=${raw##*$'\n'}
   out=${raw%$'\n'*}
   [[ $rc == 0 ]] || fail "docker ps failed or timed out"
+  ((${#out} <= MAX_PS_BYTES)) || fail "docker ps output too large"
   # Empty output means no container. Otherwise one trailing newline ends the last row; every row, including any
   # blank one left by an extra newline, must be "<64 lowercase hex> <name>".
   [[ -z $out ]] && return 0

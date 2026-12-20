@@ -101,6 +101,7 @@ function harness(spec: FakeSpec, mutate: Partial<RunArmDeps> = {}) {
   /** Each spawn's args, copied before the wrapped callback ran: an in-place mutation shows up against these. */
   const snapshots: string[][] = [];
   const refused: unknown[] = [];
+  let queries = 0;
   const abort = new AbortController();
   abort.signal.addEventListener("abort", () => calls.push("abort"));
   const base = (o: SpawnOptions): SpawnedProcess => {
@@ -110,6 +111,7 @@ function harness(spec: FakeSpec, mutate: Partial<RunArmDeps> = {}) {
     return { pid } as unknown as SpawnedProcess;
   };
   const query = (({ options }: Parameters<SdkQueryFn>[0]) => {
+    queries++;
     let started = false;
     let index = 0;
     const iterator = {
@@ -149,7 +151,7 @@ function harness(spec: FakeSpec, mutate: Partial<RunArmDeps> = {}) {
     present: () => !killed,
     abort, deadlineAt: Date.now() + 5000, cleanupBudgetMs: 150, pollIntervalMs: 5, ...mutate,
   };
-  return { deps, calls, received, passed, snapshots, refused, abort, run: () => runArm(deps) };
+  return { deps, calls, received, passed, snapshots, refused, abort, queries: () => queries, run: () => runArm(deps) };
 }
 
 const ONE_SPAWN = [{ args: ARGV_ARGS, pid: 4242 }];
@@ -195,6 +197,7 @@ describe("runArm", () => {
     const h = harness({ spawns: ONE_SPAWN, frames: [initFrame()] }, { deadlineAt: Date.now() - 1 });
     assert.deepEqual(await h.run(), { ok: false, reason: "timeout" });
     // A deadline that passed during setup starts no session and launches nothing.
+    assert.equal(h.queries(), 0, "no session was started");
     assert.equal(h.received.length, 0);
     assert.ok(!h.calls.includes("spawn"));
     const late = harness({ spawns: ONE_SPAWN, frames: [initFrame()], delayMs: 60 }, { deadlineAt: Date.now() + 20 });
@@ -212,6 +215,15 @@ describe("runArm", () => {
     const h = harness({ spawns: ONE_SPAWN, frames: [initFrame()], returnRejects: true });
     assert.deepEqual(await h.run(), { ok: false, reason: "cleanup_unconfirmed" });
     assert.ok(h.calls.includes("kill:4242"));
+  });
+
+  it("refuses a launch attempted during teardown well before the deadline", async () => {
+    // The stream ends at once with no launch; teardown then begins with the deadline seconds away, so only the
+    // teardown guard (not the deadline) can refuse the late launch.
+    const h = harness({ spawnOnReturn: true }, { deadlineAt: Date.now() + 5000 });
+    assert.deepEqual(await h.run(), { ok: false, reason: "init_missing" });
+    assert.equal(h.refused.length, 1);
+    assert.equal(h.received.length, 0, "nothing was forwarded to the base spawn");
   });
 
   it("refuses a first CLI launch attempted during teardown, so nothing escapes the cleanup", async () => {

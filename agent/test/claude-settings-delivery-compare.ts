@@ -16,7 +16,8 @@ function flagValues(args: readonly string[], flag: string): Array<string | undef
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === flag) {
-      // The SDK writes a split value only when it does not start with "-", so a following option is never a value here.
+      // The SDK writes a split value only when it does not start with "-" (a bare "-" aside), so an argument starting with
+      // "-" is never taken as the value here: it reads as a missing value, which classifies as a mismatch.
       const next = args[i + 1];
       if (next === undefined || next.startsWith("-")) values.push(undefined);
       else { values.push(next); i++; }

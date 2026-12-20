@@ -338,6 +338,8 @@ describe("claude-checker-init-cleanup: malformed docker output", () => {
     ["a NUL inside the row", (p) => `${ID}\0 ${p.name}\n`],
     ["a NUL that would join two fields", (p) => `${ID}\0${p.name}\n`],
     ["a NUL after the matching row", (p) => `${pair(p)}\0`],
+    ["a NUL separating two identical matching rows", (p) => `${ID} ${p.name}\0${pair(p)}`],
+    ["an oversized reply of identical matching rows", (p) => pair(p).repeat(Math.ceil(70_000 / pair(p).length))],
     ["a NUL-only reply", () => "\0"],
   ];
   for (const [label, build] of cases) {
@@ -347,6 +349,14 @@ describe("claude-checker-init-cleanup: malformed docker output", () => {
       assertFailed(out, p, [nameQuery(p)]);
     });
   }
+
+  it("refuses a matching row whose final newline is a NUL, without removing anything", () => {
+    // The NUL becomes '?', so the row is well formed but its name is not NAME: the id query runs, then ownership fails.
+    const p = makeProbe();
+    const out = runScript(p, [{ stdout: `${ID} ${p.name}\0` }, {}]);
+    assertFailed(out, p, [nameQuery(p), idQuery()]);
+    noRemoval(out);
+  });
 
   it("fails on a malformed line in the id query", () => {
     const p = makeProbe();
