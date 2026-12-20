@@ -399,6 +399,23 @@ describe("claude-checker-init-cleanup: ownership evidence does not match", () =>
       noRemoval(out);
     });
   }
+
+  // An unreadable cid is an invalid recorded ID: the name query still runs, one stderr line, no removal.
+  // Root reads a mode-000 file anyway, so the case only means something for an unprivileged uid.
+  it("refuses a remaining named container when the cid cannot be read", { skip: process.getuid?.() === 0 }, () => {
+    const p = makeProbe();
+    chmodSync(path.join(p.T, "cid"), 0o000);
+    const out = runScript(p, [{ stdout: pair(p) }]);
+    assertFailed(out, p, [nameQuery(p)]);
+    noRemoval(out);
+  });
+
+  it("removes the dir when the cid cannot be read and nothing remains", { skip: process.getuid?.() === 0 }, () => {
+    const p = makeProbe();
+    chmodSync(path.join(p.T, "cid"), 0o000);
+    const out = runScript(p, [{}]);
+    assertRemoved(out, p, [nameQuery(p)]);
+  });
 });
 
 describe("claude-checker-init-cleanup: failures after the removal", () => {

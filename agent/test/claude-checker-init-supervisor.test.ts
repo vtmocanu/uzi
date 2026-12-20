@@ -182,6 +182,21 @@ describe("supervise", () => {
         assert.ok(await groupGone(pid), "the driver's process group is gone");
       });
 
+      it("hands the driver only PATH, TMPDIR and a HOME equal to TMPDIR", async () => {
+        assert.ok(process.env.TMPDIR, "the suite runs with an explicit TMPDIR");
+        const result = await run("env-check", mode);
+        assert.deepEqual(result.lines, clean);
+        assert.equal(result.exitCode, 0);
+      });
+
+      it("reports child_failed when the deadline expires after a driver fail record", async () => {
+        let pid = 0;
+        const result = await run("fail-then-hang", mode, { deadlineMs: 1000, onSpawn: (p) => { pid = p; } });
+        assert.deepEqual(result.lines, [...clean.slice(0, 2), failLine("child_failed")]);
+        assert.equal(result.exitCode, 1);
+        assert.ok(await groupGone(pid));
+      });
+
       it("fails a driver that never writes anything, and kills its group", async () => {
         let pid = 0;
         const result = await run("hang-silent", mode, { deadlineMs: 1000, onSpawn: (p) => { pid = p; } });

@@ -197,6 +197,18 @@ export interface SuperviseOptions extends ProbeArgs {
 }
 export interface SuperviseResult { lines: string[]; exitCode: 0 | 1 }
 
+/**
+ * The driver's whole environment: PATH and TMPDIR, plus HOME pointed at that TMPDIR. The SDK resolves os.homedir() when it
+ * loads, and in the container the caller's uid has no passwd entry, so without HOME the import throws before any record.
+ * HOME is never the caller's own: each CLI arm still gets a fresh home of its own from the builder.
+ */
+function driverEnv(source: NodeJS.ProcessEnv): Record<string, string> {
+  const env: Record<string, string> = {};
+  if (source.PATH !== undefined) env.PATH = source.PATH;
+  if (source.TMPDIR !== undefined) env.TMPDIR = env.HOME = source.TMPDIR;
+  return env;
+}
+
 function failLine(reason: FailReason): string {
   return serializeRecord({ probe: "fail", reason });
 }
@@ -299,12 +311,9 @@ export function supervise(opts: SuperviseOptions): Promise<SuperviseResult> {
     };
 
     try {
-      timer = setTimeout(() => { stopChild(); settleFailure(); }, deadlineMs);
-      const env: Record<string, string> = {};
-      for (const key of ["PATH", "TMPDIR"] as const) {
-        const value = process.env[key];
-        if (value !== undefined) env[key] = value;
-      }
+      // The overall deadline is child_failed whatever arrived before it, a driver fail record included.
+      timer = setTimeout(() => { stopChild(); settle({ lines: [...validated, failLine("child_failed")], exitCode: 1 }); }, deadlineMs);
+      const env = driverEnv(process.env);
       child = spawn(process.execPath, ["--import", "tsx", driverPath, "--supervised-driver", ...originalArgs], {
         cwd: path.resolve(import.meta.dirname, ".."), env, detached: true, stdio: ["ignore", "pipe", "pipe", "pipe"],
       });

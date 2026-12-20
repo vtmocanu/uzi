@@ -16,13 +16,19 @@ import { EVAL_GRADE_SCHEMA } from "../src/eval-grade-contract.js";
 import { uidSplitActive } from "../src/runner-uid.js";
 import type { SdkQueryFn } from "../src/sdk-executor.js";
 import { killProcessGroupOnly, processGroupPresent } from "../src/sdk-spawn.js";
-import { nullLogger } from "./helpers.js";
+import type { Logger } from "../src/log.js";
 import { MATRIX, REMOVED_BUILTIN, parseProbeArgs, serializeRecord } from "./claude-checker-init.probe.js";
 import type { Control, FailReason, Mode, ProbeArgs, ProbeRecord, SchemaName } from "./claude-checker-init.probe.js";
 import { runArm, runComparison } from "./claude-settings-delivery-compare.js";
 import type { ArmSuccess } from "./claude-settings-delivery-compare.js";
 
 const ARM_DEADLINE_MS = 45_000;
+// A local no-op logger, not test/helpers.ts: that module loads the unit-test setup (a fake proc root under TMPDIR), which has
+// no place in a real-CLI proof and would throw on a bad TMPDIR before the driver can report bad_environment.
+const quietLogger: Logger = {
+  debug() {}, info() {}, warn() {}, error() {}, addSecret() {}, removeSecret() {}, redactDiagnostic: (text) => text,
+  child: () => quietLogger,
+};
 const SCHEMAS: Readonly<Record<SchemaName, Record<string, unknown> | undefined>> =
   { none: undefined, plan: PLAN_VERDICT_SCHEMA, code: CODE_VERDICT_SCHEMA, grade: EVAL_GRADE_SCHEMA };
 const DENIALS = Object.values(REMOVED_BUILTIN).filter((id): id is string => id !== undefined);
@@ -77,7 +83,7 @@ async function main(): Promise<void> {
     const home = path.join(root, `${schema}-${control}-${mode}`);
     await fsp.mkdir(home);
     const options = buildClaudeCrossCheckOptions({ cwd: root, homeDir: home, oauthToken: "dummy-offline-credential",
-      log: nullLogger(), secretPaths: [path.join(root, "worker-secret")], gate: { passed: false }, brief: "Return JSON findings.",
+      log: quietLogger, secretPaths: [path.join(root, "worker-secret")], gate: { passed: false }, brief: "Return JSON findings.",
       maxTurns: 1, ...(outputSchema ? { outputSchema } : {}), ...(schema === "grade" ? { grading: true } : {}) });
     if (options.settingsDelivery !== "argv") return die("pin_missing");
     // Copy the settings map before mutating it: the production builder shares the fixed map.

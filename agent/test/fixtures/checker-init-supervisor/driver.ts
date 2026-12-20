@@ -101,6 +101,18 @@ switch (behavior) {
     emit(lines);
     lingerForever();
     break;
+  case "fail-then-hang":
+    emit([...lines.slice(0, 2), failRecord("init_missing")]);
+    lingerForever();
+    break;
+  case "env-check": {
+    // A clean run only if the driver's environment is exactly PATH, TMPDIR and HOME, with HOME equal to TMPDIR.
+    const keys = Object.keys(process.env).sort();
+    const tmp = process.env.TMPDIR;
+    if (JSON.stringify(keys) === JSON.stringify(["HOME", "PATH", "TMPDIR"]) && tmp && process.env.HOME === tmp) emit(lines);
+    else process.exitCode = 1;
+    break;
+  }
   case "hang-silent":
     lingerForever();
     break;

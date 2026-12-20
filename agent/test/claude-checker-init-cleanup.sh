@@ -86,8 +86,13 @@ cid_path="$T/cid"
 if [[ -e $cid_path || -L $cid_path ]] && [[ -f $cid_path && ! -L $cid_path ]]; then
   # NUL bytes become '?' so they stay malformed; the trailing x protects the
   # newlines that command substitution would strip; one trailing newline is
-  # tolerated, a second one makes the content malformed.
+  # tolerated, a second one makes the content malformed. An unreadable file
+  # yields empty content, so it is "recorded ID invalid" like an empty one: the
+  # ERR trap and errexit are dropped inside the substitution so a failed read
+  # neither prints a second line nor aborts before the name query.
   content=$(
+    trap - ERR
+    set +e
     head -c 200 -- "$cid_path" 2>/dev/null | tr '\0' '?'
     printf x
   )
