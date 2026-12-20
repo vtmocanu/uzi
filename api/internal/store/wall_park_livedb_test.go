@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/vtmocanu/uzi/api/internal/capability"
 	"github.com/vtmocanu/uzi/api/internal/store"
 	"github.com/vtmocanu/uzi/api/internal/workersvc"
 )
@@ -833,6 +834,9 @@ func (fx *wpFixture) claim(workerID uuid.UUID, nonce string, docker bool) (store
 		SnapshotFreshCutoff: wpAgo(45 * time.Second),
 		IsDockerWorker:      docker,
 		WorkerIdentity:      nonce,
+		// A wall-park Extend marks the planning run, and a claimant without planning_wall_fresh_v1 is refused
+		// its fresh-context claim (#5207): these reclaims are meant to be refused only by the released pair.
+		WorkerProtocolCaps: []string{capability.PlanningWallFreshV1},
 	})
 }
 

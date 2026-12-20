@@ -859,7 +859,7 @@ func (s *Service) assembleClaim(ctx context.Context, wkr store.Worker, run store
 	// PRD #1247 M5, D13: the server-derived phase a resumed claim RESTORES instead of
 	// re-entering the planning turn. Empty for a fresh run (omitted by omitempty).
 	resumePhase := resumePhaseFor(run, planApproved)
-	planningWallFresh := planningWallNeedsFreshSession(run)
+	planningWallFresh := planningWallFreshClaim(run)
 	var sessionID *string
 	if !planningWallFresh {
 		sessionID, err = s.reconciledClaimSession(ctx, run)

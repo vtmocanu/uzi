@@ -1964,6 +1964,16 @@ func (s *Service) queuedReasonAfterPrerequisites(ctx context.Context, now time.T
 			return reasonNoPhaseModelsCapableWorker
 		}
 	}
+	// Issue #5207: a run whose claim would carry planning_wall_fresh is claimable only by a worker
+	// advertising planning_wall_fresh_v1. r.PlanningWallFreshRequired is the SQL projection of ClaimRun's
+	// clause. A profile-bound run never reaches this rung (isolatedLaneReason answers it first), and its
+	// reason surfaces only past the queued threshold when no earlier reason answered (the gated early Docker
+	// probe may evaluate it but keeps only a Docker reason). A zero count proves ClaimRun
+	// refuses every worker currently marked online; a positive one proves nothing more and falls through. A
+	// failed lease or count read also falls through.
+	if reason := s.planningWallFreshReason(ctx, r); reason != "" {
+		return reason
+	}
 	// PRD #1908 (D-A): a queued JOB whose owner has NO online non-docker worker advertising
 	// job_runner_v1 is genuinely UNPLACEABLE (ClaimRun's non-bypassable job clause can never be
 	// satisfied). Same placement, guard and degrade rules as the Codex rungs above.

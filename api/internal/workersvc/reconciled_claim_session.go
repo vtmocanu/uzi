@@ -7,6 +7,7 @@ import (
 	"errors"
 
 	"github.com/google/uuid"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -18,6 +19,20 @@ func planningWallNeedsFreshSession(run store.Run) bool {
 			run.PlanningWallSessionProofID.String != run.SessionID.String ||
 			!run.PlanningWallSessionProofGeneration.Valid ||
 			run.PlanningWallSessionProofGeneration.Int64 <= run.PlanningWallGeneration.Int64)
+}
+
+// planningWallFreshClaim reports whether the claim built for run carries planning_wall_fresh (issue #5207):
+// the planning-wall proof check above, on a run kind whose claim payload reaches that assembly. Chat
+// (ChatClaimPayload), judge, job and eval_grade build their payloads on forks that never read the marker,
+// so a marker on such a row is inert. It is the Go twin of the SQL helper fn_planning_wall_fresh_claim that
+// ClaimRun, the fleet-spread peer and the fresh resume locked step evaluate, pinned to it by
+// TestPlanningWallFreshClaimParityLiveDB.
+func planningWallFreshClaim(run store.Run) bool {
+	switch run.Kind {
+	case runkind.Chat, runkind.Judge, runkind.Job, runkind.EvalGrade:
+		return false
+	}
+	return planningWallNeedsFreshSession(run)
 }
 
 // reconciledClaimSession leaves the durable session in runs for custody/history,

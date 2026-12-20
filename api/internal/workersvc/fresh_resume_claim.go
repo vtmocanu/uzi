@@ -94,6 +94,8 @@ func (s *Service) claimFreshResume(ctx context.Context, tx pgx.Tx, qtx *store.Qu
 		UserID: reread.UserID, WorkerID: reread.ID,
 		IsDockerWorker: params.IsDockerWorker, DockerRepoAllowlist: params.DockerRepoAllowlist,
 		WorkerCaps: params.WorkerCaps, CapabilityAware: params.CapabilityAware,
+		// The prefilter of ClaimRun's fresh-context planning-wall clause (#5207); LockFreshClaimTarget is authoritative.
+		WorkerProtocolCaps:  params.WorkerProtocolCaps,
 		SnapshotFreshCutoff: params.SnapshotFreshCutoff, RowLimit: freshClaimCandidates,
 		// ClaimRun's weekly-reserve gate, from the same ClaimRunParams.
 		ReserveOn: params.ReserveOn, ReserveNow: params.ReserveNow, ReserveOverrideEnded: params.ReserveOverrideEnded,
@@ -186,8 +188,11 @@ func (s *Service) claimFreshCandidate(ctx context.Context, tx pgx.Tx, w2 store.W
 	}
 
 	// 2.3: the run and the transfer, SKIP LOCKED, then the predecessor recheck on the locked versions.
+	// The claimant's protocol capabilities gate a fresh-context planning-wall run on the locked row, before the
+	// headroom refusal below (#5207): a claimant without planning_wall_fresh_v1 skips the candidate unwritten.
 	tgt, lerr := q.LockFreshClaimTarget(ctx, store.LockFreshClaimTargetParams{
 		ID: cand.ID, UserID: w2.UserID, WorkerID: w2.ID, SnapshotFreshCutoff: params.SnapshotFreshCutoff,
+		WorkerProtocolCaps: params.WorkerProtocolCaps,
 	})
 	if lerr != nil {
 		if errors.Is(lerr, pgx.ErrNoRows) {

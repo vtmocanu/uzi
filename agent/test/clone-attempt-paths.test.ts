@@ -1613,8 +1613,31 @@ describe("issue #1783 M2 review: checkpoint adoption on a wired resume that seed
     return tip;
   }
 
-  for (const fresh of [true, false]) {
-    it(`a session-less cross-worker claim ${fresh ? "keeps its checkpoint after main advances" : "keeps the default without a wall restart"}`, async () => {
+  // The server's wire shape for a planning-wall-fresh claim (issue #5155, #5207), minus the fixture's
+  // `_comment`. Its empty resume phase is omitted on the wire, so the fixture carries no resume_phase.
+  const { _comment, ...planningWallFreshWire } = JSON.parse(fs.readFileSync(
+    new URL("../../fixtures/claims/planning-wall-fresh-claim.json", import.meta.url), "utf8",
+  )) as Record<string, unknown> & { _comment: string };
+  const adoptionCases = [
+    {
+      title: "a session-less cross-worker claim keeps its checkpoint after main advances",
+      fresh: true,
+      fields: { session_id: null, resume_phase: "", planning_wall_fresh: true },
+    },
+    {
+      title: "a session-less cross-worker claim keeps the default without a wall restart",
+      fresh: false,
+      fields: { session_id: null, resume_phase: "" },
+    },
+    {
+      title: "a claim built from the planning-wall-fresh fixture keeps its checkpoint after main advances",
+      fresh: true,
+      fields: planningWallFreshWire,
+    },
+  ];
+
+  for (const { title, fresh, fields } of adoptionCases) {
+    it(title, async () => {
       const iid = 2113;
       const branch = `agent/issue-${iid}`;
       const tip = publishOriginCheckpoint(iid);
@@ -1633,10 +1656,8 @@ describe("issue #1783 M2 review: checkpoint adoption on a wired resume that seed
           m1: fs.existsSync(path.join(ctx.worktreePath, "M1.txt")),
         };
       });
-      const claim = gitlabClaim(iid, {
-        claim_generation: 2, session_id: null, resume_phase: "", checkpoint_tip: tip,
-        ...(fresh ? { planning_wall_fresh: true } : {}),
-      });
+      const claim = gitlabClaim(iid, { claim_generation: 2, checkpoint_tip: tip, ...fields });
+      assert.equal(claim.planning_wall_fresh === true, fresh, "the claim carries planning_wall_fresh exactly when the case expects a fresh-context resume");
       await wired(factory).execute(claim);
       assert.deepEqual(seen, fresh ? { head: tip, m1: true } : { head: mainAfter, m1: false });
       assert.equal(api.states.some((s) => s.runId === claim.run_id && s.body.seeded_from_default), false);

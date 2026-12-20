@@ -3929,7 +3929,7 @@ A fresh resume can start only when all of these hold:
 - The run is not a Codex run that has already been claimed once (a Codex run stays with the worker that last ran it, [ADR-4476](../adr/4476-codex-claim-provenance.md)).
 - It has no active publication resume, no pending policy change, no `codex_policy_hold` and no pending weekly-reserve pause, and its wall budget is not already spent.
 - No other fresh resume of the run is pending or claimed.
-- A destination exists: an online, persistent (not run-bound) hosted worker of yours that advertises `fresh_resume_v1` and `recovery_inventory_v1`, is accepting new work (not draining or maintenance-fenced), is not the worker the run is or was bound to, and holds no open custody hold on the run.
+- A destination exists: an online, persistent (not run-bound) hosted worker of yours that advertises `fresh_resume_v1` and `recovery_inventory_v1`, is accepting new work (not draining or maintenance-fenced), is not the worker the run is or was bound to, and holds no open custody hold on the run. The preview and start do not check one more requirement: a run resuming from a Claude planning time-limit park in a fresh conversation can be taken only by a destination that also advertises `planning_wall_fresh_v1` (see [Claude planning at the time limit](run-health.md#claude-planning-at-the-time-limit)), so a transfer with only older destinations waits and is refused at its deadline.
 - You have custody headroom for the extra hold ([Custody and admission](#custody-and-admission-the-extra-unit)).
 
 The preview names the first failing condition as its status (`disabled`, `in_progress`, `ineligible`, `no_destination`, `custody_limit`, then the evidence statuses below). It never writes.
