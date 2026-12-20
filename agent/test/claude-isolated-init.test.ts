@@ -31,6 +31,7 @@ it("every isolated lane disables the SDK builtin plugin-authoring and verbs plug
     assert.equal((o.settings as { enabledPlugins: Record<string, boolean> }).enabledPlugins["cc-plugin-plugin-authoring@builtin"], false);
     // CLI 2.1.337 (SDK 0.3.337) loads cc-plugin-verbs by default; left on, every isolated init is refused.
     assert.equal((o.settings as { enabledPlugins: Record<string, boolean> }).enabledPlugins["cc-plugin-verbs@builtin"], false);
+    assert.equal(o.settingsDelivery, "argv", "#5231: every isolated builder pins settings delivery to argv");
     assert.deepEqual(o.settingSources, []);
   }
 });

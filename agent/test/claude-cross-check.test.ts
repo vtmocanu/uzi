@@ -139,6 +139,7 @@ describe("buildClaudeCrossCheckOptions: the checker's confinement", () => {
       assert.ok(Number.isInteger(o.maxTurns) && o.maxTurns! > 0 && o.maxTurns! <= 100, "a bounded turn budget");
       assert.equal(typeof o.spawnClaudeCodeProcess, "function", "the runner-uid detached spawn");
       assert.deepEqual((o.settings as { enabledPlugins: Record<string, boolean> }).enabledPlugins, { "agents-md@builtin": false, "cc-plugin-plugin-authoring@builtin": false, "cc-plugin-verbs@builtin": false, "cc-plugin-privacy@builtin": false });
+      assert.equal(o.settingsDelivery, "argv", "#5231: the checker builder pins settings delivery to argv");
     } finally { fs.rmSync(s.root, { recursive: true, force: true }); }
   });
 

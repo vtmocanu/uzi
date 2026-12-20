@@ -194,6 +194,7 @@ export function buildClaudeCrossCheckOptions(input: {
     // mentions and dispatches a leading slash command before any PreToolUse hook runs.
     verbatimPrompts: true,
     settings: claudeSdkSettings({}, true),
+    settingsDelivery: "argv",
     tools: [...surface.tools],
     disallowedTools: isolatedDisallowedTools(surface),
     mcpServers: {},

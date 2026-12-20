@@ -212,6 +212,7 @@ describe("buildChatSdkOptions confinement (PRD #39 Decision 6)", () => {
     const o = opts();
     assert.deepStrictEqual(o.settingSources, []);
     assert.strictEqual(o.permissionMode, "bypassPermissions");
+    assert.strictEqual(o.settingsDelivery, "argv", "#5231: the chat builder pins settings delivery to argv");
     assert.strictEqual(o.includePartialMessages, false);
     assert.strictEqual(o.cwd, UZI_SRC_DIR);
   });
@@ -335,6 +336,7 @@ describe("ChatExecutor session env + assembly", () => {
         await new ChatExecutor(nullLogger(), homeDir, { queryFn, scheduler: new FakeScheduler(), secretPaths: [TOKEN_FILE] }).run(probe.ctx);
         assert.strictEqual(turns.length, 1);
         const o = turns[0]!.options;
+        assert.strictEqual(o.settingsDelivery, "argv", "#5231: the chat per-turn copy keeps the argv delivery pin");
         // Core keys + TMPDIR (5-bis per-uid scratch, when the ambient env has one); TMPDIR is not a secret.
         // AGENT_BROWSER_ARGS is a non-secret browser launch FLAG (buildSdkEnv, issue #709) — it guarantees
         // --no-sandbox survives a shim bypass; it is not a credential or a worktree path.

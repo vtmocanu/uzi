@@ -460,6 +460,7 @@ describe("job SDK options: the effective tool surface (PRD #1908 M4)", () => {
 
   it("offers exactly Read, Write, Glob, Grep plus submit_job_result and nothing else", () => {
     const o = build();
+    assert.strictEqual(o.settingsDelivery, "argv", "#5231: the plain job builder pins settings delivery to argv");
     assert.deepStrictEqual(o.tools, ["Read", "Write", "Glob", "Grep", "mcp__job__submit_job_result"]);
     assert.deepStrictEqual(Object.keys(o.mcpServers ?? {}), ["job"], "no forge, memory or uzi-tools MCP server");
     assert.deepStrictEqual(o.settingSources, []);
@@ -1617,6 +1618,7 @@ describe("JobRunner product skills (PRD #1909 M6)", () => {
     assert.deepStrictEqual(seen.options!.skills, [], "[] switches skills off; omitting the key would not");
     assert.strictEqual(seen.options!.plugins, undefined);
     assert.deepStrictEqual(seen.options!.settings, { disableSkillShellExecution: true, enabledPlugins: { "cc-plugin-privacy@builtin": false } });
+    assert.strictEqual(seen.options!.settingsDelivery, "argv", "#5231: the job per-session copy keeps the argv delivery pin");
     assert.ok(!String(seen.options!.systemPrompt).includes("PRODUCT SKILLS"));
   });
 
@@ -1642,6 +1644,7 @@ describe("JobRunner product skills (PRD #1909 M6)", () => {
     // A skill body is repo-authored text: its inline shell (`!cmd` blocks) must never execute
     // under bypassPermissions.
     assert.deepStrictEqual(o.settings, { disableSkillShellExecution: true, enabledPlugins: { "cc-plugin-privacy@builtin": false } });
+    assert.strictEqual(o.settingsDelivery, "argv", "#5231: the job per-session copy keeps the argv delivery pin");
     assert.match(skillMd, /name: "brand-voice"/);
     assert.match(skillMd, /Be brief\./);
     assert.ok(pluginInWorkspace, "the plugin dir is a sibling of work/, inside the workspace root");
@@ -1770,6 +1773,7 @@ describe("JobRunner lane mode: profile-bound jobs (PRD #1976)", () => {
       assert.deepStrictEqual(o.settingSources, []);
       assert.strictEqual(o.strictMcpConfig, true);
       assert.deepStrictEqual(o.settings, { enabledPlugins: { "agents-md@builtin": false, "cc-plugin-plugin-authoring@builtin": false, "cc-plugin-verbs@builtin": false, "cc-plugin-privacy@builtin": false }, disableSkillShellExecution: true });
+      assert.strictEqual(o.settingsDelivery, "argv", "#5231: the lane job builder pins settings delivery to argv");
       for (const banned of ["Bash", "WebFetch", "WebSearch", "Agent", "Task", "Skill", "MultiEdit", "NotebookEdit"]) {
         assert.ok((o.disallowedTools ?? []).includes(banned), `${banned} is disallowed`);
         assert.ok(!(o.tools as string[]).includes(banned));
@@ -1784,6 +1788,7 @@ describe("JobRunner lane mode: profile-bound jobs (PRD #1976)", () => {
       assert.deepStrictEqual(o.plugins, [{ type: "local", path: "/data/jobs/run/.uzi-skills-work", skipMcpDiscovery: true }]);
       assert.ok(!(o.disallowedTools ?? []).includes("Skill"));
       assert.deepStrictEqual(o.settings, { enabledPlugins: { "agents-md@builtin": false, "cc-plugin-plugin-authoring@builtin": false, "cc-plugin-verbs@builtin": false, "cc-plugin-privacy@builtin": false }, disableSkillShellExecution: true });
+      assert.strictEqual(o.settingsDelivery, "argv", "#5231: the lane job builder pins settings delivery to argv");
     });
 
     it("keeps the Glob/Grep escape guard and the sources/ write guard on", async () => {

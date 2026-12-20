@@ -161,6 +161,7 @@ describe("buildSdkOptions guardedCommand", () => {
   it("leaves the options identical, with no new keys, when unset", () => {
     const opts = buildSdkOptions(base());
     assert.equal("toolAliases" in opts, false);
+    assert.equal(opts.settingsDelivery, "argv", "#5231: the lead builder pins settings delivery to argv");
     assert.deepEqual(opts.disallowedTools, [...ASYNC_DEFERRAL_TOOLS, "AskUserQuestion"]);
   });
 
