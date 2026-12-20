@@ -42,13 +42,39 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Claude planning can resume after reaching its time limit ([#5155](https://github.com/vtmocanu/uzi/pull/5155), [#5165](https://github.com/vtmocanu/uzi/pull/5165)).**
   Resuming a Claude planning park starts a fresh conversation when the plan is still unapproved. Owner-requested revisions preserve the worker’s run time budget on Claude and Codex.
 
+- **The uzi-cli skill says saving Slack notification preferences from the CLI needs a `uzc_` token ([#5211](https://github.com/vtmocanu/uzi/pull/5211), [#5216](https://github.com/vtmocanu/uzi/pull/5216)).**
+  A `uza_` admin token is refused on `uzi settings slack set`, so the skill no longer claims it acts exactly like `uzc_` or that an admin needs only one stored credential.
+
+- **An interactive Claude follow-up park now records the planning-wall session proof ([#5205](https://github.com/vtmocanu/uzi/pull/5205), [#5225](https://github.com/vtmocanu/uzi/pull/5225)).**
+  The awaiting_followup report saves its session id with the claim generation, so a session first saved at the park stays eligible for reuse on the next claim instead of being withheld after a wall extension; a late report from a flight that was already wall-parked records no proof.
+
 ### Changed
+
+- **Routine dependency updates ([#5195](https://github.com/vtmocanu/uzi/pull/5195), [#5193](https://github.com/vtmocanu/uzi/pull/5193)).**
+  Dependency manifest and image bumps that carry no entry of their own.
 
 - **A `uza_` CLI token can make the owner's own eval writes ([#5185](https://github.com/vtmocanu/uzi/pull/5185), [#5189](https://github.com/vtmocanu/uzi/pull/5189)).**
   Extending an eval, saving comparison weights, attaching or verifying a holdout, and configuring a repository's eval publication policy now accept your `uza_` token like a `uzc_` token. A valid request for another user's eval or repository answers 404, as it does for a `uzc_` token.
 
 - **Cross-check logs when a self-improvement plan claim drops `lead_kind` for size ([#5184](https://github.com/vtmocanu/uzi/pull/5184), [#5187](https://github.com/vtmocanu/uzi/pull/5187)).**
   The server now warns once per claim response, with the run ids, stage and a fixed reason, when the field does not fit.
+
+- **Claude workers now use Claude Agent SDK 0.3.346 ([#5199](https://github.com/vtmocanu/uzi/pull/5199), [#5215](https://github.com/vtmocanu/uzi/pull/5215)).**
+  The SDK bundles Claude Code 2.1.346, including fixes for resuming sessions and reporting subagent failures.
+
+- **Settings and CLI login say an admin token also writes your own resources ([#5190](https://github.com/vtmocanu/uzi/pull/5190), [#5191](https://github.com/vtmocanu/uzi/pull/5191)).**
+  The admin scope option and token-list label no longer call an admin token read-only, since it also writes your own resources.
+
+- **The private-CA launcher prints a triage advisory when its image build fails (self-improvement, recommendation #4).**
+  The advisory points to the build output first and names the Dockerfile's root-ownership assertion as one possible cause inside a compound RUN; the build's exit status and every gate assertion are unchanged, and no Docker call is added.
+
+- **Automatic plan cross-check revisions now steer toward the smallest remedy ([#5203](https://github.com/vtmocanu/uzi/pull/5203), [#5219](https://github.com/vtmocanu/uzi/pull/5219)).**
+  The lead is asked to close each plan finding with the smallest change, preferring a narrowed claim or scope or an evidence-backed decline over new mechanism, and plan checkers are asked to name the smallest remedy for an unsupported guarantee in every round, with severity and verdict rules unchanged.
+
+### Security
+
+- **The API, controller and worker now use Go 1.27.5 ([#5106](https://github.com/vtmocanu/uzi/pull/5106), [#5213](https://github.com/vtmocanu/uzi/pull/5213)).**
+  The worker includes the patched toolchain on Linux amd64 and arm64 so both modules can build without downloading Go.
 
 ## [0.87.1] - 2026-12-18
 
