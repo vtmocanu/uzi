@@ -677,6 +677,9 @@ func (s *Service) setLimitWaitLocked(ctx context.Context, run store.Run, wkr sto
 			ClaimGeneration: pgconv.Int8Ptr(req.ClaimGeneration),
 			// Like the failed report arm, a late opt-out cannot end a publication auth hold.
 			RefusePublicationAuthHold: pgtype.Bool{Bool: true, Valid: true},
+			// Issue #5233: nor can it end an interactive task that the owner's Extend left queued
+			// at its planning-wall marker (the paused wall park is already refused in SQL).
+			RefusePlanningWallQueued: pgtype.Bool{Bool: true, Valid: true},
 		})
 		if err != nil {
 			return rows, err

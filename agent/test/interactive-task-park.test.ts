@@ -12,10 +12,18 @@ import {
   type FollowUpOutcome,
   type RunContext,
 } from "../src/executor.js";
-import { REASON_FOLLOWUP_NOT_PARKED } from "../src/runner.js";
+import {
+  REASON_FOLLOWUP_NOT_PARKED,
+  ServerWallParkedError,
+  StaleClaimError,
+  type ExecutorFactory,
+  type RunRunner,
+} from "../src/runner.js";
+import { ActiveRunRegistry } from "../src/active-run-registry.js";
+import type { RecoveryCoordinator } from "../src/recovery.js";
 import type { PlanVerdict } from "../src/steering.js";
 import { SteeringChannel } from "../src/steering.js";
-import type { ClaimResponse, UserInput } from "../src/protocol.js";
+import type { ClaimResponse, StateRequest, UserInput } from "../src/protocol.js";
 import type { WorkerClient } from "../src/client.js";
 import { RequestError } from "../src/client.js";
 import { makeClaim, nonexistentWorktreeFactory, nullLogger, stopStartedChannels, withReceipts } from "./helpers.js";
@@ -24,8 +32,10 @@ import {
   client,
   fx,
   fakeGitlab,
+  git,
   installHarness,
   runner,
+  runnerWith,
 } from "./runner-harness.js";
 
 /**
@@ -346,6 +356,45 @@ describe("SdkExecutor interactive task park (PRD #517 M3)", () => {
     assert.strictEqual(checkpointCalls, 1, "the run parked (checkpoint-pushed) before the cancel");
     assert.strictEqual(turns.length, 2, "plan + one loop turn; no turn ran after the cancel");
   });
+
+  // Issue #5233: the runner's awaitFollowUp callback throws these two lifecycle controls out of
+  // `ctx.awaitFollowUp` when the server answers the park report `stale_claim` (a wall-parked or
+  // queued-at-the-marker run). The executor must not catch, translate or retry them: the SAME instance
+  // reaches the runner's executeClaim arms (which stop the flight with no terminal report), and no
+  // further turn runs. Mutation: wrap the park in a try/catch that swallows the throw (or converts it to
+  // the cancel signal) → run() resolves or rejects with a different error and the identity assert reddens.
+  for (const [label, make] of [
+    ["ServerWallParkedError", () => new ServerWallParkedError()],
+    ["StaleClaimError", () => new StaleClaimError()],
+  ] as const) {
+    it(`rethrows the same ${label} instance from the follow-up park, with no further turn (issue #5233)`, async () => {
+      const { queryFn, turns } = fakeTurns([
+        [submitPlan("plan"), resultSuccess()],
+        [assistantText("t1"), signalDone(), resultSuccess()], // loop 1 → done → park → the runner's throw
+        [assistantText("t2"), signalDone(), resultSuccess()], // must never run
+      ]);
+      const thrown = make();
+      let parkCalls = 0;
+      const { ctx } = makeCtx({
+        interactive: true,
+        checkpoint: async () => {},
+        awaitFollowUp: async () => {
+          parkCalls++;
+          throw thrown;
+        },
+      });
+
+      await assert.rejects(
+        () => new SdkExecutor(nullLogger(), sdkHome, { queryFn }).run(ctx),
+        (err: unknown) => {
+          assert.strictEqual(err, thrown, `run() must reject with the very ${label} the park threw`);
+          return true;
+        },
+      );
+      assert.strictEqual(parkCalls, 1, "the follow-up wait was entered exactly once and never re-armed");
+      assert.strictEqual(turns.length, 2, "plan + one loop turn; no turn ran after the stop");
+    });
+  }
 
   it("finalizes gracefully (completed, no throw) when a parked run is stopped", async () => {
     // PRD #517 M4: a graceful `stop` is a CLEAN completion, not an abort. `{ended,
@@ -1233,6 +1282,284 @@ describe("RunRunner interactive follow-up park (PRD #517 M3)", () => {
       "the buffered follow-up was serviced directly after the owned+running probe",
     );
     assert.strictEqual(statuses.at(-1), "completed", "the run resumed past the skipped park and finalized");
+  });
+});
+
+// ── issue #5233: the quiet stop on a `stale_claim` answer to the follow-up park ───────────────
+//
+// The api answers a stamped `awaiting_followup` from a wall-parked or queued-at-the-marker interactive
+// flight with 409 `disposition:"stale_claim"`. runner.ts is UNCHANGED for this: the client maps the
+// top-level disposition to `staleClaim`, and the reportState closure throws ServerWallParkedError (paused
+// + budget_exhausted) or StaleClaimError (anything else) BEFORE awaitFollowUp reads the ACK's status, so
+// the flight stops through the existing executeClaim arms: no terminal report, no custody settlement,
+// source kept. These tests drive that through the real RunRunner against a fake that holds the park POST
+// and answers it by hand, so each is also the "old worker" test: a worker that predates #5233 runs this
+// exact code. The GENERIC 409 (no disposition) is the answer-matters control: the same flight then takes
+// TrustedExecutionRefusal -> reportGenericFailure and sends `failed`.
+
+const FENCE = "claim_generation_fence";
+const STALE_GENERATION = 2;
+const GIT_ENV_5233 = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_TERMINAL_PROMPT: "0" };
+const SETTLE_METHODS = [
+  "settleRecoveryGeneration",
+  "reapThenSettleRecoveryGeneration",
+  "settleUnadoptedGuardedClaim",
+  "settleGuardedInventory",
+] as const;
+
+type ParkShape = "paused" | "queued";
+type ParkAnswer = "stale" | "generic";
+
+/** The refusal the api answers the held park with. `stale` carries the top-level disposition. */
+function parkRefusal(runId: string, shape: ParkShape, answer: ParkAnswer): { status: number; body: string } {
+  const run = shape === "paused"
+    ? { id: runId, status: "paused", hold_reason: "budget_exhausted" }
+    : { id: runId, status: "queued", hold_reason: null };
+  return {
+    status: 409,
+    body: JSON.stringify({ run, ...(answer === "stale" ? { disposition: "stale_claim" } : {}) }),
+  };
+}
+
+interface ParkObservation {
+  runId: string;
+  /** The held awaiting_followup POST as it arrived on the wire. */
+  held: StateRequest;
+  /** Every /state report the worker sent AFTER the held one, in order (a refused report is on the wire too). */
+  afterHeld: StateRequest[];
+  registryWhileHeld: boolean;
+  registryAfter: boolean;
+  cloneWhileHeld: boolean;
+  cloneAfter: boolean;
+  homeAfter: boolean;
+  /** `uzi-stopped.*` / `uzi-attempts.*` bare-config records that name this run. */
+  stoppedRecords: string[];
+  /** Call counts of the custody-settling methods the generic failure path can reach, plus the flight's own. */
+  settles: Record<string, number>;
+  /** Credentialed custody effects of the (fake, enabled) recovery coordinator: archive captures and hold releases. */
+  custodyEffects: { captures: number; releases: number };
+  steeringParks: number;
+  turns: number;
+  outcomes: FollowUpOutcome[];
+  executorError: unknown;
+}
+
+/** Drive one interactive flight to its follow-up park, hold the park POST, answer it with `release`, and observe. */
+async function driveHeldPark(release: (runId: string) => { status: number; body: string }): Promise<ParkObservation> {
+  client.protocolFeatures = [FENCE];
+  const { gitlab } = fakeGitlab();
+  const claim = taskClaim({ claim_generation: STALE_GENERATION });
+  const runId = claim.run_id;
+  const homeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "uzi-5233-home-"));
+  const registry = new ActiveRunRegistry();
+  const seen = { turns: 0, outcomes: [] as FollowUpOutcome[], error: undefined as unknown, clone: "" };
+  const factory: ExecutorFactory = (id) => ({
+    homeDir: path.join(homeRoot, id),
+    executor: {
+      killAgentTree: () => {}, // the generic failure path reaps the provider before it settles custody
+      async run(ctx: RunContext): Promise<{ branch: string }> {
+        seen.clone = ctx.worktreePath;
+        seen.turns++;
+        fs.mkdirSync(path.join(homeRoot, id), { recursive: true });
+        await ctx.checkpoint?.({ reap: true });
+        try {
+          seen.outcomes.push(await ctx.awaitFollowUp!(60_000));
+        } catch (err) {
+          seen.error = err;
+          throw err;
+        }
+        seen.turns++; // a follow-up turn would start here
+        return { branch: ctx.branch };
+      },
+    },
+  });
+  // An ENABLED recovery coordinator stand-in: with the base harness's disabled one the generic failure path
+  // returns before its custody settle, so the settle assertions could not tell the two answers apart.
+  const custodyEffects = { captures: 0, releases: 0 };
+  const recovery = {
+    enabled: true,
+    pin: async (input: { runId: string; sourceSha: string; branch: string; generation?: number }) => ({
+      version: 1, runId: input.runId, captureId: "cap-5233", sourceSha: input.sourceSha, kind: "task",
+      branch: input.branch, generation: input.generation,
+    }),
+    captureAndUpload: async () => {
+      custodyEffects.captures++;
+      return { state: "needs_action", captureId: "cap-5233", reason: "test" };
+    },
+    release: async () => {
+      custodyEffects.releases++;
+    },
+    inventoryHolds: async () => [],
+    inspect: async () => [],
+    resumePending: async () => undefined,
+  } as unknown as RecoveryCoordinator;
+  const rr: RunRunner = runnerWith(factory, gitlab, undefined, nullLogger(), {
+    checkpointIntervalMs: 0, activeRuns: registry, recovery,
+  });
+
+  // Count the custody settles. The four methods live on the runner; prepareTerminalInventory is a flight
+  // closure, so it is wrapped on the flight buildFlight returns.
+  const settles: Record<string, number> = { prepareTerminalInventory: 0 };
+  const priv = rr as unknown as Record<string, (...a: unknown[]) => unknown>;
+  for (const name of SETTLE_METHODS) {
+    settles[name] = 0;
+    const orig = priv[name]!.bind(rr);
+    priv[name] = (...a: unknown[]) => {
+      settles[name]!++;
+      return orig(...a);
+    };
+  }
+  const build = priv.buildFlight!.bind(rr);
+  priv.buildFlight = (...a: unknown[]) => {
+    const flight = build(...a) as { prepareTerminalInventory: (...x: unknown[]) => Promise<void> };
+    const prepare = flight.prepareTerminalInventory.bind(flight);
+    flight.prepareTerminalInventory = (...x: unknown[]) => {
+      settles.prepareTerminalInventory!++;
+      return prepare(...x);
+    };
+    return flight;
+  };
+  // The channel's own park wait: the runner reaches it only AFTER an applied awaiting_followup ACK.
+  let steeringParks = 0;
+  const realPark = SteeringChannel.prototype.awaitFollowUp;
+  SteeringChannel.prototype.awaitFollowUp = function (this: SteeringChannel, idleMs: number) {
+    steeringParks++;
+    return realPark.call(this, idleMs);
+  };
+
+  const held = api.holdStateAnswer(runId, (b) => b.status === "awaiting_followup");
+  const wireOf = (): StateRequest[] => api.stateWire.filter((s) => s.runId === runId).map((s) => s.body);
+  try {
+    const done = rr.execute(claim);
+    // A flight that never parks must fail by name, not by the test timeout.
+    const timer = { id: undefined as ReturnType<typeof setTimeout> | undefined };
+    const deadline = new Promise<never>((_, reject) => {
+      timer.id = setTimeout(() => reject(new Error("the flight never sent the awaiting_followup park report")), 30_000);
+    });
+    const ended = done.then((): never => {
+      throw new Error("the flight ended before it sent the awaiting_followup park report");
+    });
+    const heldBody = await Promise.race([held.entered, deadline, ended]).finally(() => clearTimeout(timer.id));
+    const wireAtHold = wireOf().length;
+    const registryWhileHeld = registry.has(runId);
+    const cloneWhileHeld = fs.existsSync(seen.clone);
+    held.release(release(runId));
+    await done;
+    const bare = git.barePathFor(fx.originPath);
+    let config = "";
+    try {
+      config = execFileSync("git", ["-C", bare, "config", "--local", "--get-regexp", "^uzi-(stopped|attempts)\\."], {
+        env: GIT_ENV_5233, encoding: "utf8", stdio: "pipe",
+      });
+    } catch {
+      // no matching key: git config exits 1
+    }
+    return {
+      runId,
+      held: heldBody,
+      afterHeld: wireOf().slice(wireAtHold),
+      registryWhileHeld,
+      registryAfter: registry.has(runId),
+      cloneWhileHeld,
+      cloneAfter: fs.existsSync(seen.clone),
+      homeAfter: fs.existsSync(path.join(homeRoot, runId)),
+      stoppedRecords: config.split("\n").filter((l) => l.includes(runId)),
+      settles,
+      custodyEffects,
+      steeringParks,
+      turns: seen.turns,
+      outcomes: seen.outcomes,
+      executorError: seen.error,
+    };
+  } finally {
+    SteeringChannel.prototype.awaitFollowUp = realPark;
+    fs.rmSync(homeRoot, { recursive: true, force: true });
+  }
+}
+
+/** The assertions a QUIET stop must satisfy. Each is named so a red run reads per assertion. HOME is
+ *  asserted for the paused shape only: the queued shape's StaleClaimError arm does not preserve it. */
+function quietStopChecks(shape: ParkShape, o: ParkObservation): Array<[string, () => void]> {
+  const sent = o.afterHeld.map((b) => b.status);
+  const settleTotal = Object.values(o.settles).reduce((n, c) => n + c, 0);
+  const control = shape === "paused" ? ServerWallParkedError : StaleClaimError;
+  const checks: Array<[string, () => void]> = [
+    ["the held park carried the seeded claim_generation", () =>
+      assert.strictEqual(o.held.claim_generation, STALE_GENERATION, "the park report must carry the claim generation the fence keys on")],
+    ["the flight was registered while the park was held (control)", () =>
+      assert.strictEqual(o.registryWhileHeld, true, "the run is listed in the active-run registry while it waits on the park answer")],
+    ["no failed/completed report after the held park", () =>
+      assert.ok(!sent.includes("failed") && !sent.includes("completed"), `no terminal report may follow a stale_claim answer; sent ${JSON.stringify(sent)}`)],
+    ["no report of any kind after the held park", () =>
+      assert.deepStrictEqual(sent, [], "a stale stop is silent: nothing else is reported")],
+    ["no second turn and no follow-up outcome", () => {
+      assert.strictEqual(o.turns, 1, "no follow-up turn started");
+      assert.deepStrictEqual(o.outcomes, [], "the executor never received a follow-up outcome");
+    }],
+    ["the executor saw the lifecycle control", () =>
+      assert.ok(o.executorError instanceof control, `awaitFollowUp must throw ${control.name}, got ${String(o.executorError)}`)],
+    ["no custody settlement was attempted", () =>
+      assert.strictEqual(settleTotal, 0, `no settle method may run; counts ${JSON.stringify(o.settles)}`)],
+    ["no credentialed capture or hold release happened", () =>
+      assert.deepStrictEqual(o.custodyEffects, { captures: 0, releases: 0 }, "the old generation's custody is left for its successor")],
+    ["the steering channel's park wait was never entered", () =>
+      assert.strictEqual(o.steeringParks, 0, "the flight stopped before the follow-up wait")],
+    ["the clone is still on disk", () => {
+      assert.strictEqual(o.cloneWhileHeld, true, "control: the clone existed while the park was held");
+      assert.strictEqual(o.cloneAfter, true, "the source is kept when the flight stops");
+    }],
+    ["the run left the active-run registry", () =>
+      assert.strictEqual(o.registryAfter, false, "a snapshot listing the run at its old generation would block the next claim")],
+  ];
+  if (shape === "paused") {
+    checks.push(["HOME is kept (paused shape)", () =>
+      assert.strictEqual(o.homeAfter, true, "the wall-parked flight keeps its HOME for the resume")]);
+  } else {
+    checks.push(["a stopped-source record names the run (queued shape)", () =>
+      assert.ok(o.stoppedRecords.length > 0, `retainStoppedSource must record the kept clone; bare config records: ${JSON.stringify(o.stoppedRecords)}`)]);
+  }
+  return checks;
+}
+
+/** What the GENERIC refusal must do instead: send a `failed` whose reason is the not-parked refusal. */
+function assertFailedNotParked(o: ParkObservation): void {
+  assert.strictEqual(o.held.claim_generation, STALE_GENERATION, "the park report carried the claim generation");
+  const failed = o.afterHeld.find((b) => b.status === "failed");
+  assert.ok(failed, `a refusal without the stale_claim disposition fails the run; sent ${JSON.stringify(o.afterHeld.map((b) => b.status))}`);
+  assert.match(failed.failure_reason ?? "", new RegExp(REASON_FOLLOWUP_NOT_PARKED));
+  assert.deepStrictEqual(o.outcomes, [], "the executor never received a follow-up");
+}
+
+describe("RunRunner interactive follow-up park: stale_claim answer stops quietly (issue #5233)", () => {
+  // Mutation (answer-matters): release the held park with the GENERIC body (the disposition removed) →
+  // the flight sends `failed` and runs its custody path, so the quiet-stop assertions redden by name.
+  // Mutation (closure): delete the `ack.staleClaim → throw` in the reportState closure → the same.
+  for (const shape of ["paused", "queued"] as const) {
+    it(`${shape} shape: a stale_claim answer ends the flight with no terminal report, no custody settle, and the source kept`, async () => {
+      const o = await driveHeldPark((runId) => parkRefusal(runId, shape, "stale"));
+      for (const [, check] of quietStopChecks(shape, o)) check();
+    });
+
+    it(`${shape} shape: the same refusal WITHOUT the disposition fails the run with the not-parked reason (control)`, async () => {
+      const o = await driveHeldPark((runId) => parkRefusal(runId, shape, "generic"));
+      assertFailedNotParked(o);
+    });
+  }
+
+  it("a terminal refusal (409 cancelled, no disposition) still fails with the not-parked reason (c1)", async () => {
+    const o = await driveHeldPark((runId) => ({
+      status: 409,
+      body: JSON.stringify({ error: "run already moved on", run: { id: runId, status: "cancelled" } }),
+    }));
+    assertFailedNotParked(o);
+  });
+
+  it("a queued refusal that is not a stale_claim (a publication-auth refusal) still fails with the not-parked reason (c2)", async () => {
+    const o = await driveHeldPark((runId) => ({
+      status: 409,
+      body: JSON.stringify({ error: "publication authorization refused", run: { id: runId, status: "queued" } }),
+    }));
+    assertFailedNotParked(o);
   });
 });
 
