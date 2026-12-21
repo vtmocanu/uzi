@@ -398,9 +398,10 @@ describe("ClaudeCrossCheck.run", () => {
     });
 
     it("a code claim's append is unchanged even when a lead_kind is present", async () => {
-      // sha256 of the Claude code brief with empty guidance and instructions off, from the base commit
-      // (the GOLDEN_CLAUDE_CODE_BRIEF precedent in claude-code-cross-check.test.ts).
-      const GOLDEN_CLAUDE_CODE_BRIEF = "74a5d66bbdf4471ac75b5363191c37cfd74706dcf3cd5f76e28d9449f8fae879";
+      // sha256 of the Claude code brief with empty guidance and instructions off: the current revised
+      // brief, repinned for #5227's trace and sibling paragraph (matches REPLAY_PROFILES.revised.claude and
+      // the GOLDEN_CLAUDE_CODE_BRIEF precedent in claude-code-cross-check.test.ts).
+      const GOLDEN_CLAUDE_CODE_BRIEF = "10e427ea79f4e521b739e603193156857a0f62f5de0f7445c8d6718f77108403";
       const codeAppend = async (cross: Record<string, unknown>): Promise<string> => {
         let append: string | undefined;
         const probe = new ClaudeCrossCheck(nullLogger(), { secretPaths: ["/run/secrets/"], queryFn: ((p: { options: SdkOptions }) => {
