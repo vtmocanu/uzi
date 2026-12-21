@@ -919,9 +919,10 @@ describe("worker-owned subagent safety block (issue #1660)", () => {
     // Judge rec b72af8ad: reviewer/auditor subagents hit the /proc denial across several runs
     // because only the lead's prompt named the denied surfaces.
     assert.match(SUBAGENT_SAFETY_APPEND, /never read `\/proc`/i);
-    for (const denied of ["`env`", "`ps`", "`pgrep`", "credential files", "secret mounts"]) {
+    for (const denied of ["`env`", "`printenv`", "`ps`", "`pgrep`", "credential files"]) {
       assert.ok(SUBAGENT_SAFETY_APPEND.includes(denied), `safety block names ${denied}`);
     }
+    assert.match(SUBAGENT_SAFETY_APPEND, /secret\s+mounts/);
     assert.match(SUBAGENT_SAFETY_APPEND, /report it as\s+not checkable/);
   });
 
