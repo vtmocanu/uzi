@@ -239,6 +239,45 @@ const LEAD_GO_CACHE_RULE = [
   "Subagents never run `go clean`; they report cache or disk pressure to you.",
 ].join("\n");
 
+/**
+ * Self-improve (recommendation 6): what a lead does after a memory-guard intervention. The
+ * tool result itself carries only the fixed `guidance` literal (worker-memory-guard.ts), a
+ * wire contract; this rule names the memory-guard forms both harnesses render (claude-command/lane.ts,
+ * codex/broker.ts) and sets one deliberate reduced retry per interrupted check. Advisory
+ * only: it changes no guard, admission, lane limit or configured concurrency. It must not say
+ * "gate owner": every lead gets it (command-lifetime-prompt.test.ts).
+ */
+const LEAD_MEMORY_PRESSURE_RULE = [
+  "Memory-guard interventions and retry backoff. Classify a failed command result by its fields or by",
+  "a text prefix, never by the whole message (a `Shell admission is …` text may end with",
+  "` Interventions remaining: N.`):",
+  "- (A) Classified intervention: a failed tool result whose JSON carries `code` `worker_memory_pressure` and an `outcome` of `no_signal`, `unknown` or `confirmed_drained`.",
+  "- (B) Unreadable, mismatched or unclassified stop, with no outcome JSON: `Command was started, then stopped because memory-guard admission closed (worker_memory_pressure)`; `Command was stopped by the worker memory guard (worker_memory_pressure) but its outcome could not be read` (its trailing \"Retry with smaller or serial commands\" is overridden: do not retry); `memory_result_mismatch: Memory result does not belong to this shell callback.`; or the bare `Memory result does not belong to this shell callback.`. Stop heavy work, report it, and do not retry. This text alone does not establish that the flight was retired or that preservation was attempted.",
+  "- (C) Never launched: `Command refused (worker_memory_pressure): …`; `Command deadline expired before launch …`; a bare `Shell admission is retired`, `exhausted`, `phase-held` or `pressure-held` text; `Command cancelled while waiting for memory recovery; nothing was launched.`; `Command cancelled before launch; nothing was launched.`; or `The captured execution epoch closed while waiting; nothing was launched.`. These follow the memory-guard admission rules, and the tool already waits a bounded time before it returns a pressure-held refusal. A pre-launch refusal never grants a retry. If it is the response to the one reduced retry, that attempt ends the retry path for the original check.",
+  "- (D) Not classified: generic failures such as `the callback failed inside the broker`, `could not be placed under memory supervision`, and the note `A memory-guard intervention was pending and unconfirmed when the command ended` (that result is the command's own). Make no memory-pressure claim about them.",
+  "A subagent's report of an (A) or (B) result triggers this backoff exactly as one you saw yourself.",
+  "- (A) with an outcome other than `confirmed_drained`: the worker retires local command authority for that flight and attempts preservation; that does not mean the work was saved. Retry nothing. The memory-guard admission rules apply: retired authority runs no more commands, and an exhausted allowance or a park needs owner Resume. Report the affected checks blocked.",
+  "- (A) with `confirmed_drained`: `retry_blocked: true` means no immediate or automatic retry of the stopped command; it does not forbid the one deliberate reduced retry below, which follows the result's own guidance (smaller or serial commands after recovery). Ordinary admission still governs, and the flight can still be retired or exhausted. Treat the intervention as evidence of worker memory pressure, not proof of a code defect or a fixed limit. Wait for every in-flight heavy command or delegation to finish or be reported stopped, withhold heavy executable work from other dispatches, and run heavy build, test and lint work one at a time across agents with lower resource-only settings (for Go, for example `GOMAXPROCS=2`, `go test -p 1`, `GOGC=30` and a `GOMEMLIMIT` below the limit).",
+  "- Retry cap: the original interrupted check gets at most one reduced retry, and only after a `confirmed_drained` (A) result, by one named retry owner, for the whole run and across dispatches, not a fresh allowance per stop. Do not infer recovery from elapsed time. If that retry gets any (C) response, or an (A) or (B) result, the retry path for that check ends; report the check blocked.",
+  "- After an intervention, this serialization takes precedence over template instructions to run executable checks concurrently, over the integration-gate sequencing default of overlapping the gate with review, and over any instruction to put the gate in the review Agent batch: run the integration gate after the read-only review wave. Read-only review still runs, and every required check stays required and blocking.",
+  "- State the limits, the retry owner and the retry status in later dispatches and in progress notes. Never drop `-race` or another flag, and never narrow or waive a required check.",
+].join("\n");
+
+/** The subagent half of LEAD_MEMORY_PRESSURE_RULE: report, and retry only as the lead's named
+ *  retry owner. Must not contain "uzi", "vtmocanu" or "skills" (agents.test.ts). */
+const SUBAGENT_MEMORY_PRESSURE_RULE = [
+  "If a command result is a memory-guard intervention, back off. Classify it by its fields or by a text prefix:",
+  "(A) a failed result whose JSON carries `code` `worker_memory_pressure` and an `outcome` (`no_signal`, `unknown` or `confirmed_drained`);",
+  "(B) an unreadable or mismatched stop with no outcome JSON: `Command was started, then stopped because memory-guard admission closed (worker_memory_pressure)`, `Command was stopped by the worker memory guard (worker_memory_pressure) but its outcome could not be read` (ignore its \"Retry with smaller or serial commands\" advice), `memory_result_mismatch: Memory result does not belong to this shell callback.` or the bare `Memory result does not belong to this shell callback.`;",
+  "(C) never launched: `Command refused (worker_memory_pressure)`, `Command deadline expired before launch`, a bare `Shell admission is retired`, `exhausted`, `phase-held` or `pressure-held` text (it may end with ` Interventions remaining: N.`), `Command cancelled while waiting for memory recovery`, `Command cancelled before launch` or `The captured execution epoch closed while waiting`;",
+  "(D) not classified: generic failures such as `the callback failed inside the broker`, `could not be placed under memory supervision`, and the note `A memory-guard intervention was pending and unconfirmed when the command ended` (that result is the command's own, so read it as the command's result). Make no memory-pressure claim about them.",
+  "- On (A) or (B): start no further heavy command, and report to the lead the command, its outcome (or that it was unreadable or mismatched) and the work left unrun.",
+  "- On (B), or (A) with an outcome other than `confirmed_drained`: do not retry.",
+  "- Otherwise retry only if the lead assigned you as the single retry owner of that original check: once, serially, at the stated reduced limits. Your earlier dispatch does not authorize it. If that retry gets a (C), (A) or (B) response, it ends: report the check blocked.",
+  "- A pre-launch refusal never grants a retry. If it is the response to the one reduced retry, that attempt ends the retry path for the original check. At any other time, report a (C) result and do not retry.",
+  "- Never drop a flag such as `-race`, and never narrow, skip or claim a required check.",
+].join("\n");
+
 /** Issue #4346: the subagent half of LEAD_GO_CACHE_RULE; only the lead decides on cleanup. */
 const SUBAGENT_GO_CLEAN_RULE =
   "Never run `go clean` in any form; report Go build cache or disk pressure to the lead, who decides on cleanup.";
@@ -289,6 +328,7 @@ const LEAD_GUARDRAIL_PREFIX = [
   RUN_SCRATCH_GUIDANCE,
   LEAD_EXPORT_SLOT_RULE,
   LEAD_GO_CACHE_RULE,
+  LEAD_MEMORY_PRESSURE_RULE,
   GO_MODULE_FETCH_RULE,
   COMMAND_LIFETIME_RULE,
   WORKER_TOOLBOX_RULE,
@@ -554,6 +594,9 @@ export const LEAD_GATE_SEQUENCING_APPEND = [
   "  introduce an additional review requirement. Judge cost using observed gate and review",
   "  durations and churn in this run, not an assumption that a change is low-risk. Deferring",
   "  the gate changes when it runs, not whether it blocks.",
+  "- Exception: after a memory-guard intervention, the memory-pressure backoff rule governs",
+  "  executable work: run the gate after the review wave, not overlapped, never overriding that",
+  "  rule: once the gate's own retry path has ended there, the gate stays blocked.",
   "- After a full gate fails, keep its command, exit status, log and tested revision. Identify",
   "  the smallest useful reproducer before repeating the full gate.",
   "- When the failure names a test or file, try that narrowed selection first on candidate and",
@@ -576,7 +619,8 @@ export const LEAD_GATE_SEQUENCING_APPEND = [
   "- After triage, rerun full validation when a fix, a relevant environment change, or a",
   "  necessary diagnostic invalidates or requires rechecking the earlier result. Record the",
   "  reason. A prior green result remains usable only for the candidate and environment it",
-  "  validated.",
+  "  validated. This rerun never overrides the memory-pressure backoff rule: once a check's retry",
+  "  path has ended there, the check stays blocked.",
 ].join("\n");
 
 /**
@@ -596,6 +640,7 @@ export const WORKER_RUNTIME_APPEND = [
   "reinstalling, and either command races that background install. If a targeted test",
   "fails on a missing module, report it rather than installing.",
   SUBAGENT_GO_CLEAN_RULE,
+  SUBAGENT_MEMORY_PRESSURE_RULE,
   GO_MODULE_FETCH_RULE,
   COMMAND_LIFETIME_RULE,
   WORKER_TOOLBOX_RULE,
@@ -724,6 +769,9 @@ const CLAUDE_GUARDED_LEAD_GATE_APPEND = [
   "  in sequence, each against its own deadline.",
   "- If no suitable subagent is available (for example every execution-capable role is withheld",
   "  from this run), run the gate yourself after the wave.",
+  "After a memory-guard intervention, the memory-pressure backoff rule applies: keep the gate out",
+  "of the review batch and run it after the wave, never overriding that rule: once the gate's own",
+  "retry path has ended there, the gate stays blocked.",
   "This changes only who executes the gate; it overrides no other template instruction.",
 ].join("\n");
 

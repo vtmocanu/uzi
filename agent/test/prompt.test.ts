@@ -3272,3 +3272,114 @@ describe("seeded owner-supplied plan (issue #3272)", () => {
     for (const [ctx, want] of rows) assert.equal(isSeededOwnerPlan(ctx), want, JSON.stringify(ctx));
   });
 });
+
+describe("memory-guard intervention backoff (lead and subagent prompts)", () => {
+  const flatten = (s: string) => s.replace(/\s+/g, " ");
+  const C_SENTENCE = "A pre-launch refusal never grants a retry. If it is the response to the one reduced retry, that attempt ends the retry path for the original check.";
+  const MISMATCH_CLAUDE = "`memory_result_mismatch: Memory result does not belong to this shell callback.`";
+  const MISMATCH_CODEX = "the bare `Memory result does not belong to this shell callback.`";
+  const RETIRES = "retires local command authority";
+  const LEAD_PHRASES = [
+    "Memory-guard interventions and retry backoff.",
+    "never by the whole message",
+    "` Interventions remaining: N.`",
+    "(A) Classified intervention: a failed tool result whose JSON carries `code` `worker_memory_pressure` and an `outcome` of `no_signal`, `unknown` or `confirmed_drained`.",
+    "(B) Unreadable, mismatched or unclassified stop, with no outcome JSON:",
+    "`Command was started, then stopped because memory-guard admission closed (worker_memory_pressure)`",
+    "`Command was stopped by the worker memory guard (worker_memory_pressure) but its outcome could not be read`",
+    "its trailing \"Retry with smaller or serial commands\" is overridden: do not retry",
+    MISMATCH_CLAUDE,
+    MISMATCH_CODEX,
+    "Stop heavy work, report it, and do not retry.",
+    "(C) Never launched: `Command refused (worker_memory_pressure): …`",
+    "`Command deadline expired before launch …`",
+    "a bare `Shell admission is retired`, `exhausted`, `phase-held` or `pressure-held` text",
+    "`Command cancelled while waiting for memory recovery; nothing was launched.`",
+    "`The captured execution epoch closed while waiting; nothing was launched.`",
+    C_SENTENCE,
+    "(D) Not classified:",
+    "`the callback failed inside the broker`",
+    "`could not be placed under memory supervision`",
+    "`A memory-guard intervention was pending and unconfirmed when the command ended`",
+    "Make no memory-pressure claim about them.",
+    "A subagent's report of an (A) or (B) result triggers this backoff exactly as one you saw yourself.",
+    "(A) with an outcome other than `confirmed_drained`: the worker retires local command authority for that flight and attempts preservation; that does not mean the work was saved. Retry nothing.",
+    "`retry_blocked: true` means no immediate or automatic retry of the stopped command; it does not forbid the one deliberate reduced retry below",
+    "Wait for every in-flight heavy command or delegation to finish or be reported stopped",
+    "the original interrupted check gets at most one reduced retry, and only after a `confirmed_drained` (A) result, by one named retry owner, for the whole run and across dispatches, not a fresh allowance per stop",
+    "`Command cancelled before launch; nothing was launched.`",
+    "If that retry gets any (C) response, or an (A) or (B) result, the retry path for that check ends; report the check blocked.",
+    "Never drop `-race` or another flag, and never narrow or waive a required check.",
+    "After an intervention, this serialization takes precedence over template instructions to run executable checks concurrently",
+  ];
+  const SUBAGENT_PHRASES = [
+    "If a command result is a memory-guard intervention, back off.",
+    "(A) a failed result whose JSON carries `code` `worker_memory_pressure` and an `outcome`",
+    "`Command was stopped by the worker memory guard (worker_memory_pressure) but its outcome could not be read` (ignore its \"Retry with smaller or serial commands\" advice)",
+    MISMATCH_CLAUDE,
+    MISMATCH_CODEX,
+    "On (A) or (B): start no further heavy command, and report to the lead the command, its outcome (or that it was unreadable or mismatched) and the work left unrun.",
+    "On (B), or (A) with an outcome other than `confirmed_drained`: do not retry.",
+    "retry only if the lead assigned you as the single retry owner of that original check: once, serially, at the stated reduced limits. Your earlier dispatch does not authorize it.",
+    "If that retry gets a (C), (A) or (B) response, it ends: report the check blocked.",
+    "`Command cancelled before launch`",
+    "a bare `Shell admission is retired`, `exhausted`, `phase-held` or `pressure-held` text (it may end with ` Interventions remaining: N.`)",
+    "(D) not classified: generic failures such as `the callback failed inside the broker`, `could not be placed under memory supervision`, and the note `A memory-guard intervention was pending and unconfirmed when the command ended` (that result is the command's own, so read it as the command's result).",
+    C_SENTENCE,
+  ];
+  const child = { description: "review", prompt: "CHILD BODY", tools: { kind: "inherit" as const }, deniedTools: [], toolServers: [], skills: [] };
+  const claudeChild = () => assembleAgents([{ name: "reviewer", description: "review", prompt_body: "CHILD BODY", tools: null }]).subagents.reviewer!.prompt;
+  const codexChild = () => renderCodexRun({ prompt: "task", systemPrompt: "root", phase: "implement", agents: { reviewer: child }, leadSkills: [], signal: new AbortController().signal }).perRolePrompts.get("reviewer")!;
+
+  it("reaches every worker-run lead with the full classification, retry cap and precedence", () => {
+    for (const kind of ["issue", "ci_fix", "self_improve", "mr_rework"] as const) {
+      for (const harness of ["claude", "codex", undefined] as const) {
+        for (const seeded of [false, true]) {
+          const flat = flatten(buildLeadSystemPrompt("LEAD BODY", { kind, harness, seeded }).append);
+          for (const phrase of LEAD_PHRASES) assert.ok(flat.includes(phrase), `${kind}/${harness ?? "none"}/${seeded}: ${phrase}`);
+        }
+      }
+    }
+  });
+
+  it("claims retirement only for an unconfirmed classified intervention, never for (B)", () => {
+    const { append } = buildLeadSystemPrompt("LEAD BODY", { kind: "issue", harness: "claude" });
+    const bLine = append.split("\n").filter((line) => line.startsWith("- (B)"));
+    assert.equal(bLine.length, 1);
+    assert.ok(!bLine[0]!.includes(RETIRES) && !bLine[0]!.includes("attempts preservation"));
+    assert.ok(bLine[0]!.includes("does not establish that the flight was retired"));
+    const aLine = append.split("\n").filter((line) => line.includes(RETIRES));
+    assert.equal(aLine.length, 1);
+    assert.ok(aLine[0]!.startsWith("- (A) with an outcome other than `confirmed_drained`"));
+  });
+
+  it("guarded Claude lead: both gate instructions defer to the backoff rule", () => {
+    const flat = flatten(buildLeadSystemPrompt(undefined, { harness: "claude", guardedCommand: { unavailable: [] } }).append);
+    assert.ok(flat.includes("- Exception: after a memory-guard intervention, the memory-pressure backoff rule governs executable work: run the gate after the review wave, not overlapped,"));
+    assert.ok(flat.includes("After a memory-guard intervention, the memory-pressure backoff rule applies: keep the gate out of the review batch and run it after the wave,"));
+    assert.ok(flat.includes("over the integration-gate sequencing default of overlapping the gate with review, and over any instruction to put the gate in the review Agent batch"));
+    assert.ok(flat.includes("run the gate after the review wave, not overlapped, never overriding that rule: once the gate's own retry path has ended there, the gate stays blocked."));
+    assert.ok(flat.includes("keep the gate out of the review batch and run it after the wave, never overriding that rule: once the gate's own retry path has ended there, the gate stays blocked."));
+    assert.ok(flat.includes("This rerun never overrides the memory-pressure backoff rule: once a check's retry path has ended there, the check stays blocked."));
+  });
+
+  it("follows the builtin lead body", () => {
+    const body = readFileSync(new URL("../../api/internal/agenttmpl/builtins/lead.md", import.meta.url), "utf8");
+    const { append } = buildLeadSystemPrompt(body, { kind: "issue", harness: "claude" });
+    const whole = body.trim();
+    const bodyAt = append.indexOf(whole);
+    assert.ok(bodyAt >= 0, "the complete builtin body is present");
+    assert.ok(append.indexOf("Memory-guard interventions and retry backoff.") >= bodyAt + whole.length, "the rule starts after the body ends");
+  });
+
+  it("reaches Claude and Codex subagents, without the lead's retirement claim", () => {
+    for (const prompt of [claudeChild(), codexChild()]) {
+      const flat = flatten(prompt);
+      for (const phrase of SUBAGENT_PHRASES) assert.ok(flat.includes(phrase), phrase);
+      assert.ok(!flat.includes(RETIRES) && !flat.includes("attempts preservation"));
+      assert.ok(!flat.includes("Memory-guard interventions and retry backoff."), "lead rule stays out of child prompts");
+    }
+    // Routing only: the subagent rule is not part of the lead append.
+    assert.ok(!flatten(buildLeadSystemPrompt("LEAD BODY", { kind: "issue", harness: "claude" }).append).includes(SUBAGENT_PHRASES[0]!));
+  });
+});
