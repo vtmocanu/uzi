@@ -1630,9 +1630,10 @@ also enter `running`.
     reports after its run was wall-parked, or extended and queued at the
     planning-wall marker, is refused and the row stays as it was. When the
     report is the flight's own (its generation, claim unreleased, no stop
-    pending) the api answers 409 `stale_claim`, so a shipped worker stops
-    through its existing stale-claim handling without a terminal report or
-    custody settlement. A row with a pending stop keeps the generic refusal.
+    pending, not publication-auth fenced) the api answers 409 `stale_claim`,
+    so a shipped worker stops through its existing stale-claim handling
+    without a terminal report or custody settlement. A row with a pending stop
+    or a publication-auth fence keeps the generic refusal.
   - **Interactive `failed` from that flight.** An ordinary `failed` report at
     the parked generation, such as one an older worker journaled from an
     earlier refusal, is also answered `stale_claim` and leaves the run parked
