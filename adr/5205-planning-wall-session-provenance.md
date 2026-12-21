@@ -72,7 +72,7 @@ The api rolls first and the workers later; mixed versions are covered. An older 
   - (a) A live old worker stops, or retires a failure journal through `stale_claim`. Its next full-replacement heartbeat drops the `worker_active_runs` row, and `ClaimRun` then offers the run. Only that worker can claim it while it is live or draining. A #5207 marker run needs `planning_wall_fresh_v1`, which pre-#5207 workers lack, so until such a worker is replaced, goes stale and not draining, or the affinity ceiling passes, nobody claims it.
   - (b) The old worker is gone with a journal left. The run waits for the terminal-pending lease (`TERMINAL_PENDING_LEASE`, 1h by default) to expire after the worker's last refresh. No lease or journal semantics change, and `ClaimRun` is not modified.
 - **Old api replicas** still admit the late park until the api roll completes, so an old worker that reaches one takes the base failure path. The `failed` refusal then protects the row on the upgraded replicas.
-- **Retained clone growth.** On the queued shape the old worker keeps its clone as a stopped source while the same worker re-claims at G+1: one extra retained clone per event until operator or stopped-source cleanup, bounded to the mixed-version wall-park and Extend window.
+- **Retained clone growth.** On the queued shape the stopped flight keeps its clone as a stopped source while the same worker re-claims at G+1. This is the stale-claim arm every worker version takes against an upgraded api, not only during the mixed-version roll: one extra retained clone per late follow-up report that races a wall park and Extend, kept until operator or stopped-source cleanup.
 
 ## Accepted limits
 
