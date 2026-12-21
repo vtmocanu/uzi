@@ -855,6 +855,10 @@ disables native `Bash` and `Monitor`. What changes for those runs
   guard's latch nor promises a recovery time. Phase holds require finishing
   the pending answer, approval or follow-up step. Exhausted episodes require
   owner Resume after the memory-pressure park.
+- After an intervention, the lead and subagent prompts carry advisory backoff
+  guidance: stop heavy work, report the intervention to the lead, and allow at
+  most one reduced, serial retry of the interrupted check, only after a
+  confirmed drain. This is prompt guidance, not enforcement.
 
 **Startup preflight.** With the guard enabled the worker launches the command
 supervisor with an inert child before registering, and requires it to start,
