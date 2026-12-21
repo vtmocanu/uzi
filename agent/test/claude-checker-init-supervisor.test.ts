@@ -9,7 +9,7 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import { Writable } from "node:stream";
 import {
-  CONTROLS, MATRIX, REMOVED_BUILTIN, SCHEMA_NAMES, expectedSequence, parseProbeArgs, serializeRecord, supervise, validateRecord,
+  CONTROLS, MATRIX, REMOVED_BUILTIN, SCHEMA_NAMES, driverEnv, expectedSequence, parseProbeArgs, serializeRecord, supervise, validateRecord,
   writeReport,
 } from "./claude-checker-init.probe.js";
 import type { FailReason, ProbeRecord, RunMode, SuperviseResult } from "./claude-checker-init.probe.js";
@@ -32,11 +32,25 @@ async function run(behavior: string, mode: RunMode, extra: { deadlineMs?: number
 
 async function groupGone(pid: number): Promise<boolean> {
   for (let i = 0; i < 100; i++) {
-    try { process.kill(-pid, 0); } catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
+    try { process.kill(-pid, 0); } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ESRCH") return true;
+      if (code !== "EPERM") return false;
+      // macOS can report EPERM while reaping the group. Only ESRCH confirms its absence.
+    }
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   return false;
 }
+
+it("waits for ESRCH if a dying group briefly reports EPERM", async (t) => {
+  let probes = 0;
+  t.mock.method(process, "kill", () => {
+    throw Object.assign(new Error("probe"), { code: ++probes === 1 ? "EPERM" : "ESRCH" });
+  });
+  assert.ok(await groupGone(process.pid));
+  assert.equal(probes, 2);
+});
 
 describe("the expected sequence", () => {
   it("is the matrix in order, schemas none, plan, code, grade by controls production, plugin-authoring, verbs", () => {
@@ -98,7 +112,7 @@ describe("validateRecord", () => {
       ["extra key", good.replace("}}", '},"reason":"timeout"}')],
       ["missing key", good.replace('"result":"refused",', "")],
       ["duplicate member", good.replace('{"probe":"leg"', '{"probe":"leg","probe":"leg"')],
-      ["__proto__ member", good.replace("{", '{"__proto__":{},')],
+      ["__proto__ member", `{"__proto__":{},${good.slice(1)}`],
       ["negative count", good.replace('"tools":3', '"tools":-1')],
       ["fractional count", good.replace('"tools":3', '"tools":1.5')],
       ["string count", good.replace('"tools":3', '"tools":"3"')],
@@ -151,6 +165,11 @@ const FAILURES: Case[] = [
 ];
 
 describe("supervise", () => {
+  it("passes exactly the three allowed environment keys to spawn, even on Darwin", () => {
+    const source = { PATH: "/bin", TMPDIR: "/tmp/driver", HOME: "/caller", __CF_USER_TEXT_ENCODING: "inherited", EXTRA: "unexpected" };
+    assert.deepEqual(driverEnv(source), { PATH: source.PATH, TMPDIR: source.TMPDIR, HOME: source.TMPDIR });
+  });
+
   for (const mode of MODES) {
     describe(`${mode} mode`, () => {
       const clean = fullLines(mode, VERSIONS);

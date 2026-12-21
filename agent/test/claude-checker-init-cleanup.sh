@@ -1,12 +1,7 @@
 #!/usr/bin/env bash
 # claude-checker-init-cleanup.sh <T> <NAME>
 #
-# Host-side cleanup after a probe run whose container was started as
-#
-#   T=$(mktemp -d "$W/.uzi/scratch/probe-tmp.XXXXXX"); mkdir "$T/work"
-#   NAME="cdr-probe-$(basename "$T")"; CID="$T/cid"
-#   timeout -k 30 1500 docker run --rm --init --name "$NAME" --cidfile "$CID" ...
-#   bash agent/test/claude-checker-init-cleanup.sh "$T" "$NAME"
+# Host-side cleanup for the Docker invocation in claude-checker-init.probe.ts.
 #
 # It removes the probe temp dir <T> only once it has proven that no container
 # the probe started is still alive, and it removes at most the one container
@@ -69,17 +64,22 @@ if [[ ${UZI_PROBE_CLEANUP_TESTONLY:-} == 1 && -n ${UZI_PROBE_CLEANUP_TIMEOUT_SEC
   secs=$UZI_PROBE_CLEANUP_TIMEOUT_SECS
 fi
 
-repo=$(realpath -e -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." 2>/dev/null) || fail "cannot resolve repo root"
-scratch=$(realpath -e -- "$repo/.uzi/scratch" 2>/dev/null) || fail "scratch dir missing"
-
+# Keep the raw basename. Command substitution strips trailing newlines and could
+# turn a different directory into a sibling whose cid we must never use.
 [[ $t_arg != */ ]] || fail "T has a trailing slash"
-[[ ! -L $t_arg ]] || fail "T is a symlink"
-[[ -d $t_arg ]] || fail "T is not a directory"
-T=$(realpath -e -- "$t_arg" 2>/dev/null) || fail "cannot resolve T"
-base=${T##*/}
-[[ ${T%/*} == "$scratch" ]] || fail "T is not a direct child of the scratch dir"
+base=${t_arg##*/}
 [[ $base =~ ^probe-tmp\.[A-Za-z0-9._-]+$ ]] || fail "T has an unexpected name"
 [[ $name == "cdr-probe-$base" ]] || fail "NAME does not match T"
+[[ $t_arg == /* ]] || t_arg=$PWD/$t_arg
+[[ ! -L $t_arg ]] || fail "T is a symlink"
+[[ -d $t_arg ]] || fail "T is not a directory"
+
+# cd -P and -ef (same device and inode) work in both macOS Bash and Linux Bash.
+script=${BASH_SOURCE[0]}
+[[ $script == /* ]] || script=$PWD/$script
+CDPATH='' cd -P "${script%/*}/../.." 2>/dev/null || fail "cannot resolve repo root"
+T=$PWD/.uzi/scratch/$base
+[[ ! -L $T && $t_arg -ef $T ]] || fail "T is not a direct child of the scratch dir"
 
 cid_valid=0
 recorded_id=''
@@ -94,9 +94,9 @@ if [[ -e $cid_path || -L $cid_path ]] && [[ -f $cid_path && ! -L $cid_path ]]; t
   content=$(
     trap - ERR
     set +e
-    head -c 200 -- "$cid_path" 2>/dev/null | tr '\0' '?'
+    head -c 200 "$cid_path" 2>/dev/null | tr '\0' '?' || exit 1
     printf x
-  )
+  ) || content=''
   content=${content%x}
   content=${content%$'\n'}
   if [[ $content =~ ^[0-9a-f]{64}$ ]]; then
@@ -110,12 +110,11 @@ name_re=${name//./\\.}
 line_re='^[0-9a-f]{64} [^[:space:]]+$'
 # A real reply is at most a few rows of about 100 bytes; anything past this is refused, never parsed.
 MAX_PS_BYTES=65536
-LINES=()
-declare -A SEEN=()
+remaining=''
+multiple=0
 
 query() {
   local filter=$1 raw rc out line
-  local -a rows=()
   # The raw output keeps its record boundaries: command substitution would strip trailing newlines (so a blank-only
   # reply would read as "nothing remains") and silently drop NUL bytes. A NUL becomes '?', which no well-formed row
   # can contain (an id is hex, NAME is [A-Za-z0-9._-]), so any row carrying one fails as malformed or as a name
@@ -136,19 +135,19 @@ query() {
   # blank one left by an extra newline, must be "<64 lowercase hex> <name>".
   [[ -z $out ]] && return 0
   out=${out%$'\n'}
-  mapfile -t rows <<<"$out"
-  for line in "${rows[@]}"; do
+  while IFS= read -r line; do
     [[ $line =~ $line_re ]] || fail "malformed docker ps output"
-    if [[ -z ${SEEN[$line]+x} ]]; then
-      SEEN[$line]=1
-      LINES+=("$line")
+    if [[ -z $remaining ]]; then
+      remaining=$line
+    elif [[ $line != "$remaining" ]]; then
+      multiple=1
     fi
-  done
+  done <<<"$out"
 }
 
 run_queries() {
-  LINES=()
-  SEEN=()
+  remaining=''
+  multiple=0
   query "name=^${name_re}\$"
   if ((cid_valid)); then
     query "id=$recorded_id"
@@ -156,21 +155,21 @@ run_queries() {
 }
 
 remove_t() {
-  chmod -R u+rwX -- "${T:?}" 2>/dev/null || fail "could not make probe dir writable"
-  rm -rf -- "${T:?}" 2>/dev/null || fail "could not remove probe dir"
+  chmod -R u+rwX "${T:?}" 2>/dev/null || fail "could not make probe dir writable"
+  rm -rf "${T:?}" 2>/dev/null || fail "could not remove probe dir"
   [[ ! -e $T ]] || fail "probe dir still present"
 }
 
 # ---- 3-5. decide -----------------------------------------------------------
 run_queries
-if ((${#LINES[@]} == 0)); then
+if [[ -z $remaining ]]; then
   remove_t
   exit 0
 fi
 
-((${#LINES[@]} == 1)) || fail "more than one container remains"
+((!multiple)) || fail "more than one container remains"
 ((cid_valid)) || fail "container remains without a valid recorded id"
-read -r line_id line_name <<<"${LINES[0]}"
+read -r line_id line_name <<<"$remaining"
 [[ $line_id == "$recorded_id" ]] || fail "remaining container id differs from the recorded id"
 [[ $line_name == "$name" ]] || fail "remaining container name differs from NAME"
 
@@ -179,6 +178,6 @@ timeout -k 5 "$secs" docker rm -f "$recorded_id" >/dev/null 2>&1 || rm_rc=$?
 ((rm_rc == 0)) || fail "docker rm failed or timed out"
 
 run_queries
-((${#LINES[@]} == 0)) || fail "container still present after removal"
+[[ -z $remaining ]] || fail "container still present after removal"
 remove_t
 exit 0

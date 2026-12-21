@@ -187,15 +187,18 @@ export async function runArm(deps: RunArmDeps): Promise<ArmResult> {
         await sleep(Math.min(poll, Math.max(1, end - Date.now())));
       }
     }
-    if (iterator?.return) {
-      // A rejected return is not a confirmed teardown, any more than a stalled one.
-      const returned = Promise.resolve().then(() => iterator!.return!()).then(() => true, () => false);
+    if (iterator) {
+      // Like the checker, require proof that the reader stopped. An iterator
+      // can yield again from its finally block even when return() resolves.
+      if (!iterator.return) return false;
+      const returned = Promise.resolve().then(() => iterator!.return!()).then((step) => step?.done === true, () => false);
       let timer: ReturnType<typeof setTimeout> | undefined;
       const budget = new Promise<false>((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, end - Date.now())); });
       if (!(await Promise.race([returned, budget]))) confirmed = false;
       clearTimeout(timer);
     }
-    return confirmed;
+    // A late synchronous return can win the race before the timer callback runs.
+    return confirmed && Date.now() < end;
   };
 
   let deadlineFired = false;

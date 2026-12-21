@@ -83,6 +83,60 @@ function track(target: string): string {
   return target;
 }
 
+describe("documented offline probe invocation", () => {
+  // Exercise the documented example. No Docker access, including when setup fails and T would be empty.
+  const recipe = readFileSync(path.join(testDir, "claude-checker-init.probe.ts"), "utf8")
+    .split("\n").filter((line) => line.startsWith("//   ")).map((line) => line.slice(5)).join("\n")
+    .replace("[--compare-settings-delivery]", "").replace("<cli ver> <sdk ver>", "2.1.346 0.3.346");
+
+  function invoke(failure: string, shell = "bash") {
+    const root = track(mkdtempSync(path.join(tmpdir(), "cci-recipe-")));
+    const stubs = `
+      mkdir() {
+        local target
+        for target in "$@"; do
+          [[ $target == -p || $target == "$PWD/"* ]] || return 1
+          [[ $failure != work || $target != */work ]] || return 1
+        done
+        command mkdir "$@"
+      }
+      mktemp() { [[ $failure != mktemp ]] && command mktemp "$@"; }
+      timeout() {
+        [[ -d "$T/work" && $T == "$PWD"/.uzi/scratch/probe-tmp.* && $CID == "$T/cid" ]] || { echo invalid; return 99; }
+        [[ " $* " == *" -v \${W}:\${W}:ro -v $T/work:$T/work "* ]] || { echo invalid-mount; return 99; }
+        echo run
+        [[ $failure != probe ]] || return 42
+      }
+      docker() { echo unexpected; return 1; }
+      bash() { echo cleanup; [[ $failure != cleanup ]]; }
+    `;
+    return spawnSync(shell, ["-c", stubs + recipe], { cwd: root, encoding: "utf8", env: { PATH: process.env.PATH, HOME: root, failure } });
+  }
+
+  if (process.platform === "darwin") {
+    it("keeps the worktree bind read-only under macOS zsh", () => {
+      const result = invoke("none", "/bin/zsh");
+      assert.equal(result.stdout, "run\ncleanup\n");
+      assert.equal(result.status, 0, result.stderr);
+    });
+  }
+
+  for (const step of ["mktemp", "work"]) {
+    it(`stops before Docker and cleanup when ${step} fails`, () => {
+      const result = invoke(step);
+      assert.equal(result.stdout, "");
+      assert.equal(result.status, 1);
+    });
+  }
+  for (const [failure, status] of [["none", 0], ["probe", 42], ["cleanup", 1]] as const) {
+    it(`runs from a clean checkout and preserves status ${status} (failure: ${failure})`, () => {
+      const result = invoke(failure);
+      assert.equal(result.stdout, "run\ncleanup\n");
+      assert.equal(result.status, status, result.stderr);
+    });
+  }
+});
+
 interface Probe {
   T: string;
   name: string;
@@ -551,6 +605,17 @@ describe("claude-checker-init-cleanup: bad inputs fail before any docker call", 
   it("rejects a trailing slash on T", () => {
     const p = makeProbe();
     assertRejected(runScript(p, [], { args: [`${p.T}/`, p.name] }), p.T);
+  });
+
+  it("rejects a trailing newline before resolving T, without looking up its sibling's container", () => {
+    const p = makeProbe();
+    const other = track(`${p.T}\n`);
+    mkdirSync(other);
+    writeFileSync(path.join(other, "cid"), ID2);
+    // $(basename "$T") would also lose the newline and supply the sibling's name.
+    const out = runScript({ T: other, name: p.name }, [{ stdout: pair(p) }, {}, { rc: 1 }]);
+    assertRejected(out, other);
+    assert.equal(existsSync(p.T), true);
   });
 
   it("rejects a T that does not exist", () => {

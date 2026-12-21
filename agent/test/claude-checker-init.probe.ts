@@ -3,20 +3,27 @@
 // private fd 3). Outside the gate's *.test.ts glob: real SDK startup is a manual, bounded, offline proof.
 //
 // It runs ONLY inside the network-less container below, never on a host: the driver starts the real native Claude CLI.
-// W is the worktree root; the container sees it read-only and gets exactly one writable bind, "$T/work".
+// Run in Bash or zsh from the worktree root with Linux dependencies installed for the target architecture
+// (substitute arm64 for x64 on ARM). The only writable bind is "$T/work". The host owns "$T/cid".
 //
-//   T=$(mktemp -d "$W/.uzi/scratch/probe-tmp.XXXXXX")   # host-owned; never mounted writable
-//   mkdir "$T/work"                                       # the only writable bind
-//   NAME="cdr-probe-$(basename "$T")"
-//   CID="$T/cid"                                          # written by the host docker client, outside $T/work
-//   timeout -k 30 1500 docker run --rm --init --name "$NAME" --cidfile "$CID" --network none \
-//     --user "$(id -u):$(id -g)" -v "$W:$W:ro" -v "$T/work:$T/work" -e TMPDIR="$T/work" -w "$W/agent" \
-//     node@sha256:40cd011b55415bc894e45b02fdd5a5dfde056921b7d23a64c74f80497af48797 \
-//     node test/claude-checker-init.probe.ts [--compare-settings-delivery] "$W/agent/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64-musl/claude" <cli ver> <sdk ver>
-//   rc=$?
-//   bash agent/test/claude-checker-init-cleanup.sh "$T" "$NAME"
+//   (
+//     cd -P . || exit 1
+//     W=$PWD
+//     mkdir -p "$W/.uzi/scratch" || exit 1
+//     T=$(mktemp -d "$W/.uzi/scratch/probe-tmp.XXXXXX") || exit 1
+//     mkdir "$T/work" || exit 1
+//     NAME="cdr-probe-${T##*/}"
+//     CID="$T/cid"
+//     rc=0
+//     timeout -k 30 1500 docker run --rm --init --name "$NAME" --cidfile "$CID" --network none \
+//       --user "$(id -u):$(id -g)" -v "${W}:${W}:ro" -v "$T/work:$T/work" -e TMPDIR="$T/work" -w "$W/agent" \
+//       node@sha256:40cd011b55415bc894e45b02fdd5a5dfde056921b7d23a64c74f80497af48797 \
+//       node test/claude-checker-init.probe.ts [--compare-settings-delivery] "$W/agent/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64-musl/claude" <cli ver> <sdk ver> || rc=$?
+//     bash agent/test/claude-checker-init-cleanup.sh "$T" "$NAME" || exit 1
+//     exit "$rc"
+//   )
 //
-// The lines are deliberately not chained with && so the cleanup always runs: bash agent/test/claude-checker-init-cleanup.sh "$T" "$NAME".
+// Setup must succeed before Docker starts. Cleanup runs even when the probe fails, and both must succeed.
 //
 // Without the flag it runs the original matrix: for each checker schema variant (none, plan, code, grade) three legs against
 // checkerSurface(): the unchanged production options must be accepted, and removing ONE builtin denial (plugin-authoring or verbs,
@@ -202,7 +209,7 @@ export interface SuperviseResult { lines: string[]; exitCode: 0 | 1 }
  * loads, and in the container the caller's uid has no passwd entry, so without HOME the import throws before any record.
  * HOME is never the caller's own: each CLI arm still gets a fresh home of its own from the builder.
  */
-function driverEnv(source: NodeJS.ProcessEnv): Record<string, string> {
+export function driverEnv(source: NodeJS.ProcessEnv): Record<string, string> {
   const env: Record<string, string> = {};
   if (source.PATH !== undefined) env.PATH = source.PATH;
   if (source.TMPDIR !== undefined) env.TMPDIR = env.HOME = source.TMPDIR;

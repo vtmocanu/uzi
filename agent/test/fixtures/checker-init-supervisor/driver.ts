@@ -67,7 +67,7 @@ switch (behavior) {
     emit([lines[0]!, lines[1]!.replace('{"probe":', '{"probe":"fail","probe":'), ...lines.slice(2)]);
     break;
   case "proto-key":
-    emit([lines[0]!, lines[1]!.replace("{", '{"__proto__":{},'), ...lines.slice(2)]);
+    emit([lines[0]!, `{"__proto__":{},${lines[1]!.slice(1)}`, ...lines.slice(2)]);
     break;
   case "oversized-line":
     emit([lines[0]!, "x".repeat(5000), ...lines.slice(2)]);
@@ -106,10 +106,12 @@ switch (behavior) {
     lingerForever();
     break;
   case "env-check": {
-    // A clean run only if the driver's environment is exactly PATH, TMPDIR and HOME, with HOME equal to TMPDIR.
+    // Darwin may add this key after exec. The parent test separately checks the exact env given to spawn.
     const keys = Object.keys(process.env).sort();
+    const expected = ["HOME", "PATH", "TMPDIR"];
+    if (process.platform === "darwin" && process.env.__CF_USER_TEXT_ENCODING !== undefined) expected.push("__CF_USER_TEXT_ENCODING");
     const tmp = process.env.TMPDIR;
-    if (JSON.stringify(keys) === JSON.stringify(["HOME", "PATH", "TMPDIR"]) && tmp && process.env.HOME === tmp) emit(lines);
+    if (JSON.stringify(keys) === JSON.stringify(expected) && tmp && process.env.HOME === tmp) emit(lines);
     else process.exitCode = 1;
     break;
   }

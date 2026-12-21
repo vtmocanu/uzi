@@ -86,6 +86,9 @@ interface FakeSpec {
   hang?: boolean;
   returnStalls?: boolean;
   returnRejects?: boolean;
+  returnMissing?: boolean;
+  returnIncomplete?: boolean;
+  onReturn?: () => void;
   /** During return(), attempt a CLI launch through the wrapped spawn (a launch racing the teardown). */
   spawnOnReturn?: boolean;
 }
@@ -133,16 +136,18 @@ function harness(spec: FakeSpec, mutate: Partial<RunArmDeps> = {}) {
       },
       async return(): Promise<IteratorResult<unknown>> {
         calls.push("return");
+        spec.onReturn?.();
         if (spec.spawnOnReturn) {
           try { options.spawnClaudeCodeProcess!({ command: "claude", args: [...ARGV_ARGS], env: {}, signal: new AbortController().signal }); }
           catch (err) { refused.push(err); }
         }
         if (spec.returnStalls) await new Promise<never>(() => {});
         if (spec.returnRejects) throw new Error("iterator teardown failed");
+        if (spec.returnIncomplete) return { done: false, value: undefined };
         return { done: true, value: undefined };
       },
     };
-    return { [Symbol.asyncIterator]: () => iterator };
+    return { [Symbol.asyncIterator]: () => spec.returnMissing ? { next: iterator.next } : iterator };
   }) as unknown as SdkQueryFn;
   let killed = false;
   const deps: RunArmDeps = {
@@ -215,6 +220,22 @@ describe("runArm", () => {
     const h = harness({ spawns: ONE_SPAWN, frames: [initFrame()], returnRejects: true });
     assert.deepEqual(await h.run(), { ok: false, reason: "cleanup_unconfirmed" });
     assert.ok(h.calls.includes("kill:4242"));
+  });
+
+  for (const [label, spec] of [["missing", { returnMissing: true }], ["nonterminal", { returnIncomplete: true }]] as const) {
+    it(`refuses an accepted init with a ${label} iterator return`, async () => {
+      const h = harness({ spawns: ONE_SPAWN, frames: [initFrame()], ...spec });
+      assert.deepEqual(await h.run(), { ok: false, reason: "cleanup_unconfirmed" });
+      assert.ok(h.calls.includes("kill:4242"));
+    });
+  }
+
+  it("refuses an iterator return that finishes past the shared deadline before the timer fires", async (t) => {
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const h = harness({ spawns: ONE_SPAWN, frames: [initFrame()], onReturn: () => { now += 151; } });
+    assert.deepEqual(await h.run(), { ok: false, reason: "cleanup_unconfirmed" });
+    assert.deepEqual(h.calls.slice(-3), ["abort", "kill:4242", "return"]);
   });
 
   it("refuses a launch attempted during teardown well before the deadline", async () => {
