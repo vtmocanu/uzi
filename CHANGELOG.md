@@ -48,6 +48,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **An interactive Claude follow-up park now records the planning-wall session proof ([#5205](https://github.com/vtmocanu/uzi/pull/5205), [#5225](https://github.com/vtmocanu/uzi/pull/5225)).**
   The awaiting_followup report saves its session id with the claim generation, so a session first saved at the park stays eligible for reuse on the next claim instead of being withheld after a wall extension; a late report from a flight that was already wall-parked records no proof.
 
+- **An older worker can no longer claim a fresh-context planning-wall resume and set its checkpoint aside ([#5207](https://github.com/vtmocanu/uzi/pull/5207), [#5234](https://github.com/vtmocanu/uzi/pull/5234)).**
+  A claim that starts the fresh conversation now requires a worker advertising `planning_wall_fresh_v1`, so an older worker leaves the run queued with its claim generation and custody unchanged, and run health can report the wait when no eligible online worker advertises it; placement, ephemeral provisioning and hibernation wake are unchanged, and a busy older hosted worker holding such a run does not roll on its own.
+
 ### Changed
 
 - **Routine dependency updates ([#5195](https://github.com/vtmocanu/uzi/pull/5195), [#5193](https://github.com/vtmocanu/uzi/pull/5193)).**
