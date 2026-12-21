@@ -1643,7 +1643,9 @@ also enter `running`.
     worker gone, once the terminal-pending lease (`TERMINAL_PENDING_LEASE`,
     1h by default) expires after its last refresh; existing affinity,
     custody and claim-capability rules apply. The api rolls before the
-    workers and mixed versions are covered. See
+    workers; shipped workers are covered once every api replica runs this
+    change. Until then an older replica still admits the late park and moves
+    the run to `awaiting_followup`, which Extend no longer matches. See
     [ADR-5205](adr/5205-planning-wall-session-provenance.md).
 - **awaiting_followup → running (finalize admission)** (issue #4479, feature
   `followup_finalize_admission_v1`). When the follow-up wait ends idle or
