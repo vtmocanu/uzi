@@ -6265,12 +6265,15 @@ WHERE id = @id AND worker_id = @worker_id
 -- name: SetRunAwaitingFollowup :execrows
 -- Issue #5205 planning-wall proof: this writer records the planning-wall session proof with
 -- SetRunAwaitingInput's proof CASE plus one extra condition: no proof while hold_reason is
--- 'budget_exhausted'. This query has no wall-park status fence and leaves hold_reason intact, so a
--- late report from a wall-parked flight (worker park keeps the claim and its generation), or its
--- retry after the row moved to awaiting_followup, must not prove the wall-cut session. The
--- condition is status-independent on purpose (see ADR-5205). An interactive Claude task is planless, can be wall-parked and
--- extended, and its follow-up park report can be the first explicit save of the session id at
--- the current claim generation when the best-effort running save was lost.
+-- 'budget_exhausted'. Issue #5233: this query now carries the same two wall-park fences as
+-- SetRunAwaitingInput (a paused 'budget_exhausted' row, and a queued row whose planning-wall
+-- marker equals the claim generation), so a late report from a wall-parked flight (worker park
+-- keeps the claim and its generation) is refused outright and writes nothing. The proof
+-- condition stays as defence in depth, status-independent on purpose (see ADR-5205): an escaped
+-- row is not repaired, and its session is still not proven. An interactive Claude task is
+-- planless, can be wall-parked and extended, and its follow-up park report can be the first
+-- explicit save of the session id at the current claim generation when the best-effort running
+-- save was lost.
 -- PRD #517 M2/M3: the interactive-task park. On signal_done an interactive task run
 -- parks here IN-PROCESS (Decision 3) rather than finalizing to `completed`, holding
 -- its worker slot, clone and session alive so `uzi run follow-up` can resume the SAME
@@ -6370,6 +6373,8 @@ WHERE NOT (status = 'recovery_wait' AND recovery_wait_cause IS NOT DISTINCT FROM
   AND (policy_outcome_id IS NULL OR policy_resolved_at IS NOT NULL)
   AND id = @id AND worker_id = @worker_id AND (kind <> 'cross_check' OR claim_generation > 0)
   AND NOT (status = 'paused' AND COALESCE(hold_reason = 'iteration_budget_exhausted', FALSE))
+  AND NOT (status = 'paused' AND COALESCE(hold_reason = 'budget_exhausted', FALSE))
+  AND NOT (status = 'queued' AND planning_wall_generation IS NOT NULL AND planning_wall_generation = claim_generation)
   AND claim_released_at IS NULL
   AND status NOT IN ('completed', 'failed', 'cancelled')
   -- PRD #1733: a late report from the parking flight must not turn an owner-facing provider hold
@@ -6631,6 +6636,18 @@ WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id
        OR NOT (runs.publication_auth_hold_generation IS NOT NULL
                AND runs.publication_auth_hold_generation = runs.claim_generation
                AND COALESCE(runs.stop_kind, '') = ''))
+  -- Issue #5233: the worker-report callers (the failed arm, the limit_wait non-park, the forge-park
+  -- degraded path) pass refuse_planning_wall_queued = true, so a late failed report at the parked
+  -- generation cannot end an INTERACTIVE task that an owner Extend left queued with its
+  -- planning-wall marker (the paused shape is already refused by the status <> 'paused' fence
+  -- above). A stamped stop (cancel, stopped, plan_rejected, auto_stopped) still ends the run.
+  -- Other callers pass NULL and are unchanged.
+  AND (sqlc.narg('refuse_planning_wall_queued')::boolean IS NOT TRUE
+       OR NOT (runs.kind = 'task' AND runs.interactive
+               AND runs.status = 'queued'
+               AND runs.planning_wall_generation IS NOT NULL
+               AND runs.planning_wall_generation = runs.claim_generation
+               AND COALESCE(runs.stop_kind, '') = ''))
   -- PRD #1247 M5a-1 rework (m6): the per-query generation fence, the SAME nil-guarded shape as
   -- UpdateRunLastSeq/InsertRunMessage. limit_wait (non-park + forge-park DEGRADED) callers skip
   -- the outer FOR UPDATE fence, so when a generation is supplied the fail applies ONLY to the
@@ -6650,7 +6667,10 @@ WHERE NOT EXISTS (SELECT 1 FROM run_fresh_resumes frt WHERE frt.run_id = runs.id
 -- can never replay a reject for a run that is already failed, and a declined transition
 -- leaves every input untouched. The `failed` CTE MUST stay in lockstep with SetRunFailed:
 -- every SET field and every WHERE guard is copied verbatim from it (only `runs.id` is
--- table-qualified, which sqlc needs to resolve @id beside run_user_inputs.id). The result counts
+-- table-qualified, which sqlc needs to resolve @id beside run_user_inputs.id), except for the
+-- opt-in refuse_publication_auth_hold (#4838) and refuse_planning_wall_queued (#5233) fences, which
+-- SetRunFailed carries and this query deliberately omits: a plan_rejected report is a stamped owner
+-- stop (stop_kind = 'plan_rejected'), which both fences already exempt. The result counts
 -- TRANSITIONED RUNS (0 or 1), never the settled inputs, so a run whose reject rows an older
 -- worker already APPLIED still reports 1.
 WITH failed AS (

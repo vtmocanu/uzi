@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
@@ -191,6 +192,63 @@ func publicationAuthFenced(run store.Run) bool {
 	return run.PublicationAuthHoldGeneration.Valid && run.PublicationAuthHoldGeneration.Int64 == run.ClaimGeneration
 }
 
+// interactiveTask reports whether the run is an interactive task, the only kind that parks in
+// awaiting_followup.
+func interactiveTask(run store.Run) bool {
+	return run.Kind == runkind.Task && run.Interactive
+}
+
+// planningWallQueued reports whether the run is queued at its planning-wall marker: an owner
+// Extend queued it and stamped the marker with the claim generation of the parked flight.
+func planningWallQueued(run store.Run) bool {
+	return run.Status == "queued" && run.PlanningWallGeneration.Valid && run.PlanningWallGeneration.Int64 == run.ClaimGeneration
+}
+
+// wallParked reports whether the run is in the worker-reported wall park (the claim is kept).
+func wallParked(run store.Run) bool {
+	return run.Status == "paused" && run.HoldReason.Valid && run.HoldReason.String == "budget_exhausted"
+}
+
+// stopKindEmpty reports whether no owner or system stop is stamped on the run.
+func stopKindEmpty(run store.Run) bool {
+	return !run.StopKind.Valid || run.StopKind.String == ""
+}
+
+// currentClaimReport reports whether the report is stamped with the run's current, unreleased
+// claim generation.
+func currentClaimReport(run store.Run, req StateRequest) bool {
+	return req.ClaimGeneration != nil && *req.ClaimGeneration == run.ClaimGeneration && !run.ClaimReleasedAt.Valid
+}
+
+// wallParkedFollowupStale reports whether a refused awaiting_followup report is answered
+// ErrStaleClaim (409 disposition stale_claim) instead of a generic refusal (issue #5233). It holds
+// for the interactive flight's own late follow-up park, at its own unreleased claim generation, on
+// a wall-parked row (paused budget_exhausted) or a queued-at-marker row (an owner Extend), when no
+// stop is pending. A shipped worker maps stale_claim to its existing quiet stops, keeping its
+// source, where a generic 409 sends it down its generic failure and custody-settling path. A row
+// carrying a stop kind, a publication auth fence or any other shape keeps the generic refusal.
+func wallParkedFollowupStale(run store.Run, req StateRequest) bool {
+	return req.State == "awaiting_followup" &&
+		currentClaimReport(run, req) &&
+		interactiveTask(run) && stopKindEmpty(run) &&
+		!publicationAuthFenced(run) &&
+		(wallParked(run) || planningWallQueued(run))
+}
+
+// wallParkedFlightFailure reports whether a worker's ordinary failed report comes from the
+// interactive flight that is wall-parked (paused budget_exhausted) or queued at its planning-wall
+// marker at its own unreleased claim generation, with no stop pending (issue #5233). Such a report
+// is a journal an older worker wrote after a generic follow-up refusal; ending the run on it would
+// fail an owner-extended run, so SetState answers it stale_claim without writing. Any stop kind
+// (an owner decision, or a system stamp such as auto_stopped) is exempt, so a stop still settles.
+func wallParkedFlightFailure(run store.Run, req StateRequest) bool {
+	return req.State == "failed" &&
+		interactiveTask(run) &&
+		currentClaimReport(run, req) &&
+		stopKindEmpty(run) &&
+		(planningWallQueued(run) || wallParked(run))
+}
+
 // A stamped worker cancellation still consumes the owner's stop verdict.
 func ownerHoldRefusesReport(run store.Run, req StateRequest) bool {
 	// Each hold's own typed report retains its required-generation validation and locked
@@ -201,11 +259,21 @@ func ownerHoldRefusesReport(run store.Run, req StateRequest) bool {
 	}
 	// Reject a report from the parked planning flight before classifying a gate
 	// presentation or charging refusal budget. The next claim advances the generation.
-	if run.Status == "queued" && run.PlanningWallGeneration.Valid && run.PlanningWallGeneration.Int64 == run.ClaimGeneration {
+	if planningWallQueued(run) {
 		switch req.State {
 		case "awaiting_input", "awaiting_approval":
 			return true
 		}
+		// Issue #5233: the interactive flight's stamped follow-up park is refused too. An unstamped
+		// (legacy) report and every other kind keep reaching SetRunAwaitingFollowup, whose SQL
+		// fence refuses the queued marker row for them.
+		if req.State == "awaiting_followup" && req.ClaimGeneration != nil && interactiveTask(run) {
+			return true
+		}
+	}
+	// Issue #5233: and the same flight's follow-up park from the worker-reported wall park.
+	if req.State == "awaiting_followup" && req.ClaimGeneration != nil && interactiveTask(run) && wallParked(run) {
+		return true
 	}
 	// Issue #4838: keep the active publication auth hold and its queued state after
 	// Resume until the next claim advances the generation.

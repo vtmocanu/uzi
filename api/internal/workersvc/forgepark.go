@@ -363,5 +363,8 @@ func (s *Service) failForgeUnsettleable(ctx context.Context, wkr store.Worker, r
 		// Int8Ptr). A late gen-G forge-park report cannot fail a run already released or reclaimed
 		// to G+1; a legacy nil-generation report still fails unconditionally.
 		ClaimGeneration: pgconv.Int8Ptr(req.ClaimGeneration),
+		// Issue #5233: like the failed report arm, a late report cannot end an interactive task
+		// that the owner's Extend left queued at its planning-wall marker.
+		RefusePlanningWallQueued: pgtype.Bool{Bool: true, Valid: true},
 	})
 }

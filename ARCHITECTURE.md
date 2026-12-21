@@ -1626,6 +1626,28 @@ also enter `running`.
   auto-resume on its own**: it is wound down explicitly with `uzi run stop`,
   or by its worker-side idle timeout. See
   [docs/handoff.md](docs/handoff.md#interactive-mode).
+  - **Wall-parked interactive flight** (#5233). The follow-up park a flight
+    reports after its run was wall-parked, or extended and queued at the
+    planning-wall marker, is refused and the row stays as it was. When the
+    report is the flight's own (its generation, claim unreleased, no stop
+    pending, not publication-auth fenced) the api answers 409 `stale_claim`,
+    so a shipped worker stops through its existing stale-claim handling
+    without a terminal report or custody settlement. A row with a pending stop
+    or a publication-auth fence keeps the generic refusal.
+  - **Interactive `failed` from that flight.** An ordinary `failed` report at
+    the parked generation, such as one an older worker journaled from an
+    earlier refusal, is also answered `stale_claim` and leaves the run parked
+    or queued; owner stop or cancel and other run kinds are unaffected. After
+    Extend the run is claimable at the next generation once a live old worker
+    stops or retires its journal (only that worker while it is live or
+    draining, and a marker run needs `planning_wall_fresh_v1`), or, with that
+    worker gone, once the terminal-pending lease (`TERMINAL_PENDING_LEASE`,
+    1h by default) expires after its last refresh; existing affinity,
+    custody and claim-capability rules apply. The api rolls before the
+    workers; shipped workers are covered once every api replica runs this
+    change. Until then an older replica still admits the late park and moves
+    the run to `awaiting_followup`, which Extend no longer matches. See
+    [ADR-5205](adr/5205-planning-wall-session-provenance.md).
 - **awaiting_followup → running (finalize admission)** (issue #4479, feature
   `followup_finalize_admission_v1`). When the follow-up wait ends idle or
   stopped, the worker finalizes the run, and its publication intent can enroll
@@ -1774,8 +1796,8 @@ also enter `running`.
   retained handoffs. A session can be offered again once a strictly newer,
   authenticated claim explicitly saves that exact session ID. Legacy reports,
   gate echoes and old-writer changes cannot establish or borrow that proof.
-  The server refuses late gate and question reports and readoption from the
-  parked flight while the resumed run is queued. A compatible worker uses
+  The server refuses late gate, question and interactive follow-up reports and
+  readoption from the parked flight while the resumed run is queued. A compatible worker uses
   `planning_wall_fresh` as evidence of prior execution for checkpoint
   lineage and starts Claude in a fresh conversation, retaining the submitted
   plan for re-presentation or revision. Claims carrying the field require
