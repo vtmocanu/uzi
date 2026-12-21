@@ -155,8 +155,12 @@ function makeProbe(cid: string | null | { symlink: true } | { directory: true } 
   chmodSync(path.join(T, "work", ".uzi-claude-config", "nested"), 0o555);
   chmodSync(path.join(T, "work", ".uzi-claude-config"), 0o555);
   if (typeof cid === "string") writeFileSync(path.join(T, "cid"), cid);
-  else if (cid && "symlink" in cid) symlinkSync(path.join(T, "work"), path.join(T, "cid"));
-  else if (cid && "directory" in cid) mkdirSync(path.join(T, "cid"));
+  else if (cid && "symlink" in cid) {
+    // The target must pass both -f and ID validation so only the symlink check rejects it.
+    const target = path.join(T, "cid-target");
+    writeFileSync(target, ID);
+    symlinkSync(target, path.join(T, "cid"));
+  } else if (cid && "directory" in cid) mkdirSync(path.join(T, "cid"));
   return { T, name: `cdr-probe-probe-tmp.${suffix}`, suffix };
 }
 
