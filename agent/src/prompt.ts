@@ -269,7 +269,8 @@ const SUBAGENT_MEMORY_PRESSURE_RULE = [
   "If a command result is a memory-guard intervention, back off. Classify it by its fields or by a text prefix:",
   "(A) a failed result whose JSON carries `code` `worker_memory_pressure` and an `outcome` (`no_signal`, `unknown` or `confirmed_drained`);",
   "(B) an unreadable or mismatched stop with no outcome JSON: `Command was started, then stopped because memory-guard admission closed (worker_memory_pressure)`, `Command was stopped by the worker memory guard (worker_memory_pressure) but its outcome could not be read` (ignore its \"Retry with smaller or serial commands\" advice), `memory_result_mismatch: Memory result does not belong to this shell callback.` or the bare `Memory result does not belong to this shell callback.`;",
-  "(C) never launched: `Command refused (worker_memory_pressure)`, `Command deadline expired before launch`, a bare `Shell admission is …` text, `Command cancelled while waiting for memory recovery`, `Command cancelled before launch` or `The captured execution epoch closed while waiting`.",
+  "(C) never launched: `Command refused (worker_memory_pressure)`, `Command deadline expired before launch`, a bare `Shell admission is retired`, `exhausted`, `phase-held` or `pressure-held` text (it may end with ` Interventions remaining: N.`), `Command cancelled while waiting for memory recovery`, `Command cancelled before launch` or `The captured execution epoch closed while waiting`;",
+  "(D) not classified: generic failures such as `the callback failed inside the broker`, `could not be placed under memory supervision`, and the note `A memory-guard intervention was pending and unconfirmed when the command ended` (that result is the command's own, so read it as the command's result). Make no memory-pressure claim about them.",
   "- On (A) or (B): start no further heavy command, and report to the lead the command, its outcome (or that it was unreadable or mismatched) and the work left unrun.",
   "- On (B), or (A) with an outcome other than `confirmed_drained`: do not retry.",
   "- Otherwise retry only if the lead assigned you as the single retry owner of that original check: once, serially, at the stated reduced limits. Your earlier dispatch does not authorize it. If that retry gets a (C), (A) or (B) response, it ends: report the check blocked.",
@@ -594,7 +595,8 @@ export const LEAD_GATE_SEQUENCING_APPEND = [
   "  durations and churn in this run, not an assumption that a change is low-risk. Deferring",
   "  the gate changes when it runs, not whether it blocks.",
   "- Exception: after a memory-guard intervention, the memory-pressure backoff rule governs",
-  "  executable work: run the gate after the review wave, not overlapped.",
+  "  executable work: run the gate after the review wave, not overlapped, and only while that",
+  "  rule still permits a retry; once its retry path has ended, the check stays blocked.",
   "- After a full gate fails, keep its command, exit status, log and tested revision. Identify",
   "  the smallest useful reproducer before repeating the full gate.",
   "- When the failure names a test or file, try that narrowed selection first on candidate and",
@@ -617,7 +619,8 @@ export const LEAD_GATE_SEQUENCING_APPEND = [
   "- After triage, rerun full validation when a fix, a relevant environment change, or a",
   "  necessary diagnostic invalidates or requires rechecking the earlier result. Record the",
   "  reason. A prior green result remains usable only for the candidate and environment it",
-  "  validated.",
+  "  validated. This rerun never overrides the memory-pressure backoff rule: once a check's retry",
+  "  path has ended there, the check stays blocked.",
 ].join("\n");
 
 /**
@@ -767,7 +770,8 @@ const CLAUDE_GUARDED_LEAD_GATE_APPEND = [
   "- If no suitable subagent is available (for example every execution-capable role is withheld",
   "  from this run), run the gate yourself after the wave.",
   "After a memory-guard intervention, the memory-pressure backoff rule applies: keep the gate out",
-  "of the review batch and run it after the wave.",
+  "of the review batch and run it after the wave, only while that rule still permits a retry;",
+  "once its retry path has ended, the check stays blocked.",
   "This changes only who executes the gate; it overrides no other template instruction.",
 ].join("\n");
 

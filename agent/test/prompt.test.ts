@@ -3323,6 +3323,8 @@ describe("memory-guard intervention backoff (lead and subagent prompts)", () => 
     "retry only if the lead assigned you as the single retry owner of that original check: once, serially, at the stated reduced limits. Your earlier dispatch does not authorize it.",
     "If that retry gets a (C), (A) or (B) response, it ends: report the check blocked.",
     "`Command cancelled before launch`",
+    "a bare `Shell admission is retired`, `exhausted`, `phase-held` or `pressure-held` text (it may end with ` Interventions remaining: N.`)",
+    "(D) not classified: generic failures such as `the callback failed inside the broker`, `could not be placed under memory supervision`, and the note `A memory-guard intervention was pending and unconfirmed when the command ended` (that result is the command's own, so read it as the command's result).",
     C_SENTENCE,
   ];
   const child = { description: "review", prompt: "CHILD BODY", tools: { kind: "inherit" as const }, deniedTools: [], toolServers: [], skills: [] };
@@ -3353,17 +3355,21 @@ describe("memory-guard intervention backoff (lead and subagent prompts)", () => 
 
   it("guarded Claude lead: both gate instructions defer to the backoff rule", () => {
     const flat = flatten(buildLeadSystemPrompt(undefined, { harness: "claude", guardedCommand: { unavailable: [] } }).append);
-    assert.ok(flat.includes("- Exception: after a memory-guard intervention, the memory-pressure backoff rule governs executable work: run the gate after the review wave, not overlapped."));
-    assert.ok(flat.includes("After a memory-guard intervention, the memory-pressure backoff rule applies: keep the gate out of the review batch and run it after the wave."));
+    assert.ok(flat.includes("- Exception: after a memory-guard intervention, the memory-pressure backoff rule governs executable work: run the gate after the review wave, not overlapped,"));
+    assert.ok(flat.includes("After a memory-guard intervention, the memory-pressure backoff rule applies: keep the gate out of the review batch and run it after the wave,"));
     assert.ok(flat.includes("over the integration-gate sequencing default of overlapping the gate with review, and over any instruction to put the gate in the review Agent batch"));
+    assert.ok(flat.includes("run the gate after the review wave, not overlapped, and only while that rule still permits a retry; once its retry path has ended, the check stays blocked."));
+    assert.ok(flat.includes("keep the gate out of the review batch and run it after the wave, only while that rule still permits a retry; once its retry path has ended, the check stays blocked."));
+    assert.ok(flat.includes("This rerun never overrides the memory-pressure backoff rule: once a check's retry path has ended there, the check stays blocked."));
   });
 
   it("follows the builtin lead body", () => {
     const body = readFileSync(new URL("../../api/internal/agenttmpl/builtins/lead.md", import.meta.url), "utf8");
     const { append } = buildLeadSystemPrompt(body, { kind: "issue", harness: "claude" });
-    const bodyAt = append.indexOf(body.trim().slice(0, 80));
-    assert.ok(bodyAt >= 0);
-    assert.ok(append.indexOf("Memory-guard interventions and retry backoff.") > bodyAt);
+    const whole = body.trim();
+    const bodyAt = append.indexOf(whole);
+    assert.ok(bodyAt >= 0, "the complete builtin body is present");
+    assert.ok(append.indexOf("Memory-guard interventions and retry backoff.") >= bodyAt + whole.length, "the rule starts after the body ends");
   });
 
   it("reaches Claude and Codex subagents, without the lead's retirement claim", () => {
