@@ -3306,7 +3306,8 @@ describe("memory-guard intervention backoff (lead and subagent prompts)", () => 
     "(A) with an outcome other than `confirmed_drained`: the worker retires local command authority for that flight and attempts preservation; that does not mean the work was saved. Retry nothing.",
     "`retry_blocked: true` means no immediate or automatic retry of the stopped command; it does not forbid the one deliberate reduced retry below",
     "Wait for every in-flight heavy command or delegation to finish or be reported stopped",
-    "the original interrupted check gets exactly one reduced retry, by one named retry owner, for the whole run and across dispatches, not a fresh allowance per stop",
+    "the original interrupted check gets at most one reduced retry, and only after a `confirmed_drained` (A) result, by one named retry owner, for the whole run and across dispatches, not a fresh allowance per stop",
+    "`Command cancelled before launch; nothing was launched.`",
     "If that retry gets any (C) response, or an (A) or (B) result, the retry path for that check ends; report the check blocked.",
     "Never drop `-race` or another flag, and never narrow or waive a required check.",
     "After an intervention, this serialization takes precedence over template instructions to run executable checks concurrently",
@@ -3321,6 +3322,7 @@ describe("memory-guard intervention backoff (lead and subagent prompts)", () => 
     "On (B), or (A) with an outcome other than `confirmed_drained`: do not retry.",
     "retry only if the lead assigned you as the single retry owner of that original check: once, serially, at the stated reduced limits. Your earlier dispatch does not authorize it.",
     "If that retry gets a (C), (A) or (B) response, it ends: report the check blocked.",
+    "`Command cancelled before launch`",
     C_SENTENCE,
   ];
   const child = { description: "review", prompt: "CHILD BODY", tools: { kind: "inherit" as const }, deniedTools: [], toolServers: [], skills: [] };
