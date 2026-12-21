@@ -266,7 +266,15 @@ them where useful; a missing or declined prior coverage disposition alone
 never justifies REVISE, BLOCK or another round. Defect disposition rules remain
 unchanged; a supported decline cannot waive a mandatory defect requirement.
 The checker engages with the rationale and accepts evidence-supported declines
-as appropriate. An uninspectable instruction claim must be explicitly unverified;
+as appropriate. Before repeating a finding that a supplied disposition declines,
+the checker names in that item's rationale the evidence or scope ruling the
+decline cites and explains why it does not resolve the finding; it accepts the
+decline when that inspectable evidence resolves the finding. Unchanged evidence
+can still support REVISE for a demonstrated defect under the existing rules,
+BLOCK stays BLOCK, and a decline never turns an unresolved defect against a
+mandatory requirement into approve. This is a checker instruction only: previous
+findings are still not supplied, and tests pin the instruction, not fewer
+repeated findings or rounds. An uninspectable instruction claim must be explicitly unverified;
 it alone cannot establish an exception to an inspectable requirement. Actual
 instruction precedence is unchanged.
 
@@ -430,12 +438,13 @@ against its chosen candidate instead (#5168).
 - **Unchanged.** This rule leaves the plan brief for every other lead kind
   (issue, prompt, CI fix, MR rework), and for a claim without the field,
   byte-for-byte unchanged; tests pin it by sha256 for both tool families
-  (re-baselined for #5203). The field is
+  (re-baselined for #5203 and #5238). The field is
   stripped from the candidate JSON the model reads. The code-stage checker
   brief, the dormant semantic coverage reviewer, verdict parsing, the round cap,
   the human gate and the lead's prompts are unchanged by this rule. (#5203 later
   added one smallest-remedy line to every plan brief and to the lead's automatic
-  plan revision prompt; see
+  plan revision prompt, and #5238 one decline-addressed line to every plan
+  brief; see
   [Automatic plan revision contract](#automatic-plan-revision-contract).)
 - **Mixed versions.** A claim whose lead is not a self-improvement run, and any
   code claim, never carries the field, so this rule never changes those prompts

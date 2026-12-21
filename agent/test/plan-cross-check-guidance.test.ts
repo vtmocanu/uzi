@@ -62,8 +62,8 @@ const rules = {
 } satisfies Record<string, RegExp>;
 const selfImproveRules = ["selfImproveChosen", "selfImproveUnchosen", "selfImproveTouched", "selfImproveFallback"] as const satisfies readonly (keyof typeof rules)[];
 // sha256 of crossCheckBrief(tools) with no lead kind, computed on the base commit before issue #5168 and
-// never recomputed from this tree. #5203 inserts exactly one line, so this is now the base the
-// smallest-remedy removal test below recovers.
+// never recomputed from this tree. #5203 and #5238 each insert exactly one line, so this is now the base the
+// pre-#5203 removal test below recovers once both inserted lines are removed.
 const PRE_5203_PLAN_BRIEF_SHA256: Record<string, string> = {
   "Read and Search": "9353763ae1a8c1ac857206cbb42051c9cbd5090a5903c6fe6454866018bb3f0e",
   "Read, Grep and Glob": "fcf1c513f7dae437fb0a3f03b9db5a5097b6c3c2ea03819ecb3a487ed379ce40",

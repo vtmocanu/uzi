@@ -378,7 +378,7 @@ it("an ordinary plan claim without lead_kind sends the unchanged instructions", 
 });
 
 // Issue #5203: the real Codex developer instructions carry the smallest-remedy line exactly once; removing it
-// recovers the pre-#5203 bytes, and every round of ordinary and self-improvement claims keeps it beside the
+// together with the #5238 decline-addressed line recovers the pre-#5203 bytes, and every round of ordinary and self-improvement claims keeps it beside the
 // unchanged defect and coverage rules.
 it("ordinary plan instructions differ from the pre-#5203 base by exactly the smallest-remedy and #5238 lines", async () => {
  const text = await planDeveloperInstructions(planClaimWith({}));
