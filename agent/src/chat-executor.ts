@@ -287,6 +287,7 @@ export function buildChatSdkOptions(input: {
     // mentions and dispatches a leading slash command before any PreToolUse hook runs.
     verbatimPrompts: true,
     settings: claudeSdkSettings(),
+    settingsDelivery: "argv",
     // The load-bearing base-set restriction (Decision 6): read-only investigation
     // tools + the M3 uzi MCP tool names, and NOTHING else — this holds under
     // bypassPermissions where allowedTools would not.
@@ -497,7 +498,7 @@ export class ChatExecutor {
       else ctx.signal.addEventListener("abort", onCancel, { once: true });
     }
 
-    const options: SdkOptions = { ...baseOptions, settings: claudeSdkSettings(baseOptions.settings), abortController: abort };
+    const options: SdkOptions = { ...baseOptions, settings: claudeSdkSettings(baseOptions.settings), settingsDelivery: "argv", abortController: abort };
     if (resumeId) options.resume = resumeId;
     else delete options.resume;
     options.spawnClaudeCodeProcess = (spawnOpts: SpawnOptions): SpawnedProcess => {

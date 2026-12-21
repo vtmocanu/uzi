@@ -12,7 +12,11 @@ const DISABLED_ISOLATED_BUILTINS = {
   "cc-plugin-verbs@builtin": false,
 } as const;
 
-/** Preserve caller settings while making the worker's builtin denials authoritative. */
+/**
+ * Preserve caller settings while making the worker's builtin denials authoritative.
+ * Every builder pins `settingsDelivery: "argv"` beside these settings (#5231), so they reach the CLI on
+ * its command line, readable by other users of the machine: they must never carry a secret.
+ */
 export function claudeSdkSettings(settings: SdkOptions["settings"] = {}, isolated = false): InlineSettings {
   if (typeof settings === "string") throw new Error("Claude SDK settings must be inline to enforce builtin plugin denials");
   return {

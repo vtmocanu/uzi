@@ -109,6 +109,7 @@ test("claude C2 mapping repo-trust: run-lane buildSdkOptions emits literal setti
   );
   // The run lane is allow-by-default-deny-specific: bypassPermissions + the deny hooks.
   assert.equal(options.permissionMode, "bypassPermissions");
+  assert.equal(options.settingsDelivery, "argv", "#5231: the run-lane per-turn copy keeps the argv delivery pin");
   recordConformanceEvidence(t.name, "pass");
 });
 
@@ -119,6 +120,7 @@ test("claude C2 mapping repo-trust: advice-lane ClaudeAdviceHarness emits litera
     [],
     "advice lane: repo-borne .claude cannot grant permissions (settingSources empty)",
   );
+  assert.equal(options.settingsDelivery, "argv", "#5231: the advice lane pins settings delivery to argv");
   recordConformanceEvidence(t.name, "pass");
 });
 

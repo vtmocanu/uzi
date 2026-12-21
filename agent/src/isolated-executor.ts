@@ -395,6 +395,7 @@ export function buildIsolatedSdkOptions(input: {
     // mentions and dispatches a leading slash command before any PreToolUse hook runs.
     verbatimPrompts: true,
     settings: claudeSdkSettings({}, true),
+    settingsDelivery: "argv",
     tools: [...RESEARCH_SURFACE.tools],
     disallowedTools: isolatedDisallowedTools(RESEARCH_SURFACE),
     mcpServers: { [FETCH_SERVER_NAME]: input.fetchServer },

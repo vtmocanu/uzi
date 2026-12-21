@@ -296,6 +296,7 @@ describe("isolated executor: SDK options and the path guard", () => {
     const o = options();
     assert.deepEqual(o.tools, [...ISOLATED_TOOLS]);
     assert.deepEqual(o.settingSources, []);
+    assert.equal(o.settingsDelivery, "argv", "#5231: the isolated executor pins settings delivery to argv");
     assert.deepEqual(Object.keys(o.mcpServers ?? {}), ["uzi_fetch"]);
     assert.equal(o.strictMcpConfig, true);
     assert.deepEqual(o.plugins, []);

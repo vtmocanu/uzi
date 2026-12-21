@@ -271,6 +271,7 @@ export function buildSdkOptions(config: ClaudeTurnConfig): SdkOptions {
     // mentions and dispatches a leading slash command before any PreToolUse hook runs.
     verbatimPrompts: true,
     settings: claudeSdkSettings(config.attributionSettings),
+    settingsDelivery: "argv",
     plugins: [
       { type: "local", path: config.skillsPluginPath, skipMcpDiscovery: true },
     ],
@@ -405,7 +406,7 @@ export class ClaudeHarness implements RunHarness {
     if (request.signal.aborted) sdkAbort.abort();
     else request.signal.addEventListener("abort", onOwnerAbort, { once: true });
 
-    const turnOptions: SdkOptions = { ...base, settings: claudeSdkSettings(base.settings), abortController: sdkAbort };
+    const turnOptions: SdkOptions = { ...base, settings: claudeSdkSettings(base.settings), settingsDelivery: "argv", abortController: sdkAbort };
     // issue #2014 (D1): the CLI never forwards a subagent's stream_events (its partial-message
     // emitter pins parent_tool_use_id to null and its nested-progress path takes only assistant and
     // user frames), so a text-only or thinking-only subagent message is visible ONLY as a forwarded

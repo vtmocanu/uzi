@@ -245,6 +245,7 @@ export class ClaudeAdviceHarness implements AdviceHarness {
       // mentions and dispatches a leading slash command before any PreToolUse hook runs.
       verbatimPrompts: true,
       settings: claudeSdkSettings(),
+      settingsDelivery: "argv",
       systemPrompt: request.systemPrompt,
       ...(request.label === "eval_grade" ? { tools: [] } : {}),
       permissionMode: "bypassPermissions",

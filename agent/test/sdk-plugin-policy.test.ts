@@ -53,6 +53,9 @@ function inspect(source: ts.SourceFile): string[] {
         if (variable && ts.isIdentifier(variable.name)) optionVariables.add(variable.name.text);
         const settings = props.find(p => propertyName(p.name) === "settings")?.initializer;
         assert.ok(settings && ts.isCallExpression(settings) && ts.isIdentifier(settings.expression) && importedPolicy.has(settings.expression.text), `${label}: SDK options must use the shared builtin-plugin settings policy`);
+        // #5231: an explicit delivery pin, so a future SDK default cannot silently move settings to initialize.
+        const delivery = props.find(p => propertyName(p.name) === "settingsDelivery")?.initializer;
+        assert.ok(delivery && ts.isStringLiteral(delivery) && delivery.text === "argv", `${label}: SDK options must pin settingsDelivery to "argv" beside settings`);
       }
     }
     node.forEachChild(child => visit(child, node));
@@ -63,6 +66,9 @@ function inspect(source: ts.SourceFile): string[] {
       const left = node.left;
       if (ts.isPropertyAccessExpression(left) && left.name.text === "settings" && ts.isIdentifier(left.expression) && optionVariables.has(left.expression.text)) {
         assert.fail(`${source.fileName}: do not overwrite the shared SDK settings after construction`);
+      }
+      if (ts.isPropertyAccessExpression(left) && left.name.text === "settingsDelivery" && ts.isIdentifier(left.expression) && optionVariables.has(left.expression.text)) {
+        assert.fail(`${source.fileName}: do not overwrite the pinned settingsDelivery after construction`);
       }
     }
     node.forEachChild(rejectOverwrite);
@@ -102,8 +108,11 @@ it("a future builder without the policy and a later settings overwrite are detec
       { name: "missing", text: 'const future: SdkOptions = { settingSources: [] };', error: /shared builtin-plugin/ },
       { name: "inline-query", text: 'queryFn({ prompt: "diagnostic", options: {} });', error: /shared builtin-plugin/ },
       { name: "namespace-query", text: 'import * as SDK from "@anthropic-ai/claude-agent-sdk"; SDK.query({ prompt: "diagnostic", options: {} });', error: /shared builtin-plugin/ },
-      { name: "overwrite", text: 'import { claudeSdkSettings } from "./sdk-plugin-policy.js"; const future: SdkOptions = { settingSources: [], settings: claudeSdkSettings() }; future.settings = {};', error: /do not overwrite/ },
-      { name: "present", text: 'import { claudeSdkSettings } from "./sdk-plugin-policy.js"; const future: SdkOptions = { settingSources: [], settings: claudeSdkSettings() };', error: undefined },
+      { name: "overwrite", text: 'import { claudeSdkSettings } from "./sdk-plugin-policy.js"; const future: SdkOptions = { settingSources: [], settings: claudeSdkSettings(), settingsDelivery: "argv" }; future.settings = {};', error: /do not overwrite the shared SDK settings/ },
+      { name: "unpinned", text: 'import { claudeSdkSettings } from "./sdk-plugin-policy.js"; const future: SdkOptions = { settingSources: [], settings: claudeSdkSettings() };', error: /pin settingsDelivery/ },
+      { name: "initialize", text: 'import { claudeSdkSettings } from "./sdk-plugin-policy.js"; const future: SdkOptions = { settingSources: [], settings: claudeSdkSettings(), settingsDelivery: "initialize" };', error: /pin settingsDelivery/ },
+      { name: "delivery-overwrite", text: 'import { claudeSdkSettings } from "./sdk-plugin-policy.js"; const future: SdkOptions = { settingSources: [], settings: claudeSdkSettings(), settingsDelivery: "argv" }; future.settingsDelivery = "initialize";', error: /do not overwrite the pinned settingsDelivery/ },
+      { name: "present", text: 'import { claudeSdkSettings } from "./sdk-plugin-policy.js"; const future: SdkOptions = { settingSources: [], settings: claudeSdkSettings(), settingsDelivery: "argv" };', error: undefined },
     ];
     for (const sample of samples) {
       const filename = path.join(root, `${sample.name}.ts`);

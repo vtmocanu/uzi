@@ -31,6 +31,7 @@ it("every isolated lane disables the SDK builtin plugin-authoring and verbs plug
     assert.equal((o.settings as { enabledPlugins: Record<string, boolean> }).enabledPlugins["cc-plugin-plugin-authoring@builtin"], false);
     // CLI 2.1.337 (SDK 0.3.337) loads cc-plugin-verbs by default; left on, every isolated init is refused.
     assert.equal((o.settings as { enabledPlugins: Record<string, boolean> }).enabledPlugins["cc-plugin-verbs@builtin"], false);
+    assert.equal(o.settingsDelivery, "argv", "#5231: every isolated builder pins settings delivery to argv");
     assert.deepEqual(o.settingSources, []);
   }
 });
@@ -55,6 +56,7 @@ for (const version of ["2.1.287", "2.1.290"]) {
 // Real offline capture with CLI 2.1.337 (SDK 0.3.337), 2026-12-15, via test/claude-checker-init.probe.ts:
 // `before` is the checker init with the then-production options (cc-plugin-verbs@builtin not yet denied),
 // `after` with it denied. Compatibility evidence only; the live-builder assertions above are the regression test.
+// That probe no longer emits raw init lists (it reports only counts), so it cannot recapture these fixtures any more.
 it("the recorded CLI 2.1.337 init frames: refused with the verbs builtin loaded, accepted without it", () => {
   const fixtures = JSON.parse(fs.readFileSync(new URL("./fixtures/claude-checker-init-2.1.337.json", import.meta.url), "utf8")) as {
     before: Record<string, unknown>; after: Record<string, unknown>;

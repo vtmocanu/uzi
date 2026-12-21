@@ -624,6 +624,7 @@ export function buildJobSdkOptions(input: {
     // otherwise run their inline shell (`!cmd` blocks) under bypassPermissions, past the closed tool
     // set. Always off for a job, skills or not (SDK Settings.disableSkillShellExecution).
     settings: claudeSdkSettings({ disableSkillShellExecution: true }),
+    settingsDelivery: "argv",
     // The load-bearing restriction: the SDK `tools` option really confines under bypassPermissions,
     // where `allowedTools` would not. `Skill` joins the list only for a job that carries skills.
     tools: [...JOB_BASE_TOOLS, ...(withSkills ? [SKILL_TOOL] : []), ...input.toolNames],
@@ -677,6 +678,7 @@ function buildLaneJobSdkOptions(
     // mentions and dispatches a leading slash command before any PreToolUse hook runs.
     verbatimPrompts: true,
     settings: claudeSdkSettings({ disableSkillShellExecution: true }, true),
+    settingsDelivery: "argv",
     tools: [...lane.surface.tools],
     skills: [...lane.surface.skills],
     plugins: withSkills ? [{ type: "local" as const, path: input.productSkills!.pluginPath, skipMcpDiscovery: true }] : [],
@@ -1361,7 +1363,7 @@ export class JobRunner {
     let policyReason: string | undefined;
     const pids = new Set<number>();
 
-    const options: SdkOptions = { ...args.options, settings: claudeSdkSettings(args.options.settings), abortController: session };
+    const options: SdkOptions = { ...args.options, settings: claudeSdkSettings(args.options.settings), settingsDelivery: "argv", abortController: session };
     options.spawnClaudeCodeProcess = (spawnOpts: SpawnOptions): SpawnedProcess => {
       const proc = spawnDetached(spawnOpts);
       if (typeof proc.pid === "number") pids.add(proc.pid);
