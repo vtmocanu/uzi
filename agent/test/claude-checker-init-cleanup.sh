@@ -17,23 +17,22 @@
 #   1. Validate inputs before any docker call. <T> is an existing, non-symlink
 #      directory that is a direct child of <repo>/.uzi/scratch named
 #      probe-tmp.<chars>; the repo root derives from this script's location,
-#      never from git. <NAME> equals cdr-probe-<basename of T>. <T>/cid, when
-#      present, is a regular non-symlink file holding exactly 64 lowercase hex
-#      digits, with at most one trailing newline tolerated (the docker client
-#      writes none). A present-but-malformed cid is "recorded ID invalid": not
-#      a failure by itself, it only forbids removing a remaining container.
-#   2. Query `docker ps -a --no-trunc` by anchored name and, only with a valid
-#      recorded ID, by id. Every query must exit 0 within the timeout and every
-#      output line must be "<64 lowercase hex> <name>" with one space. A reply
+#      never from git. <NAME> equals cdr-probe-<basename of T>. <T>/cid must
+#      be a readable regular non-symlink file holding exactly 64 lowercase hex
+#      digits with at most one trailing newline. Without a valid recorded ID,
+#      leave <T> for manual confirmation and fail before calling Docker.
+#   2. Query `docker ps -a --no-trunc` by anchored name and by recorded ID.
+#      Each query must exit 0 within the timeout. Each output line must
+#      match "<64 lowercase hex> <name>" with one space. A reply
 #      over 64 KiB fails, and a NUL byte reads as '?', so it never passes.
 #      Anything else fails. The remaining set is the distinct union of lines.
-#   3. Nothing remains: chmod the tree writable (the CLI leaves
-#      .uzi-claude-config read-only), remove <T>, exit 0.
+#   3. If both queries succeed and return no rows, make the tree writable
+#      (the CLI leaves .uzi-claude-config read-only), remove <T> and exit 0.
 #   4. Exactly one distinct line remains, its ID equals the valid recorded ID
 #      and its name equals NAME: `docker rm -f <full id>`, re-run the step 2
 #      queries (all must succeed and be empty), then remove <T>, exit 0.
-#   5. Anything else (query error, timeout, malformed line, container with no
-#      valid recorded ID, more than one distinct line, ID or name mismatch,
+#   5. Anything else (query error, timeout, malformed line,
+#      more than one distinct line, ID or name mismatch,
 #      rm failure, container still present afterwards) fails.
 #
 # Every docker call runs as `timeout -k 5 <secs> docker ...` with secs=30.
@@ -81,29 +80,25 @@ CDPATH='' cd -P "${script%/*}/../.." 2>/dev/null || fail "cannot resolve repo ro
 T=$PWD/.uzi/scratch/$base
 [[ ! -L $T && $t_arg -ef $T ]] || fail "T is not a direct child of the scratch dir"
 
-cid_valid=0
 recorded_id=''
 cid_path="$T/cid"
-if [[ -e $cid_path || -L $cid_path ]] && [[ -f $cid_path && ! -L $cid_path ]]; then
+if [[ -f $cid_path && ! -L $cid_path ]]; then
   # NUL bytes become '?' so they stay malformed; the trailing x protects the
   # newlines that command substitution would strip; one trailing newline is
-  # tolerated, a second one makes the content malformed. An unreadable file
-  # yields empty content, so it is "recorded ID invalid" like an empty one: the
-  # ERR trap and errexit are dropped inside the substitution so a failed read
-  # neither prints a second line nor aborts before the name query.
-  content=$(
+  # tolerated, a second one makes the content malformed. Discard partial reads
+  # so every invalid or missing ID gets the same single operator instruction.
+  recorded_id=$(
     trap - ERR
     set +e
     head -c 200 "$cid_path" 2>/dev/null | tr '\0' '?' || exit 1
     printf x
-  ) || content=''
-  content=${content%x}
-  content=${content%$'\n'}
-  if [[ $content =~ ^[0-9a-f]{64}$ ]]; then
-    cid_valid=1
-    recorded_id=$content
-  fi
+  ) || recorded_id=''
+  recorded_id=${recorded_id%x}
+  recorded_id=${recorded_id%$'\n'}
 fi
+# A container can be renamed, so an empty name lookup alone cannot prove absence.
+[[ $recorded_id =~ ^[0-9a-f]{64}$ ]] ||
+  fail "no valid recorded container ID. Manually confirm the container is gone before removing the probe directory."
 
 # ---- 2. queries ------------------------------------------------------------
 name_re=${name//./\\.}
@@ -149,9 +144,7 @@ run_queries() {
   remaining=''
   multiple=0
   query "name=^${name_re}\$"
-  if ((cid_valid)); then
-    query "id=$recorded_id"
-  fi
+  query "id=$recorded_id"
 }
 
 remove_t() {
@@ -168,7 +161,6 @@ if [[ -z $remaining ]]; then
 fi
 
 ((!multiple)) || fail "more than one container remains"
-((cid_valid)) || fail "container remains without a valid recorded id"
 read -r line_id line_name <<<"$remaining"
 [[ $line_id == "$recorded_id" ]] || fail "remaining container id differs from the recorded id"
 [[ $line_name == "$name" ]] || fail "remaining container name differs from NAME"

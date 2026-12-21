@@ -260,34 +260,16 @@ function noRemoval(out: Outcome): void {
 }
 
 describe("claude-checker-init-cleanup: removal allowed", () => {
-  it("removes the dir when a valid cid is recorded and both queries are empty", () => {
-    const p = makeProbe();
+  it("removes the dir only after empty queries for the exact name and recorded cid", () => {
+    const p = makeProbe(ID2);
     const out = runScript(p, [{}, {}]);
-    assertRemoved(out, p, [nameQuery(p), idQuery()]);
-  });
-
-  it("removes the dir with no cid file after a single empty name query", () => {
-    const p = makeProbe(null);
-    const out = runScript(p, [{}]);
-    assertRemoved(out, p, [nameQuery(p)]);
+    assertRemoved(out, p, [nameQuery(p), idQuery(ID2)]);
   });
 
   it("tolerates exactly one trailing newline in the cid file", () => {
     const p = makeProbe(`${ID}\n`);
     const out = runScript(p, [{}, {}]);
     assertRemoved(out, p, [nameQuery(p), idQuery()]);
-  });
-
-  it("removes the dir when the cid is malformed but no container remains", () => {
-    const p = makeProbe("not-a-container-id");
-    const out = runScript(p, [{}]);
-    assertRemoved(out, p, [nameQuery(p)]);
-  });
-
-  it("treats an empty cid like a malformed one when nothing remains", () => {
-    const p = makeProbe("");
-    const out = runScript(p, [{}]);
-    assertRemoved(out, p, [nameQuery(p)]);
   });
 
   it("removes the one matching container once, de-duplicated across both queries", () => {
@@ -455,9 +437,19 @@ describe("claude-checker-init-cleanup: ownership evidence does not match", () =>
     noRemoval(out);
   });
 
+  function assertManualCheck(p: Probe): void {
+    // Neither an empty name lookup nor a matching name can restore the missing ownership evidence.
+    for (const stdout of ["", pair(p)]) {
+      const out = runScript(p, [{ stdout }]);
+      assertFailed(out, p, []);
+      assert.equal(out.stderr, "claude-checker-init-cleanup: no valid recorded container ID. Manually confirm the container is gone before removing the probe directory.\n");
+    }
+  }
+
   for (const [label, cid] of [
     ["missing", null],
     ["empty", ""],
+    ["malformed", "not-a-container-id"],
     ["too short", ID.slice(0, 12)],
     ["uppercase", ID.toUpperCase()],
     ["too long", `${ID}0`],
@@ -465,29 +457,16 @@ describe("claude-checker-init-cleanup: ownership evidence does not match", () =>
     ["a symlink", { symlink: true as const }],
     ["a directory", { directory: true as const }],
   ] as const) {
-    it(`refuses a remaining named container when the cid is ${label}`, () => {
-      const p = makeProbe(cid);
-      const out = runScript(p, [{ stdout: pair(p) }]);
-      assertFailed(out, p, [nameQuery(p)]);
-      noRemoval(out);
+    it(`keeps the directory for manual confirmation when the cid is ${label}`, () => {
+      assertManualCheck(makeProbe(cid));
     });
   }
 
-  // An unreadable cid is an invalid recorded ID: the name query still runs, one stderr line, no removal.
   // Root reads a mode-000 file anyway, so the case only means something for an unprivileged uid.
-  it("refuses a remaining named container when the cid cannot be read", { skip: process.getuid?.() === 0 }, () => {
+  it("keeps the directory for manual confirmation when the cid cannot be read", { skip: process.getuid?.() === 0 }, () => {
     const p = makeProbe();
     chmodSync(path.join(p.T, "cid"), 0o000);
-    const out = runScript(p, [{ stdout: pair(p) }]);
-    assertFailed(out, p, [nameQuery(p)]);
-    noRemoval(out);
-  });
-
-  it("removes the dir when the cid cannot be read and nothing remains", { skip: process.getuid?.() === 0 }, () => {
-    const p = makeProbe();
-    chmodSync(path.join(p.T, "cid"), 0o000);
-    const out = runScript(p, [{}]);
-    assertRemoved(out, p, [nameQuery(p)]);
+    assertManualCheck(p);
   });
 });
 

@@ -24,6 +24,8 @@
 //   )
 //
 // Setup must succeed before Docker starts. Cleanup runs even when the probe fails, and both must succeed.
+// Keep the same Docker daemon for the entire run and any cleanup retry. Without a valid recorded ID,
+// cleanup retains "$T". Manually confirm the container is gone on the original daemon before removing "$T".
 //
 // Without the flag it runs the original matrix: for each checker schema variant (none, plan, code, grade) three legs against
 // checkerSurface(): the unchanged production options must be accepted, and removing ONE builtin denial (plugin-authoring or verbs,
