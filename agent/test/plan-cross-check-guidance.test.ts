@@ -62,20 +62,28 @@ const rules = {
 } satisfies Record<string, RegExp>;
 const selfImproveRules = ["selfImproveChosen", "selfImproveUnchosen", "selfImproveTouched", "selfImproveFallback"] as const satisfies readonly (keyof typeof rules)[];
 // sha256 of crossCheckBrief(tools) with no lead kind, computed on the base commit before issue #5168 and
-// never recomputed from this tree. #5203 inserts exactly one line, so this is now the base the
-// smallest-remedy removal test below recovers.
+// never recomputed from this tree. #5203 and #5238 each insert exactly one line, so this is now the base the
+// pre-#5203 removal test below recovers once both inserted lines are removed.
 const PRE_5203_PLAN_BRIEF_SHA256: Record<string, string> = {
   "Read and Search": "9353763ae1a8c1ac857206cbb42051c9cbd5090a5903c6fe6454866018bb3f0e",
   "Read, Grep and Glob": "fcf1c513f7dae437fb0a3f03b9db5a5097b6c3c2ea03819ecb3a487ed379ce40",
 };
-// sha256 of the ordinary crossCheckBrief(tools) after #5203, recomputed from the candidate: it guards only
-// against drift. That it differs from PRE_5203 by exactly the smallest-remedy line is proved by the removal test.
-const GOLDEN_PLAN_BRIEF_SHA256: Record<string, string> = {
+// sha256 of the ordinary crossCheckBrief(tools) after #5203 and before #5238. #5238 inserts exactly one line, so
+// this is now the base the decline-addressed removal test below recovers.
+const PRE_5238_PLAN_BRIEF_SHA256: Record<string, string> = {
   "Read and Search": "992b8311fb91752e4498903fee83651110cbc1fedfde4185e5f4ddfbc9d3d83e",
   "Read, Grep and Glob": "e180104806fb2b1d739b5a0a83efabf60c5fa72be22ee9b78549c18a204cc807",
 };
+// sha256 of the ordinary crossCheckBrief(tools) after #5238, recomputed from the candidate: it guards only
+// against drift. That it differs from PRE_5238 by exactly the decline-addressed line is proved by the removal test.
+const GOLDEN_PLAN_BRIEF_SHA256: Record<string, string> = {
+  "Read and Search": "0aa0e79f8484002c901ba02624b3f831a75fada1060085b1e5d74a81c4c2f4db",
+  "Read, Grep and Glob": "148a7b3c0a1f2aeba1ab47c0d6118c25e5cd41c58b4927a53de13e5cdb31067f",
+};
 // The approved #5203 checker line, typed independently of the source.
 const SMALLEST_REMEDY_CHECKER = "In any round, when the current plan makes an unsupported guarantee, name in that item's rationale the smallest remedy the evidence supports, and recommend narrowing the claim when the narrowed claim still satisfies the governing requirements. This changes no severity or verdict rule: an unsupported guarantee is graded under this brief's existing severity and verdict rules, and narrowing never waives a mandatory requirement. Do not infer in which round or revision a defect was introduced.";
+// The approved #5238 checker line, typed independently of the source.
+const DECLINE_ADDRESSED_CHECKER = "Before repeating a finding that a supplied disposition declines, name in that item's rationale the evidence or scope ruling the decline cites and explain why it does not resolve the finding; accept the decline when its inspectable evidence resolves the finding. Unchanged evidence can still support REVISE for a demonstrated defect under this brief's existing rules, BLOCK stays BLOCK, and a decline never turns an unresolved defect against a mandatory requirement into approve; all other severity and verdict rules are unchanged.";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
 function trusted(text: string): string {
@@ -382,11 +390,11 @@ describe("smallest-remedy checker guidance (#5203)", () => {
       required_tools: [], size_class: "s", ...(leadKind ? { lead_kind: leadKind } : {}) },
   });
   for (const tools of ["Read and Search", "Read, Grep and Glob"]) {
-    test(`the ordinary brief differs from the pre-#5203 base by exactly the remedy line (${tools})`, () => {
+    test(`the ordinary brief differs from the pre-#5203 base by exactly the remedy and #5238 lines (${tools})`, () => {
       const brief = crossCheckBrief(tools);
       assert.equal(brief.split(SMALLEST_REMEDY_CHECKER).length, 2, "the checker line appears exactly once");
-      assert.equal(sha256(brief.replace(SMALLEST_REMEDY_CHECKER + "\n", "")), PRE_5203_PLAN_BRIEF_SHA256[tools],
-        "removing the one inserted line leaves the base brief byte for byte");
+      assert.equal(sha256(brief.replace(SMALLEST_REMEDY_CHECKER + "\n", "").replace(DECLINE_ADDRESSED_CHECKER + "\n", "")),
+        PRE_5203_PLAN_BRIEF_SHA256[tools], "removing the two inserted lines leaves the base brief byte for byte");
       assert.equal(sha256(brief), GOLDEN_PLAN_BRIEF_SHA256[tools]);
     });
     for (const leadKind of [undefined, "self_improve"] as const) {
@@ -402,6 +410,47 @@ describe("smallest-remedy checker guidance (#5203)", () => {
     }
     test(`the code checker brief carries no remedy line (${tools})`, () => {
       assert.ok(!codeCrossCheckBrief(tools).includes(SMALLEST_REMEDY_CHECKER));
+    });
+  }
+});
+
+// Issue #5238: before repeating a finding a supplied disposition declines, the checker addresses the cited evidence
+// or scope ruling; a demonstrated defect can still support REVISE on unchanged evidence, BLOCK stays BLOCK, and a
+// decline never turns an unresolved mandatory defect into approve. Every round, both families, both lead kinds.
+describe("decline-addressed checker guidance (#5238)", () => {
+  const planClaimFor = (round: number, leadKind?: "self_improve"): ClaimResponse => ({
+    kind: "cross_check", run_id: "check", issue_iid: null, issue_title: "issue", issue_description: "body",
+    repo: { id: "repo", url: "https://example.test/owner/repo", clone_url: "https://example.test/owner/repo.git", default_branch: "main" },
+    secrets: { forge_pat: "" }, last_seq: 0, agents: [],
+    cross_check: { stage: "plan", round, lead_run_id: "lead", candidate_digest: "digest", deadline_at: "2099-01-01T00:00:00Z",
+      base_commit: "a".repeat(40), planning_diff: "diff", plan_md: "plan", milestones: [], required_capabilities: [],
+      required_tools: [], size_class: "s", ...(leadKind ? { lead_kind: leadKind } : {}) },
+  });
+  for (const tools of ["Read and Search", "Read, Grep and Glob"]) {
+    test(`the ordinary brief differs from the pre-#5238 base by exactly the decline-addressed line (${tools})`, () => {
+      const brief = crossCheckBrief(tools);
+      assert.equal(brief.split(DECLINE_ADDRESSED_CHECKER).length, 2, "the checker line appears exactly once");
+      assert.equal(sha256(brief.replace(DECLINE_ADDRESSED_CHECKER + "\n", "")), PRE_5238_PLAN_BRIEF_SHA256[tools],
+        "removing the one inserted line leaves the pre-#5238 brief byte for byte");
+      assert.equal(sha256(brief), GOLDEN_PLAN_BRIEF_SHA256[tools]);
+    });
+    for (const leadKind of [undefined, "self_improve"] as const) {
+      test(`rounds 1-5 address a supplied decline and keep REVISE, BLOCK and the defect rules (${tools}, ${leadKind ?? "ordinary"})`, () => {
+        for (let round = 1; round <= 5; round++) {
+          const brief = trusted(planCheckerBrief(tools, planClaimFor(round, leadKind)));
+          assert.equal(brief.split(DECLINE_ADDRESSED_CHECKER).length, 2, `round ${round}: decline-addressed line exactly once`);
+          assert.ok(brief.includes("name in that item's rationale the evidence or scope ruling the decline cites and explain why it does not resolve the finding"), `round ${round}: address the decline`);
+          assert.ok(brief.includes("Unchanged evidence can still support REVISE for a demonstrated defect"), `round ${round}: REVISE on unchanged evidence`);
+          assert.ok(brief.includes("BLOCK stays BLOCK"), `round ${round}: BLOCK preserved`);
+          assert.ok(brief.includes("a decline never turns an unresolved defect against a mandatory requirement into approve"), `round ${round}: no approve`);
+          assert.ok(brief.includes("A supported decline cannot waive a mandatory defect requirement."), `round ${round}: decline rule`);
+          assert.ok(brief.includes("Coverage alone NEVER justifies REVISE or BLOCK."), `round ${round}: coverage rule`);
+          requireRules(brief, ["declines", "coverageDisposition", "unverified"]);
+        }
+      });
+    }
+    test(`the code checker brief carries no decline-addressed line (${tools})`, () => {
+      assert.ok(!codeCrossCheckBrief(tools).includes(DECLINE_ADDRESSED_CHECKER));
     });
   }
 });

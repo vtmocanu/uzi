@@ -324,11 +324,12 @@ describe("ClaudeCrossCheck.run", () => {
   // Issue #5168: the self-improvement candidate-list rule is selected only by the server's typed lead_kind on a
   // plan claim. The literals are typed independently of the source. The golden was first the base commit's
   // crossCheckBrief("Read, Grep and Glob"); #5203 re-baselined it from the candidate after inserting exactly one
-  // smallest-remedy line (proved by the removal test in plan-cross-check-guidance.test.ts), so it guards drift only.
+  // smallest-remedy line, and #5238 again after inserting exactly one decline-addressed line (each proved by a removal
+  // test in plan-cross-check-guidance.test.ts), so it guards drift only.
   describe("self-improvement candidate-list rule", () => {
     const L1 = "Self-improvement candidate list: the server set this claim's lead kind to self-improvement";
     const L2 = "is not a Requirement gap or a defect and is not itemised";
-    const GOLDEN_CLAUDE_PLAN_BRIEF = "e180104806fb2b1d739b5a0a83efabf60c5fa72be22ee9b78549c18a204cc807";
+    const GOLDEN_CLAUDE_PLAN_BRIEF = "148a7b3c0a1f2aeba1ab47c0d6118c25e5cd41c58b4927a53de13e5cdb31067f";
     const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
     const withoutRule = (text: string) => text.split("\n").filter((line) => !line.startsWith("Self-improvement candidate list:")).join("\n");
 
@@ -393,6 +394,24 @@ describe("ClaudeCrossCheck.run", () => {
           assert.ok(text.includes("or support that mismatches the claimed property or failure model, as a defect: error, REVISE."), `${label}: defect rule`);
           assert.ok(text.includes("Coverage alone NEVER justifies REVISE or BLOCK."), `${label}: coverage rule`);
           assert.ok(text.includes("A supported decline cannot waive a mandatory defect requirement."), `${label}: decline rule`);
+        }
+      }
+    });
+
+    // Issue #5238: the decline-addressed checker line reaches the real Claude system append in every round, for
+    // ordinary and self-improvement claims, with REVISE, BLOCK and the defect and coverage rules. Typed independently.
+    it("rounds 1-5 send the decline-addressed line once and keep REVISE, BLOCK and the defect rules (#5238)", async () => {
+      const DECLINE_ADDRESSED = "Before repeating a finding that a supplied disposition declines, name in that item's rationale the evidence or scope ruling the decline cites and explain why it does not resolve the finding; accept the decline when its inspectable evidence resolves the finding. Unchanged evidence can still support REVISE for a demonstrated defect under this brief's existing rules, BLOCK stays BLOCK, and a decline never turns an unresolved defect against a mandatory requirement into approve; all other severity and verdict rules are unchanged.";
+      for (const lead_kind of [undefined, "self_improve"] as const) {
+        for (let round = 1; round <= 5; round++) {
+          const text = await appendOf(claudeClaim({}, { round, ...(lead_kind ? { lead_kind } : {}) }));
+          const label = `round ${round} ${lead_kind ?? "ordinary"}`;
+          assert.equal(text.split(DECLINE_ADDRESSED).length, 2, `${label}: decline-addressed line exactly once`);
+          assert.ok(text.includes("Unchanged evidence can still support REVISE for a demonstrated defect"), `${label}: REVISE on unchanged evidence`);
+          assert.ok(text.includes("BLOCK stays BLOCK"), `${label}: BLOCK preserved`);
+          assert.ok(text.includes("a decline never turns an unresolved defect against a mandatory requirement into approve"), `${label}: no approve`);
+          assert.ok(text.includes("A supported decline cannot waive a mandatory defect requirement."), `${label}: decline rule`);
+          assert.ok(text.includes("Coverage alone NEVER justifies REVISE or BLOCK."), `${label}: coverage rule`);
         }
       }
     });
