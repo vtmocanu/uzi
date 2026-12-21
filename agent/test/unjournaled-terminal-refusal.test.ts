@@ -34,7 +34,7 @@ import {
   type TerminalRefusalCode,
   type UnjournaledTerminalOutcome,
 } from "../src/terminal-resolve.js";
-import { makeClaim, nullLogger, recordingLogger } from "./helpers.js";
+import { makeClaim, nullLogger, recordingLogger, waitForTestEvent } from "./helpers.js";
 
 const RUN = "0a1b2c3d-1111-4222-8333-444455556666";
 const OTHER_RUN = "9f8e7d6c-aaaa-4bbb-8ccc-ddddeeee0000";
@@ -525,9 +525,17 @@ describe("issue #5162: postTerminalState on the reserve-exhausted path", () => {
   it("control: a first send that never reaches the wire fails the bounded wait with zero wires and a bounded join", async () => {
     const outbox = await disabledOutbox();
     const firstWireSeen = new Promise<void>(() => {});
-    const h = apiHarness(() => Response.json(confirming()), { beforeRecord: () => new Promise<void>(() => {}) });
+    let markFetchEntered!: () => void;
+    const fetchEntered = new Promise<void>((resolve) => { markFetchEntered = resolve; });
+    const h = apiHarness(() => Response.json(confirming()), {
+      beforeRecord: () => { markFetchEntered(); return new Promise<void>(() => {}); },
+    });
     const deps = depsOf(outbox, h);
     const first = post(deps, h, completedReport);
+    first.catch(() => undefined); // observed below; never left as an unhandled rejection while we wait for fetch entry
+    // The mock fetch must actually be entered (and stalled before recording) before the 50 ms bound starts, so the
+    // control cannot pass on post()'s own pre-fetch work.
+    await waitForTestEvent(fetchEntered, "zero-wire control: mock fetch entered", 10_000);
     await assert.rejects(awaitFirstWire(firstWireSeen, first, 50, "first send"), { message: "first send: first send not on the wire within 50 ms" });
     assert.equal(h.wires.length, 0);
     // `first` stays pending by design (its fetch never records); the join is bounded and never throws.
