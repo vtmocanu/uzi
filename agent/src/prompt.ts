@@ -793,6 +793,10 @@ export const SUBAGENT_SAFETY_APPEND = [
   "  your tool's own stop control. Never select processes by pattern, name or port",
   "  (`pkill`, `killall`, `fuser -k`, `kill $(lsof ...)`), and never `kill -1`,",
   "  `kill -9 -1` or `kill 0`: they reach the whole worker and end the run.",
+  "- Never read `/proc`, the process environment (bare `env`), the process table",
+  "  (`ps`, `pgrep`) or credential files and secret mounts, not even read-only: the",
+  "  guardrail denies every such call. If a check needs that information, report it as",
+  "  not checkable here instead of probing.",
 ].join("\n");
 
 /** Issue #1660: the HARD ceiling on the operator-constraints block attached to one Agent
