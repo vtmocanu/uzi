@@ -60,7 +60,8 @@ func TestPatchPaths(t *testing.T) {
 		{"missing newline", "diff --git a/x b/x", "", "", "", false},
 		{"unquoted quote character", "diff --git a/x\"y b/x\"y\n", "", "", "", false},
 		{"unquoted backslash", "diff --git a/x\\y b/x\\y\n", "", "", "", false},
-		{"swapped prefixes", "diff --git b/x a/x\n", "", "", "", false},
+		{"wrong source prefix", "diff --git c/x b/x\n", "", "", "", false},
+		{"wrong destination prefix", "diff --git a/x c/x\n", "", "", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path, from, to, ok := patchPaths([]byte(tc.line))
