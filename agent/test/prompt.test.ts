@@ -3358,8 +3358,8 @@ describe("memory-guard intervention backoff (lead and subagent prompts)", () => 
     assert.ok(flat.includes("- Exception: after a memory-guard intervention, the memory-pressure backoff rule governs executable work: run the gate after the review wave, not overlapped,"));
     assert.ok(flat.includes("After a memory-guard intervention, the memory-pressure backoff rule applies: keep the gate out of the review batch and run it after the wave,"));
     assert.ok(flat.includes("over the integration-gate sequencing default of overlapping the gate with review, and over any instruction to put the gate in the review Agent batch"));
-    assert.ok(flat.includes("run the gate after the review wave, not overlapped, and only while that rule still permits a retry; once its retry path has ended, the check stays blocked."));
-    assert.ok(flat.includes("keep the gate out of the review batch and run it after the wave, only while that rule still permits a retry; once its retry path has ended, the check stays blocked."));
+    assert.ok(flat.includes("run the gate after the review wave, not overlapped, never overriding that rule: once the gate's own retry path has ended there, the gate stays blocked."));
+    assert.ok(flat.includes("keep the gate out of the review batch and run it after the wave, never overriding that rule: once the gate's own retry path has ended there, the gate stays blocked."));
     assert.ok(flat.includes("This rerun never overrides the memory-pressure backoff rule: once a check's retry path has ended there, the check stays blocked."));
   });
 

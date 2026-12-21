@@ -595,8 +595,8 @@ export const LEAD_GATE_SEQUENCING_APPEND = [
   "  durations and churn in this run, not an assumption that a change is low-risk. Deferring",
   "  the gate changes when it runs, not whether it blocks.",
   "- Exception: after a memory-guard intervention, the memory-pressure backoff rule governs",
-  "  executable work: run the gate after the review wave, not overlapped, and only while that",
-  "  rule still permits a retry; once its retry path has ended, the check stays blocked.",
+  "  executable work: run the gate after the review wave, not overlapped, never overriding that",
+  "  rule: once the gate's own retry path has ended there, the gate stays blocked.",
   "- After a full gate fails, keep its command, exit status, log and tested revision. Identify",
   "  the smallest useful reproducer before repeating the full gate.",
   "- When the failure names a test or file, try that narrowed selection first on candidate and",
@@ -770,8 +770,8 @@ const CLAUDE_GUARDED_LEAD_GATE_APPEND = [
   "- If no suitable subagent is available (for example every execution-capable role is withheld",
   "  from this run), run the gate yourself after the wave.",
   "After a memory-guard intervention, the memory-pressure backoff rule applies: keep the gate out",
-  "of the review batch and run it after the wave, only while that rule still permits a retry;",
-  "once its retry path has ended, the check stays blocked.",
+  "of the review batch and run it after the wave, never overriding that rule: once the gate's own",
+  "retry path has ended there, the gate stays blocked.",
   "This changes only who executes the gate; it overrides no other template instruction.",
 ].join("\n");
 
