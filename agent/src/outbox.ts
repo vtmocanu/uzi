@@ -2634,11 +2634,19 @@ export class Outbox {
         // Keep their readable outcome intact and mark memory only rather than destroy replay.
         if (Buffer.byteLength(serialized) <= this.terminalReadMaxBytes) {
           const binding = this.terminalRetirementIdentities.get(meta);
-          const lifetime = await this.withReserveOnEnospc(() => this.writeFileAtomic(dst, serialized, "terminal"));
+          const written = await this.withReserveOnEnospc(() => this.writeFileAtomic(dst, serialized, "terminal"));
+          const lifetime = written.lifetime;
           // markTerminalBlocked updates the same winner. Only the descriptor of our
           // own rewrite may carry its identity across the atomic rename.
           if (binding && lifetime && binding.lifetime === this.authenticatedLifetimes.get(parsed) &&
               binding.payload === terminalRetirementPayload(parsed)) binding.lifetime = lifetime;
+          // #5250: cache only the version of the worker-created inode, verified after the
+          // rename through a descriptor pinned to it; a pathname alone is insufficient. If the
+          // rename published a different inode (the temp path was replaced), this version
+          // cannot match it and the next read takes the conservative inspection path.
+          if (written.version && this.runs.get(runId)?.terminals.get(claimGeneration) === meta) {
+            meta.ordinaryVersion = written.version;
+          }
         }
       } else {
         this.log.warn("outbox: terminal journal unreadable while marking blocked; updating in-memory only", {
@@ -4421,10 +4429,16 @@ export class Outbox {
     dstPath: string,
     data: string,
     kind: RecordFileKind | "manifest" | "terminal",
-  ): Promise<string | undefined> {
+  ): Promise<{ lifetime?: string; version?: string }> {
     const dir = path.dirname(dstPath);
     const tmp = `${dstPath}.${randomUUID()}.tmp`;
     let lifetime: string | undefined;
+    let verifier: Awaited<ReturnType<typeof fs.open>> | undefined;
+    const closeVerifier = async (): Promise<void> => {
+      const v = verifier;
+      verifier = undefined;
+      if (v) await v.close().catch(() => undefined);
+    };
     const doWrite = async () => {
       const fh = await fs.open(
         tmp,
@@ -4434,20 +4448,67 @@ export class Outbox {
       try {
         await fh.writeFile(data, "utf8");
         await fh.sync();
-        if (kind === "terminal") lifetime = fileLifetime(await fh.stat({ bigint: true }));
+        if (kind === "terminal") {
+          const wstat = await fh.stat({ bigint: true });
+          lifetime = fileLifetime(wstat);
+          // #5250: pin a read-only descriptor to the inode this writer created so its
+          // post-rename version can be verified without trusting the pathname. It samples
+          // that inode only; rename publishes whatever then occupies the temp path.
+          await closeVerifier();
+          let v: Awaited<ReturnType<typeof fs.open>> | undefined;
+          try {
+            v = await fs.open(tmp, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+            const vstat = await v.stat({ bigint: true });
+            if (vstat.dev === wstat.dev && vstat.ino === wstat.ino) {
+              verifier = v;
+              v = undefined;
+            }
+          } catch {
+            // no verifier: the caller simply gets no version
+          } finally {
+            if (v) await v.close().catch(() => undefined);
+          }
+        }
       } finally {
         await fh.close();
       }
     };
     try {
-      await this.rawWrite(doWrite, { path: tmp, kind });
-    } catch (err) {
-      await fs.rm(tmp, { force: true }).catch(() => undefined);
-      throw err;
+      try {
+        await this.rawWrite(doWrite, { path: tmp, kind });
+      } catch (err) {
+        await fs.rm(tmp, { force: true }).catch(() => undefined);
+        throw err;
+      }
+      await fs.rename(tmp, dstPath);
+      await this.fsyncDir(dir);
+      let version: string | undefined;
+      const v = verifier;
+      if (v && lifetime !== undefined) {
+        try {
+          const s1 = await v.stat({ bigint: true });
+          const expected = Buffer.from(data, "utf8");
+          const buf = Buffer.alloc(expected.length + 1);
+          let length = 0;
+          // At most expected.length + 1 bytes; EOF ends sooner.
+          while (length < buf.length) {
+            const { bytesRead } = await v.read(buf, length, buf.length - length, length);
+            if (!bytesRead) break;
+            length += bytesRead;
+          }
+          const s2 = await v.stat({ bigint: true });
+          if (length === expected.length && buf.subarray(0, length).equals(expected) &&
+              fileLifetime(s1) === lifetime && fileVersion(s1) === fileVersion(s2)) {
+            version = fileVersion(s2);
+          }
+        } catch {
+          version = undefined;
+        }
+      }
+      return { lifetime, version };
+    } finally {
+      await closeVerifier();
     }
-    await fs.rename(tmp, dstPath);
-    await this.fsyncDir(dir);
-    return lifetime;
   }
 
   private async fsyncDir(dir: string, strict = false): Promise<void> {
