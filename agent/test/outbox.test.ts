@@ -1853,6 +1853,7 @@ describe("Outbox M3 terminal-journal store (PRD #1391 Run B)", () => {
     const { pending, read } = await pausedReadDepth(t, o);
     assert.equal(pending, 1, "pendingTerminal during the paused read");
     assert.equal(read?.journal.blocked, true);
+    assert.equal(read?.journal.blockedReason, "gap_unrecoverable", "the durable reason survives the rewrite");
     assert.equal(o.depthFor("r1")?.blockedReason, "gap_unrecoverable");
   });
 
@@ -1934,7 +1935,9 @@ describe("Outbox M3 terminal-journal store (PRD #1391 Run B)", () => {
     let size: number | undefined;
     mockPublishRename(t, async (real, src, dst) => {
       await real(src, dst);
-      before = (await fs.stat(dst, { bigint: true })).ino;
+      const pre = await fs.stat(dst, { bigint: true });
+      before = pre.ino;
+      size = Number(pre.size);
       const fh = await fs.open(dst, "r+");
       try {
         const b = Buffer.alloc(1);
@@ -1944,8 +1947,8 @@ describe("Outbox M3 terminal-journal store (PRD #1391 Run B)", () => {
         await fh.close();
       }
       const st = await fs.stat(dst, { bigint: true });
-      assert.equal(st.ino, before);
-      size = Number(st.size);
+      assert.equal(st.ino, before, "same inode after the in-place change");
+      assert.equal(Number(st.size), size, "same length after the in-place change");
     });
     await o.markTerminalBlocked("r1", 8, "gap_unrecoverable");
     assert.equal(Number((await fs.stat(file)).size), size);
@@ -2046,7 +2049,9 @@ describe("Outbox M3 terminal-journal store (PRD #1391 Run B)", () => {
     assert.deepEqual(names.filter((n) => n.endsWith(".tmp")), []);
     assert.equal(renames.count(), 0);
     assert.equal(verifierCloses, 1, "the pinned verifier is closed on the pre-publication error path");
-    assert.ok(!(await o.readTerminalJournal("r1", 8))?.blocked);
+    const journal = await o.readTerminalJournal("r1", 8);
+    assert.ok(journal, "the pre-block journal still authenticates");
+    assert.equal(journal.blocked, false);
   });
 
   it("T6c. issue #2950: run_not_owned and its body survive restart; an unknown raw blocked_reason stays blocked with no reason", async () => {
