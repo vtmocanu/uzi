@@ -1974,14 +1974,63 @@ describe("Outbox M3 terminal-journal store (PRD #1391 Run B)", () => {
     assert.equal(verifierCloseRejections, 1, "the verifier close rejection was actually exercised");
     assert.equal(o.depthFor("r1")?.blockedReason, "gap_unrecoverable");
     assert.equal(renames.count(), 1);
-    assert.equal((await o.readTerminalJournal("r1", 8))?.blocked, true);
+    // The swallowed close does not discard the verified version: the next read counts once.
+    const { pending, read } = await pausedReadDepth(t, o);
+    assert.equal(pending, 1);
+    assert.equal(read?.journal.blocked, true);
+  });
+
+  it("T6l. #5250 control: a change to the published inode between the verifier's stats caches nothing", async (t) => {
+    const { o, file } = await setup8();
+    const realOpen = fs.open.bind(fs);
+    let tampered = 0;
+    mockFs(t, "open", async (p: unknown, flags: unknown, ...rest: unknown[]) => {
+      const fh = await (realOpen as (...a: unknown[]) => Promise<Awaited<ReturnType<typeof fs.open>>>)(p, flags, ...rest);
+      if (isTerm8(p) && String(p).endsWith(".tmp") && flags === (fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)) {
+        const read = fh.read.bind(fh) as (...a: unknown[]) => Promise<{ bytesRead: number; buffer: Buffer }>;
+        let done = false;
+        (fh as unknown as { read: (...a: unknown[]) => Promise<unknown> }).read = async (...a: unknown[]) => {
+          const r = await read(...a);
+          if (!done) {
+            // After the verifier's bytes are read (so they still match), change one byte of the
+            // published inode in place and force a distinct mtime, so only the s1/s2 comparison
+            // can notice the change regardless of the kernel's timestamp granularity.
+            done = true;
+            const w = await realOpen(file, "r+");
+            try {
+              const b = Buffer.alloc(1);
+              await w.read(b, 0, 1, 20);
+              await w.write(Buffer.from([b[0] === 0x7a ? 0x79 : 0x7a]), 0, 1, 20);
+            } finally {
+              await w.close();
+            }
+            await fs.utimes(file, new Date(1_000_000), new Date(1_000_000));
+            tampered += 1;
+          }
+          return r;
+        };
+      }
+      return fh;
+    });
+    await o.markTerminalBlocked("r1", 8, "gap_unrecoverable");
+    assert.equal(tampered, 1, "the in-window change was actually applied");
+    const { pending } = await pausedReadDepth(t, o);
+    assert.equal(pending, 2);
   });
 
   it("T6k. #5250 fault: a writer close rejection before publication leaves the journal unblocked and no temp", async (t) => {
     const { root, o } = await setup8();
     const realOpen = fs.open.bind(fs);
+    let verifierCloses = 0;
     mockFs(t, "open", async (p: unknown, flags: unknown, ...rest: unknown[]) => {
       const fh = await (realOpen as (...a: unknown[]) => Promise<Awaited<ReturnType<typeof fs.open>>>)(p, flags, ...rest);
+      if (isTerm8(p) && String(p).endsWith(".tmp") && flags === (fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)) {
+        const close = fh.close.bind(fh);
+        fh.close = async () => {
+          verifierCloses += 1;
+          await close();
+        };
+      }
       if (isTerm8(p) && String(p).endsWith(".tmp") && typeof flags === "number" && (flags & fsConstants.O_WRONLY)) {
         const close = fh.close.bind(fh);
         fh.close = async () => {
@@ -1996,6 +2045,7 @@ describe("Outbox M3 terminal-journal store (PRD #1391 Run B)", () => {
     const names = await fs.readdir(path.join(root, "r1"));
     assert.deepEqual(names.filter((n) => n.endsWith(".tmp")), []);
     assert.equal(renames.count(), 0);
+    assert.equal(verifierCloses, 1, "the pinned verifier is closed on the pre-publication error path");
     assert.ok(!(await o.readTerminalJournal("r1", 8))?.blocked);
   });
 
