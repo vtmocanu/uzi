@@ -2640,8 +2640,10 @@ export class Outbox {
           // own rewrite may carry its identity across the atomic rename.
           if (binding && lifetime && binding.lifetime === this.authenticatedLifetimes.get(parsed) &&
               binding.payload === terminalRetirementPayload(parsed)) binding.lifetime = lifetime;
-          // #5250: the cached version must describe the exact inode this rewrite published,
-          // verified through a descriptor pinned to it; a pathname alone is insufficient.
+          // #5250: cache only the version of the worker-created inode, verified after the
+          // rename through a descriptor pinned to it; a pathname alone is insufficient. If the
+          // rename published a different inode (the temp path was replaced), this version
+          // cannot match it and the next read takes the conservative inspection path.
           if (written.version && this.runs.get(runId)?.terminals.get(claimGeneration) === meta) {
             meta.ordinaryVersion = written.version;
           }
@@ -4449,8 +4451,9 @@ export class Outbox {
         if (kind === "terminal") {
           const wstat = await fh.stat({ bigint: true });
           lifetime = fileLifetime(wstat);
-          // #5250: pin a read-only descriptor to the exact inode being published so its
-          // post-rename version can be verified without trusting the pathname.
+          // #5250: pin a read-only descriptor to the inode this writer created so its
+          // post-rename version can be verified without trusting the pathname. It samples
+          // that inode only; rename publishes whatever then occupies the temp path.
           await closeVerifier();
           let v: Awaited<ReturnType<typeof fs.open>> | undefined;
           try {
