@@ -1825,20 +1825,42 @@ describe("Outbox M3 terminal-journal store (PRD #1391 Run B)", () => {
       },
     );
     const readP = o.readTerminalJournalForRetirement("r1", 8);
+    // Bounded wait that never rejects: used to join the read after a failure without masking it.
+    const settleWithin = async (p: Promise<unknown>, ms: number): Promise<void> => {
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([p.then(() => undefined, () => undefined), new Promise<void>((r) => { timer = setTimeout(r, ms); })]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
     let pending: number | undefined;
+    let failed = false;
     try {
       let timer: NodeJS.Timeout | undefined;
       const timeout = new Promise<never>((_, rej) => {
         timer = setTimeout(() => rej(new Error("realpath barrier was never entered within 2s")), 2000);
       });
       try {
-        await Promise.race([enteredP, timeout]);
+        // A read that settles (or rejects) before reaching the barrier ends the wait at once:
+        // its rejection propagates as the failure, and an early resolve is itself a failure.
+        const outcome = await Promise.race([
+          enteredP.then(() => "entered" as const),
+          readP.then(() => "settled" as const),
+          timeout,
+        ]);
+        if (outcome !== "entered") throw new Error("the read finished before reaching the realpath barrier");
       } finally {
         clearTimeout(timer);
       }
       pending = o.depthFor("r1")?.pendingTerminal;
+    } catch (err) {
+      failed = true;
+      throw err;
     } finally {
       release();
+      // On failure, join the read (bounded) so it cannot outlive the test, without masking the error.
+      if (failed) await settleWithin(readP, 2000);
     }
     const read = await readP;
     return { pending, read };
