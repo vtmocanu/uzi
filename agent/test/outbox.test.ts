@@ -1,7 +1,7 @@
 import { afterEach, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
-import { existsSync, statSync } from "node:fs";
+import { constants as fsConstants, existsSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHmac } from "node:crypto";
@@ -1797,6 +1797,206 @@ describe("Outbox M3 terminal-journal store (PRD #1391 Run B)", () => {
     await b.init();
     assert.equal(b.depthFor("r1")?.blockedReason, reason, "blocked state survives restart");
     assert.equal(b.listPendingTerminals()[0]?.blocked, true);
+  });
+
+  // #5250 helpers: pause the next read of r1/terminal-8 inside inspection (the first realpath) and
+  // report the heartbeat's pendingTerminal at that moment.
+  const isTerm8 = (p: unknown): boolean => path.basename(String(p)).startsWith("terminal-8.json");
+  async function pausedReadDepth(
+    t: { mock: { method: (...a: never[]) => unknown } },
+    o: Outbox,
+  ): Promise<{ pending: number | undefined; read: Awaited<ReturnType<Outbox["readTerminalJournalForRetirement"]>> }> {
+    const orig = (p: string): Promise<string> => fs.realpath(p);
+    let entered!: () => void;
+    const enteredP = new Promise<void>((r) => { entered = r; });
+    let release!: () => void;
+    const releaseP = new Promise<void>((r) => { release = r; });
+    let first = true;
+    (t.mock.method as unknown as (obj: object, name: string, impl: (p: string) => Promise<string>) => unknown)(
+      o as unknown as object,
+      "realpath",
+      async (p: string) => {
+        if (first) {
+          first = false;
+          entered();
+          await releaseP;
+        }
+        return orig(p);
+      },
+    );
+    const readP = o.readTerminalJournalForRetirement("r1", 8);
+    let pending: number | undefined;
+    try {
+      let timer: NodeJS.Timeout | undefined;
+      const timeout = new Promise<never>((_, rej) => {
+        timer = setTimeout(() => rej(new Error("realpath barrier was never entered within 2s")), 2000);
+      });
+      try {
+        await Promise.race([enteredP, timeout]);
+      } finally {
+        clearTimeout(timer);
+      }
+      pending = o.depthFor("r1")?.pendingTerminal;
+    } finally {
+      release();
+    }
+    const read = await readP;
+    return { pending, read };
+  }
+
+  it("T6e. #5250 a blocked journal counts once in the heartbeat during the next read", async (t) => {
+    const root = await mkRoot();
+    const o = makeOutbox(root);
+    await o.init();
+    await o.journalTerminal("r1", 8, "running", 9, canonicalizeTerminalBody({ status: "failed" }, 1 << 20));
+    await o.markTerminalBlocked("r1", 8, "gap_unrecoverable");
+    const { pending, read } = await pausedReadDepth(t, o);
+    assert.equal(pending, 1, "pendingTerminal during the paused read");
+    assert.equal(read?.journal.blocked, true);
+    assert.equal(o.depthFor("r1")?.blockedReason, "gap_unrecoverable");
+  });
+
+  type MockT = { mock: { method: (...a: never[]) => unknown } };
+  const mockFs = (t: MockT, name: "rename" | "open", impl: (...a: never[]) => unknown): void => {
+    (t.mock.method as unknown as (o: object, n: string, i: unknown) => unknown)(fs, name, impl);
+  };
+  async function setup8(): Promise<{ root: string; o: Outbox; file: string }> {
+    const root = await mkRoot();
+    const o = makeOutbox(root);
+    await o.init();
+    await o.journalTerminal("r1", 8, "running", 9, canonicalizeTerminalBody({ status: "failed" }, 1 << 20));
+    return { root, o, file: path.join(root, "r1", "terminal-8.json") };
+  }
+  /** One-shot rename mock for the terminal-8 temp->dst publication; `after` runs around the real rename. */
+  function mockPublishRename(
+    t: MockT,
+    hook: (real: typeof fs.rename, src: string, dst: string) => Promise<void>,
+  ): { count: () => number } {
+    const real = fs.rename.bind(fs);
+    let n = 0;
+    let fired = false;
+    mockFs(t, "rename", async (src: string, dst: string) => {
+      if (path.basename(String(dst)) === "terminal-8.json" && String(src).endsWith(".tmp")) {
+        n++;
+        if (!fired) {
+          fired = true;
+          return hook(real, String(src), String(dst));
+        }
+      }
+      return real(src, dst);
+    });
+    return { count: () => n };
+  }
+  const independentCopy = async (from: string, to: string): Promise<void> => {
+    await fs.writeFile(to, await fs.readFile(from), { mode: 0o600 });
+  };
+
+  it("T6f. #5250 control: independent replacement after the block still counts twice", async (t) => {
+    const { root, o, file } = await setup8();
+    await o.markTerminalBlocked("r1", 8, "gap_unrecoverable");
+    const other = path.join(root, "r1", "independent.copy");
+    await independentCopy(file, other);
+    await fs.rename(other, file);
+    const { pending, read } = await pausedReadDepth(t, o);
+    assert.equal(pending, 2);
+    assert.equal(read?.journal.blocked, true);
+  });
+
+  it("T6g. #5250 control: dst replaced after the real rename counts twice", async (t) => {
+    const { root, o, file } = await setup8();
+    mockPublishRename(t, async (real, src, dst) => {
+      await real(src, dst);
+      const other = path.join(root, "r1", "independent.copy");
+      await independentCopy(file, other);
+      await real(other, dst);
+    });
+    await o.markTerminalBlocked("r1", 8, "gap_unrecoverable");
+    const { pending } = await pausedReadDepth(t, o);
+    assert.equal(pending, 2);
+  });
+
+  it("T6h. #5250 control: temp replaced by an independent inode before the rename counts twice", async (t) => {
+    const { root, o } = await setup8();
+    mockPublishRename(t, async (real, src, dst) => {
+      const other = path.join(root, "r1", "independent.copy");
+      await independentCopy(src, other);
+      await real(other, src);
+      await real(src, dst);
+    });
+    await o.markTerminalBlocked("r1", 8, "gap_unrecoverable");
+    const { pending } = await pausedReadDepth(t, o);
+    assert.equal(pending, 2);
+  });
+
+  it("T6i. #5250 control: same inode, same length, different bytes counts twice", async (t) => {
+    const { o, file } = await setup8();
+    let before: bigint | undefined;
+    let size: number | undefined;
+    mockPublishRename(t, async (real, src, dst) => {
+      await real(src, dst);
+      before = (await fs.stat(dst, { bigint: true })).ino;
+      const fh = await fs.open(dst, "r+");
+      try {
+        const b = Buffer.alloc(1);
+        await fh.read(b, 0, 1, 20);
+        await fh.write(Buffer.from([b[0] === 0x7a ? 0x79 : 0x7a]), 0, 1, 20);
+      } finally {
+        await fh.close();
+      }
+      const st = await fs.stat(dst, { bigint: true });
+      assert.equal(st.ino, before);
+      size = Number(st.size);
+    });
+    await o.markTerminalBlocked("r1", 8, "gap_unrecoverable");
+    assert.equal(Number((await fs.stat(file)).size), size);
+    const { pending } = await pausedReadDepth(t, o);
+    assert.equal(pending, 2);
+  });
+
+  it("T6j. #5250 fault: a verifier close rejection after publication does not fail the block", async (t) => {
+    const { o } = await setup8();
+    const realOpen = fs.open.bind(fs);
+    let verifierCloseRejections = 0;
+    mockFs(t, "open", async (p: unknown, flags: unknown, ...rest: unknown[]) => {
+      const fh = await (realOpen as (...a: unknown[]) => Promise<Awaited<ReturnType<typeof fs.open>>>)(p, flags, ...rest);
+      if (isTerm8(p) && String(p).endsWith(".tmp") && flags === (fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)) {
+        const close = fh.close.bind(fh);
+        fh.close = async () => {
+          await close();
+          verifierCloseRejections += 1;
+          throw new Error("verifier close failed");
+        };
+      }
+      return fh;
+    });
+    const renames = mockPublishRename(t, async (real, src, dst) => real(src, dst));
+    await o.markTerminalBlocked("r1", 8, "gap_unrecoverable");
+    assert.equal(verifierCloseRejections, 1, "the verifier close rejection was actually exercised");
+    assert.equal(o.depthFor("r1")?.blockedReason, "gap_unrecoverable");
+    assert.equal(renames.count(), 1);
+    assert.equal((await o.readTerminalJournal("r1", 8))?.blocked, true);
+  });
+
+  it("T6k. #5250 fault: a writer close rejection before publication leaves the journal unblocked and no temp", async (t) => {
+    const { root, o } = await setup8();
+    const realOpen = fs.open.bind(fs);
+    mockFs(t, "open", async (p: unknown, flags: unknown, ...rest: unknown[]) => {
+      const fh = await (realOpen as (...a: unknown[]) => Promise<Awaited<ReturnType<typeof fs.open>>>)(p, flags, ...rest);
+      if (isTerm8(p) && String(p).endsWith(".tmp") && typeof flags === "number" && (flags & fsConstants.O_WRONLY)) {
+        const close = fh.close.bind(fh);
+        fh.close = async () => {
+          await close();
+          throw new Error("writer close failed");
+        };
+      }
+      return fh;
+    });
+    const renames = mockPublishRename(t, async (real, src, dst) => real(src, dst));
+    await assert.rejects(o.markTerminalBlocked("r1", 8, "gap_unrecoverable"), /writer close failed/);
+    const names = await fs.readdir(path.join(root, "r1"));
+    assert.deepEqual(names.filter((n) => n.endsWith(".tmp")), []);
+    assert.equal(renames.count(), 0);
+    assert.ok(!(await o.readTerminalJournal("r1", 8))?.blocked);
   });
 
   it("T6c. issue #2950: run_not_owned and its body survive restart; an unknown raw blocked_reason stays blocked with no reason", async () => {
