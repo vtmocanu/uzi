@@ -28,7 +28,8 @@
   "internalChecksFilter": "strict",
   "osvVulnerabilityAlerts": true,
   "vulnerabilityAlerts": {
-    "labels": ["dependencies", "renovate", "security"]
+    "labels": ["dependencies", "renovate", "security"],
+    "rangeStrategy": "bump"
   },
   "lockFileMaintenance": {
     "enabled": true,
