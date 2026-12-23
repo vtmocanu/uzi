@@ -659,7 +659,7 @@ pass/fail on their own, because a component whose runner never ran contributes
 nothing to another's pattern. See CLAUDE.md "Reading a gate result".
 
 **The four load-bearing flags** (`-count=1` and `-race` on the Go test targets,
-`-p 1` on `./e2e/run-store-it.sh`, `--test-timeout=120000` in `agent/package.json`)
+`-p 1` on `./e2e/run-store-it.sh`, `--test-timeout=120000` in `agent/test/run-unit-tests.ts`)
 live inside the targets, and Task echoes each command so you notice one going
 missing. Their provenance is in CLAUDE.md "Commands", `.claude/agents/tester.md`,
 and `.claude/rules/go.md`, not restated here. Prefer splitting a slow node file
