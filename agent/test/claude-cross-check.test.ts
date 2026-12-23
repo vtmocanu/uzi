@@ -355,6 +355,20 @@ describe("ClaudeCrossCheck.run", () => {
       assert.equal(sha256(withoutRule(text)), GOLDEN_CLAUDE_PLAN_BRIEF, "removing the one inserted line leaves the ordinary brief byte for byte");
     });
 
+    // Issue #5255: literals typed independently of the source.
+    it("a self-improvement plan claim states the unlisted-improvement exception once and keeps the safety sentence", async () => {
+      const text = await appendOf(claudeClaim({}, { lead_kind: "self_improve" }));
+      assert.equal(text.split("Justified unlisted improvement:").length, 2, "the exception is present exactly once");
+      assert.ok(text.includes("records, for each, a concrete obstacle to completing and verifying that candidate in one merge request"));
+      assert.ok(text.includes("is not directly disproved by issue_body"));
+      assert.ok(text.includes("loses these exceptions and is judged as for any other issue"));
+      assert.ok(text.includes("violating that constraint or omitting its required safeguard is an error defect"));
+      const ordinary = await appendOf(claudeClaim());
+      for (const lit of ["Justified unlisted improvement:", "a concrete obstacle to completing and verifying that candidate in one merge request", "is not directly disproved by issue_body"]) {
+        assert.ok(!ordinary.includes(lit), lit);
+      }
+    });
+
     it("an ordinary plan claim without lead_kind sends the unchanged append", async () => {
       const text = await appendOf(claudeClaim());
       assert.ok(!text.includes(L1));

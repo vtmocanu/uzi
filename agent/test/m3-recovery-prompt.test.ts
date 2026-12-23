@@ -18,6 +18,7 @@ const builders = {
 describe("M3 recovery prompts", () => {
   it("preserves complete G1 baseline fixture bytes (only random nonces normalized)", () => {
     // Captured from clean 3d60b807 before M3; the input is part of each fixture.
+    // #5255 re-baselined the `self` entry with the unlisted-improvement directive.
     const fixtures = JSON.parse(readFileSync(new URL("./m3-g1-prompts.json", import.meta.url), "utf8")) as {
       builder: keyof typeof builders; input: object; prompt: string;
     }[];

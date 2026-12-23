@@ -661,3 +661,31 @@ describe("buildSelfImprovePlanPrompt — generic vs dogfood directive (PRD #686 
     }
   });
 });
+
+describe("buildSelfImprovePlanPrompt — justified unlisted improvement (#5255)", () => {
+  const OPENER = "Prefer a listed recommendation; you may leave any listed recommendation unchosen.";
+  const ELIGIBILITY = "Only if no listed recommendation can be completed and verified in one merge request may you instead propose exactly ONE improvement that is not listed.";
+  const DECLINE = "state the concrete obstacle to completing and verifying it in one merge request";
+  const PRESENT = [
+    "a preference for another fix is not such an obstacle",
+    "need not cite evidence",
+    "not against the declined recommendations",
+    "explaining the declines does not guarantee approval",
+  ];
+  for (const dogfood of [true, false]) {
+    it(`states the rule once, before the fence, outside it (dogfood=${dogfood})`, () => {
+      const p = buildSelfImprovePlanPrompt({ branch: selfImproveBranch("run-abc"), recommendations: "1. install jq", subagentNames: ["coder"], selfImproveDogfood: dogfood })
+        .replace(/\s+/g, " ");
+      assert.equal(p.split(OPENER).length, 2, "the opener appears exactly once");
+      assert.ok(p.includes(ELIGIBILITY));
+      assert.ok(p.includes(DECLINE));
+      for (const phrase of PRESENT) assert.ok(p.includes(phrase), phrase);
+      const open = /<untrusted_recommendations_([0-9a-f]+)>/.exec(p);
+      assert.ok(open, "fence open tag");
+      assert.ok(p.indexOf(OPENER) < open.index, "the opener precedes the fence");
+      const closeTag = `</untrusted_recommendations_${open[1]}>`;
+      const body = p.slice(open.index + open[0].length, p.indexOf(closeTag, open.index));
+      assert.ok(!body.includes(OPENER), "the opener is not inside the fence body");
+    });
+  }
+});
