@@ -8,9 +8,23 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
+
+// prdPatchWholeRange pages the whole eligible set at once: the -infinity/nil-uuid
+// sentinel below every key, and +infinity with the largest uuid above every key.
+func prdPatchWholeRange(repo uuid.UUID, lim int32) store.ListPRDLinkPatchCandidatesParams {
+	return store.ListPRDLinkPatchCandidatesParams{
+		RepoID:         repo,
+		AfterCreatedAt: pgtype.Timestamptz{InfinityModifier: pgtype.NegativeInfinity, Valid: true},
+		AfterID:        uuid.Nil,
+		HwCreatedAt:    pgtype.Timestamptz{InfinityModifier: pgtype.Infinity, Valid: true},
+		HwID:           uuid.UUID{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+		Lim:            lim,
+	}
+}
 
 // The SQL half of PRD #72 M5. The forgesvc tests drive the watcher against a fake
 // store and so cannot see what the candidate query MATCHES.
@@ -114,10 +128,7 @@ func TestListPRDLinkPatchCandidatesLiveDB(t *testing.T) {
 	noPath := mkRun(repoA, "issue", "", &mr, false, 5*time.Minute)
 	noMR := mkRun(repoA, "issue", "prds/done/72-x.md", nil, false, 6*time.Minute)
 
-	rows, err := q.ListPRDLinkPatchCandidates(ctx, store.ListPRDLinkPatchCandidatesParams{
-		RepoID: repoA,
-		Lim:    50,
-	})
+	rows, err := q.ListPRDLinkPatchCandidates(ctx, prdPatchWholeRange(repoA, 50))
 	if err != nil {
 		t.Fatalf("ListPRDLinkPatchCandidates: %v", err)
 	}
@@ -160,7 +171,7 @@ func TestListPRDLinkPatchCandidatesLiveDB(t *testing.T) {
 		t.Errorf("no newer run exists yet; superseded must be false")
 	}
 	mkRun(repoA, "issue", "", &mr, true, 10*time.Minute) // newer, settled so it is not itself a candidate
-	rows2, err := q.ListPRDLinkPatchCandidates(ctx, store.ListPRDLinkPatchCandidatesParams{RepoID: repoA, Lim: 50})
+	rows2, err := q.ListPRDLinkPatchCandidates(ctx, prdPatchWholeRange(repoA, 50))
 	if err != nil {
 		t.Fatalf("rescan: %v", err)
 	}
@@ -180,11 +191,162 @@ func TestListPRDLinkPatchCandidatesLiveDB(t *testing.T) {
 	if n, err = q.SettlePRDLinkPatch(ctx, wantA); err != nil || n != 0 {
 		t.Errorf("second settle affected %d rows (err %v), want 0", n, err)
 	}
-	rows3, err := q.ListPRDLinkPatchCandidates(ctx, store.ListPRDLinkPatchCandidatesParams{RepoID: repoA, Lim: 50})
+	rows3, err := q.ListPRDLinkPatchCandidates(ctx, prdPatchWholeRange(repoA, 50))
 	if err != nil {
 		t.Fatalf("rescan after settle: %v", err)
 	}
 	if len(rows3) != 0 {
 		t.Errorf("a settled edge must not re-enumerate; got %d rows", len(rows3))
+	}
+}
+
+// Pins the keyset window and high-water read the bounded rotation depends on:
+// paging order across equal created_at, the inclusive upper bound, and repo scope.
+//
+// Skipped unless UZI_TEST_DATABASE_URL points at a throwaway Postgres.
+func TestPRDLinkPatchCandidatesKeysetLiveDB(t *testing.T) {
+	dsn := os.Getenv("UZI_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("UZI_TEST_DATABASE_URL not set; run via e2e/run-store-it.sh for live-DB coverage")
+	}
+	ctx := context.Background()
+	if err := store.Migrate(ctx, dsn); err != nil {
+		t.Fatalf("migrate: %v", err)
+	}
+	pool, err := store.OpenPool(ctx, dsn)
+	if err != nil {
+		t.Fatalf("open pool: %v", err)
+	}
+	defer pool.Close()
+	q := store.New(pool)
+
+	userID, connID := uuid.New(), uuid.New()
+	repoA, repoB := uuid.New(), uuid.New()
+	mustExec(ctx, t, pool,
+		`INSERT INTO users (id, email, password_hash) VALUES ($1, $2, 'x')`,
+		userID, fmt.Sprintf("prdpatch-keyset-%s@e2e", userID))
+	mustExec(ctx, t, pool,
+		`INSERT INTO forge_connections (id, user_id, forge_type, base_url, bot_username, bot_forge_user_id, token_ciphertext)
+		 VALUES ($1, $2, 'gitlab', 'https://forge.e2e', 'bot', 1, $3)`,
+		connID, userID, []byte{0x1})
+	for i, r := range []uuid.UUID{repoA, repoB} {
+		mustExec(ctx, t, pool,
+			`INSERT INTO repos (id, connection_id, forge_project_id, path_with_namespace, web_url, enabled)
+			 VALUES ($1, $2, $3, $4, 'https://forge.e2e/g/r', true)`,
+			r, connID, 2000+i, fmt.Sprintf("g/keyset%d", i))
+	}
+
+	base := time.Now().Add(-time.Hour).Truncate(time.Microsecond)
+	mr := int64(99)
+	mk := func(id, repo uuid.UUID, issueIID int64, at time.Time) {
+		t.Helper()
+		mustExec(ctx, t, pool,
+			`INSERT INTO runs (id, user_id, repo_id, kind, issue_iid, issue_title, issue_description,
+			                   status, mr_iid, prd_done_path, created_at)
+			 VALUES ($1, $2, $3, 'issue', $4, 't', 'links prds/72-x.md', 'completed', $5, 'prds/done/72-x.md', $6)`,
+			id, userID, repo, issueIID, mr, at)
+	}
+	// Distinct issue IIDs per row in repo A, so none supersedes another by accident.
+	// Rows 1 and 2 share created_at exactly; their ids are chosen so id order is known.
+	t0, t1, t2, t3 := base, base.Add(time.Minute), base.Add(2*time.Minute), base.Add(3*time.Minute)
+	idLow := uuid.MustParse("00000000-0000-4000-8000-000000000001")
+	idHigh := uuid.MustParse("00000000-0000-4000-8000-000000000002")
+	first, newest := uuid.New(), uuid.New()
+	mk(first, repoA, 11, t0)
+	mk(idHigh, repoA, 12, t1) // inserted before idLow so insertion order is not id order
+	mk(idLow, repoA, 13, t1)
+	mk(newest, repoA, 14, t3)
+	// Repo B: a row NEWER than every repo-A row (the high-water must ignore it), and
+	// one sharing repo A's issue IID 12 with a created_at INSIDE A's window.
+	bNewer, bInside := uuid.New(), uuid.New()
+	mk(bNewer, repoB, 21, t3.Add(time.Minute))
+	mk(bInside, repoB, 12, t2)
+
+	ids := func(rows []store.ListPRDLinkPatchCandidatesRow) []uuid.UUID {
+		out := make([]uuid.UUID, 0, len(rows))
+		for _, r := range rows {
+			out = append(out, r.ID)
+		}
+		return out
+	}
+	eq := func(got, want []uuid.UUID) bool {
+		if len(got) != len(want) {
+			return false
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				return false
+			}
+		}
+		return true
+	}
+
+	// High-water: repo A's newest eligible row, ignoring repo B's newer one.
+	hw, err := q.GetPRDLinkPatchHighWater(ctx, repoA)
+	if err != nil {
+		t.Fatalf("GetPRDLinkPatchHighWater: %v", err)
+	}
+	if hw.ID != newest || !hw.CreatedAt.Time.Equal(t3) {
+		t.Fatalf("high-water = (%v, %v), want repo A's newest row (%v, %v)", hw.CreatedAt.Time, hw.ID, t3, newest)
+	}
+
+	// First page, bounded by that high-water: ordered by (created_at, id).
+	p := prdPatchWholeRange(repoA, 3)
+	p.HwCreatedAt, p.HwID = hw.CreatedAt, hw.ID
+	page1, err := q.ListPRDLinkPatchCandidates(ctx, p)
+	if err != nil {
+		t.Fatalf("page 1: %v", err)
+	}
+	if want := []uuid.UUID{first, idLow, idHigh}; !eq(ids(page1), want) {
+		t.Fatalf("page 1 = %v, want %v (equal created_at ordered by id)", ids(page1), want)
+	}
+
+	// Page 2 resumes strictly after the last key, across the equal-created_at pair,
+	// and includes the row equal to the high-water.
+	last := page1[len(page1)-1]
+	p.AfterCreatedAt, p.AfterID = last.CreatedAt, last.ID
+	page2, err := q.ListPRDLinkPatchCandidates(ctx, p)
+	if err != nil {
+		t.Fatalf("page 2: %v", err)
+	}
+	if want := []uuid.UUID{newest}; !eq(ids(page2), want) {
+		t.Fatalf("page 2 = %v, want %v (the row equal to hw is included)", ids(page2), want)
+	}
+
+	// Paging inside the equal-created_at pair: after idLow only idHigh (then newest).
+	mid := prdPatchWholeRange(repoA, 10)
+	mid.AfterCreatedAt, mid.AfterID = pgtype.Timestamptz{Time: t1, Valid: true}, idLow
+	midRows, err := q.ListPRDLinkPatchCandidates(ctx, mid)
+	if err != nil {
+		t.Fatalf("mid page: %v", err)
+	}
+	if want := []uuid.UUID{idHigh, newest}; !eq(ids(midRows), want) {
+		t.Fatalf("mid page = %v, want %v", ids(midRows), want)
+	}
+
+	// A newer eligible row above the high-water is excluded from the bounded window.
+	above := uuid.New()
+	mk(above, repoA, 15, t3.Add(2*time.Minute))
+	all, err := q.ListPRDLinkPatchCandidates(ctx, func() store.ListPRDLinkPatchCandidatesParams {
+		x := prdPatchWholeRange(repoA, 50)
+		x.HwCreatedAt, x.HwID = hw.CreatedAt, hw.ID
+		return x
+	}())
+	if err != nil {
+		t.Fatalf("bounded scan: %v", err)
+	}
+	if want := []uuid.UUID{first, idLow, idHigh, newest}; !eq(ids(all), want) {
+		t.Fatalf("bounded scan = %v, want %v (row above hw excluded)", ids(all), want)
+	}
+
+	// Repo B's run sharing issue IID 12 with a created_at inside A's window must not
+	// appear in A's page, nor mark A's rows superseded.
+	for _, r := range all {
+		if r.ID == bInside || r.ID == bNewer {
+			t.Errorf("repo B's row %v leaked into repo A's bounded page", r.ID)
+		}
+		if r.ID == idHigh && r.Superseded {
+			t.Errorf("repo A's issue-12 row was marked superseded by repo B's run")
+		}
 	}
 }

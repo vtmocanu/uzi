@@ -3,7 +3,9 @@ package forgesvc
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -34,9 +36,12 @@ const (
 	fixLive = "Implements " + fixOldPath + " end to end. (edited)"
 )
 
+var fixCreatedAt = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
 func fixCandidate() store.ListPRDLinkPatchCandidatesRow {
 	return store.ListPRDLinkPatchCandidatesRow{
 		ID:               uuid.New(),
+		CreatedAt:        pgtype.Timestamptz{Time: fixCreatedAt, Valid: true},
 		IssueIid:         pgtype.Int8{Int64: fixIssueIID, Valid: true},
 		MrIid:            pgtype.Int8{Int64: fixMRIID, Valid: true},
 		PrdDonePath:      pgtype.Text{String: fixNewPath, Valid: true},
@@ -327,8 +332,10 @@ func TestPRDLinkPatchConsumesTheEdgeExactlyOnce(t *testing.T) {
 	mrCallsAfterTick1 := len(f.mrCalls)
 
 	runPRDPatch(t, s, f)
-	if len(st.prdCandidateArgs) != 2 {
-		t.Fatalf("expected a second candidate scan, got %d", len(st.prdCandidateArgs))
+	// With the settled row gone the second tick's high-water read finds nothing
+	// pending, so it makes no page query at all.
+	if st.prdHWCalls != 2 || len(st.prdCandidateArgs) != 1 {
+		t.Fatalf("expected a second high-water read and no second page query, got hw=%d pages=%d", st.prdHWCalls, len(st.prdCandidateArgs))
 	}
 	if len(f.descriptionUpdates) != writesAfterTick1 {
 		t.Errorf("tick 2 wrote again: %+v", f.descriptionUpdates[writesAfterTick1:])
@@ -339,18 +346,25 @@ func TestPRDLinkPatchConsumesTheEdgeExactlyOnce(t *testing.T) {
 }
 
 func TestPRDLinkPatchAsksForTheBoundedBatch(t *testing.T) {
-	s, st, f, _ := newPRDFixture(t, nil)
+	s, st, f, id := newPRDFixture(t, nil)
 	runPRDPatch(t, s, f)
 	if len(st.prdCandidateArgs) != 1 {
 		t.Fatalf("expected one scan, got %d", len(st.prdCandidateArgs))
 	}
-	if got := st.prdCandidateArgs[0].Lim; got != PRDLinkPatchBatch {
-		t.Errorf("Lim = %d, want PRDLinkPatchBatch (%d)", got, PRDLinkPatchBatch)
+	a := st.prdCandidateArgs[0]
+	if a.Lim != PRDLinkPatchBatch+1 {
+		t.Errorf("Lim = %d, want PRDLinkPatchBatch+1 (%d): one extra row detects overflow", a.Lim, PRDLinkPatchBatch+1)
+	}
+	if a.AfterCreatedAt.InfinityModifier != pgtype.NegativeInfinity || !a.AfterCreatedAt.Valid || a.AfterID != uuid.Nil {
+		t.Errorf("first page must start at the -infinity sentinel, got %+v / %v", a.AfterCreatedAt, a.AfterID)
+	}
+	if !a.HwCreatedAt.Time.Equal(fixCreatedAt) || a.HwID != id {
+		t.Errorf("hw = (%v, %v), want the candidate's key (%v, %v)", a.HwCreatedAt.Time, a.HwID, fixCreatedAt, id)
 	}
 }
 
 func TestPRDLinkPatchReturnsEnumerationErrors(t *testing.T) {
-	st := &fakeStore{prdCandidatesErr: errors.New("db down")}
+	st := &fakeStore{prdCandidatesErr: errors.New("db down"), prdCandidates: []store.ListPRDLinkPatchCandidatesRow{fixCandidate()}}
 	f := &fakeForge{}
 	if err := newTestService(st).SyncPRDLinkPatches(context.Background(), uuid.New(), fixProject, f, f); err == nil {
 		t.Fatal("an enumeration failure must surface to the poller")
@@ -372,4 +386,345 @@ func TestPRDLinkPatchRefusesAStoredPathThatDoesNotValidate(t *testing.T) {
 	if len(st.prdSettled) != 1 {
 		t.Errorf("expected the edge settled, got %v", st.prdSettled)
 	}
+}
+
+// --- Bounded-rotation cursor ------------------------------------------------
+//
+// These tests drive SyncPRDLinkPatches against the keyset-aware fakeStore with
+// fixed timestamps and no timing. One repo ID and one Service span every pass of a
+// test, because the rotation state lives on the Service.
+
+// prdRig is one repo's pending set plus the Service that walks it.
+type prdRig struct {
+	t    *testing.T
+	s    *Service
+	st   *fakeStore
+	f    *fakeForge
+	repo uuid.UUID
+	rows []store.ListPRDLinkPatchCandidatesRow // by creation order; index i is row i
+}
+
+func newPRDRig(t *testing.T) *prdRig {
+	t.Helper()
+	st := &fakeStore{}
+	f := &fakeForge{
+		mrByIID:    map[int64]forge.MergeRequest{},
+		issueByIID: map[int64]forge.Issue{},
+	}
+	return &prdRig{t: t, s: newTestService(st), st: st, f: f, repo: uuid.New()}
+}
+
+// prdMRIID and prdIssueIID give row i its own MR and issue, so a test can say which
+// row a forge call was about.
+func prdMRIID(i int) int64    { return int64(1000 + i) }
+func prdIssueIID(i int) int64 { return int64(100 + i) }
+
+// add appends the next row (created one minute after the previous) whose MR reports
+// state, and returns it.
+func (r *prdRig) add(state string) store.ListPRDLinkPatchCandidatesRow {
+	r.t.Helper()
+	i := len(r.rows)
+	c := fixCandidate()
+	c.CreatedAt = pgtype.Timestamptz{Time: fixCreatedAt.Add(time.Duration(i) * time.Minute), Valid: true}
+	c.IssueIid = pgtype.Int8{Int64: prdIssueIID(i), Valid: true}
+	c.MrIid = pgtype.Int8{Int64: prdMRIID(i), Valid: true}
+	r.rows = append(r.rows, c)
+	r.st.prdCandidates = append(r.st.prdCandidates, c)
+	r.f.mrByIID[prdMRIID(i)] = forge.MergeRequest{State: state}
+	r.f.issueByIID[prdIssueIID(i)] = forge.Issue{Description: fixLive}
+	return c
+}
+
+func (r *prdRig) addN(n int, state string) {
+	r.t.Helper()
+	for range n {
+		r.add(state)
+	}
+}
+
+// pass runs one SyncPRDLinkPatches and returns its error.
+func (r *prdRig) pass(ctx context.Context) error {
+	r.t.Helper()
+	return r.s.SyncPRDLinkPatches(ctx, r.repo, fixProject, r.f, r.f)
+}
+
+func (r *prdRig) mustPass() {
+	r.t.Helper()
+	if err := r.pass(context.Background()); err != nil {
+		r.t.Fatalf("SyncPRDLinkPatches: %v", err)
+	}
+}
+
+// takeMRReads returns the MR iids read since the last call and forgets them.
+func (r *prdRig) takeMRReads() []int64 {
+	got := r.f.mrCalls
+	r.f.mrCalls = nil
+	return got
+}
+
+func (r *prdRig) wantMRReads(from, to int) {
+	r.t.Helper()
+	var want []int64
+	for i := from; i < to; i++ {
+		want = append(want, prdMRIID(i))
+	}
+	if got := r.takeMRReads(); !slices.Equal(got, want) {
+		r.t.Fatalf("MR reads = %v, want rows [%d,%d) = %v", got, from, to, want)
+	}
+}
+
+func (r *prdRig) settled(i int) bool {
+	return slices.Contains(r.st.prdSettled, r.rows[i].ID)
+}
+
+func (r *prdRig) lastPage() store.ListPRDLinkPatchCandidatesParams {
+	r.t.Helper()
+	if len(r.st.prdCandidateArgs) == 0 {
+		r.t.Fatal("no page query was made")
+	}
+	return r.st.prdCandidateArgs[len(r.st.prdCandidateArgs)-1]
+}
+
+func (r *prdRig) wantAfter(a store.ListPRDLinkPatchCandidatesParams, row store.ListPRDLinkPatchCandidatesRow) {
+	r.t.Helper()
+	if !a.AfterCreatedAt.Time.Equal(row.CreatedAt.Time) || a.AfterID != row.ID {
+		r.t.Fatalf("page after = (%v, %v), want row (%v, %v)", a.AfterCreatedAt.Time, a.AfterID, row.CreatedAt.Time, row.ID)
+	}
+}
+
+func (r *prdRig) wantHW(a store.ListPRDLinkPatchCandidatesParams, row store.ListPRDLinkPatchCandidatesRow) {
+	r.t.Helper()
+	if !a.HwCreatedAt.Time.Equal(row.CreatedAt.Time) || a.HwID != row.ID {
+		r.t.Fatalf("page hw = (%v, %v), want row (%v, %v)", a.HwCreatedAt.Time, a.HwID, row.CreatedAt.Time, row.ID)
+	}
+}
+
+func (r *prdRig) wantNegInfAfter(a store.ListPRDLinkPatchCandidatesParams) {
+	r.t.Helper()
+	if a.AfterCreatedAt.InfinityModifier != pgtype.NegativeInfinity || !a.AfterCreatedAt.Valid || a.AfterID != uuid.Nil {
+		r.t.Fatalf("page must start at the -infinity sentinel, got (%+v, %v)", a.AfterCreatedAt, a.AfterID)
+	}
+}
+
+func (r *prdRig) hasRotation() bool {
+	_, ok := r.s.prdRotationFor(r.repo)
+	return ok
+}
+
+// REGRESSION: twenty rows stuck on open MRs used to be reselected every tick, so a
+// newer merged run was never patched.
+func TestPRDLinkPatchNewerMergedRunIsNotStarvedByStuckRows(t *testing.T) {
+	r := newPRDRig(t)
+	r.addN(PRDLinkPatchBatch, forge.MRStateOpened)
+	merged := r.add(forge.MRStateMerged) // the 21st, newest
+
+	r.mustPass()
+	r.wantMRReads(0, PRDLinkPatchBatch) // the 21st's MR was never read
+	if len(r.st.prdSettled) != 0 || len(r.f.descriptionUpdates) != 0 {
+		t.Fatalf("pass 1 must settle and write nothing, got settled=%v writes=%v", r.st.prdSettled, r.f.descriptionUpdates)
+	}
+
+	r.mustPass()
+	r.wantMRReads(PRDLinkPatchBatch, PRDLinkPatchBatch+1)
+	if len(r.f.descriptionUpdates) != 1 || r.f.descriptionUpdates[0].issueIID != merged.IssueIid.Int64 {
+		t.Fatalf("pass 2 must patch the merged run's issue %d, got %+v", merged.IssueIid.Int64, r.f.descriptionUpdates)
+	}
+	if !r.settled(PRDLinkPatchBatch) {
+		t.Fatalf("pass 2 must settle the merged run, settled=%v", r.st.prdSettled)
+	}
+}
+
+// The oldest row X turns mergeable while newer stuck rows keep arriving. A rotation
+// is bounded by its starting high-water, so arrivals cannot keep extending it, and X
+// is reached by the next rotation.
+func TestPRDLinkPatchRotationIsBoundedUnderArrivals(t *testing.T) {
+	r := newPRDRig(t)
+	x := r.add(forge.MRStateOpened)
+	r.addN(24, forge.MRStateOpened) // rows 1..24; row 24 is the high-water
+	hw := r.rows[24]
+
+	r.mustPass()
+	r.wantMRReads(0, PRDLinkPatchBatch)
+	r.f.mrByIID[prdMRIID(0)] = forge.MergeRequest{State: forge.MRStateMerged}
+
+	r.addN(PRDLinkPatchBatch, forge.MRStateOpened) // newer than the high-water
+	r.mustPass()
+	r.wantMRReads(PRDLinkPatchBatch, 25) // only the remainder of the original range
+	p2 := r.lastPage()
+	r.wantHW(p2, hw)
+	r.wantAfter(p2, r.rows[PRDLinkPatchBatch-1])
+	if r.settled(0) {
+		t.Fatal("X sits before the cursor, so pass 2 must not have visited it")
+	}
+
+	r.addN(PRDLinkPatchBatch, forge.MRStateOpened)
+	r.mustPass() // a new rotation starts from the sentinel and reaches X first
+	p3 := r.lastPage()
+	r.wantNegInfAfter(p3)
+	r.wantHW(p3, r.rows[len(r.rows)-1])
+	if !r.settled(0) {
+		t.Fatalf("X must be settled after pass 3, settled=%v", r.st.prdSettled)
+	}
+	if len(r.f.descriptionUpdates) != 1 || r.f.descriptionUpdates[0].issueIID != x.IssueIid.Int64 {
+		t.Fatalf("X's issue must be patched, got %+v", r.f.descriptionUpdates)
+	}
+}
+
+// If the high-water row settles mid-rotation the next page is short and the
+// rotation clears; the pass after that reads a fresh high-water.
+func TestPRDLinkPatchHighWaterRowSettlingMidRotationEndsTheRotation(t *testing.T) {
+	r := newPRDRig(t)
+	r.addN(25, forge.MRStateOpened)
+	hw := r.rows[24]
+
+	r.mustPass()
+	if r.st.prdHWCalls != 1 {
+		t.Fatalf("pass 1 high-water reads = %d, want 1", r.st.prdHWCalls)
+	}
+	r.st.prdCandidates = slices.DeleteFunc(r.st.prdCandidates, func(c store.ListPRDLinkPatchCandidatesRow) bool { return c.ID == hw.ID })
+
+	r.mustPass()
+	if r.st.prdHWCalls != 1 {
+		t.Fatalf("pass 2 continues the rotation; high-water reads = %d, want 1", r.st.prdHWCalls)
+	}
+	if r.hasRotation() {
+		t.Fatal("a short page must clear the rotation")
+	}
+
+	r.mustPass()
+	if r.st.prdHWCalls != 2 {
+		t.Fatalf("pass 3 must start a new rotation; high-water reads = %d, want 2", r.st.prdHWCalls)
+	}
+}
+
+func TestPRDLinkPatchCancelledBeforeAnyAttemptLeavesTheCursor(t *testing.T) {
+	r := newPRDRig(t)
+	r.addN(25, forge.MRStateOpened)
+	r.mustPass()
+	r.takeMRReads()
+	before, _ := r.s.prdRotationFor(r.repo)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := r.pass(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got := r.takeMRReads(); len(got) != 0 {
+		t.Fatalf("no row may be attempted under a cancelled context, got %v", got)
+	}
+	if after, _ := r.s.prdRotationFor(r.repo); after != before {
+		t.Fatalf("cursor moved from %+v to %+v", before, after)
+	}
+
+	r.mustPass()
+	r.wantAfter(r.lastPage(), r.rows[PRDLinkPatchBatch-1])
+	r.wantMRReads(PRDLinkPatchBatch, 25)
+}
+
+func TestPRDLinkPatchCancelledAfterKRowsResumesAtTheNext(t *testing.T) {
+	const k = 3
+	r := newPRDRig(t)
+	r.addN(25, forge.MRStateOpened)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r.f.onGetMR = func(mrIID int64) {
+		if mrIID == prdMRIID(k-1) {
+			cancel()
+		}
+	}
+
+	if err := r.pass(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	r.wantMRReads(0, k)
+
+	r.mustPass()
+	r.wantAfter(r.lastPage(), r.rows[k-1])
+	r.wantMRReads(k, k+PRDLinkPatchBatch)
+}
+
+func TestPRDLinkPatchNothingPendingReadsNoPageAndKeepsNoState(t *testing.T) {
+	r := newPRDRig(t)
+	r.mustPass()
+	if r.st.prdHWCalls != 1 {
+		t.Fatalf("high-water reads = %d, want 1", r.st.prdHWCalls)
+	}
+	if len(r.st.prdCandidateArgs) != 0 {
+		t.Fatalf("no page query expected, got %d", len(r.st.prdCandidateArgs))
+	}
+	if r.hasRotation() {
+		t.Fatal("no rotation may be left behind")
+	}
+}
+
+func TestPRDLinkPatchHighWaterErrorIsReturnedWithoutAPage(t *testing.T) {
+	r := newPRDRig(t)
+	r.add(forge.MRStateOpened)
+	boom := errors.New("db down")
+	r.st.prdHWErr = boom
+	if err := r.pass(context.Background()); !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want the high-water error", err)
+	}
+	if len(r.st.prdCandidateArgs) != 0 {
+		t.Fatalf("no page query expected after a high-water error, got %d", len(r.st.prdCandidateArgs))
+	}
+	if r.hasRotation() {
+		t.Fatal("a failed start must leave no rotation")
+	}
+}
+
+func TestPRDLinkPatchPageErrorKeepsTheCursor(t *testing.T) {
+	r := newPRDRig(t)
+	r.addN(25, forge.MRStateOpened)
+	r.mustPass()
+	before, _ := r.s.prdRotationFor(r.repo)
+
+	r.st.prdCandidatesErr = errors.New("db down")
+	if err := r.pass(context.Background()); err == nil {
+		t.Fatal("a page error must be returned")
+	}
+	if after, _ := r.s.prdRotationFor(r.repo); after != before {
+		t.Fatalf("cursor moved on a page error: %+v -> %+v", before, after)
+	}
+}
+
+func TestPrunePRDLinkRotationDropsOnlyUnseenRepos(t *testing.T) {
+	r := newPRDRig(t)
+	r.addN(25, forge.MRStateOpened)
+	other := uuid.New()
+	r.mustPass()
+	if err := r.s.SyncPRDLinkPatches(context.Background(), other, fixProject, r.f, r.f); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := r.s.prdRotationFor(other); !ok || !r.hasRotation() {
+		t.Fatal("both repos should hold a rotation before pruning")
+	}
+
+	r.s.PrunePRDLinkRotation(map[uuid.UUID]struct{}{r.repo: {}})
+	if _, ok := r.s.prdRotationFor(other); ok {
+		t.Error("an unseen repo's rotation must be dropped")
+	}
+	if !r.hasRotation() {
+		t.Error("a seen repo's rotation must be kept")
+	}
+}
+
+// A restart (or any fresh Service) forgets the cursor: it re-reads the high-water and
+// starts from the sentinel, so state loss costs a revisit and never a skipped row.
+func TestPRDLinkPatchFreshServiceStartsANewRotation(t *testing.T) {
+	r := newPRDRig(t)
+	r.addN(25, forge.MRStateOpened)
+	r.mustPass()
+	if r.st.prdHWCalls != 1 {
+		t.Fatalf("service A high-water reads = %d, want 1", r.st.prdHWCalls)
+	}
+
+	b := newTestService(r.st)
+	if err := b.SyncPRDLinkPatches(context.Background(), r.repo, fixProject, r.f, r.f); err != nil {
+		t.Fatal(err)
+	}
+	if r.st.prdHWCalls != 2 {
+		t.Fatalf("service B must read a high-water of its own; reads = %d, want 2", r.st.prdHWCalls)
+	}
+	r.wantNegInfAfter(r.lastPage())
 }
