@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, it } from "node:test";
+import { afterEach, beforeEach, describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
 import { type Executor, type ExecutorResult, type RunContext, type WallParkOutcome } from "../src/executor.js";
+import { MessageBatcher } from "../src/batcher.js";
 import { RESUME_LINEAGE_BREAK_EVENT, RunRunner, type ExecutorFactory } from "../src/runner.js";
 import type { ClaimResponse } from "../src/protocol.js";
 import { nullLogger, recordingLogger } from "./helpers.js";
@@ -413,7 +414,10 @@ describe("RunRunner — capture-first wall park (PRD #1497 M2)", () => {
 
       assert.equal(outcome, expected);
       if (expected === "parked") assert.equal((await client.getRunOwnership(claim.run_id)).status, "paused");
-      assert.deepEqual(order, ["usage", "warning", "report"]);
+      // The warning may ride the batch timer's send rather than the flush, so its position relative to usage is
+      // not fixed; the report must still come last.
+      assert.equal(order.at(-1), "report");
+      assert.deepEqual([...order].sort(), ["report", "usage", "warning"]);
       assert.equal(api.usageRequests.length, 1);
       assert.match(JSON.stringify(api.usageRequests[0]), /wall-usage/);
       assert.equal(feed.length, 1);
@@ -424,6 +428,115 @@ describe("RunRunner — capture-first wall park (PRD #1497 M2)", () => {
       if (expected !== "parked") assert.doesNotMatch(logs, /run parked at its wall-clock limit/);
     });
   }
+
+  // Issue #5263: the degraded warning rides the batch timer's send; the park report must wait for that send's ack.
+  // The batch timer is driven by hand (its setTimeout is captured while scheduleFlush arms it), so the timer's own
+  // callback owns the warning's network send, exactly as in production, with no sleeps.
+  function captureBatchTimers(t: TestContext): { fire: () => void } {
+    const captured: (() => void)[] = [];
+    const original = (MessageBatcher.prototype as any).scheduleFlush as () => void;
+    t.mock.method(MessageBatcher.prototype as any, "scheduleFlush", function (this: unknown) {
+      const orig = globalThis.setTimeout;
+      globalThis.setTimeout = ((cb: () => void) => {
+        captured.push(cb);
+        return { unref() {} };
+      }) as unknown as typeof setTimeout;
+      try { return original.call(this); } finally { globalThis.setTimeout = orig; }
+    });
+    return { fire: () => { for (const cb of captured.splice(0)) cb(); } };
+  }
+
+  async function runDegradedWithHeldWarning(
+    t: TestContext,
+    index: number,
+    failWarningOnce: boolean,
+  ) {
+    const { gitlab } = fakeGitlab();
+    const claim = gitlabClaim(index, { claim_generation: 1 });
+    api.modelWallParkRow = true;
+    api.setOwnershipStatus(claim.run_id, "running", 1);
+    const timers = captureBatchTimers(t);
+    const order: string[] = [];
+    let firing = false;
+    let startedInTimer = false;
+    let warningAttempts = 0;
+    let warningAcks = 0;
+    let startedResolve!: () => void;
+    const warningPostStarted = new Promise<void>((resolve) => { startedResolve = resolve; });
+    let releaseResolve!: () => void;
+    const releaseWarning = new Promise<void>((resolve) => { releaseResolve = resolve; });
+    const post = client.postMessages.bind(client);
+    (t as any).mock.method(client, "postMessages", async (...args: Parameters<typeof post>) => {
+      const carries = args[1].some((m) => m.kind === "status" && /could not be verified/.test(String(m.payload.text)));
+      if (!carries) return post(...args);
+      warningAttempts += 1;
+      if (warningAttempts === 1) {
+        if (firing) startedInTimer = true;
+        order.push("warning-start");
+        startedResolve();
+        await releaseWarning;
+        if (failWarningOnce) throw new Error("network down");
+      }
+      await post(...args);
+      warningAcks += 1;
+      order.push("warning-ack");
+    });
+    let barrierDone = false;
+    (t as any).mock.method(client, "postUsage", async () => {
+      order.push("usage");
+      firing = true;
+      try { timers.fire(); } finally { firing = false; }
+      if (!startedInTimer) return;
+      await warningPostStarted;
+      barrierDone = true;
+      order.push("barrier");
+      setImmediate(releaseResolve);
+    });
+    const report = client.reportWallPark.bind(client);
+    let attemptsAtReport = -1;
+    let acksAtReport = -1;
+    (t as any).mock.method(client, "reportWallPark", async (...args: Parameters<typeof report>) => {
+      attemptsAtReport = warningAttempts;
+      acksAtReport = warningAcks;
+      order.push("report");
+      return report(...args);
+    });
+    let outcome: WallParkOutcome | undefined;
+    const runner = runnerWith(() => ({
+      homeDir,
+      executor: {
+        async run(ctx) {
+          const leg = ctx.usage!.startLeg();
+          leg.observeAssistant({ message: { id: "wall-usage-5263", model: "claude", usage: { input_tokens: 7 } } });
+          leg.close();
+          outcome = await ctx.parkForWall?.({ completedCount: 0 });
+          return { branch: ctx.branch, walled: { reason: "run exceeded its wall-clock timeout" } };
+        },
+      },
+    }), gitlab, undefined, nullLogger(), {
+      quiesceRun: async () => ({ ...QUIESCENT, process: { ...QUIESCENT.process!, state: "unverified" } }),
+    });
+    await runner.execute(claim);
+    return { order, outcome, startedInTimer, barrierDone, attemptsAtReport, acksAtReport };
+  }
+
+  it("degraded wall park waits for the timer-owned warning send to be acknowledged before reporting (#5263)", async (t) => {
+    const r = await runDegradedWithHeldWarning(t, 1513, false);
+    assert.equal(r.outcome, "parked");
+    assert.equal(r.startedInTimer, true, "the warning send was started by the captured batch-timer callback");
+    assert.ok(r.order.indexOf("warning-start") < r.order.indexOf("barrier"), `warning send started before the usage barrier returned: ${r.order}`);
+    assert.ok(r.order.includes("warning-ack"), `the warning was acknowledged: ${r.order}`);
+    assert.ok(r.order.indexOf("warning-ack") < r.order.indexOf("report"), `warning-ack precedes the park report: ${r.order}`);
+  });
+
+  it("degraded wall park does not wait further when the timer-owned warning send fails (#5263)", async (t) => {
+    const r = await runDegradedWithHeldWarning(t, 1514, true);
+    assert.equal(r.outcome, "parked");
+    assert.equal(r.startedInTimer, true);
+    assert.ok(r.order.includes("report"), "the report was still dispatched (no hang)");
+    assert.equal(r.attemptsAtReport, 1, "exactly one warning POST attempt had been made at report dispatch");
+    assert.equal(r.acksAtReport, 0, "the warning was not yet delivered at report dispatch");
+  });
 
   it("an UNDELIVERABLE wall_park (server unreachable) ends the flight NON-TERMINAL with clone + HOME kept and reportGenericFailure NEVER called", async () => {
     const { gitlab } = fakeGitlab();

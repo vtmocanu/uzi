@@ -30522,22 +30522,25 @@ export class RunRunner {
     }
     const head = captured?.head ?? null;
     const published = captured?.published ?? false;
-    if (head === null) {
-      // DEGRADED park (D4): the capture could not be verified after the bounded retry. Park anyway —
-      // the flags stay set (clone + HOME retained), the head is reported empty, and a feed message
-      // tells the owner the latest local work is unverified and lives on this worker only.
-      batcher.emit({
+    // Issue #5263: the degraded warning is emitted numbered so the flush below can join a batch-timer send that
+    // already carries it (plain flush() returns at once when another send owns the batcher).
+    const warningSeq = head === null
+      ? batcher.emitNumbered({
         kind: "status",
         agent: "worker",
         payload: {
+          // DEGRADED park (D4): the capture could not be verified after the bounded retry. Park anyway —
+          // the flags stay set (clone + HOME retained), the head is reported empty, and a feed message
+          // tells the owner the latest local work is unverified and lives on this worker only.
           text: "Reached the time limit. The wall park is pending. The latest local work could not be verified and lives on this worker only — keep this worker until you decide.",
         },
-      });
-    }
+      })
+      : undefined;
     // Issue #2014: the usage tail of the leg the wall just cut lands before the park report, like
     // the limit-wait, pause and credential-switch parks (flush drains the usage recorder first,
     // bounded by USAGE_DRAIN_DEADLINE_MS). The batcher stays OPEN: a refused park continues the run.
-    await batcher.flush(options.signal).catch(() => undefined);
+    if (warningSeq !== undefined) await batcher.flushJoined(warningSeq, options.signal).catch(() => undefined);
+    else await batcher.flush(options.signal).catch(() => undefined);
     // 6. Report the wall park. A thrown response gets one identical retry; an unresolved answer
     //    gets one ownership read before any finalize credential reconcile.
     const report = {

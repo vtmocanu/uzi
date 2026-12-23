@@ -460,6 +460,14 @@ export class MessageBatcher {
   private inFlight: Promise<void> | undefined;
   /** Cancels the current post even when a timer, rather than close(), started it. */
   private inFlightAbort: AbortController | undefined;
+  /** Issue #5263: which target the current {@link inFlight} send writes to. */
+  private inFlightKind: "network" | "spill" | undefined;
+  /** Issue #5263: true once a POST of the current network send has failed (set at the top of doFlush's catch,
+   *  cleared when the next POST starts or a send starts). Lets {@link flushJoined} stop on a failure it entered after. */
+  private postingFailed = false;
+  /** Issue #5263: {@link flushJoined} waiters, resolved by doFlush when their seq is acknowledged in a POST
+   *  ("acked") or when a failure/the send's end makes the wait moot ("ended"). */
+  private readonly ackWaiters = new Set<{ seq: number; resolve: (r: "acked" | "ended") => void }>();
 
   /** Issue #2014: the run's usage-tail sender. Executors record into it (RunContext.usage); this
    *  batcher is its single drain owner (flush and close). */
@@ -525,6 +533,17 @@ export class MessageBatcher {
         (msg.kind === "status" || msg.kind === "error")) {
       this.sessionCumulative = oldCumulativeFromModelUsage(p["modelUsage"], this.log);
     }
+  }
+
+  /**
+   * Issue #5263: {@link emit}, returning the seq the message was numbered under, or undefined when it consumed
+   * none (closed, dropped optional, provider refusal) or was numbered later (held under a transport reservation
+   * or a credential-switch hold). Callers pass the seq to {@link flushJoined}.
+   */
+  emitNumbered(msg: EmittedMessage): number | undefined {
+    const before = this.seq;
+    this.emit(msg);
+    return this.seq === before + 1 ? this.seq : undefined;
   }
 
   emit(msg: EmittedMessage): void {
@@ -1348,6 +1367,46 @@ export class MessageBatcher {
     await this.flushMessages(signal);
   }
 
+  /**
+   * Issue #5263: {@link flush}, then join an in-flight NETWORK send (typically the batch timer's) that is
+   * carrying message `target` until `target` is acknowledged. Starts no send, retries nothing and forwards no
+   * abort to the request. The wait is bounded by that send's POSTs up to the prefix holding `target`; it ends
+   * at the target's ack, at the first POST failure (including one already being handled at entry), when the
+   * send ends, or when `signal` aborts. If the carrying send fails the caller may proceed before `target` is
+   * delivered (accepted: the existing backoff and spill own the retry).
+   */
+  async flushJoined(target: number, signal?: AbortSignal): Promise<void> {
+    await this.flush(signal);
+    for (;;) {
+      if (!this.flushing || this.inFlightKind !== "network" || this.spilled || this.tripped || this.reservation ||
+          this.closed || this.postingFailed || signal?.aborted) return;
+      const carried = (this.postingBatch?.some((b) => b.msg.seq === target) ?? false) ||
+        this.buffer.some((b) => b.msg.seq === target);
+      if (!carried) return;
+      let waiter!: { seq: number; resolve: (r: "acked" | "ended") => void };
+      let onAbort: (() => void) | undefined;
+      const outcome = await new Promise<"acked" | "ended">((resolve) => {
+        waiter = { seq: target, resolve };
+        this.ackWaiters.add(waiter);
+        if (signal) {
+          onAbort = (): void => resolve("ended");
+          signal.addEventListener("abort", onAbort, { once: true });
+        }
+      }).finally(() => {
+        this.ackWaiters.delete(waiter);
+        if (onAbort) signal?.removeEventListener("abort", onAbort);
+      });
+      if (outcome === "acked" || signal?.aborted) return;
+    }
+  }
+
+  private resolveWaiters(r: "acked" | "ended", batch?: readonly Buffered[]): void {
+    for (const w of this.ackWaiters) {
+      if (r === "acked" && !batch?.some((b) => b.msg.seq === w.seq)) continue;
+      w.resolve(r);
+    }
+  }
+
   /** ACK-only memory boundary: join the owned send before deciding whether the tail landed.
    * Cancellation reaches the original request; its real settlement remains owned by this call.
    * One explicit flush attempt follows the join; failure leaves replay for the existing scheduler.
@@ -1397,13 +1456,19 @@ export class MessageBatcher {
     this.inFlightAbort = abort;
     // Both targets share owned cancellation: an outbox write can queue behind
     // an independent drainer. Active writes still await their real settlement.
-    this.inFlight = this.spilled ? this.doSpillFlush(abort.signal) : this.doFlush(abort.signal);
+    this.postingFailed = false;
+    this.inFlightKind = this.spilled ? "spill" : "network";
+    const mine = this.spilled ? this.doSpillFlush(abort.signal) : this.doFlush(abort.signal);
+    this.inFlight = mine;
     try {
-      await this.inFlight;
+      await mine;
     } finally {
       signal?.removeEventListener("abort", onAbort);
-      if (this.inFlightAbort === abort) this.inFlightAbort = undefined;
-      this.inFlight = undefined;
+      if (this.inFlight === mine) {
+        if (this.inFlightAbort === abort) this.inFlightAbort = undefined;
+        this.inFlight = undefined;
+        this.inFlightKind = undefined;
+      }
     }
   }
 
@@ -1650,6 +1715,7 @@ export class MessageBatcher {
         const batch = this.takePrefix(true);
         if (batch.length === 0) break;
         this.postingBatch = batch;
+        this.postingFailed = false;
         try {
           await this.client.postMessages(
             this.runId,
@@ -1664,7 +1730,10 @@ export class MessageBatcher {
           this.splitLimit = undefined;
           this.postingBatch = undefined;
           this.noteDelivered(batch.map((b) => b.msg));
+          this.resolveWaiters("acked", batch);
         } catch (err) {
+          this.postingFailed = true;
+          this.resolveWaiters("ended");
           try {
             if (signal?.aborted) {
               this.buffer = batch.concat(this.buffer);
@@ -1680,6 +1749,7 @@ export class MessageBatcher {
       }
     } finally {
       this.flushing = false;
+      this.resolveWaiters("ended");
       if ((this.buffer.length > 0 || this.pendingRangeFirst !== undefined) && !this.closed && !this.tripped)
         this.scheduleFlush();
     }
