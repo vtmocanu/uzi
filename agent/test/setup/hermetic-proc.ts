@@ -1,4 +1,4 @@
-// issue #1783 — preloaded into every test file (package.json `test`: a second `--import`). It
+// issue #1783 — preloaded into every test file (test/run-unit-tests.ts passes a second `--import`). It
 // points the run-quiescence reaper at an EMPTY fake proc root, so no test's outcome depends on the
 // host's live process table (a CI runner's setgid ssh-agent reads back unreadable and would make
 // every proof `unverified`). A test that reaps real children opts into a scoped real view

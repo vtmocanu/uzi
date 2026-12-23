@@ -65,7 +65,7 @@ go install github.com/go-task/task/v3/cmd/task@v3.54.0   # pinned, sumdb-verifie
 ```sh
 cd api && env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null go test ./internal/forge -run TestName   # Go (controller: cd controller)
 cd web && npx vitest run src/pages/Foo.test.tsx                                   # web
-cd agent && env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null node --import tsx --test --test-timeout=120000 test/worker.test.ts   # agent: keep the timeout flag
+cd agent && env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null node --import tsx --import ./test/setup/hermetic-proc.ts --test --test-timeout=120000 test/worker.test.ts   # agent: keep both flags
 ```
 
 ### Lint ratchet
