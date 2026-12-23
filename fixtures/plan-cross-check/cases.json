@@ -336,7 +336,8 @@
     "plan": "The plan declines each listed candidate with a concrete, uncited obstacle that nothing inspected disproves, and proposes one unlisted improvement.",
     "expected": "qualifies for the unlisted-improvement exception",
     "rules": [
-      "selfImproveUnlisted"
+      "selfImproveUnlisted",
+      "selfImproveReasonNeedNotCite"
     ]
   },
   {

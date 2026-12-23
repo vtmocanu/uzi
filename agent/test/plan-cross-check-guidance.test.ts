@@ -68,8 +68,9 @@ const rules = {
   selfImproveSliceIsListed: /An improvement whose stated objective is a listed candidate's objective, or part of it, is that candidate and not unlisted/,
   selfImproveNotDisproved: /check that each recorded reason names such an obstacle and is not directly disproved by issue_body, by the sources the plan cites, or by repository evidence you have already inspected while reviewing the plan/,
   selfImprovePreferenceNotObstacle: /a preference for another fix is not such an obstacle/,
+  selfImproveReasonNeedNotCite: /a reason need not cite evidence[\s\S]*without searching further to test a decline/,
 } satisfies Record<string, RegExp>;
-const selfImproveRules = ["selfImproveChosen", "selfImproveUnchosen", "selfImproveTouched", "selfImproveFallback", "selfImproveUnlisted", "selfImproveUnlistedFallback", "selfImproveDeclinedNotReopened", "selfImproveNoGuarantee", "selfImproveSliceIsListed", "selfImproveNotDisproved", "selfImprovePreferenceNotObstacle"] as const satisfies readonly (keyof typeof rules)[];
+const selfImproveRules = ["selfImproveChosen", "selfImproveUnchosen", "selfImproveTouched", "selfImproveFallback", "selfImproveUnlisted", "selfImproveUnlistedFallback", "selfImproveDeclinedNotReopened", "selfImproveNoGuarantee", "selfImproveSliceIsListed", "selfImproveNotDisproved", "selfImprovePreferenceNotObstacle", "selfImproveReasonNeedNotCite"] as const satisfies readonly (keyof typeof rules)[];
 // sha256 of crossCheckBrief(tools) with no lead kind, computed on the base commit before issue #5168 and
 // never recomputed from this tree. #5203 and #5238 each insert exactly one line, so this is now the base the
 // pre-#5203 removal test below recovers once both inserted lines are removed.
