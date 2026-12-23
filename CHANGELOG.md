@@ -51,7 +51,19 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **An older worker can no longer claim a fresh-context planning-wall resume and set its checkpoint aside ([#5207](https://github.com/vtmocanu/uzi/pull/5207), [#5234](https://github.com/vtmocanu/uzi/pull/5234)).**
   A claim that starts the fresh conversation now requires a worker advertising `planning_wall_fresh_v1`, so an older worker leaves the run queued with its claim generation and custody unchanged, and run health can report the wait when no eligible online worker advertises it; placement, ephemeral provisioning and hibernation wake are unchanged, and a busy older hosted worker holding such a run does not roll on its own.
 
+- **A blocked terminal journal whose verified rewrite is unchanged no longer counts twice in the worker heartbeat ([#5250](https://github.com/vtmocanu/uzi/pull/5250), [#5251](https://github.com/vtmocanu/uzi/pull/5251)).**
+  Blocking a journal now records the version of the exact file it rewrote once a read-back verifies it, so the next read no longer reserves a spare inspection slot that the heartbeat counted alongside the journal; if verification fails or the file is replaced, the read stays conservative.
+
+- **A wall-parked interactive run is no longer failed or moved by a late report from its old flight ([#5233](https://github.com/vtmocanu/uzi/pull/5233), [#5244](https://github.com/vtmocanu/uzi/pull/5244)).**
+  The api rolls first and shipped workers are covered once every api replica runs this change (until then an older replica still admits the late park): when no stop is pending, a running older worker stops through its existing stale-claim handling instead of failing the run, and an owner-extended run becomes claimable once a live old worker stops or retires its journal, or, when that worker is gone, after the terminal-pending lease (`TERMINAL_PENDING_LEASE`, default 1h) expires after its last refresh; both are subject to the existing affinity and claim-capability rules.
+
+- **Subagents are told up front not to read `/proc`, the process environment or credentials ([#5246](https://github.com/vtmocanu/uzi/pull/5246)).**
+  Reviewers, auditors and other subagents now get that rule in their worker safety rules, so they stop spending calls on reads the guardrail refuses.
+
 ### Changed
+
+- **Routine dependency updates ([#5245](https://github.com/vtmocanu/uzi/pull/5245)).**
+  Dependency manifest and image bumps that carry no entry of their own.
 
 - **Routine dependency updates ([#5195](https://github.com/vtmocanu/uzi/pull/5195), [#5193](https://github.com/vtmocanu/uzi/pull/5193)).**
   Dependency manifest and image bumps that carry no entry of their own.
@@ -73,6 +85,18 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **Automatic plan cross-check revisions now steer toward the smallest remedy ([#5203](https://github.com/vtmocanu/uzi/pull/5203), [#5219](https://github.com/vtmocanu/uzi/pull/5219)).**
   The lead is asked to close each plan finding with the smallest change, preferring a narrowed claim or scope or an evidence-backed decline over new mechanism, and plan checkers are asked to name the smallest remedy for an unsupported guarantee in every round, with severity and verdict rules unchanged.
+
+- **Plan cross-checkers address a lead's evidence-backed decline before repeating the same finding ([#5238](https://github.com/vtmocanu/uzi/pull/5238), [#5242](https://github.com/vtmocanu/uzi/pull/5242)).**
+  The checker must say why the cited evidence or scope ruling does not resolve the finding, while a demonstrated defect can still require revision, BLOCK stays BLOCK, and a decline never lets an unresolved mandatory defect be approved; the prompt is a request, and fewer repeated rounds are not yet measured.
+
+- **Lead and subagent prompts now say how to back off after a worker memory-guard intervention ([#5243](https://github.com/vtmocanu/uzi/pull/5243)).**
+  They classify each memory-guard result on both harnesses, stop heavy work and report it, and allow one reduced serial retry of the interrupted check only after a confirmed drain, so a run is told not to repeat the same parallel fan-out into the guard; this is advisory guidance and the guard itself is unchanged.
+
+- **Every Claude launch now pins its inline settings to command-line delivery ([#5231](https://github.com/vtmocanu/uzi/pull/5231), [#5237](https://github.com/vtmocanu/uzi/pull/5237)).**
+  The lead, chat, advice, checker and grading, isolated research and both job lanes set `settingsDelivery: "argv"` explicitly, keeping today's behaviour and silencing the SDK deprecation warning, so a future SDK default cannot silently move settings to initialize-time delivery.
+
+- **The code cross-check traces changed guards, state and contracts to their nearest callers, alternate paths and consumers ([#5227](https://github.com/vtmocanu/uzi/pull/5227), [#5228](https://github.com/vtmocanu/uzi/pull/5228)).**
+  The checker also re-checks after intervening operations and on failure paths, checks the nearest sibling of a defect it finds, and reports instances with one cause and consequence as one finding, without a repository-wide sweep.
 
 ### Security
 
