@@ -370,6 +370,22 @@ it("a self-improvement plan claim sends the candidate-list rule once, with the b
   "removing the one inserted line leaves the ordinary instructions byte for byte");
 });
 
+// Issue #5255: the justified unlisted improvement exception. Literals typed independently of the source.
+const UNLISTED_HEAD = "Justified unlisted improvement:";
+const UNLISTED_CLAUSE = "records, for each, a concrete obstacle to completing and verifying that candidate in one merge request";
+const UNLISTED_DISPROOF = "is not directly disproved by issue_body";
+
+it("a self-improvement plan claim states the unlisted-improvement exception once and keeps the safety sentence (#5255)", async () => {
+ const text = await planDeveloperInstructions(planClaimWith({ lead_kind: "self_improve" }));
+ assert.equal(text.split(UNLISTED_HEAD).length, 2, "the exception is present exactly once");
+ assert.ok(text.includes(UNLISTED_CLAUSE));
+ assert.ok(text.includes(UNLISTED_DISPROOF));
+ assert.ok(text.includes("loses these exceptions and is judged as for any other issue"));
+ assert.ok(text.includes("violating that constraint or omitting its required safeguard is an error defect"));
+ const ordinary = await planDeveloperInstructions(claim());
+ for (const lit of [UNLISTED_HEAD, UNLISTED_CLAUSE, UNLISTED_DISPROOF]) assert.ok(!ordinary.includes(lit), lit);
+});
+
 it("an ordinary plan claim without lead_kind sends the unchanged instructions", async () => {
  const text = await planDeveloperInstructions(claim());
  assert.ok(!text.includes(SELF_IMPROVE_L1));

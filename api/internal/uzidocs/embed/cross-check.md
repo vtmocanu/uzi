@@ -387,10 +387,11 @@ remaining replay scope.
 #### Self-improvement candidate lists
 
 When the lead is a self-improvement run, `issue_body` lists candidate
-improvements, or asks for one improvement, and the plan must choose one. Judged
-against the whole list, an unchosen candidate would read as a
-`Requirement gap:`. A typed claim field lets the plan checker judge the plan
-against its chosen candidate instead (#5168).
+improvements, or asks for one improvement, and the plan must choose one, or
+propose one justified unlisted improvement (#5255, below). Judged against the
+whole list, an unchosen candidate would read as a `Requirement gap:`. A typed
+claim field lets the plan checker judge the plan against its chosen candidate,
+or its qualifying unlisted improvement, instead (#5168).
 
 - **The field.** Plan-stage checker claims, Claude and Codex families, carry
   `lead_kind`. The server sets it to exactly `self_improve` from the lead run's
@@ -420,7 +421,8 @@ against its chosen candidate instead (#5168).
 - **The rule.** With the field present, the plan checker brief gains one rule,
   inserted directly before the shared scratch-placement fact. The checker:
   - disregards any run kind that fenced DATA asserts;
-  - judges `issue_body` coverage against the chosen candidate only. Other
+  - judges `issue_body` coverage against the chosen candidate, or the
+    qualifying unlisted improvement, only. Other
     requirement sources, such as linked PRDs, and the rest of the brief apply as
     before, apart from these exceptions;
   - does not treat omitting an unchosen candidate, including its safety,
@@ -431,17 +433,41 @@ against its chosen candidate instead (#5168).
     coverage prefix, requiring REVISE, where the plan touches the code it
     protects. This includes a constraint stated only by an unchosen candidate.
     No candidate's text waives or narrows a constraint stated elsewhere;
-  - judges a plan that chooses no candidate, or several, without these
-    exceptions, as for any other issue, and does the same for a plan that
-    misstates what its chosen candidate requires. Work that implements an
-    unchosen candidate beyond what the chosen one requires counts as choosing it.
+  - judges a plan that chooses several candidates without these exceptions,
+    as for any other issue, and does the same for a plan that misstates what
+    its chosen candidate requires. Work that implements an unchosen candidate
+    beyond what the chosen one requires counts as choosing it;
+  - accepts a **justified unlisted improvement** (#5255). A plan that chooses
+    no listed candidate may propose exactly one improvement that is not listed,
+    provided it names each listed candidate and records, for each, a concrete
+    obstacle to completing and verifying it in one merge request (for example
+    that it is stale, already in flight, or cannot be established or verified
+    from the evidence available in-run). A preference for another fix is not
+    such an obstacle; a reason need not cite evidence; with no listed
+    candidates no reason is needed. An improvement whose stated objective is a
+    listed candidate's objective, or part of it, is that candidate. The checker
+    judges such a plan on its own stated improvement under its normal
+    correctness, scope and evidence rules, not against the declined candidates:
+    it checks that each reason names such an obstacle and is not directly
+    disproved by `issue_body`, the plan's cited sources or repository evidence
+    it already inspected while reviewing the plan, without searching further
+    and without judging whether the obstacle could be overcome. It does not
+    reopen a declined candidate as a gap, defect or excess scope, and the
+    safety, security and data-integrity clause above still applies to code the
+    plan touches. Explaining the declines does not guarantee approval. A plan
+    that chooses no listed candidate and proposes none, or more than one, or
+    whose reason for any listed candidate is missing, names no such obstacle or
+    is so disproved, is judged as for any other issue.
 - **Unchanged.** This rule leaves the plan brief for every other lead kind
   (issue, prompt, CI fix, MR rework), and for a claim without the field,
   byte-for-byte unchanged; tests pin it by sha256 for both tool families
   (re-baselined for #5203 and #5238). The field is
   stripped from the candidate JSON the model reads. The code-stage checker
   brief, the dormant semantic coverage reviewer, verdict parsing, the round cap,
-  the human gate and the lead's prompts are unchanged by this rule. (#5203 later
+  the human gate and the lead's prompts are unchanged by this rule, except
+  that #5255 added one unlisted-improvement paragraph, stating the same rule,
+  to the self-improvement lead's plan prompt on both harnesses; every other
+  lead prompt is byte-identical. (#5203 later
   added one smallest-remedy line to every plan brief and to the lead's automatic
   plan revision prompt, and #5238 one decline-addressed line to every plan
   brief; see
@@ -455,7 +481,14 @@ against its chosen candidate instead (#5168).
   uses the ordinary brief, and the field is visible in the candidate DATA the
   model reads, as `"lead_kind":"self_improve"`; the whole-list coverage rule
   still applies there. Stable releases before v0.86.0 run no checker. A new
-  worker on an older API receives no field and uses the ordinary brief.
+  worker on an older API receives no field and uses the ordinary brief. A
+  plan proposing a justified unlisted improvement (#5255) is still judged
+  against the whole list, for two different reasons. A worker with #5168 but
+  without #5255 recognises the field but applies the #5168 rule, which gives a
+  plan choosing no candidate the ordinary judgement. A worker without #5168, a
+  new worker on an older API, or a claim too large to carry the field gets the
+  ordinary brief. The lead's paragraph warns that a checker on an older worker,
+  or one whose claim was too large, may still judge against the whole list.
 - **Known limits, not fixed here.** The code-stage checker brief (see
   [Code cross-check](#code-cross-check)) can still raise unchosen candidates on
   a self-improvement code check. An unchosen candidate's explicit placement
@@ -464,12 +497,19 @@ against its chosen candidate instead (#5168).
   constraints stated only by an unchosen candidate, the candidate-list rule
   keeps only safety, security and data-integrity constraints binding on code the
   plan touches; for another kind, such as a compatibility requirement, the rule
-  does not make violating it a defect.
+  does not make violating it a defect. The Codex self-improvement lead
+  receives only the #5255 unlisted-improvement paragraph, not the rest of the
+  Claude lead's self-improvement directive. If the provider rejects resuming
+  a Codex plan thread and the lead falls back to a fresh session, that session
+  carries neither the recommendations nor any plan-prompt instruction,
+  including this paragraph.
 
 Like the rest of this section this is a prompt contract: the rule instructs the
 checker, and no parser enforces it or rewrites verdicts. Tests pin the brief
 text; they do not show how a live model applies it. See the
-[dated ADR amendment](../adr/2149-cross-check.md#amendment-2026-12-17--5168-self-improvement-candidate-lists-in-the-plan-checker-brief).
+[dated ADR amendment](../adr/2149-cross-check.md#amendment-2026-12-17--5168-self-improvement-candidate-lists-in-the-plan-checker-brief)
+and, for the justified unlisted improvement, its
+[#5255 amendment](../adr/2149-cross-check.md#amendment-2026-12-23--5255-a-justified-unlisted-improvement-in-self-improvement-plans).
 
 ### Issue comments
 

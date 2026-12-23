@@ -9441,6 +9441,42 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
     }
   });
 
+  it("#5255 Codex self_improve plan prompt carries the unlisted-improvement directive once; other kinds do not", async () => {
+    const OPENER = "Prefer a listed recommendation; you may leave any listed recommendation unchosen.";
+    const ELIGIBILITY = "Only if no listed recommendation can be completed and verified in one merge request may you instead propose exactly ONE improvement that is not listed.";
+    const DECLINE = "state the concrete obstacle to completing and verifying it in one merge request";
+    async function planningPrompt(kind?: "self_improve" | "issue"): Promise<string> {
+      const rig = planThenImplementRig();
+      const { ctx } = makeCtx({
+        ...(kind === undefined ? {} : { kind }),
+        planApproved: false, approvedPlan: undefined, claimGeneration: 7,
+        gatePlan: async () => ({ kind: "approve", approval: "cross_check", selection: { status: "absent" },
+          canonical: { plan: "p", milestones: [], candidate_digest: "a".repeat(64), claimGeneration: 7 } }),
+      });
+      await withTimeout(makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx), 8000, "#5255 planning prompt");
+      const request = rig.epochs[0]!.transport.requests.find(r => r.method === "turn/start")!;
+      return (request.params as { input: { text: string }[] }).input[0]!.text.replace(/\s+/g, " ");
+    }
+    const lead = await planningPrompt("self_improve");
+    assert.equal(lead.split(OPENER).length, 2, "opener appears exactly once");
+    assert.ok(lead.includes(ELIGIBILITY));
+    assert.ok(lead.includes(DECLINE));
+    const lower = lead.toLowerCase();
+    for (const phrase of [
+      "concrete obstacle to completing and verifying", "in one merge request",
+      "a preference for another fix is not such an obstacle", "need not cite evidence",
+      "directly disproved by", "on its own stated improvement",
+      "normal correctness, scope and evidence rules", "not against the declined",
+      "explaining the declines does not guarantee approval",
+    ]) assert.ok(lower.includes(phrase), phrase);
+    for (const kind of ["issue", undefined] as const) {
+      const other = await planningPrompt(kind);
+      assert.ok(!other.includes(OPENER), `${kind}: no opener`);
+      assert.ok(!other.includes(ELIGIBILITY), `${kind}: no eligibility`);
+      assert.ok(!other.includes(DECLINE), `${kind}: no decline`);
+    }
+  });
+
   for (const autoApprove of [false, true]) for (const milestones of [
     [{ id: "server", title: "Persisted normalized milestone", nested: { keep: ["full contract"] } }], [], undefined,
   ]) it(`an enrolled Codex pre-approved resume repeats its persisted contract (${autoApprove}, ${milestones?.length ?? "unknown"})`, async () => {

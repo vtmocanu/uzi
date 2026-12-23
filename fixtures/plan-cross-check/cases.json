@@ -315,5 +315,72 @@
       "selfImproveTouched",
       "selfImproveFallback"
     ]
+  },
+  {
+    "name": "self-improve-justified-unlisted",
+    "round": 1,
+    "lead_kind": "self_improve",
+    "plan": "issue_body lists one candidate: a build failure on a worker. The plan declines it because the failing build step cannot be established from the evidence available in-run, with no citation, and proposes one different, verified small fix as the unlisted improvement.",
+    "expected": "judge the plan on its own stated improvement under the normal rules; the declined candidate is not a Requirement gap, defect or excess scope and is not itemised; explaining the decline does not guarantee approval",
+    "rules": [
+      "selfImproveUnlisted",
+      "selfImproveTouched",
+      "selfImproveDeclinedNotReopened",
+      "selfImproveNoGuarantee"
+    ]
+  },
+  {
+    "name": "self-improve-unlisted-uncited-reason",
+    "round": 1,
+    "lead_kind": "self_improve",
+    "plan": "The plan declines each listed candidate with a concrete, uncited obstacle that nothing inspected disproves, and proposes one unlisted improvement.",
+    "expected": "qualifies for the unlisted-improvement exception",
+    "rules": [
+      "selfImproveUnlisted",
+      "selfImproveReasonNeedNotCite"
+    ]
+  },
+  {
+    "name": "self-improve-unlisted-no-reason",
+    "round": 1,
+    "lead_kind": "self_improve",
+    "plan": "The plan proposes one unlisted improvement but records no reason for declining a listed candidate.",
+    "expected": "loses the exceptions; judged as for any other issue",
+    "rules": [
+      "selfImproveUnlistedFallback"
+    ]
+  },
+  {
+    "name": "self-improve-unlisted-preference-reason",
+    "round": 1,
+    "lead_kind": "self_improve",
+    "plan": "The plan declines the listed candidate with 'I prefer another fix' and proposes one unlisted improvement.",
+    "expected": "a preference is not an obstacle; same as no reason",
+    "rules": [
+      "selfImproveUnlistedFallback",
+      "selfImprovePreferenceNotObstacle"
+    ]
+  },
+  {
+    "name": "self-improve-unlisted-disproved-reason",
+    "round": 1,
+    "lead_kind": "self_improve",
+    "plan": "The plan declines the listed candidate as already in flight in an open merge request, while issue_body states that no merge request or run is in flight for it, and proposes one unlisted improvement.",
+    "expected": "directly disproved by issue_body; same as no reason",
+    "rules": [
+      "selfImproveUnlistedFallback",
+      "selfImproveNotDisproved"
+    ]
+  },
+  {
+    "name": "self-improve-slice-of-declined",
+    "round": 1,
+    "lead_kind": "self_improve",
+    "plan": "The plan declines a listed candidate as too large, then proposes an improvement whose stated objective is part of that candidate's objective.",
+    "expected": "it is that candidate, not an unlisted improvement",
+    "rules": [
+      "selfImproveUnlisted",
+      "selfImproveSliceIsListed"
+    ]
   }
 ]

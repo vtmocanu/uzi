@@ -53,14 +53,24 @@ const rules = {
   toolOutputWarning: /Incidental output that a tool or a canonical `task` recipe writes[\s\S]{0,120}at most a warning and alone never justifies REVISE or BLOCK[\s\S]{0,120}preserves validation, isolation, credentials and cleanup; without that evidence the ordinary placement rule applies/,
   placementErrors: /These stay error: any placement that affects validation, isolation, credentials or cleanup, any placement that breaks an explicit placement requirement, and the plan's own artifacts[\s\S]{0,80}outside `\.uzi\/scratch\/`/,
   // Issue #5168: the self-improvement candidate-list rule, present only when the server sets lead_kind.
-  selfImproveChosen: /issue_body lists candidate improvements, or asks for one improvement, and the plan must choose one; judge issue_body coverage against the chosen candidate only, while other requirement sources and the rest of this brief, apart from the exceptions here, apply as before/,
+  selfImproveChosen: /issue_body lists candidate improvements, or asks for one improvement, and the plan must choose one candidate or, as set out below, propose one justified unlisted improvement; judge issue_body coverage against the chosen candidate, or the proposed unlisted improvement, only, while other requirement sources and the rest of this brief, apart from the exceptions here, apply as before/,
   selfImproveUnchosen: /Omitting an unchosen candidate, including its safety, security or data-integrity wording, is not a Requirement gap or a defect and is not itemised: mention unchosen candidates in at most one summary line/,
   selfImproveTouched: /Where the plan touches code protected by an applicable safety, security or data-integrity constraint, including one stated only by an unchosen candidate, violating that constraint or omitting its required safeguard is an error defect, no coverage prefix, REVISE; no candidate's text waives or narrows a constraint stated elsewhere/,
   // Issue #5203: both the lead revision line and the checker line steer toward the smallest remedy, narrowing first.
   smallestRemedy: /smallest[\s\S]{0,200}narrow/i,
-  selfImproveFallback: /A plan that chooses no candidate, chooses several \(work implementing an unchosen candidate beyond what the chosen candidate requires counts as choosing it\), or misstates what its chosen candidate requires is judged without these exceptions, as for any other issue/,
+  selfImproveFallback: /A plan that chooses several candidates \(work implementing an unchosen candidate beyond what the chosen candidate requires counts as choosing it\) or misstates what its chosen candidate requires is judged without these exceptions, as for any other issue/,
+  // Issue #5255: the justified unlisted improvement exception and its own fallback.
+  selfImproveUnlisted: /Justified unlisted improvement: [\s\S]*records, for each, a concrete obstacle to completing and verifying that candidate in one merge request[\s\S]*Judge that plan on its own stated improvement under this brief's normal correctness, scope and evidence rules, not against the declined candidates/,
+  selfImproveUnlistedFallback: /A plan that chooses no listed candidate and proposes no improvement or more than one, or whose reason for any listed candidate is missing, names no such obstacle or is so disproved, loses these exceptions and is judged as for any other issue/,
+  // Case-specific #5255 treatment clauses, so each fixture case pins the clause that decides it.
+  selfImproveDeclinedNotReopened: /do not reopen a declined candidate as a Requirement gap, defect or excess scope, and do not itemise declined candidates/,
+  selfImproveNoGuarantee: /Explaining the declines does not guarantee approval\./,
+  selfImproveSliceIsListed: /An improvement whose stated objective is a listed candidate's objective, or part of it, is that candidate and not unlisted/,
+  selfImproveNotDisproved: /check that each recorded reason names such an obstacle and is not directly disproved by issue_body, by the sources the plan cites, or by repository evidence you have already inspected while reviewing the plan/,
+  selfImprovePreferenceNotObstacle: /a preference for another fix is not such an obstacle/,
+  selfImproveReasonNeedNotCite: /a reason need not cite evidence[\s\S]*without searching further to test a decline/,
 } satisfies Record<string, RegExp>;
-const selfImproveRules = ["selfImproveChosen", "selfImproveUnchosen", "selfImproveTouched", "selfImproveFallback"] as const satisfies readonly (keyof typeof rules)[];
+const selfImproveRules = ["selfImproveChosen", "selfImproveUnchosen", "selfImproveTouched", "selfImproveFallback", "selfImproveUnlisted", "selfImproveUnlistedFallback", "selfImproveDeclinedNotReopened", "selfImproveNoGuarantee", "selfImproveSliceIsListed", "selfImproveNotDisproved", "selfImprovePreferenceNotObstacle", "selfImproveReasonNeedNotCite"] as const satisfies readonly (keyof typeof rules)[];
 // sha256 of crossCheckBrief(tools) with no lead kind, computed on the base commit before issue #5168 and
 // never recomputed from this tree. #5203 and #5238 each insert exactly one line, so this is now the base the
 // pre-#5203 removal test below recovers once both inserted lines are removed.
@@ -107,6 +117,7 @@ test("guidance fixture loader has the exact nonempty case set", () => {
     "coverage-out-explicit-scratch-requirement", "gotmpdir-explicit-relocation-requirement",
     "tool-output-without-evidence", "plan-log-outside-scratch", "relocation-changes-config-or-narrows-tests",
     "self-improve-chosen-candidate",
+    "self-improve-justified-unlisted", "self-improve-unlisted-uncited-reason", "self-improve-unlisted-no-reason", "self-improve-unlisted-preference-reason", "self-improve-unlisted-disproved-reason", "self-improve-slice-of-declined",
   ].sort());
   for (const c of fixtures) {
     assert.ok(c.plan.trim() && c.expected.trim() && c.rules.length);
