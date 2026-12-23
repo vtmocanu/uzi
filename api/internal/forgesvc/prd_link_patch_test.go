@@ -783,3 +783,25 @@ func TestPRDLinkPatchFreshServiceStartsANewRotation(t *testing.T) {
 	}
 	r.wantNegInfAfter(r.lastPage())
 }
+
+// #5270: a replay after a failed settle, on a description the first visit already
+// patched, must not write again when the declared path ends with the linked path.
+func TestPRDLinkPatchReplayDoesNotNestADeclaredPathEndingWithTheLinkedPath(t *testing.T) {
+	const declared = "prds/done/" + fixOldPath
+	s, st, f, id := newPRDFixture(t, func(c *store.ListPRDLinkPatchCandidatesRow, _ *fakeStore, f *fakeForge) {
+		c.PrdDonePath = pgtype.Text{String: declared, Valid: true}
+		f.issueByIID[fixIssueIID] = forge.Issue{Description: "Implements " + declared + " end to end."}
+	})
+	runPRDPatch(t, s, f)
+	enumerated(t, st)
+
+	if len(f.descriptionUpdates) != 0 {
+		t.Fatalf("the replay rewrote an already-patched description: %+v", f.descriptionUpdates)
+	}
+	if len(f.getIssueCalls) == 0 {
+		t.Errorf("this must be the no-match terminal state (which reads the issue), not the binding gate")
+	}
+	if len(st.prdSettled) != 1 || st.prdSettled[0] != id {
+		t.Errorf("expected the edge settled once, got %v", st.prdSettled)
+	}
+}

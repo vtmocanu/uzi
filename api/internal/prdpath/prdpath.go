@@ -252,10 +252,28 @@ func Links(description string) []string {
 //
 // EVERY occurrence, not just the first. A description linking the same PRD twice
 // (once bare, once as a blob URL) would otherwise be left half-broken.
+//
+// ONE EXCEPTION: an occurrence that is the TAIL of a full, path-aligned occurrence
+// of newPath is left alone. A newPath that ends with `/` + oldPath (linked
+// `prds/x.md`, declared `prds/done/prds/x.md`) still contains oldPath at a `/`
+// boundary after the rewrite, and the PRD-link patch pass replays this call when
+// its settle fails after a successful write (#5270). Without the exception each
+// replay nested the path once more (`prds/done/prds/done/prds/x.md`). Every
+// independent oldPath occurrence is still rewritten.
+//
+// KNOWN RESIDUAL, out of scope by design: only the tail is protected. A newPath
+// that also contains oldPath elsewhere (`prds/x.md/prds/x.md`) still exposes its
+// leading occurrence, which boundaryAligned accepts, so a replay can rewrite it.
 func ReplacePath(description, oldPath, newPath string) (string, int) {
 	// Nothing to do, and a span already equal to newPath is not a change.
 	if oldPath == "" || oldPath == newPath {
 		return description, 0
+	}
+	// p > 0 only when newPath ends with oldPath; it is how far back from an oldPath
+	// match a candidate newPath occurrence would start.
+	p := 0
+	if len(newPath) > len(oldPath) && strings.HasSuffix(newPath, oldPath) {
+		p = len(newPath) - len(oldPath)
 	}
 	var b strings.Builder
 	changed := 0
@@ -269,6 +287,13 @@ func ReplacePath(description, oldPath, newPath string) (string, int) {
 		end := start + len(oldPath)
 		b.WriteString(description[i:start])
 		if boundaryAligned(description, start, end) {
+			if p > 0 && start >= p && description[start-p:end] == newPath &&
+				boundaryAligned(description, start-p, end) {
+				// Already the tail of an aligned newPath: keep it byte-identical.
+				b.WriteString(oldPath)
+				i = end
+				continue
+			}
 			b.WriteString(newPath)
 			changed++
 			i = end

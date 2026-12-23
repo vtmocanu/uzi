@@ -191,9 +191,11 @@ func (s *Service) PrunePRDLinkRotation(seen map[uuid.UUID]struct{}) {
 // FORGE-WRITE FIRST, THEN SETTLE, the ordering mr_watch.go documents. A failed
 // settlement leaves the row eligible for a later visit, and a replay can write
 // again if the old path still matches the live description (only when the old path
-// no longer occurs in it does the re-run find zero matches, settle and log; a declared
-// path that itself contains the old path, e.g. prds/done/prds/x.md, can be rewritten
-// again).
+// no longer occurs in it does the re-run find zero matches, settle and log). A declared
+// path that ends with the old path, e.g. prds/done/prds/x.md, no longer nests on a
+// replay: prdpath.ReplacePath leaves the old path alone where it is the tail of an
+// aligned occurrence of the declared path (#5270). Any other eligible match,
+// including one elsewhere inside an unusual declared path, can still be rewritten.
 //
 // RESIDUAL EXPOSURE, recorded rather than discovered later: a run that is
 // superseded, whose MR is still open at the tick we settle it, and which merges
@@ -314,7 +316,8 @@ func (s *Service) patchOnePRDLink(ctx context.Context, forgeProjectID int64, ch 
 // settlePRDLink consumes the edge and logs why. A settle failure is logged and not
 // propagated: the forge write (if any) already happened, and the failed settlement
 // leaves the row eligible for a later visit, whose replay can write again if the old
-// path still matches the live description.
+// path still matches the live description. An old-path occurrence that is the tail of
+// an aligned declared-path occurrence is not such a match (see prdpath.ReplacePath).
 func (s *Service) settlePRDLink(ctx context.Context, lg *slog.Logger, runID uuid.UUID, reason string) {
 	if _, err := s.q.SettlePRDLinkPatch(ctx, runID); err != nil {
 		lg.Error("PRD link patch: settle marker", "error", err)
