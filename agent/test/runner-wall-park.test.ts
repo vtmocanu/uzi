@@ -432,8 +432,9 @@ describe("RunRunner — capture-first wall park (PRD #1497 M2)", () => {
   // Issue #5263: the degraded warning rides the batch timer's send; the park report must wait for that send's ack.
   // The batch timer is driven by hand (its setTimeout is captured while scheduleFlush arms it), so the timer's own
   // callback owns the warning's network send, exactly as in production, with no sleeps.
-  function captureBatchTimers(t: TestContext): { fire: () => void } {
+  function captureBatchTimers(t: TestContext): { batchers: Set<MessageBatcher>; fire: () => void } {
     const captured: (() => void)[] = [];
+    const batchers = new Set<MessageBatcher>();
     const original = (MessageBatcher.prototype as any).scheduleFlush as () => void;
     t.mock.method(MessageBatcher.prototype as any, "scheduleFlush", function (this: unknown) {
       const orig = globalThis.setTimeout;
@@ -441,9 +442,10 @@ describe("RunRunner — capture-first wall park (PRD #1497 M2)", () => {
         captured.push(cb);
         return { unref() {} };
       }) as unknown as typeof setTimeout;
+      batchers.add(this as unknown as MessageBatcher);
       try { return original.call(this); } finally { globalThis.setTimeout = orig; }
     });
-    return { fire: () => { for (const cb of captured.splice(0)) cb(); } };
+    return { batchers, fire: () => { for (const cb of captured.splice(0)) cb(); } };
   }
 
   async function runDegradedWithHeldWarning(
@@ -461,6 +463,7 @@ describe("RunRunner — capture-first wall park (PRD #1497 M2)", () => {
     let startedInTimer = false;
     let warningAttempts = 0;
     let warningAcks = 0;
+    let warningSeq: number | undefined;
     let startedResolve!: () => void;
     const warningPostStarted = new Promise<void>((resolve) => { startedResolve = resolve; });
     let releaseResolve!: () => void;
@@ -470,12 +473,13 @@ describe("RunRunner — capture-first wall park (PRD #1497 M2)", () => {
       const carries = args[1].some((m) => m.kind === "status" && /could not be verified/.test(String(m.payload.text)));
       if (!carries) return post(...args);
       warningAttempts += 1;
+      warningSeq = args[1].find((m) => m.kind === "status" && /could not be verified/.test(String(m.payload.text)))!.seq;
       if (warningAttempts === 1) {
         if (firing) startedInTimer = true;
         order.push("warning-start");
         startedResolve();
         await releaseWarning;
-        if (failWarningOnce) throw new Error("network down");
+        if (failWarningOnce) { order.push("warning-rejected"); throw new Error("network down"); }
       }
       await post(...args);
       warningAcks += 1;
@@ -495,9 +499,12 @@ describe("RunRunner — capture-first wall park (PRD #1497 M2)", () => {
     const report = client.reportWallPark.bind(client);
     let attemptsAtReport = -1;
     let acksAtReport = -1;
+    let bufferedAtReport = false;
     (t as any).mock.method(client, "reportWallPark", async (...args: Parameters<typeof report>) => {
       attemptsAtReport = warningAttempts;
       acksAtReport = warningAcks;
+      bufferedAtReport = [...timers.batchers].some((b) =>
+        (b as unknown as { buffer: { msg: { seq: number } }[] }).buffer.some((x) => x.msg.seq === warningSeq));
       order.push("report");
       return report(...args);
     });
@@ -517,7 +524,7 @@ describe("RunRunner — capture-first wall park (PRD #1497 M2)", () => {
       quiesceRun: async () => ({ ...QUIESCENT, process: { ...QUIESCENT.process!, state: "unverified" } }),
     });
     await runner.execute(claim);
-    return { order, outcome, startedInTimer, barrierDone, attemptsAtReport, acksAtReport };
+    return { order, outcome, startedInTimer, barrierDone, attemptsAtReport, acksAtReport, warningSeq, bufferedAtReport };
   }
 
   it("degraded wall park waits for the timer-owned warning send to be acknowledged before reporting (#5263)", async (t) => {
@@ -536,6 +543,10 @@ describe("RunRunner — capture-first wall park (PRD #1497 M2)", () => {
     assert.ok(r.order.includes("report"), "the report was still dispatched (no hang)");
     assert.equal(r.attemptsAtReport, 1, "exactly one warning POST attempt had been made at report dispatch");
     assert.equal(r.acksAtReport, 0, "the warning was not yet delivered at report dispatch");
+    assert.ok(r.order.indexOf("warning-rejected") >= 0 && r.order.indexOf("warning-rejected") < r.order.indexOf("report"),
+      `the held POST was rejected before the report was dispatched: ${r.order}`);
+    assert.equal(typeof r.warningSeq, "number");
+    assert.equal(r.bufferedAtReport, true, "the warning's exact seq is still buffered for the existing retry at report dispatch");
   });
 
   it("an UNDELIVERABLE wall_park (server unreachable) ends the flight NON-TERMINAL with clone + HOME kept and reportGenericFailure NEVER called", async () => {

@@ -1369,40 +1369,33 @@ export class MessageBatcher {
 
   /**
    * Issue #5263: {@link flush}, then join an in-flight NETWORK send (typically the batch timer's) that is
-   * carrying message `target` until `target` is acknowledged. Starts no send, retries nothing and forwards no
-   * abort to the request. The wait is bounded by that send's POSTs up to the prefix holding `target`; it ends
-   * at the target's ack, at a POST failure (including one already being handled at entry), when the owning
-   * send ends, or on abort, reservation, close, spill or trip. Exception: a failure whose handleFailure arm
-   * returns without awaiting and lets doFlush's loop post again at once (a 413 split, an oversize or permanent
-   * single-message marker, an optional-frame companion retry) keeps the wait, because doFlush resets
-   * `postingFailed` when that next POST starts, before this waiter resumes (microtask order; pinned for the
-   * 413 split). A permanent multi-message failure bisects outside that loop, so it ends the wait at its first
-   * failure like any other. Each POST is bounded by the client timeout. When the wait ends on a failure the
-   * caller may proceed before `target` is delivered (accepted: the existing backoff, bisect and spill own it).
+   * carrying message `target`. Starts no send, retries nothing and forwards no abort to the request. One wait
+   * only: it ends at the target's acknowledgment, at the first POST failure of that send (including one already
+   * being handled at entry), when that send ends, or on abort; it is never re-attached, so an in-send retry
+   * (a 413 split, a marker replacement, a companion retry, a bisect) or a later owner never extends it. Each
+   * POST is bounded by the client timeout. When the wait ends on a failure the caller may proceed before
+   * `target` is delivered (accepted: the existing backoff, bisect and spill own the retry).
    */
   async flushJoined(target: number, signal?: AbortSignal): Promise<void> {
     await this.flush(signal);
-    for (;;) {
-      if (!this.flushing || this.inFlightKind !== "network" || this.spilled || this.tripped || this.reservation ||
-          this.closed || this.postingFailed || signal?.aborted) return;
-      const carried = (this.postingBatch?.some((b) => b.msg.seq === target) ?? false) ||
-        this.buffer.some((b) => b.msg.seq === target);
-      if (!carried) return;
-      let waiter!: { seq: number; resolve: (r: "acked" | "ended") => void };
-      let onAbort: (() => void) | undefined;
-      const outcome = await new Promise<"acked" | "ended">((resolve) => {
-        waiter = { seq: target, resolve };
-        this.ackWaiters.add(waiter);
-        if (signal) {
-          onAbort = (): void => resolve("ended");
-          signal.addEventListener("abort", onAbort, { once: true });
-        }
-      }).finally(() => {
-        this.ackWaiters.delete(waiter);
-        if (onAbort) signal?.removeEventListener("abort", onAbort);
-      });
-      if (outcome === "acked" || signal?.aborted) return;
-    }
+    if (!this.flushing || this.inFlightKind !== "network" || this.spilled || this.tripped || this.reservation ||
+        this.closed || this.postingFailed || signal?.aborted) return;
+    const carried = (this.postingBatch?.some((b) => b.msg.seq === target) ?? false) ||
+      this.buffer.some((b) => b.msg.seq === target);
+    if (!carried) return;
+    let waiter!: { seq: number; resolve: (r: "acked" | "ended") => void };
+    let onAbort: (() => void) | undefined;
+    await new Promise<"acked" | "ended">((resolve) => {
+      waiter = { seq: target, resolve };
+      this.ackWaiters.add(waiter);
+      if (signal) {
+        onAbort = (): void => resolve("ended");
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }).finally(() => {
+      this.ackWaiters.delete(waiter);
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+    });
   }
 
   private resolveWaiters(r: "acked" | "ended", batch?: readonly Buffered[]): void {

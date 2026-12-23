@@ -507,7 +507,7 @@ describe("MessageBatcher emitNumbered / flushJoined (#5263)", () => {
     await tick();
   });
 
-  it("(e3) a 413 split retry inside the same send keeps the wait until the target's own prefix is acknowledged", async (t) => {
+  it("(e3) a 413 on the joined POST ends the wait at that failure; the in-send split retry does not extend it", async (t) => {
     const timers = captureTimers(t);
     const d = deferredClient();
     const b = mk(d.client);
@@ -517,17 +517,15 @@ describe("MessageBatcher emitNumbered / flushJoined (#5263)", () => {
     assert.deepEqual(d.calls[0]!.msgs.map((m) => m.seq), [1, 2]);
     const joined = track(b.flushJoined(seq));
     await tick();
+    assert.equal(joined.done, false, "waiting while the joined POST is in flight");
     d.calls[0]!.fail(new RequestError("POST", "/x", 413, ""));
     await tick();
-    assert.deepEqual(d.calls[1]!.msgs.map((m) => m.seq), [1], "the split retry posts [m1]");
-    assert.equal(joined.done, false, "still waiting after the split retry started");
+    assert.deepEqual(d.calls[1]!.msgs.map((m) => m.seq), [1], "the send still split-retries [m1]");
+    assert.equal(joined.done, true, "the 413 ended the wait; the split retry is not joined");
     d.calls[1]!.ok();
     await tick();
-    assert.deepEqual(d.calls[2]!.msgs.map((m) => m.seq), [2]);
-    assert.equal(joined.done, false, "still waiting while [m2] is unacknowledged");
-    d.calls[2]!.ok();
+    for (const c of d.calls.slice(2)) c.ok();
     await tick();
-    assert.equal(joined.done, true);
   });
 
   it("(e3b) a permanent multi-message failure bisects outside the loop and ends the wait at that failure", async (t) => {
