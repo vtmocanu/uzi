@@ -9632,6 +9632,8 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
     for (const name of names) {
       const matches = [...prompt.matchAll(new RegExp(`\\n<${name}_([0-9a-f]{16})>\\n([\\s\\S]*?)\\n</${name}_\\1>\\n`, "g"))];
       assert.equal(matches.length, 1, `${name}: exactly one matched fence pair`);
+      // Counted on its own, whatever the nonce: an extra opener inside the span would still leave one matched pair.
+      assert.equal([...prompt.matchAll(new RegExp(`^<${name}_[0-9a-f]{16}>$`, "gm"))].length, 1, `${name}: exactly one standalone open line`);
       const m = matches[0]!;
       assert.equal(si5268Count(prompt, `\n</${name}_${m[1]}>\n`), 1, `${name}: its real close line occurs exactly once`);
       spans[name] = { name, nonce: m[1]!, start: m.index!, end: m.index! + m[0].length, inner: m[2]! };
@@ -9756,6 +9758,11 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
       const opens = [...text.matchAll(/\n<untrusted_recommendations_([0-9a-f]{16})>\n/g)];
       assert.equal(opens.length, 1, "one recommendations fence open line");
       assert.equal(si5268Count(text, `\n</untrusted_recommendations_${opens[0]![1]}>\n`), 1, "one recommendations fence close line");
+      // On the wire the recommendations occur once, as data inside that fence: no raw copy is added during request assembly.
+      assert.equal(si5268Count(text, RECS_CANARY), 1, "the recommendations canary occurs exactly once on the wire");
+      const recAt = text.indexOf(RECS_CANARY);
+      assert.ok(opens[0]!.index! < recAt && recAt < text.indexOf(`\n</untrusted_recommendations_${opens[0]![1]}>\n`),
+        "the recommendations canary sits inside the recommendations fence on the wire");
       assert.equal(si5268Count(text, SI5268_ROSTER), 1, "the roster line appears exactly once");
       // Any roster line, in any of delegatesLine's forms: the self-improvement prompt adds none of its own.
       assert.equal(si5268Count(text, "Available subagents to delegate to") + si5268Count(text, "No subagents are available"), 1,
