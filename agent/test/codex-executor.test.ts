@@ -9799,10 +9799,13 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
       for (const name of SI5268_FENCES) {
         assert.notEqual(spansB[name]!.nonce, spansA[name]!.nonce, `the ${name} nonce is fresh per render`);
       }
-      for (const spans of [spansA, spansB]) {
+      for (const [label, spans] of [["A", spansA], ["B", spansB]] as const) {
         assert.equal(new Set(SI5268_FENCES.map((name) => spans[name]!.nonce)).size, SI5268_FENCES.length,
-          "each fence in a render carries its own nonce");
+          `each fence in render ${label} carries its own nonce`);
       }
+      // Nor does B reuse any of A's nonces under another fence's name: no nonce repeats across the two renders.
+      assert.equal(new Set([spansA, spansB].flatMap((spans) => SI5268_FENCES.map((name) => spans[name]!.nonce))).size,
+        2 * SI5268_FENCES.length, "no nonce repeats anywhere across the two renders");
       // A's closing tags are DATA inside B's fences, together with the imperative that follows them.
       assert.equal(recB.inner, payload, "the whole payload, A's closer and the imperative included, is inside B's recommendations fence");
       assert.equal(mrB.inner, `- ${SI5268_CANARIES.open_self_improve_mrs} proposes a poller fix\n- ${hostileMr}`, "the hostile entry is inside B's open-MR fence");
