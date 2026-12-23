@@ -1381,7 +1381,9 @@ export class MessageBatcher {
    * POST is bounded by the client timeout. When the wait ends on a failure the caller may proceed before
    * `target` is delivered (accepted: the existing backoff, bisect and spill own the retry). The joinable send is
    * the one in flight at entry or, when none was, the first one started during the usage drain; once that send
-   * has ended its replacement is never joined.
+   * has ended its replacement is never joined. The single-wait bound applies to the join only: the preliminary
+   * flush() is unchanged, so when buffered work is eligible to flush and no send is active it still starts a send
+   * and awaits it to its end, as the plain flush() this call replaces did.
    */
   async flushJoined(target: number, signal?: AbortSignal): Promise<void> {
     const joinable = this.flushing ? this.sendGen : this.sendGen + 1;
