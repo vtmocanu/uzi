@@ -9626,7 +9626,8 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
   const si5268Plan = (ctx: RunContext): string => m1Builders().planPrompt(ctx, m1Facts);
 
   type SiSpan = { name: string; nonce: string; start: number; end: number; inner: string };
-  /** The matched pair of each named fence: exactly one `\n<name_N>\n…\n</name_N>\n` match whose close line occurs once. */
+  /** The matched pair of each named fence: exactly one `\n<name_N>\n…\n</name_N>\n` match whose close line occurs once,
+   *  and exactly one standalone open line of that fence, whatever its nonce. */
   function si5268Spans(prompt: string, names: readonly string[] = SI5268_FENCES): Record<string, SiSpan> {
     const spans: Record<string, SiSpan> = {};
     for (const name of names) {
@@ -9758,11 +9759,19 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
       const opens = [...text.matchAll(/\n<untrusted_recommendations_([0-9a-f]{16})>\n/g)];
       assert.equal(opens.length, 1, "one recommendations fence open line");
       assert.equal(si5268Count(text, `\n</untrusted_recommendations_${opens[0]![1]}>\n`), 1, "one recommendations fence close line");
-      // On the wire the recommendations occur once, as data inside that fence: no raw copy is added during request assembly.
-      assert.equal(si5268Count(text, RECS_CANARY), 1, "the recommendations canary occurs exactly once on the wire");
+      // In the planning turn's prompt the recommendations occur once, as data inside that fence.
+      assert.equal(si5268Count(text, RECS_CANARY), 1, "the recommendations canary occurs exactly once in the planning turn's prompt");
       const recAt = text.indexOf(RECS_CANARY);
-      assert.ok(opens[0]!.index! < recAt && recAt < text.indexOf(`\n</untrusted_recommendations_${opens[0]![1]}>\n`),
-        "the recommendations canary sits inside the recommendations fence on the wire");
+      assert.ok(opens[0]!.index! + opens[0]![0].length <= recAt
+        && recAt + RECS_CANARY.length <= text.indexOf(`\n</untrusted_recommendations_${opens[0]![1]}>\n`),
+        "the recommendations canary sits inside the recommendations fence in the planning turn's prompt");
+      // Request assembly adds no raw copy elsewhere: not in the rest of the turn/start request, nor in the
+      // thread's developer instructions (thread/start).
+      assert.equal(si5268Count(JSON.stringify(request.params), RECS_CANARY), 1, "the planning turn/start request carries the recommendations once");
+      const threadStarts = rig.epochs[0]!.transport.requests.filter((r) => r.method === "thread/start");
+      assert.ok(threadStarts.length >= 1, "the planning thread was started on the wire");
+      assert.equal(threadStarts.reduce((n, r) => n + si5268Count(JSON.stringify(r.params ?? null), RECS_CANARY), 0), 0,
+        "no thread/start request (developer instructions included) carries the recommendations");
       assert.equal(si5268Count(text, SI5268_ROSTER), 1, "the roster line appears exactly once");
       // Any roster line, in any of delegatesLine's forms: the self-improvement prompt adds none of its own.
       assert.equal(si5268Count(text, "Available subagents to delegate to") + si5268Count(text, "No subagents are available"), 1,
