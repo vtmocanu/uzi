@@ -3,6 +3,7 @@ package forgesvc
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 	"time"
@@ -428,7 +429,7 @@ func (r *prdRig) add(state string) store.ListPRDLinkPatchCandidatesRow {
 	r.t.Helper()
 	i := len(r.rows)
 	c := fixCandidate()
-	c.ID = uuid.UUID{0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0x10, 0, byte(i >> 8), byte(i)} // fixed, unique per row
+	c.ID = uuid.MustParse(fmt.Sprintf("00000000-0000-4000-8000-1000%08x", i)) // fixed, unique per row
 	c.CreatedAt = pgtype.Timestamptz{Time: fixCreatedAt.Add(time.Duration(i) * time.Minute), Valid: true}
 	c.IssueIid = pgtype.Int8{Int64: prdIssueIID(i), Valid: true}
 	c.MrIid = pgtype.Int8{Int64: prdMRIID(i), Valid: true}

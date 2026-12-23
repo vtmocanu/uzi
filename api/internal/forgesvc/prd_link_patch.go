@@ -25,11 +25,12 @@ import (
 // repo's high-water key (GetPRDLinkPatchHighWater) and then walks the eligible rows
 // in (created_at, id) order, PRDLinkPatchBatch per pass, from a sentinel below every
 // key up to and including that high-water. Rows whose key is above that high-water
-// (every run created after it was read) wait for the next rotation, so a steady
+// (normally runs created after it was read) wait for the next rotation, so a steady
 // arrival of new stuck rows cannot keep extending the walk; an older run that becomes
 // eligible mid-rotation, with a key inside the bound, is visited in this rotation if
-// the cursor has not yet passed its key, otherwise in the next. Every row still pending at the start of a rotation is revisited
-// once per rotation, and a row that settles meanwhile simply drops out.
+// the cursor has not yet passed its key, otherwise in the next. Every row still
+// pending at the start of a rotation is revisited once per rotation, and a row that
+// settles meanwhile simply drops out.
 //
 // Progress: for a stable eligible set of M rows a rotation takes ceil(M/20) passes.
 // With concurrent settlement, a full page can include an overflow row that settles
