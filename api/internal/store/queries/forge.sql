@@ -1100,7 +1100,15 @@ WHERE repo_id = $1 AND forge_issue_iid <> ALL(@keep_iids::bigint[]);
 -- issue_description is the run's QUEUE-TIME snapshot, pulled in the candidate scan
 -- rather than by a second read per candidate. It is what binds the patch target:
 -- the agent's declaration says where the file went, never which link to touch.
+--
+-- KEYSET + HIGH-WATER BOUND: a row can stay pending indefinitely (open MR, unreadable
+-- MR), so a plain oldest-first LIMIT would let the first @lim stuck rows starve every
+-- newer one. The caller pages with (created_at, id) > (@after_*) and bounds one
+-- rotation with (created_at, id) <= (@hw_*), the key GetPRDLinkPatchHighWater read when
+-- the rotation began, so rows whose key is above that bound (runs created after the
+-- read) wait for the next rotation.
 SELECT r.id,
+       r.created_at,
        r.issue_iid,
        r.mr_iid,
        r.prd_done_path,
@@ -1136,8 +1144,25 @@ WHERE r.repo_id = @repo_id::uuid
   AND r.kind = 'issue'
   AND r.mr_iid IS NOT NULL
   AND r.issue_iid IS NOT NULL
-ORDER BY r.created_at ASC
+  AND (r.created_at, r.id) > (@after_created_at::timestamptz, @after_id::uuid)
+  AND (r.created_at, r.id) <= (@hw_created_at::timestamptz, @hw_id::uuid)
+ORDER BY r.created_at, r.id
 LIMIT @lim;
+
+-- name: GetPRDLinkPatchHighWater :one
+-- The newest (created_at, id) key among ListPRDLinkPatchCandidates' eligible rows for
+-- one repo: the upper bound a rotation starts with. The six eligibility predicates
+-- are identical to that query's. No row (pgx.ErrNoRows) means nothing is pending.
+SELECT r.created_at, r.id
+FROM runs r
+WHERE r.repo_id = @repo_id::uuid
+  AND r.prd_done_path IS NOT NULL
+  AND r.prd_patch_settled_at IS NULL
+  AND r.kind = 'issue'
+  AND r.mr_iid IS NOT NULL
+  AND r.issue_iid IS NOT NULL
+ORDER BY r.created_at DESC, r.id DESC
+LIMIT 1;
 
 -- name: SettlePRDLinkPatch :execrows
 -- Consume one PRD-link patch edge. Guarded on IS NULL so two concurrent pollers

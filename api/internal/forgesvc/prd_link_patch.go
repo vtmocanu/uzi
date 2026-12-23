@@ -2,27 +2,73 @@ package forgesvc
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"path"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/prdpath"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
 
-// PRDLinkPatchBatch bounds one repo's candidates per tick, mirroring
-// FiledIssueCloseBatch and for the same reason: an unconsumed edge stays
-// unconsumed, so deferring the remainder costs nothing, while an unbounded batch
-// would run a forge call per candidate serially and delay every repo behind it.
+// PRDLinkPatchBatch bounds one repo's candidates per pass. A candidate can stay
+// pending indefinitely (an open or unreadable merge request, a locked or unknown
+// state, a non-skippable issue error), so "defer the remainder to the next tick" is
+// not free: a plain oldest-first LIMIT would re-select the same stuck rows every
+// tick and starve every newer merged run behind them.
+//
+// Instead a pass is one page of a BOUNDED ROTATION. A rotation starts by reading the
+// repo's high-water key (GetPRDLinkPatchHighWater) and then walks the eligible rows
+// in (created_at, id) order, PRDLinkPatchBatch per pass, from a sentinel below every
+// key up to and including that high-water. Rows whose key is above that high-water
+// (normally runs created after it was read) wait for the next rotation, so a steady
+// arrival of new stuck rows cannot keep extending the walk; an older run that becomes
+// eligible mid-rotation, with a key inside the bound, is visited in this rotation if
+// the cursor has not yet passed its key, otherwise in the next. Every row still
+// pending at the start of a rotation is revisited once per rotation, and a row that
+// settles meanwhile simply drops out.
+//
+// Progress: for a stable eligible set of M rows a rotation takes ceil(M/20) passes.
+// With concurrent settlement, a full page can include an overflow row that settles
+// before the next pass, leaving one extra empty pass to detect exhaustion and wrap.
+// Eventual visitation holds only while passes succeed (an enumeration error or a
+// cancelled context leaves the position unchanged or advances only past rows already
+// attempted) and rotations complete.
 const PRDLinkPatchBatch = 20
 
+// prdPatchKey is a (created_at, id) position in ListPRDLinkPatchCandidates' order.
+type prdPatchKey struct {
+	createdAt pgtype.Timestamptz
+	id        uuid.UUID
+}
+
+// prdRotation is one repo's in-progress rotation: rows with key > after and
+// key <= hw are still to be visited. An absent map entry means no rotation.
+type prdRotation struct {
+	after, hw prdPatchKey
+}
+
+// prdPatchSentinel is the "before everything" cursor: -infinity sorts below every
+// created_at and the nil uuid is the smallest id (the ListRunFetches handler's sentinel).
+func prdPatchSentinel() prdPatchKey {
+	return prdPatchKey{
+		createdAt: pgtype.Timestamptz{InfinityModifier: pgtype.NegativeInfinity, Valid: true},
+		id:        uuid.Nil,
+	}
+}
+
 // SyncPRDLinkPatches rewrites the PRD link in an issue's description once the run
-// that moved the file has merged (PRD #72 M5).
+// that moved the file has merged (PRD #72 M5). One call visits at most
+// PRDLinkPatchBatch candidates of the repo's current rotation (see PRDLinkPatchBatch).
 //
-// Only an enumeration failure is returned; a per-candidate failure is logged and
-// skipped, so one bad issue cannot stall the repo. Same shape as
+// Only an enumeration failure, or a context cancellation observed before a row is
+// attempted, is returned (a context that expires during the page's last row ends the
+// pass normally, its position already past that row); a per-candidate
+// failure is logged and skipped, so one bad issue cannot stall the repo. Same shape as
 // SyncFiledIssueCloses, which is the closest analogue — a small purpose-built
 // edge-consuming pass — rather than mr_watch.go, which carries a state machine
 // this does not need.
@@ -33,20 +79,90 @@ const PRDLinkPatchBatch = 20
 // path; there is nothing further to do about it without a forge primitive that
 // does not exist.
 func (s *Service) SyncPRDLinkPatches(ctx context.Context, repoID uuid.UUID, forgeProjectID int64, ch forge.CodeHost, tr forge.IssueTracker) error {
+	rot, ok := s.prdRotationFor(repoID)
+	if !ok {
+		hw, err := s.q.GetPRDLinkPatchHighWater(ctx, repoID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			s.clearPRDRotation(repoID)
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// Not stored yet: a page error or a cancellation before any attempt must leave
+		// no rotation behind (state unchanged), so it is stored only once progress is made.
+		rot = prdRotation{after: prdPatchSentinel(), hw: prdPatchKey{createdAt: hw.CreatedAt, id: hw.ID}}
+	}
+
 	rows, err := s.q.ListPRDLinkPatchCandidates(ctx, store.ListPRDLinkPatchCandidatesParams{
-		RepoID: repoID,
-		Lim:    PRDLinkPatchBatch,
+		RepoID:         repoID,
+		AfterCreatedAt: rot.after.createdAt,
+		AfterID:        rot.after.id,
+		HwCreatedAt:    rot.hw.createdAt,
+		HwID:           rot.hw.id,
+		Lim:            PRDLinkPatchBatch + 1,
 	})
 	if err != nil {
 		return err
 	}
+	overflow := len(rows) > PRDLinkPatchBatch
+	if overflow {
+		rows = rows[:PRDLinkPatchBatch]
+	}
+
+	var last *prdPatchKey
 	for _, c := range rows {
 		if ctx.Err() != nil {
+			if last != nil {
+				s.setPRDRotation(repoID, prdRotation{after: *last, hw: rot.hw})
+			}
 			return ctx.Err()
 		}
+		k := prdPatchKey{createdAt: c.CreatedAt, id: c.ID}
+		last = &k
 		s.patchOnePRDLink(ctx, forgeProjectID, ch, tr, c)
 	}
+
+	if overflow {
+		s.setPRDRotation(repoID, prdRotation{after: *last, hw: rot.hw})
+		return nil
+	}
+	// The bounded range is exhausted: the next pass reads a fresh high-water.
+	s.clearPRDRotation(repoID)
 	return nil
+}
+
+func (s *Service) prdRotationFor(repoID uuid.UUID) (prdRotation, bool) {
+	s.prdPatchMu.Lock()
+	defer s.prdPatchMu.Unlock()
+	r, ok := s.prdPatchRotation[repoID]
+	return r, ok
+}
+
+func (s *Service) setPRDRotation(repoID uuid.UUID, r prdRotation) {
+	s.prdPatchMu.Lock()
+	defer s.prdPatchMu.Unlock()
+	if s.prdPatchRotation == nil {
+		s.prdPatchRotation = map[uuid.UUID]prdRotation{}
+	}
+	s.prdPatchRotation[repoID] = r
+}
+
+func (s *Service) clearPRDRotation(repoID uuid.UUID) {
+	s.prdPatchMu.Lock()
+	defer s.prdPatchMu.Unlock()
+	delete(s.prdPatchRotation, repoID)
+}
+
+// PrunePRDLinkRotation drops rotation state for repos that are no longer polled.
+func (s *Service) PrunePRDLinkRotation(seen map[uuid.UUID]struct{}) {
+	s.prdPatchMu.Lock()
+	defer s.prdPatchMu.Unlock()
+	for id := range s.prdPatchRotation {
+		if _, ok := seen[id]; !ok {
+			delete(s.prdPatchRotation, id)
+		}
+	}
 }
 
 // patchOnePRDLink consumes at most one candidate's edge.
@@ -56,12 +172,12 @@ func (s *Service) SyncPRDLinkPatches(ctx context.Context, repoID uuid.UUID, forg
 // run whose MR actually merged still gets its patch. Applying supersession first
 // would drop it.
 //
-//  1. GetMergeRequest errors        -> leave the marker; the next tick retries.
+//  1. GetMergeRequest errors        -> leave the marker; revisited when the rotation reaches it.
 //  2. merged                        -> read, rewrite, write, settle.
 //  3. closed (unmerged)             -> settle, no patch. The branch is dead, so the
 //     moved file never reaches the default branch.
 //  4. opened AND superseded         -> settle, no patch. This is what bounds the pass.
-//  5. opened, not superseded        -> leave the marker; still in flight.
+//  5. opened, not superseded        -> leave the marker; revisited when the rotation reaches it.
 //  6. locked, or an unknown state   -> leave the marker, log.
 //
 // CASE 6 IS NOT A CATCH-ALL AND IS THE EASY ONE TO GET WRONG. IsKnownMRState
@@ -70,13 +186,14 @@ func (s *Service) SyncPRDLinkPatches(ctx context.Context, repoID uuid.UUID, forg
 // into case 3 ("any known non-opened state settles") would drop the patch for an MR
 // that is about to merge. Settle-without-patch fires on `closed` and nothing else;
 // an unknown state is likewise never a settle, because dropping a patch over a
-// state we do not understand is strictly worse than one more tick of polling.
+// state we do not understand is strictly worse than one more visit.
 //
-// FORGE-WRITE FIRST, THEN SETTLE, the ordering mr_watch.go documents. A crash
-// between them re-fires the edge next tick, and the re-run finds the description
-// already carrying the new path (zero matches -> settle and log). Idempotent by
-// construction, which is why this is safe without the single-statement treatment
-// ApplyFiledIssueCloseEdge needed.
+// FORGE-WRITE FIRST, THEN SETTLE, the ordering mr_watch.go documents. A failed
+// settlement leaves the row eligible for a later visit, and a replay can write
+// again if the old path still matches the live description (only when the old path
+// no longer occurs in it does the re-run find zero matches, settle and log; a declared
+// path that itself contains the old path, e.g. prds/done/prds/x.md, can be rewritten
+// again).
 //
 // RESIDUAL EXPOSURE, recorded rather than discovered later: a run that is
 // superseded, whose MR is still open at the tick we settle it, and which merges
@@ -195,8 +312,9 @@ func (s *Service) patchOnePRDLink(ctx context.Context, forgeProjectID int64, ch 
 }
 
 // settlePRDLink consumes the edge and logs why. A settle failure is logged and not
-// propagated: the forge write (if any) already happened, and the next tick's
-// re-run is idempotent.
+// propagated: the forge write (if any) already happened, and the failed settlement
+// leaves the row eligible for a later visit, whose replay can write again if the old
+// path still matches the live description.
 func (s *Service) settlePRDLink(ctx context.Context, lg *slog.Logger, runID uuid.UUID, reason string) {
 	if _, err := s.q.SettlePRDLinkPatch(ctx, runID); err != nil {
 		lg.Error("PRD link patch: settle marker", "error", err)

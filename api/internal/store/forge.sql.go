@@ -883,6 +883,34 @@ func (q *Queries) GetLatestRunForIssue(ctx context.Context, arg GetLatestRunForI
 	return i, err
 }
 
+const getPRDLinkPatchHighWater = `-- name: GetPRDLinkPatchHighWater :one
+SELECT r.created_at, r.id
+FROM runs r
+WHERE r.repo_id = $1::uuid
+  AND r.prd_done_path IS NOT NULL
+  AND r.prd_patch_settled_at IS NULL
+  AND r.kind = 'issue'
+  AND r.mr_iid IS NOT NULL
+  AND r.issue_iid IS NOT NULL
+ORDER BY r.created_at DESC, r.id DESC
+LIMIT 1
+`
+
+type GetPRDLinkPatchHighWaterRow struct {
+	CreatedAt pgtype.Timestamptz `json:"created_at"`
+	ID        uuid.UUID          `json:"id"`
+}
+
+// The newest (created_at, id) key among ListPRDLinkPatchCandidates' eligible rows for
+// one repo: the upper bound a rotation starts with. The six eligibility predicates
+// are identical to that query's. No row (pgx.ErrNoRows) means nothing is pending.
+func (q *Queries) GetPRDLinkPatchHighWater(ctx context.Context, repoID uuid.UUID) (GetPRDLinkPatchHighWaterRow, error) {
+	row := q.db.QueryRow(ctx, getPRDLinkPatchHighWater, repoID)
+	var i GetPRDLinkPatchHighWaterRow
+	err := row.Scan(&i.CreatedAt, &i.ID)
+	return i, err
+}
+
 const getRepoByID = `-- name: GetRepoByID :one
 SELECT r.id, r.connection_id, r.forge_project_id, r.path_with_namespace, r.web_url,
        r.default_branch, r.enabled,
@@ -1996,6 +2024,7 @@ func (q *Queries) ListMRWatchCandidates(ctx context.Context, repoID uuid.UUID) (
 
 const listPRDLinkPatchCandidates = `-- name: ListPRDLinkPatchCandidates :many
 SELECT r.id,
+       r.created_at,
        r.issue_iid,
        r.mr_iid,
        r.prd_done_path,
@@ -2031,22 +2060,29 @@ WHERE r.repo_id = $1::uuid
   AND r.kind = 'issue'
   AND r.mr_iid IS NOT NULL
   AND r.issue_iid IS NOT NULL
-ORDER BY r.created_at ASC
-LIMIT $2
+  AND (r.created_at, r.id) > ($2::timestamptz, $3::uuid)
+  AND (r.created_at, r.id) <= ($4::timestamptz, $5::uuid)
+ORDER BY r.created_at, r.id
+LIMIT $6
 `
 
 type ListPRDLinkPatchCandidatesParams struct {
-	RepoID uuid.UUID `json:"repo_id"`
-	Lim    int32     `json:"lim"`
+	RepoID         uuid.UUID          `json:"repo_id"`
+	AfterCreatedAt pgtype.Timestamptz `json:"after_created_at"`
+	AfterID        uuid.UUID          `json:"after_id"`
+	HwCreatedAt    pgtype.Timestamptz `json:"hw_created_at"`
+	HwID           uuid.UUID          `json:"hw_id"`
+	Lim            int32              `json:"lim"`
 }
 
 type ListPRDLinkPatchCandidatesRow struct {
-	ID               uuid.UUID   `json:"id"`
-	IssueIid         pgtype.Int8 `json:"issue_iid"`
-	MrIid            pgtype.Int8 `json:"mr_iid"`
-	PrdDonePath      pgtype.Text `json:"prd_done_path"`
-	IssueDescription string      `json:"issue_description"`
-	Superseded       bool        `json:"superseded"`
+	ID               uuid.UUID          `json:"id"`
+	CreatedAt        pgtype.Timestamptz `json:"created_at"`
+	IssueIid         pgtype.Int8        `json:"issue_iid"`
+	MrIid            pgtype.Int8        `json:"mr_iid"`
+	PrdDonePath      pgtype.Text        `json:"prd_done_path"`
+	IssueDescription string             `json:"issue_description"`
+	Superseded       bool               `json:"superseded"`
 }
 
 // The PRD-link patch pass's working set for one repo (PRD #72 M5): completed runs
@@ -2099,8 +2135,22 @@ type ListPRDLinkPatchCandidatesRow struct {
 // issue_description is the run's QUEUE-TIME snapshot, pulled in the candidate scan
 // rather than by a second read per candidate. It is what binds the patch target:
 // the agent's declaration says where the file went, never which link to touch.
+//
+// KEYSET + HIGH-WATER BOUND: a row can stay pending indefinitely (open MR, unreadable
+// MR), so a plain oldest-first LIMIT would let the first @lim stuck rows starve every
+// newer one. The caller pages with (created_at, id) > (@after_*) and bounds one
+// rotation with (created_at, id) <= (@hw_*), the key GetPRDLinkPatchHighWater read when
+// the rotation began, so rows whose key is above that bound (runs created after the
+// read) wait for the next rotation.
 func (q *Queries) ListPRDLinkPatchCandidates(ctx context.Context, arg ListPRDLinkPatchCandidatesParams) ([]ListPRDLinkPatchCandidatesRow, error) {
-	rows, err := q.db.Query(ctx, listPRDLinkPatchCandidates, arg.RepoID, arg.Lim)
+	rows, err := q.db.Query(ctx, listPRDLinkPatchCandidates,
+		arg.RepoID,
+		arg.AfterCreatedAt,
+		arg.AfterID,
+		arg.HwCreatedAt,
+		arg.HwID,
+		arg.Lim,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -2110,6 +2160,7 @@ func (q *Queries) ListPRDLinkPatchCandidates(ctx context.Context, arg ListPRDLin
 		var i ListPRDLinkPatchCandidatesRow
 		if err := rows.Scan(
 			&i.ID,
+			&i.CreatedAt,
 			&i.IssueIid,
 			&i.MrIid,
 			&i.PrdDonePath,

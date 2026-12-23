@@ -69,9 +69,10 @@ type fakeForge struct {
 	mrErr               error
 	mrByIID             map[int64]forge.MergeRequest
 	mrErrByIID          map[int64]error
-	mrCalls             []int64  // mrIIDs GetMergeRequest was asked for
-	updateErr           error    // makes AutoMove's UpdateIssueLabels fail (forge-move failure)
-	remoteLabels        []string // optional remote state for partial-failure tests
+	mrCalls             []int64           // mrIIDs GetMergeRequest was asked for
+	onGetMR             func(mrIID int64) // optional hook run after GetMergeRequest records the call
+	updateErr           error             // makes AutoMove's UpdateIssueLabels fail (forge-move failure)
+	remoteLabels        []string          // optional remote state for partial-failure tests
 	removeBeforeFailure bool
 	updateCalls         []mrUpdateCall
 	// PRD #4691 ordering evidence: when GetMergeRequest returned (one per call) and when each
@@ -301,6 +302,9 @@ func (f *fakeForge) MoveToColumn(ctx context.Context, p, i int64, m forge.Column
 }
 func (f *fakeForge) GetMergeRequest(_ context.Context, _, mrIID int64) (forge.MergeRequest, error) {
 	f.mrCalls = append(f.mrCalls, mrIID)
+	if f.onGetMR != nil {
+		defer f.onGetMR(mrIID)
+	}
 	if err, ok := f.mrErrByIID[mrIID]; ok {
 		return forge.MergeRequest{}, err
 	}
@@ -424,6 +428,9 @@ type fakeStore struct {
 	prdCandidateArgs []store.ListPRDLinkPatchCandidatesParams
 	prdSettled       []uuid.UUID
 	prdSettleErr     error
+	prdHWErr         error
+	prdHWCalls       int
+	prdHWArgs        []uuid.UUID
 }
 
 func (s *fakeStore) UpsertIssue(_ context.Context, arg store.UpsertIssueParams) (store.Issue, error) {
@@ -607,9 +614,72 @@ func (s *fakeStore) ApplyFindingIssueCloseEdge(_ context.Context, _ uuid.UUID) (
 	return pgtype.Text{}, nil
 }
 
+// prdKeyCmp orders (created_at, id) keys like Postgres: a NegativeInfinity
+// timestamp sorts below every finite one, PositiveInfinity above, and uuids compare
+// bytewise.
+func prdKeyCmp(aT pgtype.Timestamptz, aID uuid.UUID, bT pgtype.Timestamptz, bID uuid.UUID) int {
+	rank := func(t pgtype.Timestamptz) int {
+		switch t.InfinityModifier {
+		case pgtype.NegativeInfinity:
+			return -1
+		case pgtype.Infinity:
+			return 1
+		}
+		return 0
+	}
+	if ra, rb := rank(aT), rank(bT); ra != rb {
+		return ra - rb
+	}
+	if c := aT.Time.Compare(bT.Time); c != 0 {
+		return c
+	}
+	return bytes.Compare(aID[:], bID[:])
+}
+
+// ListPRDLinkPatchCandidates mimics the query's keyset window, ordering and LIMIT.
 func (s *fakeStore) ListPRDLinkPatchCandidates(_ context.Context, arg store.ListPRDLinkPatchCandidatesParams) ([]store.ListPRDLinkPatchCandidatesRow, error) {
 	s.prdCandidateArgs = append(s.prdCandidateArgs, arg)
-	return s.prdCandidates, s.prdCandidatesErr
+	if s.prdCandidatesErr != nil {
+		return nil, s.prdCandidatesErr
+	}
+	var out []store.ListPRDLinkPatchCandidatesRow
+	for _, c := range s.prdCandidates {
+		if prdKeyCmp(c.CreatedAt, c.ID, arg.AfterCreatedAt, arg.AfterID) <= 0 {
+			continue
+		}
+		if prdKeyCmp(c.CreatedAt, c.ID, arg.HwCreatedAt, arg.HwID) > 0 {
+			continue
+		}
+		out = append(out, c)
+	}
+	slices.SortFunc(out, func(a, b store.ListPRDLinkPatchCandidatesRow) int {
+		return prdKeyCmp(a.CreatedAt, a.ID, b.CreatedAt, b.ID)
+	})
+	if int(arg.Lim) < len(out) {
+		out = out[:arg.Lim]
+	}
+	return out, nil
+}
+
+// GetPRDLinkPatchHighWater returns the newest unsettled candidate key, or
+// pgx.ErrNoRows when none is pending.
+func (s *fakeStore) GetPRDLinkPatchHighWater(_ context.Context, repoID uuid.UUID) (store.GetPRDLinkPatchHighWaterRow, error) {
+	s.prdHWCalls++
+	s.prdHWArgs = append(s.prdHWArgs, repoID)
+	if s.prdHWErr != nil {
+		return store.GetPRDLinkPatchHighWaterRow{}, s.prdHWErr
+	}
+	var best *store.ListPRDLinkPatchCandidatesRow
+	for i := range s.prdCandidates {
+		c := &s.prdCandidates[i]
+		if best == nil || prdKeyCmp(c.CreatedAt, c.ID, best.CreatedAt, best.ID) > 0 {
+			best = c
+		}
+	}
+	if best == nil {
+		return store.GetPRDLinkPatchHighWaterRow{}, pgx.ErrNoRows
+	}
+	return store.GetPRDLinkPatchHighWaterRow{CreatedAt: best.CreatedAt, ID: best.ID}, nil
 }
 
 // SettlePRDLinkPatch ACTUALLY APPLIES the settle by removing the row from the
