@@ -24,9 +24,11 @@ import (
 // Instead a pass is one page of a BOUNDED ROTATION. A rotation starts by reading the
 // repo's high-water key (GetPRDLinkPatchHighWater) and then walks the eligible rows
 // in (created_at, id) order, PRDLinkPatchBatch per pass, from a sentinel below every
-// key up to and including that high-water. Rows that arrive after the high-water was
-// read wait for the next rotation, so a steady arrival of new stuck rows cannot keep
-// extending the walk. Every row still pending at the start of a rotation is revisited
+// key up to and including that high-water. Rows whose key is above that high-water
+// (every run created after it was read) wait for the next rotation, so a steady
+// arrival of new stuck rows cannot keep extending the walk; an older run that becomes
+// eligible mid-rotation, with a key inside the bound, is visited in this rotation if
+// the cursor has not yet passed its key, otherwise in the next. Every row still pending at the start of a rotation is revisited
 // once per rotation, and a row that settles meanwhile simply drops out.
 //
 // Progress: for a stable eligible set of M rows a rotation takes ceil(M/20) passes.
@@ -86,8 +88,9 @@ func (s *Service) SyncPRDLinkPatches(ctx context.Context, repoID uuid.UUID, forg
 		if err != nil {
 			return err
 		}
+		// Not stored yet: a page error or a cancellation before any attempt must leave
+		// no rotation behind (state unchanged), so it is stored only once progress is made.
 		rot = prdRotation{after: prdPatchSentinel(), hw: prdPatchKey{createdAt: hw.CreatedAt, id: hw.ID}}
-		s.setPRDRotation(repoID, rot)
 	}
 
 	rows, err := s.q.ListPRDLinkPatchCandidates(ctx, store.ListPRDLinkPatchCandidatesParams{
@@ -186,8 +189,10 @@ func (s *Service) PrunePRDLinkRotation(seen map[uuid.UUID]struct{}) {
 //
 // FORGE-WRITE FIRST, THEN SETTLE, the ordering mr_watch.go documents. A failed
 // settlement leaves the row eligible for a later visit, and a replay can write
-// again if the old path still matches the live description (when the description
-// already carries the new path the re-run finds zero matches, settles and logs).
+// again if the old path still matches the live description (only when the old path
+// no longer occurs in it does the re-run find zero matches, settle and log; a declared
+// path that itself contains the old path, e.g. prds/done/prds/x.md, can be rewritten
+// again).
 //
 // RESIDUAL EXPOSURE, recorded rather than discovered later: a run that is
 // superseded, whose MR is still open at the tick we settle it, and which merges
