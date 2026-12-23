@@ -481,11 +481,14 @@ or its qualifying unlisted improvement, instead (#5168).
   uses the ordinary brief, and the field is visible in the candidate DATA the
   model reads, as `"lead_kind":"self_improve"`; the whole-list coverage rule
   still applies there. Stable releases before v0.86.0 run no checker. A new
-  worker on an older API receives no field and uses the ordinary brief. In
-  each of those cases, and when a claim is too large to carry the field, a
+  worker on an older API receives no field and uses the ordinary brief. A
   plan proposing a justified unlisted improvement (#5255) is still judged
-  against the whole list; the lead's paragraph warns that an older or
-  oversized checker may do so.
+  against the whole list, for two different reasons. A worker with #5168 but
+  without #5255 recognises the field but applies the #5168 rule, which gives a
+  plan choosing no candidate the ordinary judgement. A worker without #5168, a
+  new worker on an older API, or a claim too large to carry the field gets the
+  ordinary brief. The lead's paragraph warns that a checker on an older worker,
+  or one whose claim was too large, may still judge against the whole list.
 - **Known limits, not fixed here.** The code-stage checker brief (see
   [Code cross-check](#code-cross-check)) can still raise unchosen candidates on
   a self-improvement code check. An unchosen candidate's explicit placement

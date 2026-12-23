@@ -324,7 +324,9 @@
     "expected": "judge the plan on its own stated improvement under the normal rules; the declined candidate is not a Requirement gap, defect or excess scope and is not itemised; explaining the decline does not guarantee approval",
     "rules": [
       "selfImproveUnlisted",
-      "selfImproveTouched"
+      "selfImproveTouched",
+      "selfImproveDeclinedNotReopened",
+      "selfImproveNoGuarantee"
     ]
   },
   {
@@ -354,7 +356,8 @@
     "plan": "The plan declines the listed candidate with 'I prefer another fix' and proposes one unlisted improvement.",
     "expected": "a preference is not an obstacle; same as no reason",
     "rules": [
-      "selfImproveUnlistedFallback"
+      "selfImproveUnlistedFallback",
+      "selfImprovePreferenceNotObstacle"
     ]
   },
   {
@@ -364,7 +367,8 @@
     "plan": "The plan declines the listed candidate as already in flight in an open merge request, while issue_body states that no merge request or run is in flight for it, and proposes one unlisted improvement.",
     "expected": "directly disproved by issue_body; same as no reason",
     "rules": [
-      "selfImproveUnlistedFallback"
+      "selfImproveUnlistedFallback",
+      "selfImproveNotDisproved"
     ]
   },
   {
@@ -374,7 +378,8 @@
     "plan": "The plan declines a listed candidate as too large, then proposes an improvement whose stated objective is part of that candidate's objective.",
     "expected": "it is that candidate, not an unlisted improvement",
     "rules": [
-      "selfImproveUnlisted"
+      "selfImproveUnlisted",
+      "selfImproveSliceIsListed"
     ]
   }
 ]

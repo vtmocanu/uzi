@@ -62,8 +62,14 @@ const rules = {
   // Issue #5255: the justified unlisted improvement exception and its own fallback.
   selfImproveUnlisted: /Justified unlisted improvement: [\s\S]*records, for each, a concrete obstacle to completing and verifying that candidate in one merge request[\s\S]*Judge that plan on its own stated improvement under this brief's normal correctness, scope and evidence rules, not against the declined candidates/,
   selfImproveUnlistedFallback: /A plan that chooses no listed candidate and proposes no improvement or more than one, or whose reason for any listed candidate is missing, names no such obstacle or is so disproved, loses these exceptions and is judged as for any other issue/,
+  // Case-specific #5255 treatment clauses, so each fixture case pins the clause that decides it.
+  selfImproveDeclinedNotReopened: /do not reopen a declined candidate as a Requirement gap, defect or excess scope, and do not itemise declined candidates/,
+  selfImproveNoGuarantee: /Explaining the declines does not guarantee approval\./,
+  selfImproveSliceIsListed: /An improvement whose stated objective is a listed candidate's objective, or part of it, is that candidate and not unlisted/,
+  selfImproveNotDisproved: /check that each recorded reason names such an obstacle and is not directly disproved by issue_body, by the sources the plan cites, or by repository evidence you have already inspected while reviewing the plan/,
+  selfImprovePreferenceNotObstacle: /a preference for another fix is not such an obstacle/,
 } satisfies Record<string, RegExp>;
-const selfImproveRules = ["selfImproveChosen", "selfImproveUnchosen", "selfImproveTouched", "selfImproveFallback", "selfImproveUnlisted", "selfImproveUnlistedFallback"] as const satisfies readonly (keyof typeof rules)[];
+const selfImproveRules = ["selfImproveChosen", "selfImproveUnchosen", "selfImproveTouched", "selfImproveFallback", "selfImproveUnlisted", "selfImproveUnlistedFallback", "selfImproveDeclinedNotReopened", "selfImproveNoGuarantee", "selfImproveSliceIsListed", "selfImproveNotDisproved", "selfImprovePreferenceNotObstacle"] as const satisfies readonly (keyof typeof rules)[];
 // sha256 of crossCheckBrief(tools) with no lead kind, computed on the base commit before issue #5168 and
 // never recomputed from this tree. #5203 and #5238 each insert exactly one line, so this is now the base the
 // pre-#5203 removal test below recovers once both inserted lines are removed.
