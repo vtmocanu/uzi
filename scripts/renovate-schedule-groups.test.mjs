@@ -74,4 +74,10 @@ for (const id of ranged) {
   }
 }
 
+// Security updates bypass the rule above: Renovate attaches vulnerabilityAlerts to each fix as
+// `force`, which outranks every packageRule, and its default rangeStrategy is "update-lockfile".
+// A locked override then gets a lockfile-only branch that npm refuses (EOVERRIDE).
+assert.equal(config.vulnerabilityAlerts?.rangeStrategy, "bump",
+  "vulnerabilityAlerts must bump ranges so security fixes to npm overrides can be created");
+
 console.log("Renovate schedule and groups contract: PASS");
