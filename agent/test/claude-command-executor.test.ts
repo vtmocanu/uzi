@@ -1382,7 +1382,9 @@ describe("an implement-phase wall stop on an unsettled lane parks (#5220)", () =
       const { queryFn, seen } = fakeTurns([planTurn(), turn, finite()]);
       const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(makeCtx({
         ...ctxExtra, capturedMemory: fakeCapture().capture,
-        parkForWall: async () => { parks++; return "refused"; },
+        // Finite on purpose: "refused" once, then "parked", so a regression that re-parks resolves `walled`
+        // and fails the assertions below instead of looping on a stub that refuses forever.
+        parkForWall: async () => { parks++; return parks === 1 ? "refused" : "parked"; },
       })).then(() => undefined, (err: unknown) => err);
       assert.ok(breaker.thrown.length >= 1, "the turn-end join failed");
       assert.ok(outcome instanceof GuardedCommandUnconfirmedError, String(outcome));
@@ -1406,6 +1408,42 @@ describe("an implement-phase wall stop on an unsettled lane parks (#5220)", () =
     assert.deepEqual(result.completionHeld, { reason: WALL_REASON });
     assert.equal(result.laneUnsettled, true);
     assert.equal(seen.length, 2);
+  });
+
+  it("T7: a refused wall park at the loop-top pause boundary raises the lane's first recorded failure", async (t) => {
+    const breaker: JoinBreaker = { thrown: [] };
+    const cancel = new AbortController();
+    const mode: { value: PauseMode | null } = { value: null };
+    let parks = 0;
+    let reports = 0;
+    const { queryFn, seen } = fakeTurns([
+      planTurn(),
+      // The implement turn breaks the lane join, then a credential switch aborts it.
+      // eslint-disable-next-line require-yield
+      (signal) => (async function* () {
+        breakLaneJoin(t, breaker);
+        cancel.abort(new CredentialSwitchSignal());
+        await hang(signal);
+      })(),
+      finite(),
+    ]);
+    const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(makeCtx({
+      capturedMemory: fakeCapture().capture, signal: cancel.signal,
+      // The wall request arrives once the switch is given up, so the first boundary (before the implement
+      // turn) does not route to the wall; the boundary after the aborted turn does.
+      attemptCredentialSwitch: async () => { mode.value = "wall"; return "gave_up"; },
+      pauseModeRequested: () => mode.value,
+      reportIteration: async () => { reports++; return mode.value === "wall" ? { pauseRequested: true } : undefined; },
+      clearWallMode: () => { mode.value = null; },
+      // Finite on purpose: "refused" once, then "parked".
+      parkForWall: async () => { parks++; return parks === 1 ? "refused" : "parked"; },
+    })).then(() => undefined, (err: unknown) => err);
+    assert.ok(breaker.thrown.length >= 1, "the turn-end join failed");
+    assert.ok(reports >= 2, "the loop top ran again after the given-up switch");
+    assert.ok(outcome instanceof GuardedCommandUnconfirmedError, String(outcome));
+    assert.equal(outcome, breaker.thrown[0], "the FIRST recorded lane failure");
+    assert.equal(parks, 1);
+    assert.equal(seen.length, 2, "no provider turn after the refused park");
   });
 
   it("T6: an unwired `wall` pause (no parkForWall) raises the lane's first recorded failure", async (t) => {
@@ -1442,6 +1480,28 @@ describe("an implement-phase wall stop on an unsettled lane parks (#5220)", () =
       );
       assert.equal(parks, 0);
       assert.equal(seen.length, 2);
+    });
+
+    it("(a2) no prior trip: a join failure on a turn that did not signal done stops the run before another turn", async (t) => {
+      const breaker: JoinBreaker = { thrown: [] };
+      let parks = 0;
+      const { queryFn, seen } = fakeTurns([
+        planTurn(),
+        // The turn ends with a bare success result: no signalDone, so only the turn-end join failure can stop it.
+        (_signal) => (async function* () {
+          breakLaneJoin(t, breaker);
+          yield resultSuccess();
+        })(),
+        finite(), // finite, so a regression that drives another turn fails the count below
+      ]);
+      const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(makeCtx({
+        capturedMemory: fakeCapture().capture,
+        parkForWall: async () => { parks++; return "parked"; },
+      })).then(() => undefined, (err: unknown) => err);
+      assert.ok(outcome instanceof GuardedCommandUnconfirmedError, String(outcome));
+      assert.equal(outcome, breaker.thrown[0], "the FIRST recorded lane failure");
+      assert.equal(parks, 0);
+      assert.equal(seen.length, 2, "no provider turn after a join failure with no prior trip");
     });
 
     it("(b) a `now` pause first: the pause parks, no wall park, and the run-end join still fails the run", async (t) => {

@@ -928,7 +928,8 @@ interface RunDrive {
   tripReason?: string;
   /** Issue #4201: the first failure of a guarded lane quiesce, recorded independently of the
    *  first-wins carrier (tripCarrier drops it while a switch trip is already held). The in-place
-   *  switch needs it: a lane that did not settle is unproven quiescence. */
+   *  switch needs it: a lane that did not settle is unproven quiescence. Issue #5220: it is likewise kept
+   *  apart under a first wall trip, and the implement-loop wall sinks and stopIfLaneUnsettled read it. */
   laneSettlementFailure?: Error;
   /** True while the guarded lane belongs to a turn (planning or implement), through its quiesce join. */
   laneTurnOpen?: boolean;
