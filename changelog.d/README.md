@@ -8,6 +8,13 @@ or `b`), for example generated with:
 uuidgen | tr '[:upper:]' '[:lower:]'
 ```
 
+On a host without `uuidgen` (a worker image built before #5272, or a minimal
+host), Node prints a lowercase UUID v4 directly, so no `tr` is needed:
+
+```sh
+node -p "require('node:crypto').randomUUID()"
+```
+
 README.md is reserved. There is no shared index or manifest.
 
 ## Format
