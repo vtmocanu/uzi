@@ -31,8 +31,10 @@ describe("documented single-file agent test recipe", () => {
       const lines = recipeLines(read(doc));
       assert.ok(lines.length > 0, `no single-file recipe found in ${doc}`);
       for (const line of lines) {
-        assert.ok(line.includes(PRELOAD), `recipe lacks ${PRELOAD}: ${line}`);
-        assert.ok(line.includes(TIMEOUT), `recipe lacks ${TIMEOUT}: ${line}`);
+        // Only the command counts: a flag that survives only in the trailing shell comment is not passed.
+        const command = line.split(" #")[0]!;
+        assert.ok(command.includes(PRELOAD), `recipe command lacks ${PRELOAD}: ${line}`);
+        assert.ok(command.includes(TIMEOUT), `recipe command lacks ${TIMEOUT}: ${line}`);
       }
     });
   }
