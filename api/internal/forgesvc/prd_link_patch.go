@@ -62,7 +62,9 @@ func prdPatchSentinel() prdPatchKey {
 // that moved the file has merged (PRD #72 M5). One call visits at most
 // PRDLinkPatchBatch candidates of the repo's current rotation (see PRDLinkPatchBatch).
 //
-// Only an enumeration failure (or context cancellation) is returned; a per-candidate
+// Only an enumeration failure, or a context cancellation observed before a row is
+// attempted, is returned (a context that expires during the page's last row ends the
+// pass normally, its position already past that row); a per-candidate
 // failure is logged and skipped, so one bad issue cannot stall the repo. Same shape as
 // SyncFiledIssueCloses, which is the closest analogue — a small purpose-built
 // edge-consuming pass — rather than mr_watch.go, which carries a state machine

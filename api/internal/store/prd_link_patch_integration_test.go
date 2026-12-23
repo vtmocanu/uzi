@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -269,17 +270,7 @@ func TestPRDLinkPatchCandidatesKeysetLiveDB(t *testing.T) {
 		}
 		return out
 	}
-	eq := func(got, want []uuid.UUID) bool {
-		if len(got) != len(want) {
-			return false
-		}
-		for i := range got {
-			if got[i] != want[i] {
-				return false
-			}
-		}
-		return true
-	}
+	eq := func(got, want []uuid.UUID) bool { return slices.Equal(got, want) }
 
 	// High-water: repo A's newest eligible row, ignoring repo B's newer one.
 	hw, err := q.GetPRDLinkPatchHighWater(ctx, repoA)

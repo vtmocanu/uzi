@@ -544,7 +544,8 @@ func (e *Engine) finishImport(ctx context.Context, r store.ListEnabledReposWithC
 
 // pruneStates drops per-repo state for repos no longer enabled (not in seen), so a
 // re-enable starts fresh (full reconcile) and no map grows without bound: the poller's
-// own states and the sync service's pipeline ref-cap state alike.
+// own states, the sync service's pipeline ref-cap state and its PRD-link patch
+// rotation state alike.
 func (e *Engine) pruneStates(seen map[uuid.UUID]struct{}) {
 	for id := range e.states {
 		if _, ok := seen[id]; !ok {

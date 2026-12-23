@@ -226,7 +226,8 @@ type Service struct {
 
 	// prdPatchRotation is SyncPRDLinkPatches' per-repo bounded-rotation state (see
 	// prdRotation). In-memory only: a restart or a fresh Service starts a new rotation
-	// from a fresh high-water read, so losing it costs one re-visit, never a patch.
+	// from a fresh high-water read, so losing it can re-walk rows the interrupted
+	// rotation already visited, but never skips a pending row.
 	prdPatchMu       sync.Mutex
 	prdPatchRotation map[uuid.UUID]prdRotation
 
