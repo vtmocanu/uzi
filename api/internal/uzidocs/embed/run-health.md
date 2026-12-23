@@ -357,6 +357,15 @@ The rollout leaves these limits:
   still hand such a claim to an older worker, which can set the checkpoint
   aside if `main` advanced. That remains a rollout gap.
 
+### Claude implementation at the time limit
+
+If the guarded command lane did not settle when a Claude run hits its time
+limit during implementation, the worker attempts the wall park without
+capturing the work. For an interlocked run with an earlier completion
+attempt, it attempts the completion hold instead, also without capture. If
+the API refuses the park (for example, because you extended in time), the
+run stops instead of running another turn.
+
 ### Wall time for owner plan revisions
 
 Claude and Codex suspend the worker's local run wall for owner-requested

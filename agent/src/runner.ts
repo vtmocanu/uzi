@@ -12462,7 +12462,7 @@ export class RunRunner {
       // the finally preserves HOME and clone. Every completionHeld result reaches here via
       // executeClaim's finalize-boundary bypass, including an ambiguous hold delivery.
       if (result.completionHeld) {
-        this.retainUnsettledPlanningLane(flight, executor, result, runLog);
+        this.retainUnsettledWallStopLane(flight, executor, result, runLog);
         await executor.closeAndSettlePlanSummary?.();
         executor.killAgentTree?.();
         await closeBatcher().catch(() => undefined);
@@ -12501,7 +12501,7 @@ export class RunRunner {
       // an undeliverable park still arrives inside the boundary. Keyed on the executor's result so no
       // non-wall path can reach this branch.
       if (result.walled) {
-        this.retainUnsettledPlanningLane(flight, executor, result, runLog);
+        this.retainUnsettledWallStopLane(flight, executor, result, runLog);
         await executor.closeAndSettlePlanSummary?.();
         executor.killAgentTree?.();
         await closeBatcher().catch(() => undefined);
@@ -27214,7 +27214,7 @@ export class RunRunner {
    * inventory open (flight-local, never persisted) so the flight's own guarded-inventory settle and the
    * recovery-generation settle leave it for a later claim. A result without the flag changes nothing.
    */
-  private retainUnsettledPlanningLane(
+  private retainUnsettledWallStopLane(
     flight: RunFlight,
     executor: Executor,
     result: ExecutorResult,
