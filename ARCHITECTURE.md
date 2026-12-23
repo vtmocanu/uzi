@@ -1042,8 +1042,8 @@ stated safety, security or data-integrity constraints remain error defects,
 without coverage prefixes, requiring REVISE under existing defect rules,
 except for a self-improvement lead: its plan claim carries the server-set
 `lead_kind` (outside the candidate digest, attached only when it fits), and
-the brief judges `issue_body` coverage against the plan's chosen candidate
-only, so an unchosen candidate's omission, its constraint wording included, is
+the brief judges `issue_body` coverage against the plan's chosen candidate,
+or its one justified unlisted improvement (#5255), only, so an unchosen candidate's omission, its constraint wording included, is
 not a defect, while violating an applicable safety, security or
 data-integrity constraint in code the plan touches, or omitting its required
 safeguard, stays an error requiring REVISE

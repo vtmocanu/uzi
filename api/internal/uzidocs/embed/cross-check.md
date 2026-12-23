@@ -484,7 +484,8 @@ or its qualifying unlisted improvement, instead (#5168).
   worker on an older API receives no field and uses the ordinary brief. In
   each of those cases, and when a claim is too large to carry the field, a
   plan proposing a justified unlisted improvement (#5255) is still judged
-  against the whole list; the lead's paragraph says so.
+  against the whole list; the lead's paragraph warns that an older or
+  oversized checker may do so.
 - **Known limits, not fixed here.** The code-stage checker brief (see
   [Code cross-check](#code-cross-check)) can still raise unchosen candidates on
   a self-improvement code check. An unchosen candidate's explicit placement
@@ -503,7 +504,9 @@ or its qualifying unlisted improvement, instead (#5168).
 Like the rest of this section this is a prompt contract: the rule instructs the
 checker, and no parser enforces it or rewrites verdicts. Tests pin the brief
 text; they do not show how a live model applies it. See the
-[dated ADR amendment](../adr/2149-cross-check.md#amendment-2026-12-17--5168-self-improvement-candidate-lists-in-the-plan-checker-brief).
+[dated ADR amendment](../adr/2149-cross-check.md#amendment-2026-12-17--5168-self-improvement-candidate-lists-in-the-plan-checker-brief)
+and, for the justified unlisted improvement, its
+[#5255 amendment](../adr/2149-cross-check.md#amendment-2026-12-23--5255-a-justified-unlisted-improvement-in-self-improvement-plans).
 
 ### Issue comments
 
