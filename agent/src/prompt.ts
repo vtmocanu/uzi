@@ -2862,12 +2862,13 @@ export interface SelfImprovePlanPromptInput {
    *  (a repo-agnostic directive for an arbitrary target repository). */
   selfImproveDogfood?: boolean;
   /** Issue #5268: the run-start environment facts, rendered by buildEnvironmentFactsBlock right after the
-   *  dependencies note, as buildPlanPrompt does. Only the Codex lead passes it; absent, or a block-less
-   *  facts object ⇒ nothing is added, so the Claude lead's prompt is byte-identical. */
+   *  dependencies note, as buildPlanPrompt does. The Codex lead passes it; the Claude lead does not. Absent,
+   *  or a block-less facts object ⇒ nothing is added. */
   environmentFacts?: EnvFacts;
   /** Issue #5268: the run's snapshotted MR review comments, rendered by buildReviewCommentsContext right
-   *  after the recommendations fence and before the in-flight block. Only the Codex lead passes it; absent,
-   *  null or an empty snapshot ⇒ nothing is added, so the Claude lead's prompt is byte-identical. */
+   *  after the recommendations fence and before the in-flight block. The Codex lead passes it; the Claude
+   *  lead does not. Absent, null, or a version-2 snapshot with no comments and no withheld counts ⇒ nothing
+   *  is added; a legacy snapshot or withheld counts add buildReviewCommentsContext's fixed notes. */
   reviewComments?: ReviewCommentsSnapshot | null;
 }
 

@@ -9757,6 +9757,9 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
       assert.equal(opens.length, 1, "one recommendations fence open line");
       assert.equal(si5268Count(text, `\n</untrusted_recommendations_${opens[0]![1]}>\n`), 1, "one recommendations fence close line");
       assert.equal(si5268Count(text, SI5268_ROSTER), 1, "the roster line appears exactly once");
+      // Any roster line, in any of delegatesLine's forms: the self-improvement prompt adds none of its own.
+      assert.equal(si5268Count(text, "Available subagents to delegate to") + si5268Count(text, "No subagents are available"), 1,
+        "exactly one roster line of any form");
       for (const gone of ["issue_context_", TITLE_CANARY, SI5268_GENERIC_PLAN]) {
         assert.equal(si5268Count(text, gone), 0, `${JSON.stringify(gone)} is absent`);
       }
@@ -9792,8 +9795,14 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
       si5268AssertCanaries(renderB, spansB);
       const recB = spansB.untrusted_recommendations!;
       const mrB = spansB.open_self_improve_mrs!;
-      assert.notEqual(recB.nonce, nonceA.rec, "the recommendations nonce is fresh per render");
-      assert.notEqual(mrB.nonce, nonceA.mr, "the open-MR nonce is fresh per render");
+      // Nonce reuse across the tested renders, and within one render, is detected for every fence.
+      for (const name of SI5268_FENCES) {
+        assert.notEqual(spansB[name]!.nonce, spansA[name]!.nonce, `the ${name} nonce is fresh per render`);
+      }
+      for (const spans of [spansA, spansB]) {
+        assert.equal(new Set(SI5268_FENCES.map((name) => spans[name]!.nonce)).size, SI5268_FENCES.length,
+          "each fence in a render carries its own nonce");
+      }
       // A's closing tags are DATA inside B's fences, together with the imperative that follows them.
       assert.equal(recB.inner, payload, "the whole payload, A's closer and the imperative included, is inside B's recommendations fence");
       assert.equal(mrB.inner, `- ${SI5268_CANARIES.open_self_improve_mrs} proposes a poller fix\n- ${hostileMr}`, "the hostile entry is inside B's open-MR fence");
