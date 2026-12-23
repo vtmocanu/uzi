@@ -483,6 +483,30 @@ describe("MessageBatcher emitNumbered / flushJoined (#5263)", () => {
     await tick();
   });
 
+  it("(d2) one wait spans earlier acknowledged prefixes of the same send until the target's own prefix is acknowledged", async (t) => {
+    const timers = captureTimers(t);
+    const d = deferredClient();
+    const b = mk(d.client);
+    b.emit(text("m1"));
+    b.emit(text("x".repeat(600 * 1024))); // forces separate prefixes
+    const seq = b.emitNumbered(text("warning"))!;
+    timers.fire(b);
+    const joined = track(b.flushJoined(seq));
+    await tick();
+    d.calls[0]!.ok();
+    await tick();
+    assert.equal(joined.done, false, "an earlier prefix's ack does not end the wait");
+    assert.ok(d.calls.length >= 2, "the send moved on to the next prefix");
+    d.calls[1]!.ok();
+    await tick();
+    const last = d.calls[d.calls.length - 1]!;
+    assert.ok(last.msgs.some((m) => m.seq === seq), "the target's prefix is now posting");
+    assert.equal(joined.done, false, "still waiting while the target's prefix is unacknowledged");
+    last.ok();
+    await tick();
+    assert.equal(joined.done, true);
+  });
+
   it("(e2) a held spill send with the target still buffered behind it, after rearm(), is not joined", async (t) => {
     const timers = captureTimers(t);
     const d = deferredClient();
