@@ -409,7 +409,7 @@ describe("worker template Dockerfiles keep guardrail layers", () => {
       assert.match(text, /apk add[^\n]*\bdocker-cli\b/, `${name}/Dockerfile must apk add docker-cli`);
       assert.match(text, /apk add[^\n]*\bacl\b/, `${name}/Dockerfile must apk add acl (#4486)`);
       assert.ok(text.includes("test -x /usr/bin/getfacl"), `${name}/Dockerfile must assert /usr/bin/getfacl is executable (#4486)`);
-      // uuidgen (#5272): changelog.d/README.md names fragments with it; busybox has no applet.
+      // uuidgen (#5272): the changelog fragment guide names fragments with it; busybox has no applet.
       assert.match(text, /apk add[^\n]*\buuidgen\b/, `${name}/Dockerfile must apk add uuidgen (#5272)`);
       assert.ok(
         text.includes("uuidgen --random | grep -E -q"),
