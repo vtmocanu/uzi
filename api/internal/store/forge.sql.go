@@ -2140,7 +2140,8 @@ type ListPRDLinkPatchCandidatesRow struct {
 // MR), so a plain oldest-first LIMIT would let the first @lim stuck rows starve every
 // newer one. The caller pages with (created_at, id) > (@after_*) and bounds one
 // rotation with (created_at, id) <= (@hw_*), the key GetPRDLinkPatchHighWater read when
-// the rotation began, so rows arriving mid-rotation wait for the next rotation.
+// the rotation began, so rows whose key is above that bound (runs created after the
+// read) wait for the next rotation.
 func (q *Queries) ListPRDLinkPatchCandidates(ctx context.Context, arg ListPRDLinkPatchCandidatesParams) ([]ListPRDLinkPatchCandidatesRow, error) {
 	rows, err := q.db.Query(ctx, listPRDLinkPatchCandidates,
 		arg.RepoID,

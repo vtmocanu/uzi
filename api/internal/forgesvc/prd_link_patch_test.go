@@ -36,11 +36,14 @@ const (
 	fixLive = "Implements " + fixOldPath + " end to end. (edited)"
 )
 
-var fixCreatedAt = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+var (
+	fixCreatedAt   = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	fixCandidateID = uuid.MustParse("00000000-0000-4000-8000-0000000000f1")
+)
 
 func fixCandidate() store.ListPRDLinkPatchCandidatesRow {
 	return store.ListPRDLinkPatchCandidatesRow{
-		ID:               uuid.New(),
+		ID:               fixCandidateID,
 		CreatedAt:        pgtype.Timestamptz{Time: fixCreatedAt, Valid: true},
 		IssueIid:         pgtype.Int8{Int64: fixIssueIID, Valid: true},
 		MrIid:            pgtype.Int8{Int64: fixMRIID, Valid: true},
@@ -425,6 +428,7 @@ func (r *prdRig) add(state string) store.ListPRDLinkPatchCandidatesRow {
 	r.t.Helper()
 	i := len(r.rows)
 	c := fixCandidate()
+	c.ID = uuid.UUID{0, 0, 0, 0, 0, 0, 0x40, 0, 0x80, 0, 0, 0, 0x10, 0, byte(i >> 8), byte(i)} // fixed, unique per row
 	c.CreatedAt = pgtype.Timestamptz{Time: fixCreatedAt.Add(time.Duration(i) * time.Minute), Valid: true}
 	c.IssueIid = pgtype.Int8{Int64: prdIssueIID(i), Valid: true}
 	c.MrIid = pgtype.Int8{Int64: prdMRIID(i), Valid: true}
@@ -693,6 +697,48 @@ func TestPRDLinkPatchPageErrorKeepsTheCursor(t *testing.T) {
 	}
 	if after, _ := r.s.prdRotationFor(r.repo); after != before {
 		t.Fatalf("cursor moved on a page error: %+v -> %+v", before, after)
+	}
+}
+
+// A rotation is stored only once a page makes progress: on a fresh Service a page
+// error, or a cancellation before any attempt, must leave no rotation behind, and the
+// next pass re-reads the high-water (for this repo) instead of reusing a captured bound.
+func TestPRDLinkPatchFirstPageFailureLeavesNoRotation(t *testing.T) {
+	r := newPRDRig(t)
+	r.addN(25, forge.MRStateOpened)
+
+	r.st.prdCandidatesErr = errors.New("db down")
+	if err := r.pass(context.Background()); err == nil {
+		t.Fatal("a page error must be returned")
+	}
+	if r.hasRotation() {
+		t.Fatal("a failed first page must not store a rotation")
+	}
+	r.st.prdCandidatesErr = nil
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := r.pass(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if got := r.takeMRReads(); len(got) != 0 {
+		t.Fatalf("no row may be attempted under a cancelled context, got %v", got)
+	}
+	if r.hasRotation() {
+		t.Fatal("a cancellation before any attempt must not store a rotation")
+	}
+
+	r.mustPass()
+	if r.st.prdHWCalls != 3 {
+		t.Fatalf("each pass without a stored rotation reads the high-water; reads = %d, want 3", r.st.prdHWCalls)
+	}
+	for i, id := range r.st.prdHWArgs {
+		if id != r.repo {
+			t.Fatalf("high-water read %d for repo %v, want %v", i, id, r.repo)
+		}
+	}
+	if !r.hasRotation() {
+		t.Fatal("an overflowing page must store the rotation")
 	}
 }
 

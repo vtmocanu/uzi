@@ -430,6 +430,7 @@ type fakeStore struct {
 	prdSettleErr     error
 	prdHWErr         error
 	prdHWCalls       int
+	prdHWArgs        []uuid.UUID
 }
 
 func (s *fakeStore) UpsertIssue(_ context.Context, arg store.UpsertIssueParams) (store.Issue, error) {
@@ -662,8 +663,9 @@ func (s *fakeStore) ListPRDLinkPatchCandidates(_ context.Context, arg store.List
 
 // GetPRDLinkPatchHighWater returns the newest unsettled candidate key, or
 // pgx.ErrNoRows when none is pending.
-func (s *fakeStore) GetPRDLinkPatchHighWater(_ context.Context, _ uuid.UUID) (store.GetPRDLinkPatchHighWaterRow, error) {
+func (s *fakeStore) GetPRDLinkPatchHighWater(_ context.Context, repoID uuid.UUID) (store.GetPRDLinkPatchHighWaterRow, error) {
 	s.prdHWCalls++
+	s.prdHWArgs = append(s.prdHWArgs, repoID)
 	if s.prdHWErr != nil {
 		return store.GetPRDLinkPatchHighWaterRow{}, s.prdHWErr
 	}

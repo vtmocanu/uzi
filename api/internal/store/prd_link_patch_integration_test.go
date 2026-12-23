@@ -262,6 +262,14 @@ func TestPRDLinkPatchCandidatesKeysetLiveDB(t *testing.T) {
 	bNewer, bInside := uuid.New(), uuid.New()
 	mk(bNewer, repoB, 21, t3.Add(time.Minute))
 	mk(bInside, repoB, 12, t2)
+	// Repo A rows NEWER than `newest` that are not eligible: one already settled, one
+	// with no declared PRD path. The high-water must be the newest ELIGIBLE key, not
+	// the newest repo-A key, so dropping a non-repo eligibility predicate fails here.
+	aSettled, aNoPath := uuid.New(), uuid.New()
+	mk(aSettled, repoA, 15, t3.Add(30*time.Second))
+	mustExec(ctx, t, pool, `UPDATE runs SET prd_patch_settled_at = now() WHERE id = $1`, aSettled)
+	mk(aNoPath, repoA, 16, t3.Add(40*time.Second))
+	mustExec(ctx, t, pool, `UPDATE runs SET prd_done_path = NULL WHERE id = $1`, aNoPath)
 
 	ids := func(rows []store.ListPRDLinkPatchCandidatesRow) []uuid.UUID {
 		out := make([]uuid.UUID, 0, len(rows))
