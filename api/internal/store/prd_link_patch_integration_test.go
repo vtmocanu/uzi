@@ -1,6 +1,7 @@
 package store_test
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -250,8 +251,12 @@ func TestPRDLinkPatchCandidatesKeysetLiveDB(t *testing.T) {
 	// Distinct issue IIDs per row in repo A, so none supersedes another by accident.
 	// Rows 1 and 2 share created_at exactly; their ids are chosen so id order is known.
 	t0, t1, t2, t3 := base, base.Add(time.Minute), base.Add(2*time.Minute), base.Add(3*time.Minute)
-	idLow := uuid.MustParse("00000000-0000-4000-8000-000000000001")
-	idHigh := uuid.MustParse("00000000-0000-4000-8000-000000000002")
+	// Fresh ids each invocation (runs.id is a global primary key and the rows are not
+	// cleaned up), ordered bytewise so the expected id order is still known.
+	idLow, idHigh := uuid.New(), uuid.New()
+	if bytes.Compare(idLow[:], idHigh[:]) > 0 {
+		idLow, idHigh = idHigh, idLow
+	}
 	first, newest := uuid.New(), uuid.New()
 	mk(first, repoA, 11, t0)
 	mk(idHigh, repoA, 12, t1) // inserted before idLow so insertion order is not id order
