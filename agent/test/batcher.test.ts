@@ -530,6 +530,25 @@ describe("MessageBatcher emitNumbered / flushJoined (#5263)", () => {
     assert.equal(joined.done, true);
   });
 
+  it("(e3b) a permanent multi-message failure bisects outside the loop and ends the wait at that failure", async (t) => {
+    const timers = captureTimers(t);
+    const d = deferredClient();
+    const b = mk(d.client);
+    b.emit(text("m1"));
+    const seq = b.emitNumbered(text("m2"))!;
+    timers.fire(b);
+    const joined = track(b.flushJoined(seq));
+    await tick();
+    d.calls[0]!.fail(new RequestError("POST", "/x", 400, ""));
+    await tick();
+    assert.deepEqual(d.calls[1]!.msgs.map((m) => m.seq), [1], "the bisect probes [m1]");
+    assert.equal(joined.done, true, "the failure ended the wait while the bisect continues");
+    d.calls[1]!.ok();
+    await tick();
+    for (const c of d.calls.slice(2)) c.ok();
+    await tick();
+  });
+
   it("(e4) a new owner started inside the old owner's doFlush finally stays joined by close()", async (t) => {
     const d = deferredClient();
     const b = mk(d.client);

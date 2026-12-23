@@ -1371,13 +1371,14 @@ export class MessageBatcher {
    * Issue #5263: {@link flush}, then join an in-flight NETWORK send (typically the batch timer's) that is
    * carrying message `target` until `target` is acknowledged. Starts no send, retries nothing and forwards no
    * abort to the request. The wait is bounded by that send's POSTs up to the prefix holding `target`; it ends
-   * at the target's ack, at a POST failure after which the send stops (backs off, spills or trips), including
-   * one already being handled at entry, when the owning send ends, or on abort, reservation, close, spill or
-   * trip. A failure that doFlush retries at once in the same send (a 413 split, an oversize or permanent
-   * single-message marker, a bisect with progress, an optional-frame companion retry) keeps the wait, since
-   * `postingFailed` is reset when the next POST starts; each such POST is bounded by the client timeout. If the
-   * carrying send stops after a failure the caller may proceed before `target` is delivered (accepted: the
-   * existing backoff and spill own the retry).
+   * at the target's ack, at a POST failure (including one already being handled at entry), when the owning
+   * send ends, or on abort, reservation, close, spill or trip. Exception: a failure whose handleFailure arm
+   * returns without awaiting and lets doFlush's loop post again at once (a 413 split, an oversize or permanent
+   * single-message marker, an optional-frame companion retry) keeps the wait, because doFlush resets
+   * `postingFailed` when that next POST starts, before this waiter resumes (microtask order; pinned for the
+   * 413 split). A permanent multi-message failure bisects outside that loop, so it ends the wait at its first
+   * failure like any other. Each POST is bounded by the client timeout. When the wait ends on a failure the
+   * caller may proceed before `target` is delivered (accepted: the existing backoff, bisect and spill own it).
    */
   async flushJoined(target: number, signal?: AbortSignal): Promise<void> {
     await this.flush(signal);
