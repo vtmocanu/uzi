@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { setImmediate as barrier } from "node:timers/promises";
+import { setImmediate as delayTurn } from "node:timers/promises";
 
 import {
   isResponseBodyOverflow, isTerminalAckUnreadable, RequestError, StateReportUnappliedError, TerminalAckUnreadableError,
@@ -34,7 +34,7 @@ import {
   type TerminalRefusalCode,
   type UnjournaledTerminalOutcome,
 } from "../src/terminal-resolve.js";
-import { makeClaim, nullLogger, recordingLogger } from "./helpers.js";
+import { makeClaim, nullLogger, recordingLogger, waitForTestEvent } from "./helpers.js";
 
 const RUN = "0a1b2c3d-1111-4222-8333-444455556666";
 const OTHER_RUN = "9f8e7d6c-aaaa-4bbb-8ccc-ddddeeee0000";
@@ -54,13 +54,14 @@ type Line = { level: string; msg: string; [key: string]: unknown };
 
 function apiHarness(
   answer: (call: number, path: string, signal?: AbortSignal | null) => Response | Promise<Response>,
-  opts: { features?: string[]; retrySchedule?: number[]; httpTimeoutMs?: number } = {},
+  opts: { features?: string[]; retrySchedule?: number[]; httpTimeoutMs?: number; beforeRecord?: () => Promise<void> } = {},
 ) {
   const wires: Wire[] = [];
   const { logger, lines } = recordingLogger();
   const client = new WorkerClient("http://ack.test", "join-token", "0.1.0-test", logger, {
     fetch: (async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
       const apiPath = new URL(String(input)).pathname;
+      if (opts.beforeRecord) await opts.beforeRecord(); // issue #5247: lets a test delay the first fetch before it is recorded
       wires.push({ path: apiPath, body: init?.body === undefined ? null : JSON.parse(String(init.body)) as Record<string, unknown> });
       return answer(wires.length, apiPath, init?.signal);
     }) as typeof fetch,
@@ -70,6 +71,48 @@ function apiHarness(
   });
   client.protocolFeatures = opts.features ?? ["claim_generation_fence", "terminal_fence"];
   return { client, wires, logger, lines: lines as Line[] };
+}
+
+type FirstWireOutcome =
+  | { kind: "wire" }
+  | { kind: "settled"; value?: unknown; error?: unknown }
+  | { kind: "timeout" };
+
+/** Issue #5247: an event-driven bounded wait for the first send to reach the wire. Every arm resolves to a tagged
+ *  sentinel, so nothing rejects unhandled and a call that settles early or a timeout fails with a named assertion. */
+async function awaitFirstWire(signal: Promise<void>, call: Promise<unknown>, ms: number, label: string): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  let outcome: FirstWireOutcome;
+  try {
+    outcome = await Promise.race([
+      signal.then((): FirstWireOutcome => ({ kind: "wire" }), (error: unknown): FirstWireOutcome => ({ kind: "settled", error })),
+      call.then((value): FirstWireOutcome => ({ kind: "settled", value }), (error: unknown): FirstWireOutcome => ({ kind: "settled", error })),
+      new Promise<FirstWireOutcome>((resolve) => { timer = setTimeout(() => resolve({ kind: "timeout" }), ms); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (outcome.kind === "wire") return;
+  if (outcome.kind === "timeout") {
+    throw new assert.AssertionError({ message: `${label}: first send not on the wire within ${ms} ms` });
+  }
+  const what = outcome.error !== undefined
+    ? (outcome.error instanceof Error ? `${outcome.error.name}: ${outcome.error.message}` : String(outcome.error))
+    : JSON.stringify(outcome.value);
+  throw new assert.AssertionError({ message: `${label}: the call settled before the first send was on the wire: ${what}` });
+}
+
+/** Bounded join that never throws: waits for `p` to settle (either way) for at most `ms`. */
+async function settleWithin(p: Promise<unknown>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      p.then(() => undefined, () => undefined),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const completedReport = { status: "completed", claim_generation: GEN } as StateRequest;
@@ -449,19 +492,66 @@ describe("issue #5162: postTerminalState on the reserve-exhausted path", () => {
     const outbox = await disabledOutbox();
     let release!: (response: Response) => void;
     const held = new Promise<Response>((resolve) => { release = resolve; });
-    const h = apiHarness((call) => call === 1 ? held : Response.json(confirming("failed")));
+    // Issue #5247: wait for the first wire by event, not by a fixed turn count; the first fetch is deliberately slowed.
+    let markFirstWire!: () => void;
+    const firstWireSeen = new Promise<void>((resolve) => { markFirstWire = resolve; });
+    let fetches = 0;
+    const beforeRecord = async (): Promise<void> => {
+      if (++fetches === 1) for (let i = 0; i < 600; i++) await delayTurn();
+    };
+    const h = apiHarness((call) => {
+      if (call === 1) { markFirstWire(); return held; }
+      return Response.json(confirming("failed"));
+    }, { beforeRecord });
     const deps = depsOf(outbox, h);
     const first = post(deps, h, completedReport);
-    for (let i = 0; i < 500 && h.wires.length < 1; i++) await barrier();
-    assert.equal(h.wires.length, 1, "the first send is on the wire and its answer is held");
-    assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), true);
-    assert.deepEqual(await post(deps, h, failedReport), { kind: "outstanding" });
-    assert.equal(h.wires.length, 1, "no wire for the competing outcome");
-    assert.equal(h.lines.filter((l) => l.msg === OUTSTANDING_MSG).length, 1);
-    release(Response.json(confirming()));
-    assert.deepEqual(await first, { kind: "handled", disposition: "applied" });
-    assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), false, "the applied holder releases the selection");
-    assert.deepEqual((await post(deps, h, failedReport)).kind, "handled");
+    try {
+      await awaitFirstWire(firstWireSeen, first, 10_000, "first send");
+      assert.equal(h.wires.length, 1, "the first send is on the wire and its answer is held");
+      assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), true);
+      assert.deepEqual(await post(deps, h, failedReport), { kind: "outstanding" });
+      assert.equal(h.wires.length, 1, "no wire for the competing outcome");
+      assert.equal(h.lines.filter((l) => l.msg === OUTSTANDING_MSG).length, 1);
+      release(Response.json(confirming()));
+      assert.deepEqual(await first, { kind: "handled", disposition: "applied" });
+      assert.equal(outbox.hasUnjournaledSelection(RUN, GEN), false, "the applied holder releases the selection");
+      assert.deepEqual((await post(deps, h, failedReport)).kind, "handled");
+    } finally {
+      release(Response.json(confirming()));
+      await settleWithin(first, 5_000);
+    }
+  });
+
+  it("control: a first send that never reaches the wire fails the bounded wait with zero wires and a bounded join", async () => {
+    const outbox = await disabledOutbox();
+    const firstWireSeen = new Promise<void>(() => {});
+    let markFetchEntered!: () => void;
+    const fetchEntered = new Promise<void>((resolve) => { markFetchEntered = resolve; });
+    const h = apiHarness(() => Response.json(confirming()), {
+      beforeRecord: () => { markFetchEntered(); return new Promise<void>(() => {}); },
+    });
+    const deps = depsOf(outbox, h);
+    const first = post(deps, h, completedReport);
+    first.catch(() => undefined); // observed below; never left as an unhandled rejection while we wait for fetch entry
+    // The mock fetch must actually be entered (and stalled before recording) before the 50 ms bound starts, so the
+    // control cannot pass on post()'s own pre-fetch work.
+    await waitForTestEvent(fetchEntered, "zero-wire control: mock fetch entered", 10_000);
+    await assert.rejects(awaitFirstWire(firstWireSeen, first, 50, "first send"), { message: "first send: first send not on the wire within 50 ms" });
+    assert.equal(h.wires.length, 0);
+    // `first` stays pending by design (its fetch never records); the join is bounded and never throws.
+    await settleWithin(first, 50);
+  });
+
+  it("control: a call that settles before the first-wire signal fails the bounded wait naming the result", async () => {
+    const outbox = await disabledOutbox();
+    const firstWireSeen = new Promise<void>(() => {});
+    const h = apiHarness(() => Response.json(confirming()));
+    const deps = depsOf(outbox, h);
+    const first = post(deps, h, completedReport);
+    await assert.rejects(
+      awaitFirstWire(firstWireSeen, first, 10_000, "first send"),
+      (err: unknown) => err instanceof assert.AssertionError && err.message.includes('{"kind":"handled","disposition":"applied"}'),
+    );
   });
 
   it("a pending policy outcome defers the call as winner_unavailable with no wire and no selection", async () => {
