@@ -15,11 +15,11 @@ task lint:agent        # lint slot alone (oxlint; NOT ratcheted)
 task deadcode:agent    # dead-code slot alone (knip)
 task test:agent        # node --test via tsx
 task typecheck:agent
-cd agent && env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null node --import tsx --test --test-timeout=120000 test/worker.test.ts   # single file — no Task target
+cd agent && env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null node --import tsx --import ./test/setup/hermetic-proc.ts --test --test-timeout=120000 test/worker.test.ts   # single file — no Task target
 ```
 
 - knip gates every rule at `error`, including the unused-export/type family (#597): a new unused export reddens `task deadcode:agent`. A missing knip loud-SKIPs (exit 0) locally, exits 2 in CI (`UZI_DEADCODE_AGENT_REQUIRED=1`).
-- Carry `--test-timeout=120000` on the single-file form; `agent/package.json`'s `test` script has it, and a single-file recipe that differs from the gate can return a different verdict. The flag does bind: a 3s body under `--test-timeout=1000` is cancelled.
+- Carry `--test-timeout=120000` and the `./test/setup/hermetic-proc.ts` preload on the single-file form; `test/run-unit-tests.ts` passes both to every file, and a single-file recipe that differs from the gate can return a different verdict. The flag does bind: a 3s body under `--test-timeout=1000` is cancelled.
 
 ## `--test-timeout`
 
