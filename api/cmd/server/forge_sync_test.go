@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/vtmocanu/uzi/api/internal/apitypes"
 	"github.com/vtmocanu/uzi/api/internal/forge"
@@ -140,6 +141,14 @@ func (s *wiringStore) ListBoardFreeMRStateWatchCandidates(context.Context, uuid.
 }
 func (s *wiringStore) ListPRDLinkPatchCandidates(context.Context, store.ListPRDLinkPatchCandidatesParams) ([]store.ListPRDLinkPatchCandidatesRow, error) {
 	return nil, s.siblingErr
+}
+func (s *wiringStore) GetPRDLinkPatchHighWater(context.Context, uuid.UUID) (store.GetPRDLinkPatchHighWaterRow, error) {
+	// Mirrors ListPRDLinkPatchCandidates' stub: a scripted sibling error surfaces from
+	// the pass's first store read (now the high-water read); otherwise nothing is pending.
+	if s.siblingErr != nil {
+		return store.GetPRDLinkPatchHighWaterRow{}, s.siblingErr
+	}
+	return store.GetPRDLinkPatchHighWaterRow{}, pgx.ErrNoRows
 }
 func (s *wiringStore) ListFiledIssueCloseEdges(context.Context, store.ListFiledIssueCloseEdgesParams) ([]store.ListFiledIssueCloseEdgesRow, error) {
 	return nil, s.siblingErr

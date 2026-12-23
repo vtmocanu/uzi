@@ -553,6 +553,7 @@ func (e *Engine) pruneStates(seen map[uuid.UUID]struct{}) {
 	}
 	if e.svc != nil {
 		e.svc.PrunePipelineCapState(seen)
+		e.svc.PrunePRDLinkRotation(seen)
 	}
 }
 

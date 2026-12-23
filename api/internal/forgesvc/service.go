@@ -164,6 +164,7 @@ type IssueStore interface {
 	// PRD-link patch (PRD #72 M5): the merged-MR edge over completed issue runs that
 	// declared a moved PRD path, and its settle (prd_link_patch.go).
 	ListPRDLinkPatchCandidates(ctx context.Context, arg store.ListPRDLinkPatchCandidatesParams) ([]store.ListPRDLinkPatchCandidatesRow, error)
+	GetPRDLinkPatchHighWater(ctx context.Context, repoID uuid.UUID) (store.GetPRDLinkPatchHighWaterRow, error)
 	SettlePRDLinkPatch(ctx context.Context, id uuid.UUID) (int64, error)
 }
 
@@ -222,6 +223,12 @@ type Service struct {
 	// authority: every cancel is re-verified from live forge data and fenced in the store.
 	activeTargetMu     sync.Mutex
 	activeTargetCursor map[uuid.UUID]uuid.UUID
+
+	// prdPatchRotation is SyncPRDLinkPatches' per-repo bounded-rotation state (see
+	// prdRotation). In-memory only: a restart or a fresh Service starts a new rotation
+	// from a fresh high-water read, so losing it costs one re-visit, never a patch.
+	prdPatchMu       sync.Mutex
+	prdPatchRotation map[uuid.UUID]prdRotation
 
 	// cappedRepos remembers which repos' pipeline watch dropped branches at the ref
 	// cap on their last sync, so SyncPipelines logs the transition into and out of
