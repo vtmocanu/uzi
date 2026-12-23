@@ -17,6 +17,7 @@ import { GUARDED_COMMAND_SERVER, GUARDED_COMMAND_TOOL } from "../src/claude-comm
 import { ASYNC_DEFERRAL_TOOLS, NESTED_AGENT_TOOL } from "../src/guardrails.js";
 import { CLAUDE_GUARDED_COMMAND_APPEND, CLAUDE_LONG_COMMAND_APPEND } from "../src/prompt.js";
 import { SecretSet } from "../src/redact.js";
+import { REASON_COMPLETION_BUDGET_EXHAUSTED } from "../src/completion-attempt.js";
 import { nonexistentWorktreeFactory, nullLogger } from "./helpers.js";
 
 // Issue #2471 M3: the SDK executor's guard wiring, driven through a fake SDK query.
@@ -1560,5 +1561,35 @@ describe("an implement-phase wall stop on an unsettled lane parks (#5220)", () =
       assert.equal(wallParks, 0);
       assert.equal(holds, 0);
     });
+  });
+
+  it("T8: a completion-budget hold on an unsettled lane keeps today's behaviour (not a wall stop)", async (t) => {
+    const BUDGET_REASON = REASON_COMPLETION_BUDGET_EXHAUSTED;
+    const pause = pauseTurn(t, { thrown: [] }, "now");
+    const sp = spies();
+    let wallParks = 0;
+    let pausePark = 0;
+    let reports = 0;
+    const { queryFn, seen } = fakeTurns([planTurn(), pause.turn, finite()]);
+    const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(makeCtx({
+      ...pause.ctx, capturedMemory: fakeCapture().capture, completionInterlock: true,
+      // The `now` pause aborts the implement turn after its join failed; the park is declined, so the run continues.
+      parkForPause: async () => { pausePark++; return false; },
+      parkForWall: async () => { wallParks++; return "parked"; },
+      // The first loop top is unremarkable; the one after the declined pause is flagged past its completion budget.
+      reportIteration: async () => (++reports >= 2 ? { budgetExhausted: true, completionAttempts: 1 } : undefined),
+      enterCompletionHold: async (reason, options) => { sp.holds.push({ reason, options: { ...options } }); return true; },
+    })).then((r) => ({ result: r }), (err: unknown) => ({ err }));
+    assert.equal(pausePark, 1, "the `now` pause was requested once and declined");
+    assert.equal(reports, 2, "the loop top ran again after the declined pause");
+    assert.equal(sp.holds.length, 1);
+    assert.equal(sp.holds[0]!.reason, BUDGET_REASON);
+    assert.deepEqual(sp.holds[0]!.options, { allowDegradedCapture: true }, "no laneUnsettled on a completion-budget hold");
+    assert.equal(wallParks, 0);
+    // The plan turn and the aborted implement turn only: the hold ends the loop before the next provider turn.
+    assert.equal(seen.length, 2);
+    // The result carries no laneUnsettled, so the run-end join failure still fails the run.
+    assert.ok("err" in outcome, "the run rejected");
+    assert.ok((outcome as { err: unknown }).err instanceof GuardedCommandUnconfirmedError, String((outcome as { err: unknown }).err));
   });
 });

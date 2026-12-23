@@ -3652,7 +3652,8 @@ export class SdkExecutor implements Executor {
       let laneUnsettledStop = false;
       const stopAtWall = async (reason = REASON_WALL): Promise<boolean> => {
         if (!ctx.completionInterlock || !(completionAttempted || history.priorAttempt)) return false;
-        const settlement = laneSettlement(state);
+        // Only a WALL stop takes the uncaptured route; a completion-budget hold keeps today's behaviour.
+        const settlement = reason === REASON_WALL ? laneSettlement(state) : {};
         if (settlement.laneUnsettled) laneUnsettledStop = true;
         if (await this.routeSummaryHold(ctx, reason, true, { allowDegradedCapture: true, ...settlement }))
           completionHeld = { reason };
