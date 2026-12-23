@@ -571,6 +571,34 @@ describe("MessageBatcher emitNumbered / flushJoined (#5263)", () => {
     await tick();
   });
 
+  it("(e5) a 413 during the join's usage drain stays observable: the held split retry is not joined", async (t) => {
+    const timers = captureTimers(t);
+    const d = deferredClient();
+    const b = mk(d.client);
+    let releaseDrain!: () => void;
+    const held = new Promise<void>((resolve) => { releaseDrain = resolve; });
+    t.mock.method(b.usage, "drain", () => held);
+    b.emit(text("m1"));
+    const seq = b.emitNumbered(text("m2"))!;
+    timers.fire(b);
+    assert.deepEqual(d.calls[0]!.msgs.map((m) => m.seq), [1, 2]);
+    const joined = track(b.flushJoined(seq));
+    await tick();
+    assert.equal(joined.done, false, "the join is still in its usage drain");
+    d.calls[0]!.fail(new RequestError("POST", "/x", 413, ""));
+    await tick();
+    assert.equal(d.calls.length, 2);
+    assert.deepEqual(d.calls[1]!.msgs.map((m) => m.seq), [1], "the send split-retries [m1], held unacknowledged");
+    releaseDrain();
+    await tick();
+    assert.equal(joined.done, true, "the send's first failure ended the join; it did not wait on the split retry");
+    assert.equal(d.calls.length, 2, "the join started no send");
+    d.calls[1]!.ok();
+    await tick();
+    for (const c of d.calls.slice(2)) c.ok();
+    await tick();
+  });
+
   it("(e4) a new owner started inside the old owner's doFlush finally stays joined by close()", async (t) => {
     const d = deferredClient();
     const b = mk(d.client);

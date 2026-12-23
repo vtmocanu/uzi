@@ -462,8 +462,10 @@ export class MessageBatcher {
   private inFlightAbort: AbortController | undefined;
   /** Issue #5263: which target the current {@link inFlight} send writes to. */
   private inFlightKind: "network" | "spill" | undefined;
-  /** Issue #5263: true once a POST of the current network send has failed (set at the top of doFlush's catch,
-   *  cleared when the next POST starts or a send starts). Lets {@link flushJoined} stop on a failure it entered after. */
+  /** Issue #5263: true from the current network send's first POST failure (set at the top of doFlush's catch)
+   *  until a new send starts (cleared only in flushMessages). Send-scoped, not per POST, so an in-send retry
+   *  never hides it: {@link flushJoined} stops on a failure of that send it entered after, even one whose retry
+   *  is still in flight. */
   private postingFailed = false;
   /** Issue #5263: {@link flushJoined} waiters, resolved by doFlush when their seq is acknowledged in a POST
    *  ("acked") or when a failure/the send's end makes the wait moot ("ended"). */
@@ -1370,8 +1372,8 @@ export class MessageBatcher {
   /**
    * Issue #5263: {@link flush}, then join an in-flight NETWORK send (typically the batch timer's) that is
    * carrying message `target`. Starts no send, retries nothing and forwards no abort to the request. One wait
-   * only: it ends at the target's acknowledgment, at the first POST failure of that send (including one already
-   * being handled at entry), when that send ends, or on abort; it is never re-attached, so an in-send retry
+   * only: it ends at the target's acknowledgment, at the first POST failure of that send (including one earlier
+   * in that send, before entry), when that send ends, or on abort; it is never re-attached, so an in-send retry
    * (a 413 split, a marker replacement, a companion retry, a bisect) or a later owner never extends it. Each
    * POST is bounded by the client timeout. When the wait ends on a failure the caller may proceed before
    * `target` is delivered (accepted: the existing backoff, bisect and spill own the retry).
@@ -1713,7 +1715,6 @@ export class MessageBatcher {
         const batch = this.takePrefix(true);
         if (batch.length === 0) break;
         this.postingBatch = batch;
-        this.postingFailed = false;
         try {
           await this.client.postMessages(
             this.runId,
