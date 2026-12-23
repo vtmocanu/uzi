@@ -573,22 +573,30 @@ func TestPRDLinkPatchRotationIsBoundedUnderArrivals(t *testing.T) {
 // If the high-water row settles mid-rotation the next page is short and the
 // rotation clears; the pass after that reads a fresh high-water.
 func TestPRDLinkPatchHighWaterRowSettlingMidRotationEndsTheRotation(t *testing.T) {
+	// 21 rows: pass 1 reads rows 0-19 and sees row 20 (the high-water) only as the
+	// overflow probe. Row 20 then settles out-of-band, so pass 2's page inside the
+	// rotation's range is EMPTY: the rotation must still end, with no MR read, and
+	// pass 3 must start a new rotation from a fresh high-water read.
 	r := newPRDRig(t)
-	r.addN(25, forge.MRStateOpened)
-	hw := r.rows[24]
+	r.addN(21, forge.MRStateOpened)
+	hw := r.rows[20]
 
 	r.mustPass()
 	if r.st.prdHWCalls != 1 {
 		t.Fatalf("pass 1 high-water reads = %d, want 1", r.st.prdHWCalls)
 	}
+	r.takeMRReads()
 	r.st.prdCandidates = slices.DeleteFunc(r.st.prdCandidates, func(c store.ListPRDLinkPatchCandidatesRow) bool { return c.ID == hw.ID })
 
 	r.mustPass()
 	if r.st.prdHWCalls != 1 {
 		t.Fatalf("pass 2 continues the rotation; high-water reads = %d, want 1", r.st.prdHWCalls)
 	}
+	if got := r.takeMRReads(); len(got) != 0 {
+		t.Fatalf("pass 2 page must be empty once the high-water row settled, MR reads = %v", got)
+	}
 	if r.hasRotation() {
-		t.Fatal("a short page must clear the rotation")
+		t.Fatal("an empty page must clear the rotation")
 	}
 
 	r.mustPass()
