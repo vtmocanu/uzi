@@ -928,10 +928,11 @@ interface RunDrive {
   tripReason?: string;
   /** Issue #4201: the first failure of a guarded lane quiesce, recorded independently of the
    *  first-wins carrier (tripCarrier drops it while a switch trip is already held). The in-place
-   *  switch needs it: a lane that did not settle is unproven quiescence. */
+   *  switch needs it: a lane that did not settle is unproven quiescence. Issue #5220: it is likewise kept
+   *  apart under a first wall trip, and the implement-loop wall sinks and stopIfLaneUnsettled read it. */
   laneSettlementFailure?: Error;
-  /** True while the guarded lane belongs to a planning turn, through its quiesce join. */
-  planningLaneTurn?: boolean;
+  /** True while the guarded lane belongs to a turn (planning or implement), through its quiesce join. */
+  laneTurnOpen?: boolean;
   /** Issue #4201: the shared SDK env object (also the guarded lane's cliEnv); an applied switch
    *  rewrites CLAUDE_CODE_OAUTH_TOKEN in place so the next spawn carries the new token. */
   credentialEnv?: { CLAUDE_CODE_OAUTH_TOKEN?: string };
@@ -1106,8 +1107,15 @@ interface DriveState {
   budget?: { asked: number };
   /** Issue #5155: set by phasePlanGate when the PLANNING phase stopped at the wall (a `walled` or
    *  `completionHeld` result). run()'s finally keeps such a result when the guarded lane's run-end join
-   *  fails, instead of replacing it with the join failure; no implement-loop result ever sets it. */
+   *  fails, instead of replacing it with the join failure; no implement-loop result ever sets it (an
+   *  implement-loop wall stop on an unsettled lane is kept through its own `laneUnsettled`, issue #5220). */
   planningStop?: boolean;
+}
+
+/** Issues #5155 and #5220: the wall sinks' settlement option. A guarded lane whose turn-end join failed asks the
+ *  park or hold sink to skip capture (`guarded_lane_unsettled`); a settled lane passes nothing. */
+function laneSettlement(state: RunDrive): { laneUnsettled?: true } {
+  return state.laneSettlementFailure ? { laneUnsettled: true } : {};
 }
 
 /** issue #3181: a reap whose joins outlived the maintenance budget: nothing was proven, so it is incomplete. */
@@ -1788,11 +1796,15 @@ export class SdkExecutor implements Executor {
         // Issue #5155: a PLANNING stop at the wall (parked, undeliverable or held) is already durable on the
         // server or retained by the runner; replacing it with this failure would send the flight to the
         // generic failure arm and strand the run. Keep the stop and tell the runner the lane did not settle
-        // (ExecutorResult.laneUnsettled). The try's own return carries this same object. Every other result,
-        // including each implement-loop `walled` or `completionHeld`, still rethrows below (issue #2471).
-        if (laneFailure !== undefined && drive.planningStop === true && summaryResult !== undefined &&
+        // (ExecutorResult.laneUnsettled). The try's own return carries this same object. Issue #5220: an
+        // implement-loop wall stop already taken without capture on a lane whose turn-end join failed (the
+        // result already carries laneUnsettled) is kept the same way. Every other result, including an
+        // implement-loop `walled` or `completionHeld` whose turn-end join settled, still rethrows below
+        // (issue #2471).
+        if (laneFailure !== undefined && (drive.planningStop === true || summaryResult?.laneUnsettled === true) &&
+            summaryResult !== undefined &&
             (summaryResult.walled !== undefined || summaryResult.completionHeld !== undefined)) {
-          this.log.warn("guarded command lane join failed after a planning stop; keeping the stop", { error: errMessage(laneFailure) });
+          this.log.warn("guarded command lane join failed after a wall stop; keeping the stop", { error: errMessage(laneFailure) });
           summaryResult.laneUnsettled = true;
         } else {
           if (laneFailure !== undefined && summaryResult !== undefined) rethrow(laneFailure);
@@ -2229,9 +2241,10 @@ export class SdkExecutor implements Executor {
           return captured;
         },
         tripTurn: (error) => {
-          // A poisoned lane will throw the same error at the turn's join. Preserve the planning
-          // wall so that join can record the failure and the wall sink can park without capture.
-          if (state.planningLaneTurn && state.tripReason === REASON_WALL &&
+          // A poisoned lane will throw the same error at the turn's join. Preserve a wall trip that
+          // came first (planning, #5155, and implement, #5220) so that join can record the failure
+          // and the wall sink can park without capture.
+          if (state.laneTurnOpen && state.tripReason === REASON_WALL &&
               error instanceof GuardedCommandUnconfirmedError) return;
           this.tripCarrier(state, error);
         },
@@ -3634,17 +3647,27 @@ export class SdkExecutor implements Executor {
       let walled: { reason: string } | undefined;
       // PRD #3252 D8: latched when implement-phase verification fails, before or after prompt release.
       let phaseSwitchHeld: NonNullable<ExecutorResult["phaseSwitchHeld"]> | undefined;
+      // Issue #5220: latched when a wall stop (park or hold, taken or refused) was requested without
+      // capture because the guarded lane's turn-end join failed; the result then carries laneUnsettled.
+      let laneUnsettledStop = false;
       const stopAtWall = async (reason = REASON_WALL): Promise<boolean> => {
         if (!ctx.completionInterlock || !(completionAttempted || history.priorAttempt)) return false;
-        if (await this.routeSummaryHold(ctx, reason, true, { allowDegradedCapture: true }))
+        // Only a WALL stop takes the uncaptured route; a completion-budget hold keeps today's behaviour.
+        const settlement = reason === REASON_WALL ? laneSettlement(state) : {};
+        if (settlement.laneUnsettled) laneUnsettledStop = true;
+        if (await this.routeSummaryHold(ctx, reason, true, { allowDegradedCapture: true, ...settlement }))
           completionHeld = { reason };
         else walled = { reason };
         return true;
       };
       const parkWall = async (at: { completedCount: number; total?: number }): Promise<WallParkOutcome | "stopped" | undefined> => {
-        const outcome = await this.parkForWall(ctx, at);
+        const settlement = laneSettlement(state);
+        const outcome = await this.parkForWall(ctx, { ...at, ...settlement });
         // A settled or undeliverable sink already owns the nonterminal stop, as in Codex.
-        if (outcome === "parked" || outcome === "undeliverable") return outcome;
+        if (outcome === "parked" || outcome === "undeliverable") {
+          if (settlement.laneUnsettled) laneUnsettledStop = true;
+          return outcome;
+        }
         if (ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
         if (outcome === "refused") {
           const refresh = ctx.takeWallParkRefresh?.();
@@ -3653,6 +3676,20 @@ export class SdkExecutor implements Executor {
 
         }
         return outcome;
+      };
+      // Issue #5220: a wall-park outcome that would let the run dispatch another provider turn (a refusal, or
+      // no seam wired) never does so on a guarded lane whose turn-end join failed: the lane refuses every
+      // command from here on. The precedence every other post-park check uses comes first. Unlike the
+      // planning sink, a newer `now` pause or pending credential switch is not re-raised: inside the implement
+      // turn catch it cannot be re-routed, and a capture-taking pause park on an unsettled lane is what this
+      // avoids. A no-op on a settled lane, so the legacy fall-throughs are unchanged.
+      const stopIfLaneUnsettled = (): void => {
+        if (!state.laneSettlementFailure) return;
+        this.throwIfTerminal(ctx);
+        if (ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
+        if (state.tripError) throw state.tripError;
+        throwIfDiskStop(ctx);
+        throw state.laneSettlementFailure;
       };
       // Hoisted: `turn` is declared INSIDE the loop, so the return below cannot see
       // it and the terminating turn's declaration would be discarded by `break`.
@@ -3847,7 +3884,11 @@ export class SdkExecutor implements Executor {
             // wall mode (else the next boundary re-routes here) and fall through to the turn; the
             // wall lifts from the next reportIteration's served total. "undefined" (no seam wired —
             // stub/test) also falls through, treating the wall as un-parkable (legacy behaviour).
-            if (outcome === "refused") ctx.clearWallMode?.();
+            // Issue #5220: neither falls through on a lane whose turn-end join failed.
+            if (outcome === "refused" || outcome === undefined) {
+              if (outcome === "refused") ctx.clearWallMode?.();
+              stopIfLaneUnsettled();
+            }
           } else if (await this.requestPause(ctx, at)) {
             pausedAt = at;
             break;
@@ -4212,7 +4253,11 @@ export class SdkExecutor implements Executor {
               return true;
             }
             if (outcome === "cancelled" || ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
-            if (outcome === "refused") ctx.clearWallMode?.();
+            // Issue #5220: a refused or unwired wall park restarts no turn on a lane whose join failed.
+            if (outcome === "refused" || outcome === undefined) {
+              if (outcome === "refused") ctx.clearWallMode?.();
+              stopIfLaneUnsettled();
+            }
           } else if (await this.requestPause(ctx, at)) {
             pausedAt = at;
             return true;
@@ -4500,6 +4545,9 @@ export class SdkExecutor implements Executor {
               this.clearTrip(state);
               throwIfDiskStop(ctx);
               this.settlePauseSignal(ctx, state);
+              // Issue #5220: the wall trip kept its first-wins carrier over a failed lane join, so clearTrip
+              // above does not raise it. The lane refuses every command: stop instead of re-driving.
+              stopIfLaneUnsettled();
               completionRework = reworkForTurn;
               prepareInPlaceRestart();
               continue;
@@ -5243,6 +5291,10 @@ export class SdkExecutor implements Executor {
       // pausedAt/completionHeld. NOT gated on isIssueRun (all six timed kinds park). OMITTED (not
       // undefined) on every normal completion so existing deepStrictEqual assertions hold.
       if (walled) result.walled = walled;
+      // Issue #5220: a wall stop requested without capture because the guarded lane's turn-end join failed.
+      // run()'s finally keeps such a result over the run-end join failure; the runner then records the lane
+      // as unsettled. OMITTED otherwise, like the siblings above.
+      if (laneUnsettledStop && (walled || completionHeld)) result.laneUnsettled = true;
       if (phaseSwitchHeld) result.phaseSwitchHeld = phaseSwitchHeld;
       if (iterationParked) result.iterationParked = iterationParked;
       // PRD #1247 M5b (data-integrity fix): forward the released-in-place disposition. Set only when a
@@ -5644,7 +5696,7 @@ export class SdkExecutor implements Executor {
     this.throwIfTerminal(ctx);
     if (ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
     throwIfDiskStop(ctx);
-    const settlement = state.laneSettlementFailure ? { laneUnsettled: true } : {};
+    const settlement = laneSettlement(state);
     const outcome = await this.parkForWall(ctx, { completedCount: 0, ...settlement });
     if (outcome === undefined) return "unwired";
     if (outcome === "parked" || outcome === "undeliverable") {
@@ -5899,7 +5951,7 @@ export class SdkExecutor implements Executor {
     try {
       armIdle();
       if (lane) {
-        state.planningLaneTurn = phase === "plan";
+        state.laneTurnOpen = true;
         // Issue #2471: capture the worker-memory context for this turn. A capture failure has
         // already tripped the turn with the runner's own stop (the carrier), and rethrows it.
         // Issue #4076: a ctx.signal already spent by a given-up credential switch stays aborted
@@ -6177,10 +6229,11 @@ export class SdkExecutor implements Executor {
           // trip and would otherwise lose this failure.
           state.laneSettlementFailure ??= failure;
           this.laneUnsettled = true;
-          // A planning wall still needs to reach its disposition sink. The sink skips capture.
-          if (phase !== "plan" || state.tripReason !== REASON_WALL) this.tripCarrier(state, failure);
+          // A wall trip that came first still needs to reach its disposition sink, in planning (#5155)
+          // and in the implement phase (#5220). The sink skips capture.
+          if (state.tripReason !== REASON_WALL) this.tripCarrier(state, failure);
         } finally {
-          state.planningLaneTurn = undefined;
+          state.laneTurnOpen = undefined;
         }
       }
     }

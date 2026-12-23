@@ -1144,8 +1144,10 @@ export interface ExecutorResult {
    *  (which CONTINUES the run). StubExecutor never sets it. */
   switchReleased?: boolean;
   /** Issue #5155: set together with `walled` or `completionHeld` when the run-end join of the guarded
-   *  command lane failed after a PLANNING stop. The stop is kept (the result is returned instead of the
-   *  join failure being rethrown) and the runner then treats the lane's commands as unsettled: it records
+   *  command lane failed after a PLANNING stop, or (issue #5220) when an implement-phase wall stop was
+   *  requested without capture because the lane's turn-end join had already failed. The stop is kept (the
+   *  result is returned instead of the join failure being rethrown) and the runner then treats the lane's
+   *  commands as unsettled: it records
    *  the settlement receipt as failed and keeps the guarded inventory open, so the retained clone and
    *  session are never declared quiescent on the strength of this flight. Claude only; Codex never sets it. */
   laneUnsettled?: boolean;
