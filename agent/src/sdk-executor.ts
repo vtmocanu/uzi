@@ -1801,8 +1801,8 @@ export class SdkExecutor implements Executor {
         // result already carries laneUnsettled) is kept the same way. Every other result, including an
         // implement-loop `walled` or `completionHeld` whose turn-end join settled, still rethrows below
         // (issue #2471).
-        if (laneFailure !== undefined && (drive.planningStop === true || summaryResult?.laneUnsettled === true) &&
-            summaryResult !== undefined &&
+        if (laneFailure !== undefined && summaryResult !== undefined &&
+            (drive.planningStop === true || summaryResult.laneUnsettled === true) &&
             (summaryResult.walled !== undefined || summaryResult.completionHeld !== undefined)) {
           this.log.warn("guarded command lane join failed after a wall stop; keeping the stop", { error: errMessage(laneFailure) });
           summaryResult.laneUnsettled = true;
@@ -4536,9 +4536,9 @@ export class SdkExecutor implements Executor {
               break;
             }
             if (outcome === "cancelled") throw new Error(REASON_CANCELLED);
-            // "refused" (extended in the window) / "undefined" (no seam wired — stub/test): the run
-            // CONTINUES. Clear any sticky wall mode and restart the turn; on the unwired stub path the
-            // fall-through below re-throws REASON_WALL, the legacy terminal, byte-identical to before.
+            // "refused" (extended in the window): the run CONTINUES. Clear any sticky wall mode and restart
+            // the turn. "undefined" (no seam wired — stub/test): the fall-through below re-throws
+            // REASON_WALL, the legacy terminal, but only on a settled lane (issue #5264).
             if (outcome === "refused") {
               ctx.clearWallMode?.();
               this.throwIfTerminal(ctx);
@@ -4552,6 +4552,9 @@ export class SdkExecutor implements Executor {
               prepareInPlaceRestart();
               continue;
             }
+            // Issue #5264: an unwired park on a lane whose turn-end join failed raises the recorded lane
+            // failure (under the usual stop precedence), not the wall error.
+            if (outcome === undefined) stopIfLaneUnsettled();
           }
           throw err;
         }

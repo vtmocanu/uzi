@@ -1460,6 +1460,35 @@ describe("an implement-phase wall stop on an unsettled lane parks (#5220)", () =
     assert.equal(seen.length, 2, "no provider turn on a lane that refuses every command");
   });
 
+  // Issue #5264: the turn catch's REASON_WALL arm with no parkForWall wired (outcome undefined).
+  it("T6b: an unwired timer wall (no parkForWall) raises the lane's first recorded failure", async (t) => {
+    const breaker: JoinBreaker = { thrown: [] };
+    const { queryFn, seen } = fakeTurns([planTurn(), breakThenHang(t, breaker), finite()]);
+    const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(makeCtx({
+      capturedMemory: fakeCapture().capture, config: WALL_TIMER,
+    })).then(() => undefined, (err: unknown) => err);
+    assert.ok(breaker.thrown.length >= 1, "the turn-end join failed");
+    assert.ok(outcome instanceof GuardedCommandUnconfirmedError, String(outcome));
+    assert.equal(outcome, breaker.thrown[0], "the FIRST recorded lane failure, not the wall error");
+    assert.equal(seen.length, 2, "no provider turn on a lane that refuses every command");
+  });
+
+  it("T6b control: an unwired timer wall on a settled lane still raises the wall error", async () => {
+    const { queryFn, seen } = fakeTurns([
+      planTurn(),
+      // eslint-disable-next-line require-yield
+      (signal) => (async function* () { await hang(signal); })(),
+      finite(),
+    ]);
+    const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(makeCtx({
+      capturedMemory: fakeCapture().capture, config: WALL_TIMER,
+    })).then(() => undefined, (err: unknown) => err);
+    assert.ok(outcome instanceof Error, String(outcome));
+    assert.ok(!(outcome instanceof GuardedCommandUnconfirmedError), String(outcome));
+    assert.equal(outcome.message, WALL_REASON);
+    assert.equal(seen.length, 2);
+  });
+
   describe("T5 controls: stops other than a first wall trip are unchanged", () => {
     it("(a) no prior trip: a completed turn whose join fails still rejects, with no wall park", async (t) => {
       let parks = 0;
