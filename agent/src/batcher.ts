@@ -467,6 +467,9 @@ export class MessageBatcher {
    *  never hides it: {@link flushJoined} stops on a failure of that send it entered after, even one whose retry
    *  is still in flight. */
   private postingFailed = false;
+  /** Issue #5263: bumped each time {@link flushMessages} starts a send, so {@link flushJoined} can tell the send it
+   *  selected from a later replacement. */
+  private sendGen = 0;
   /** Issue #5263: {@link flushJoined} waiters, resolved by doFlush when their seq is acknowledged in a POST
    *  ("acked") or when a failure/the send's end makes the wait moot ("ended"). */
   private readonly ackWaiters = new Set<{ seq: number; resolve: (r: "acked" | "ended") => void }>();
@@ -1376,12 +1379,15 @@ export class MessageBatcher {
    * in that send, before entry), when that send ends, or on abort; it is never re-attached, so an in-send retry
    * (a 413 split, a marker replacement, a companion retry, a bisect) or a later owner never extends it. Each
    * POST is bounded by the client timeout. When the wait ends on a failure the caller may proceed before
-   * `target` is delivered (accepted: the existing backoff, bisect and spill own the retry).
+   * `target` is delivered (accepted: the existing backoff, bisect and spill own the retry). The joinable send is
+   * the one in flight at entry or, when none was, the first one started during the usage drain; once that send
+   * has ended its replacement is never joined.
    */
   async flushJoined(target: number, signal?: AbortSignal): Promise<void> {
+    const joinable = this.flushing ? this.sendGen : this.sendGen + 1;
     await this.flush(signal);
-    if (!this.flushing || this.inFlightKind !== "network" || this.spilled || this.tripped || this.reservation ||
-        this.closed || this.postingFailed || signal?.aborted) return;
+    if (!this.flushing || this.sendGen !== joinable || this.inFlightKind !== "network" || this.spilled ||
+        this.tripped || this.reservation || this.closed || this.postingFailed || signal?.aborted) return;
     const carried = (this.postingBatch?.some((b) => b.msg.seq === target) ?? false) ||
       this.buffer.some((b) => b.msg.seq === target);
     if (!carried) return;
@@ -1457,6 +1463,7 @@ export class MessageBatcher {
     // Both targets share owned cancellation: an outbox write can queue behind
     // an independent drainer. Active writes still await their real settlement.
     this.postingFailed = false;
+    this.sendGen += 1;
     this.inFlightKind = this.spilled ? "spill" : "network";
     const mine = this.spilled ? this.doSpillFlush(abort.signal) : this.doFlush(abort.signal);
     this.inFlight = mine;

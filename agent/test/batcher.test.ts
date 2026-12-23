@@ -599,6 +599,69 @@ describe("MessageBatcher emitNumbered / flushJoined (#5263)", () => {
     await tick();
   });
 
+  it("(e6) a transient failure during the join's usage drain ends the send; its timer replacement is not joined", async (t) => {
+    const timers = captureTimers(t);
+    const d = deferredClient();
+    const b = mk(d.client);
+    let releaseDrain!: () => void;
+    const held = new Promise<void>((resolve) => { releaseDrain = resolve; });
+    t.mock.method(b.usage, "drain", () => held);
+    const seq = b.emitNumbered(text("w"))!;
+    timers.fire(b);
+    const joined = track(b.flushJoined(seq));
+    await tick();
+    assert.equal(joined.done, false, "the join is still in its usage drain");
+    d.calls[0]!.fail();
+    await tick();
+    timers.fire(b);
+    assert.equal(d.calls.length, 2);
+    assert.deepEqual(d.calls[1]!.msgs.map((m) => m.seq), [seq], "the backoff timer's replacement carries the warning, held");
+    releaseDrain();
+    await tick();
+    assert.equal(joined.done, true, "the selected send ended; the join did not attach to its replacement");
+    assert.equal(d.calls.length, 2, "the join started no send");
+    d.calls[1]!.ok();
+    await tick();
+  });
+
+  it("(e7) with no send at entry, the first send started during the drain is joined but its replacement is not", async (t) => {
+    const timers = captureTimers(t);
+    const d = deferredClient();
+    const b = mk(d.client);
+    let releaseDrain!: () => void;
+    let held = new Promise<void>((resolve) => { releaseDrain = resolve; });
+    t.mock.method(b.usage, "drain", () => held);
+    const seq = b.emitNumbered(text("w"))!;
+    const first = track(b.flushJoined(seq));
+    await tick();
+    timers.fire(b);
+    assert.equal(d.calls.length, 1, "the timer's send started during the drain");
+    releaseDrain();
+    await tick();
+    assert.equal(first.done, false, "the first send started during the drain is joined");
+    d.calls[0]!.ok();
+    await tick();
+    assert.equal(first.done, true);
+
+    const seq2 = b.emitNumbered(text("w2"))!;
+    held = new Promise<void>((resolve) => { releaseDrain = resolve; });
+    const second = track(b.flushJoined(seq2));
+    await tick();
+    timers.fire(b);
+    assert.equal(d.calls.length, 2);
+    d.calls[1]!.fail();
+    await tick();
+    timers.fire(b);
+    assert.equal(d.calls.length, 3);
+    assert.deepEqual(d.calls[2]!.msgs.map((m) => m.seq), [seq2], "the replacement carries the warning, held");
+    releaseDrain();
+    await tick();
+    assert.equal(second.done, true, "the first send in the drain ended; its replacement is not joined");
+    assert.equal(d.calls.length, 3, "the join started no send");
+    d.calls[2]!.ok();
+    await tick();
+  });
+
   it("(e4) a new owner started inside the old owner's doFlush finally stays joined by close()", async (t) => {
     const d = deferredClient();
     const b = mk(d.client);
