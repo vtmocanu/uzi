@@ -27207,7 +27207,8 @@ export class RunRunner {
 
   /**
    * Issue #5155: a planning-phase wall park or completion hold whose executor could not join its guarded
-   * command lane at run end (ExecutorResult.laneUnsettled). The stop itself stands (the park or hold sink
+   * command lane at run end, or (issue #5220) an implement-phase wall park or hold taken without capture
+   * because the lane's turn-end join failed (ExecutorResult.laneUnsettled). The stop itself stands (the park or hold sink
    * already reported or retained it), but the earlier settle confirmation no longer holds: record the
    * command settlement as failed, so the evidence receipt is not trusted, and keep the generation's guarded
    * inventory open (flight-local, never persisted) so the flight's own guarded-inventory settle and the
@@ -27222,7 +27223,7 @@ export class RunRunner {
     if (!result.laneUnsettled) return;
     this.observeCommandSettlement(executor, false);
     flight.keepGuardedInventoryOpen = true;
-    runLog.warn("guarded command lane did not settle after a planning stop; keeping the guarded inventory open", {
+    runLog.warn("guarded command lane did not settle after a wall stop; keeping the guarded inventory open", {
       run_id: flight.runId,
     });
   }
