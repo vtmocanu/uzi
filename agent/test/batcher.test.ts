@@ -1,6 +1,7 @@
 import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { MessageBatcher } from "../src/batcher.js";
+import { RequestError } from "../src/client.js";
 import { makeRedactor, makeTextRedactor } from "../src/redact.js";
 import { nullLogger, recordingLogger } from "./helpers.js";
 import type { WorkerClient } from "../src/client.js";
@@ -480,6 +481,81 @@ describe("MessageBatcher emitNumbered / flushJoined (#5263)", () => {
     assert.equal(d.calls.length, 1, "no network send was started");
     release();
     await tick();
+  });
+
+  it("(e2) a held spill send with the target still buffered behind it, after rearm(), is not joined", async (t) => {
+    const timers = captureTimers(t);
+    const d = deferredClient();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    let hold = false;
+    const { outbox } = fakeOutbox({ appendSegment: async () => { if (hold) await held; } });
+    const b = mk(d.client, spillOpts(outbox));
+    await intoSpill(b, timers, d);
+    hold = true;
+    b.emit(text("x".repeat(600 * 1024))); // its own spill segment, held in appendSegment
+    const seq = b.emitNumbered(text("w"))!; // stays buffered behind the held segment
+    timers.fire(b);
+    await tick();
+    b.rearm();
+    assert.equal(b.isSpilled(), false);
+    const joined = track(b.flushJoined(seq));
+    await tick();
+    assert.equal(joined.done, true, "the held spill send is not a network send and is not joined");
+    assert.equal(d.calls.length, 1, "no network send was started");
+    release();
+    await tick();
+  });
+
+  it("(e3) a 413 split retry inside the same send keeps the wait until the target's own prefix is acknowledged", async (t) => {
+    const timers = captureTimers(t);
+    const d = deferredClient();
+    const b = mk(d.client);
+    b.emit(text("m1"));
+    const seq = b.emitNumbered(text("m2"))!;
+    timers.fire(b);
+    assert.deepEqual(d.calls[0]!.msgs.map((m) => m.seq), [1, 2]);
+    const joined = track(b.flushJoined(seq));
+    await tick();
+    d.calls[0]!.fail(new RequestError("POST", "/x", 413, ""));
+    await tick();
+    assert.deepEqual(d.calls[1]!.msgs.map((m) => m.seq), [1], "the split retry posts [m1]");
+    assert.equal(joined.done, false, "still waiting after the split retry started");
+    d.calls[1]!.ok();
+    await tick();
+    assert.deepEqual(d.calls[2]!.msgs.map((m) => m.seq), [2]);
+    assert.equal(joined.done, false, "still waiting while [m2] is unacknowledged");
+    d.calls[2]!.ok();
+    await tick();
+    assert.equal(joined.done, true);
+  });
+
+  it("(e4) a new owner started inside the old owner's doFlush finally stays joined by close()", async (t) => {
+    const d = deferredClient();
+    const b = mk(d.client);
+    let syncArm = false;
+    t.mock.method(MessageBatcher.prototype as any, "scheduleFlush", function (this: MessageBatcher) {
+      if (!syncArm) return;
+      syncArm = false;
+      void (this as any).flushMessages(); // owner B starts before owner A's flushMessages finally runs
+    });
+    b.emit(text("m1"));
+    void b.flush();
+    await tick();
+    assert.equal(d.calls.length, 1);
+    syncArm = true;
+    d.calls[0]!.fail(); // A backs off; its doFlush finally re-arms, which starts B at once
+    await tick();
+    assert.equal(d.calls.length, 2, "owner B posted");
+    assert.ok((b as any).inFlight !== undefined, "owner B's send is still the tracked in-flight send");
+    const closing = track(b.close());
+    await tick();
+    assert.equal(closing.done, false, "close() joins owner B");
+    d.auto();
+    d.calls[1]!.ok();
+    await tick();
+    await tick();
+    assert.equal(closing.done, true);
   });
 
   it("(f) an idle spilled batcher runs the spill flush exactly as flush() does", async (t) => {

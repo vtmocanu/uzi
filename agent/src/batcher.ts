@@ -1371,9 +1371,13 @@ export class MessageBatcher {
    * Issue #5263: {@link flush}, then join an in-flight NETWORK send (typically the batch timer's) that is
    * carrying message `target` until `target` is acknowledged. Starts no send, retries nothing and forwards no
    * abort to the request. The wait is bounded by that send's POSTs up to the prefix holding `target`; it ends
-   * at the target's ack, at the first POST failure (including one already being handled at entry), when the
-   * send ends, or when `signal` aborts. If the carrying send fails the caller may proceed before `target` is
-   * delivered (accepted: the existing backoff and spill own the retry).
+   * at the target's ack, at a POST failure after which the send stops (backs off, spills or trips), including
+   * one already being handled at entry, when the owning send ends, or on abort, reservation, close, spill or
+   * trip. A failure that doFlush retries at once in the same send (a 413 split, an oversize or permanent
+   * single-message marker, a bisect with progress, an optional-frame companion retry) keeps the wait, since
+   * `postingFailed` is reset when the next POST starts; each such POST is bounded by the client timeout. If the
+   * carrying send stops after a failure the caller may proceed before `target` is delivered (accepted: the
+   * existing backoff and spill own the retry).
    */
   async flushJoined(target: number, signal?: AbortSignal): Promise<void> {
     await this.flush(signal);
