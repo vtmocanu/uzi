@@ -190,8 +190,8 @@ func (s *Service) PrunePRDLinkRotation(seen map[uuid.UUID]struct{}) {
 //
 // FORGE-WRITE FIRST, THEN SETTLE, the ordering mr_watch.go documents. A failed
 // settlement leaves the row eligible for a later visit, and a replay can write
-// again if the old path still matches the live description (only when the old path
-// no longer occurs in it does the re-run find zero matches, settle and log). A declared
+// again if the old path still matches the live description (only when no eligible
+// old-path occurrence remains does the re-run find zero replacements, settle and log). A declared
 // path that ends with the old path, e.g. prds/done/prds/x.md, no longer nests on a
 // replay: prdpath.ReplacePath leaves the old path alone where it is the tail of an
 // aligned occurrence of the declared path (#5270). Any other eligible match,
@@ -293,10 +293,11 @@ func (s *Service) patchOnePRDLink(ctx context.Context, forgeProjectID int64, ch 
 		desc, changed = out, changed+n
 	}
 	if changed == 0 {
-		// One terminal state covering three causes — already patched, a human edited
-		// it, or the link was already under prds/done/ — because the action is the
+		// One terminal state covering three causes — already patched (including a
+		// linked path that survives only as the protected tail of the declared path),
+		// a human edited it, or the link was already under prds/done/ — because the action is the
 		// same and distinguishing them would need evidence we do not have.
-		s.settlePRDLink(ctx, lg, c.ID, "PRD link patch: live description no longer contains the linked PRD path")
+		s.settlePRDLink(ctx, lg, c.ID, "PRD link patch: live description has no eligible occurrence of the linked PRD path")
 		return
 	}
 
