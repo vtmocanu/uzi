@@ -7793,9 +7793,9 @@ export class CodexExecutor implements Executor {
       // Issue #5276: a ci_fix lead plans from the same CI-fix prompt the Claude lead gets (both verdict
       // markers, the diagnosis instructions, the job logs inside their nonce'd untrusted fence), never the
       // generic issue prompt: ctx.issueDescription is not an issue body there, and the pipeline snapshot is
-      // the evidence. Same inputs as sdk-executor.ts's isCIFix branch; the subagent roster is not part of
-      // this prompt, buildRunRequest appends the roster line itself. A ci_fix ctx with no pipeline snapshot
-      // keeps the generic prompt below.
+      // the evidence. Same inputs as sdk-executor.ts's isCIFix branch, plus the run-start environment facts;
+      // the subagent roster is not part of this prompt, buildRunRequest appends the roster line itself. A
+      // ci_fix ctx with no pipeline snapshot keeps the generic prompt below.
       return buildCodexCIFixPlanPrompt({
         ref: ctx.pipeline.ref,
         branch: ctx.branch,
