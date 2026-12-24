@@ -572,6 +572,9 @@ Tracked as GitLab issue vtmocanu/uzi#46; PRD at `prds/done/46-run-judge-self-imp
   gate blocks it — but the plan it worked from must be inspectable. If a
   self-improvement MR is already open, it reuses/extends that MR so everything
   is tested together. [user 2026-07-12]
+- The self-improvement directive (pick one top thing, the standing rules, the
+  fenced recommendations) applies to the lead on both harnesses, Claude and
+  Codex. (AI-synced 2026-12-23, #5268)
 - A self-improvement run stopped at a human plan gate DMs its owner once on
   Slack; other self-improvement transitions stay silent. Delivery rules:
   `docs/slack.md`. (AI-synced 2026-12-17, #5170)

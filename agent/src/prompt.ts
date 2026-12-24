@@ -2861,6 +2861,16 @@ export interface SelfImprovePlanPromptInput {
    *  line and standing-rules block use the uzi-specific wording. Absent ⇒ generic
    *  (a repo-agnostic directive for an arbitrary target repository). */
   selfImproveDogfood?: boolean;
+  /** Issue #5268: the run-start environment facts, rendered by buildEnvironmentFactsBlock right after the
+   *  dependencies note, as buildPlanPrompt does. The Codex lead passes it; the Claude lead does not. Absent,
+   *  or a block-less facts object ⇒ nothing is added. */
+  environmentFacts?: EnvFacts;
+  /** Issue #5268: the run's snapshotted MR review comments, rendered by buildReviewCommentsContext right
+   *  after the recommendations fence and before the in-flight block. The Codex lead passes it; the Claude
+   *  lead does not. Absent, null, or a version-2 snapshot with no comments and no positive withheld counts ⇒
+   *  nothing is added; a legacy snapshot or positive withheld counts add buildReviewCommentsContext's fixed
+   *  notes. */
+  reviewComments?: ReviewCommentsSnapshot | null;
 }
 
 /** Lead-side statement of the justified-unlisted-improvement rule (#5255). Keep in parity with
@@ -2878,6 +2888,29 @@ export const SELF_IMPROVE_UNLISTED_DIRECTIVE = "Prefer a listed recommendation; 
 export function buildSelfImprovePlanPrompt(
   input: SelfImprovePlanPromptInput,
 ): string {
+  return selfImprovePlanCore(
+    input,
+    delegatesLine(input.subagentNames, input.subagentCanWrite),
+  );
+}
+
+/**
+ * Issue #5268: the same self-improvement plan prompt for the Codex lead. Codex's buildRunRequest
+ * (codex-executor.ts) appends the subagent roster line itself, so this variant omits it; everything else is the
+ * Claude prompt, plus the Codex-only `environmentFacts` and `reviewComments` blocks when supplied.
+ */
+export function buildCodexSelfImprovePlanPrompt(
+  input: Omit<SelfImprovePlanPromptInput, "subagentNames" | "subagentCanWrite">,
+): string {
+  return selfImprovePlanCore(input, undefined);
+}
+
+// The shared body of the two builders above. `roster` is the whole subagent roster line, or undefined when the
+// caller appends its own; the input type omits the roster fields so this body can only reach them through it.
+function selfImprovePlanCore(
+  input: Omit<SelfImprovePlanPromptInput, "subagentNames" | "subagentCanWrite">,
+  roster: string | undefined,
+): string {
   // Per-prompt random fence tag: the recommendations are worker-forgeable, so the
   // delimiter the attacker would need to close carries an unpredictable nonce —
   // defeating the </recommendations> breakout class (all whitespace/case variants),
@@ -2889,6 +2922,11 @@ export function buildSelfImprovePlanPrompt(
   // recommendations fence). Empty/absent injects nothing. Same helper as buildPlanPrompt.
   const memoryBlock = buildMemoryContext(input.memory ?? []);
   const runEnvBlock = buildRunEnvBlock(input.runEnv);
+  // Issue #5268: the Codex lead's MR review comments and run-start environment facts, each its own
+  // block ("" ⇒ nothing added, the Claude lead's prompt is unchanged). The review comments carry
+  // their own nonce fence and frame; the facts are uzi's own text, like buildPlanPrompt's.
+  const reviewBlock = buildReviewCommentsContext(input.reviewComments);
+  const envFactsBlock = buildEnvironmentFactsBlock(input.environmentFacts);
   const priorNote = priorWorkNote(input.priorWork, input.interruptedSnapshot);
   const baseNote = baseCommitNote(input.baseCommit, input.defaultBranchCommit);
   // PRD #1416 M1: name the published floor P beside the base-commit/branch facts, OUTSIDE
@@ -3004,14 +3042,15 @@ export function buildSelfImprovePlanPrompt(
     openTag,
     input.recommendations,
     closeTag,
+    ...(reviewBlock ? ["", reviewBlock] : []),
     ...(inflightBlock ? ["", inflightBlock] : []),
     ...(openMRsBlock ? ["", openMRsBlock] : []),
     ...(memoryBlock ? ["", memoryBlock] : []),
     ...(runEnvBlock ? ["", runEnvBlock] : []),
-    "",
-    delegatesLine(input.subagentNames, input.subagentCanWrite),
+    ...(roster !== undefined ? ["", roster] : []),
     "",
     depsProvisionPlanNote(),
+    ...(envFactsBlock ? ["", envFactsBlock] : []),
     // PRD #501 REC B: on an autopilot run only, add the no-human-in-the-loop note.
     // A self_improve run is always auto-approved, so this normally renders; a caller
     // that leaves autoApprove absent/false stays byte-identical to before.
