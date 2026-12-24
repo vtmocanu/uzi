@@ -91,7 +91,7 @@ import { type CodexErrorClassification, CodexTurnFailedError, formatCodexClassif
 import type { DockerWiring } from "../docker-wiring.js";
 import { PlanRejectedError, PlanRevisionReplacedError, SecretRemediationStoppedError, stampPrSummaryHead, type EmittedMessage, type Executor, type ExecutorResult, type UsableSavedRollout, type CodexSuspendedEpoch, type RunContext, type PlanRevisionOwnerWaitObserver, type WallParkOutcome, type WallParkRefresh } from "../executor.js";
 import type { PrSummaryClaim } from "../signals.js";
-import { CredentialSwitchSignal, PauseNowSignal, MAX_FOLLOW_UP_BATCH_RUNES, followUpRunes } from "../steering.js";
+import { CredentialSwitchSignal, PauseNowSignal, MAX_FOLLOW_UP_BATCH_RUNES, followUpRunes, type PauseMode } from "../steering.js";
 import { isRunSummaryKind, resolveRunKind } from "../run-kind.js";
 import {
   STALL_LIMIT,
@@ -139,7 +139,7 @@ import {
   type TurnStreamEnd,
 } from "../harness.js";
 import { RunTurnReducerImpl } from "../harness-reducer.js";
-import { buildCodexSelfImprovePlanPrompt, buildCodexCIFixPlanPrompt, buildRepoInstructionsContext, interruptedSnapshotNote, interruptedCallsNote, NON_CLOSING_REMINDER, COMPLETION_CONTRACT_GUIDANCE, CURRENT_EXECUTION_STATE_GUIDANCE, depsProvisionPlanNote, depsProvisionImplementNote, buildIssueContext, buildIssueCommentsContext, buildReviewCommentsContext, buildEnvironmentFactsBlock, buildLeadSystemPrompt, delegatesLine, REPO_SUBAGENT_UNTRUSTED_APPEND, REPO_SUBAGENT_PLANNING_APPEND, buildRevisePlanPrompt, buildAutomaticRevisionPrompt, renderPlanApprovalAdvice, milestoneStatusNote, PR_SUMMARY_GUIDANCE, publishedTipNote, dockerScratchResumeNote, renderFollowUpBatch, REVIEWED_RESUME_APPROVAL_GUIDANCE, selectPriorOwnerHistory, renderPriorOwnerHistory } from "../prompt.js";
+import { buildCodexSelfImprovePlanPrompt, buildCodexCIFixPlanPrompt, isNotCodePlan, buildRepoInstructionsContext, interruptedSnapshotNote, interruptedCallsNote, NON_CLOSING_REMINDER, COMPLETION_CONTRACT_GUIDANCE, CURRENT_EXECUTION_STATE_GUIDANCE, depsProvisionPlanNote, depsProvisionImplementNote, buildIssueContext, buildIssueCommentsContext, buildReviewCommentsContext, buildEnvironmentFactsBlock, buildLeadSystemPrompt, delegatesLine, REPO_SUBAGENT_UNTRUSTED_APPEND, REPO_SUBAGENT_PLANNING_APPEND, buildRevisePlanPrompt, buildAutomaticRevisionPrompt, renderPlanApprovalAdvice, milestoneStatusNote, PR_SUMMARY_GUIDANCE, publishedTipNote, dockerScratchResumeNote, renderFollowUpBatch, REVIEWED_RESUME_APPROVAL_GUIDANCE, selectPriorOwnerHistory, renderPriorOwnerHistory } from "../prompt.js";
 import { environmentFactsSummary, ProbeCleanupError, runEnvProbe, type EnvFacts, type EnvProbeSpawner } from "../env-probe.js";
 import { makeProgressObserver } from "../milestone-progress-observer.js";
 import { RUNNER_UID, WORKER_UID, uidSplitActive } from "../runner-uid.js";
@@ -2954,7 +2954,20 @@ export class CodexExecutor implements Executor {
       if (pauseNow.vaultLock.activeTurnTrip === trip) pauseNow.vaultLock.activeTurnTrip = undefined;
       wall.remainingMs -= Math.max(0, Date.now() - startedAt);
     }
-    // Steering can change during the join. Cancel wins over every pause or vault deferral.
+    const { pending, mode } = this.approvalSteering(ctx, pauseNow, wall);
+    // A wall mode observed without a signal/callback still needs one consumable generation.
+    if (mode === "wall" && pending !== REASON_PAUSE) pauseNow.interrupt();
+    // A spent wall/pending wall pause proceeds through approval persistence and the first running
+    // report. pendingInterruption then drops implementation into driveTurnWithWallPark.
+  }
+
+  /**
+   * Steering can change while an approved plan waits on the installer join or on an epoch
+   * replacement. Cancel wins over every pause or vault deferral. Throws the owner stop the approval
+   * boundary owes (cancel, pause-now, a latched vault lock); otherwise returns what it sampled, so
+   * the caller keeps its own wall-mode handling.
+   */
+  private approvalSteering(ctx: RunContext, pauseNow: CodexPauseNowState, wall: RunWall): { pending: string | undefined; mode: PauseMode | undefined } {
     if (ctx.cancelRequested?.() || this.pendingInterruption(ctx, pauseNow, wall) === REASON_CANCEL) throw new Error(REASON_CANCEL);
     const pending = this.pendingInterruption(ctx, pauseNow, wall);
     const mode = ctx.pauseModeRequested?.();
@@ -2962,10 +2975,7 @@ export class CodexExecutor implements Executor {
       throw new PauseNowSignal();
     }
     if (pauseNow.vaultLock.latched) throw new CodexCredentialDeferredError();
-    // A wall mode observed without a signal/callback still needs one consumable generation.
-    if (mode === "wall" && pending !== REASON_PAUSE) pauseNow.interrupt();
-    // A spent wall/pending wall pause proceeds through approval persistence and the first running
-    // report. pendingInterruption then drops implementation into driveTurnWithWallPark.
+    return { pending, mode };
   }
 
   private summaryLifecycleClosed = false;
@@ -4573,6 +4583,42 @@ export class CodexExecutor implements Executor {
         return epoch;
       });
 
+      // The approval-time epoch replacement, shared by the implement transition after an approved
+      // plan and by a not_code completion (completeNotCode). The CALLER holds capture ownership
+      // (withCaptureOwnership). It replaces the plan epoch with a fresh, locally constructed one
+      // for `threadId`; unlike recreateEpochAfterReap it never prepares an implementation thread.
+      // With `onlyAfterCapture` it leaves an epoch no capture drained alone and returns false.
+      const replaceApprovalEpoch = async (threadId: string | undefined, onlyAfterCapture = false): Promise<boolean> => {
+        const old = epoch!;
+        // Ordinary approval keeps plan advice alive during implementation. A
+        // changed-milestone capture already saved and drained this HOME.
+        if (beforeReapPersist) await beforeReapPersist;
+        const captured = reapedSinceLastPersist;
+        if (onlyAfterCapture && !captured) return false;
+        if (!captured) await old.persistSession();
+        else {
+          await old.dispose();
+          if (this.unverifiedEpochRegistries.size !== 0) {
+            throw new TrustedExecutionRefusal("prior Codex epoch cleanup unproven");
+          }
+        }
+        // Construct locally: credential/fileop setup is permitted, provider launch is not.
+        const fresh = await this.startProviderEpoch(ctx, shared, threadId, epochNamespace, ++epochIndex, { persistAfterLaunchOnly: true });
+        try {
+          if (!captured) await old.dispose();
+          if ([...this.unverifiedEpochRegistries].some(registry => registry !== fresh.registry))
+            throw new EpochCleanupUnprovenError(old.safety);
+        } catch (error) {
+          // Keep old safety and the primary failure; dispose tracks any unproved candidate.
+          await fresh.dispose().catch(() => undefined);
+          throw error;
+        }
+        epoch = fresh; this.safety = fresh.safety;
+        reapedSinceLastPersist = false;
+        beforeReapPersist = undefined;
+        return true;
+      };
+
       // Issue #1866 M2: measure the lead's command environment ONCE, through epoch 0's registered
       // command seam (the per-command private HOME/TMPDIR commandEffectSpec sets is what is
       // measured), before any turn: the plan turn, or the first implement turn of a pre-approved
@@ -4831,6 +4877,38 @@ export class CodexExecutor implements Executor {
       // claim's persisted selection (a pre-approved resume honours the verdict that skipped the
       // gate); the gate's approve verdict overwrites it below.
       let approvedSelection = seedAgentSelection(ctx.approvedSelection);
+      // A ci_fix run whose approved plan is a not_code verdict has no code to implement and no branch
+      // to push, as in SdkExecutor. The guard is the run kind alone, with no pipeline-snapshot
+      // requirement (SdkExecutor's isCIFix has one): the marker is the lead's own plan text.
+      const ciFixNotCode = (plan: string | undefined): boolean => ctx.kind === "ci_fix" && !!plan && isNotCodePlan(plan);
+      // Completes the run with the not_code verdict. `steer` throws the owner stop the caller's
+      // boundary owes (cancel, pause-now, a latched vault lock). Order matters:
+      //   1. settleInstall aborts the installer and joins it, so no wait runs out behind the install;
+      //   2. steer, because a stop can land during that join;
+      //   3. replace the epoch, but only when a capture drained it. Defensive: for ci_fix a
+      //      changed-milestone gate capture cannot reach an approve (the API has no checkpoint branch
+      //      for ci_fix, so the gate checkpoint throws TransientRecoveryError before awaiting_approval).
+      //      The replacement keeps the runner's finalize from meeting a poisoned registry if a capture
+      //      ever drained the epoch. It stays unlaunched: no implementation thread, no pending
+      //      phase transition, nothing persisted (persistAfterLaunchOnly);
+      //   4. steer again, because the replacement awaits credential release and epoch admission.
+      // Cleanup is the run's existing finally, as for a planning-turn early return.
+      const completeNotCode = async (threadId: string | undefined, steer: () => void): Promise<ExecutorResult> => {
+        await settleInstall();
+        steer();
+        await this.withCaptureOwnership(() => replaceApprovalEpoch(threadId, true));
+        steer();
+        ctx.emit({ kind: "status", agent: "worker", payload: { text: "diagnosis: not a code problem — completing with no fix" } });
+        this.log.info("ci_fix run: not_code verdict", { run_id: ctx.runId });
+        return { branch: ctx.branch, fixVerdict: "not_code" };
+      };
+      // A pre-approved claim (a resume after approval) opens no gate: its approved plan is the verdict.
+      // Cancel is the only stop it can owe here; pause and vault handling live at the implement-loop top.
+      if (preApproved && ciFixNotCode(ctx.approvedPlan)) {
+        return await completeNotCode(lastSessionId, () => {
+          if (ctx.cancelRequested?.() || lifecycleSignal.aborted) throw new Error(REASON_CANCEL);
+        });
+      }
       if (!preApproved && ctx.gatePlan) {
         // The PLAN turn(s) run under PLAN-phase grants: the broker denies every file write
         // (write_denied_in_plan) and child subagents inherit plan-phase grants, so nothing
@@ -4962,6 +5040,11 @@ export class CodexExecutor implements Executor {
         // released for the duration of the (possibly long) approval.
         if (planResult.sessionId) lastSessionId = planResult.sessionId;
         const savedPlanThreadId = lastSessionId;
+        // Before the approval join: the not_code path settles the installer itself (abort first),
+        // so an approved verdict never waits behind a long install.
+        if (ciFixNotCode(gatedPlan)) {
+          return await completeNotCode(savedPlanThreadId, () => { this.approvalSteering(ctx, pauseNow, wall); });
+        }
         await this.awaitApprovalDepsInstall(ctx, pauseNow, wall);
         // Issue #1766 (B1): this recreation runs BEFORE the first reportIteration, i.e. before
         // the awaiting_approval -> running transition is reported. A vault-locked release here
@@ -4973,32 +5056,7 @@ export class CodexExecutor implements Executor {
         // already have prepared that epoch on the planning model, so cold-resume implementation
         // just as after a planning turn rather than changing a latched provider model in place.
         if (planningTurnRan || (resumeAtGate && epoch!.harness.rootThreadId !== undefined)) await this.withCaptureOwnership(async () => {
-          const old = epoch!;
-          // Ordinary approval keeps plan advice alive during implementation. A
-          // changed-milestone capture already saved and drained this HOME.
-          if (beforeReapPersist) await beforeReapPersist;
-          const captured = reapedSinceLastPersist;
-          if (!captured) await old.persistSession();
-          else {
-            await old.dispose();
-            if (this.unverifiedEpochRegistries.size !== 0) {
-              throw new TrustedExecutionRefusal("prior Codex epoch cleanup unproven");
-            }
-          }
-          // Construct locally: credential/fileop setup is permitted, provider launch is not.
-          const fresh = await this.startProviderEpoch(ctx, shared, savedPlanThreadId, epochNamespace, ++epochIndex, { persistAfterLaunchOnly: true });
-          try {
-            if (!captured) await old.dispose();
-            if ([...this.unverifiedEpochRegistries].some(registry => registry !== fresh.registry))
-              throw new EpochCleanupUnprovenError(old.safety);
-          } catch (error) {
-            // Keep old safety and the primary failure; dispose tracks any unproved candidate.
-            await fresh.dispose().catch(() => undefined);
-            throw error;
-          }
-          epoch = fresh; this.safety = fresh.safety;
-          reapedSinceLastPersist = false;
-          beforeReapPersist = undefined;
+          await replaceApprovalEpoch(savedPlanThreadId);
           shared.selection.current = resolvedImplementationSelection!.selection;
           if (!savedPlanThreadId) throw new PhaseSwitchUnverifiedError("malformed", {}, {});
           const intended = this.buildRunRequest(ctx, "implement", "", savedPlanThreadId, lifecycleSignal,

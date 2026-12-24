@@ -10091,6 +10091,330 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
     }
   }
 
+  // ── #5276: a Codex ci_fix run whose approved plan is a not_code verdict completes with no implementation ──
+  const SI5276_NOT_CODE_STATUS = "diagnosis: not a code problem — completing with no fix";
+  const SI5276_NOT_CODE_PLAN = `${NOT_CODE_MARKER}\nThe pipeline failed on a runner outage, not on a change in this repository.`;
+  const SI5276_CODE_PLAN = "## Fix\n- restore the nil guard in widget.ts";
+  type Si5276Install = typeof import("../src/js-deps.js").installJsDeps;
+  type Si5276InstallResult = Awaited<ReturnType<Si5276Install>>;
+  type Si5276Result = Awaited<ReturnType<CodexExecutor["run"]>>;
+  const si5276Empty: Si5276InstallResult = { results: [], truncated: false };
+  const si5276Barrier = <T>(): { promise: Promise<T>; resolve: (value: T) => void } => {
+    let resolve!: (value: T) => void;
+    const promise = new Promise<T>((done) => { resolve = done; });
+    return { promise, resolve };
+  };
+  const si5276Human = { kind: "approve", approval: "human", selection: { status: "ok", selection: { source: "own", exclusions: [] } } } as never;
+  const si5276CrossCheck = (plan: string) => ({ kind: "approve", approval: "cross_check", selection: { status: "absent" },
+    canonical: { plan, milestones: [], candidate_digest: "a".repeat(64), claimGeneration: 7 } }) as never;
+  const si5276HumanCanonical = (plan: string) => ({ kind: "approve", approval: "human", selection: { status: "absent" },
+    canonical: { plan, milestones: [], candidate_digest: "a".repeat(64), claimGeneration: 7 } }) as never;
+  /** A planning epoch whose plan thread submits `planFor(turn)` on every plan turn, then a second epoch that implements and
+   *  finishes. An implement turn that lands on the planning epoch (a run that kept it) carries the approved plan and finishes
+   *  at once, so a run that implements anywhere ends normally and the assertions below fail on the missing verdict. */
+  const si5276Rig = (planFor: (turn: number) => string) => {
+    const plan: Responder = (c) => {
+      if (c.method === "thread/start") return { thread: { id: "th-plan" } };
+      if (c.method === "thread/resume") return { thread: { id: "th-plan" }, model: rec(c.params).model };
+      if (c.method === "turn/start") {
+        const turnId = `tn-plan-${c.turnStartCount}`;
+        if (c.turnStartCount === 1) c.transport.push(threadStarted("th-plan"));
+        const implementing = JSON.stringify(c.params).includes("<approved_plan>");
+        c.transport.push(implementing
+          ? toolCall(c.turnStartCount, "signal_done", {}, "th-plan", turnId, `c-done-${c.turnStartCount}`)
+          : toolCall(c.turnStartCount, "submit_plan", { plan_md: planFor(c.turnStartCount) }, "th-plan", turnId, `c-plan-${c.turnStartCount}`))
+          .push(turnCompleted("completed", "th-plan", turnId));
+        return { turn: { id: turnId } };
+      }
+      return {};
+    };
+    return makeMultiEpochRig([plan, epochResponder("resumed-plan", "tn-implement", (t, th, tn) => {
+      t.push(toolCall(99, "signal_done", {}, th, tn, "c-done")).push(turnCompleted("completed", th, tn));
+    })]);
+  };
+  /** Two epochs that each implement and finish at once: for a pre-approved claim, which plans nothing, so a run that
+   *  implements on either epoch ends normally and the assertions below fail on the missing verdict. */
+  const si5276DoneRig = () => {
+    const done = epochResponder("th-plan", "tn-implement", (t, th, tn) => {
+      t.push(toolCall(99, "signal_done", {}, th, tn, "c-done")).push(turnCompleted("completed", th, tn));
+    });
+    return makeMultiEpochRig([done, done]);
+  };
+  type Si5276Rig = ReturnType<typeof si5276Rig>;
+  const si5276Ctx = (over: Partial<RunContext> = {}) => makeCtx({
+    kind: "ci_fix", issueIid: 42, branch: "uzi/ci-fix/pipeline-5276",
+    pipeline: si5276Pipeline([{ name: "unit", stage: "test", log_tail: `FAIL src/widget.test.ts\n${SI5276_LOG_CANARY}` }]),
+    planApproved: false, approvedPlan: undefined, claimGeneration: 7,
+    gatePlan: async () => humanApprove,
+    ...over,
+  });
+  const si5276Run = (rig: Si5276Rig, ctx: RunContext, label: string): Promise<Si5276Result> =>
+    withTimeout(makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx), 8000, label);
+  const si5276Requests = (rig: Si5276Rig, method: string) =>
+    rig.epochs.flatMap((e) => e.transport.requests.filter((r) => r.method === method));
+  const si5276Text = (request: { params?: unknown } | undefined): string => {
+    assert.ok(request, "the turn/start request exists");
+    return (request.params as { input: { text: string }[] }).input[0]!.text;
+  };
+  /** The no-capture form of the epoch assertion: no replacement epoch was constructed (the first credential release is the
+   *  only one, and no later epoch's transport saw a request) and the only turns that started are the planning turns. */
+  function si5276AssertNoReplacement(rig: Si5276Rig, planTurns: number): void {
+    assert.equal(rig.client.releaseCalls.length, 1, "no replacement epoch was constructed: the first credential release is the only one");
+    assert.ok(rig.providerLaunches() <= 1, "no replacement provider root was launched");
+    assert.deepEqual(rig.epochs[1]!.transport.requests, [], "nothing reached a second epoch's transport");
+    assert.equal(si5276Requests(rig, "turn/start").length, planTurns, "no implementation turn started: only the planning turns did");
+  }
+  function si5276AssertNotCode(result: Si5276Result, emitted: EmittedMessage[], rig: Si5276Rig, planTurns: number): void {
+    assert.equal(result.fixVerdict, "not_code", "the approved not_code plan completes the run with the verdict");
+    assert.equal(emitted.filter((m) => m.kind === "status" && (m.payload as { text?: unknown }).text === SI5276_NOT_CODE_STATUS).length, 1,
+      "the diagnosis status is emitted once");
+    si5276AssertNoReplacement(rig, planTurns);
+  }
+  /** The install seam of one run: it records whether the run's install abort or an independent fallback timer reached it
+   *  first, so a run that waits instead of aborting is told apart from one that aborts. The install settles on the abort
+   *  itself (`settleOnAbort`, as a real installer does) or when the test calls `release`, and in either case on the fallback. */
+  const si5276Installer = (fallbackMs: number, settleOnAbort = false) => {
+    const first = si5276Barrier<"abort" | "fallback">();
+    const release = si5276Barrier<Si5276InstallResult>();
+    let came: "abort" | "fallback" | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const note = (what: "abort" | "fallback"): void => {
+      came ??= what;
+      first.resolve(what);
+      if (what === "abort" && settleOnAbort) release.resolve(si5276Empty);
+    };
+    return {
+      get came() { return came; },
+      first: first.promise,
+      install: (signal?: AbortSignal): Promise<Si5276InstallResult> => {
+        signal?.addEventListener("abort", () => note("abort"), { once: true });
+        return release.promise;
+      },
+      armFallback: (): void => { timer = setTimeout(() => { note("fallback"); release.resolve(si5276Empty); }, fallbackMs); },
+      release: (): void => release.resolve(si5276Empty),
+      dispose: (): void => { if (timer !== undefined) clearTimeout(timer); release.resolve(si5276Empty); },
+    };
+  };
+
+  for (const [name, planFor, verdict] of [
+    ["leading blank and whitespace lines before the marker", () => `\n  \n\t\n${SI5276_NOT_CODE_PLAN}`, humanApprove],
+    ["human approve", () => SI5276_NOT_CODE_PLAN, si5276Human],
+    ["human approve of a canonical bundle whose plan is the not_code plan", () => SI5276_CODE_PLAN, si5276HumanCanonical(SI5276_NOT_CODE_PLAN)],
+    ["cross-check canonical bundle whose plan is the not_code plan", () => SI5276_CODE_PLAN, si5276CrossCheck(SI5276_NOT_CODE_PLAN)],
+  ] as const) {
+    it(`#5276 an approved not_code ci_fix plan completes with no implementation and no replacement epoch: ${name}`, async () => {
+      const rig = si5276Rig(planFor);
+      const { ctx, emitted } = si5276Ctx({ gatePlan: async () => verdict });
+      const result = await si5276Run(rig, ctx, `#5276 not_code (${name})`);
+      si5276AssertNotCode(result, emitted, rig, 1);
+    });
+  }
+
+  it("#5276 an approved not_code ci_fix plan completes with no implementation: a gate resumed at awaiting_approval", async () => {
+    const rig = si5276Rig(() => SI5276_CODE_PLAN);
+    const gated: string[] = [];
+    const { ctx, emitted } = si5276Ctx({ sessionId: "th-plan", approvedPlan: SI5276_NOT_CODE_PLAN, resumePhase: "awaiting_approval",
+      gatePlan: async (md) => { gated.push(md); return humanApprove; } });
+    const result = await si5276Run(rig, ctx, "#5276 not_code (resumed gate)");
+    si5276AssertNotCode(result, emitted, rig, 0);
+    assert.deepEqual(gated, [SI5276_NOT_CODE_PLAN], "the persisted plan is the one the gate approved");
+  });
+
+  it("#5276 an approved not_code ci_fix plan completes with no implementation: a human revise round ends in a not_code plan", async () => {
+    const rig = si5276Rig((turn) => turn === 1 ? SI5276_CODE_PLAN : SI5276_NOT_CODE_PLAN);
+    const verdicts = [{ kind: "revise", feedback: "this is a runner outage, not a code problem", inputId: 3 } as never, humanApprove];
+    const gated: string[] = [];
+    const { ctx, emitted } = si5276Ctx({ gatePlan: async (md) => { gated.push(md); return verdicts[gated.length - 1]!; } });
+    const result = await si5276Run(rig, ctx, "#5276 not_code (revise round)");
+    si5276AssertNotCode(result, emitted, rig, 2);
+    assert.deepEqual(gated, [SI5276_CODE_PLAN, SI5276_NOT_CODE_PLAN], "the first plan was revised into the not_code plan");
+  });
+
+  it("#5276 an approved not_code ci_fix plan completes with no implementation: a session-less pending revise replans from the CI-fix prompt", async () => {
+    const rig = si5276Rig(() => SI5276_NOT_CODE_PLAN);
+    const persisted = "persisted candidate plan from the previous worker";
+    const gated: { md: string; settles: number | undefined }[] = [];
+    const { ctx, emitted } = si5276Ctx({ approvedPlan: persisted, resumePhase: "awaiting_approval",
+      takeResumedGateEvent: async () => ({ kind: "revise", feedback: "the failure is a runner outage", inputId: 42 }),
+      gatePlan: async (md, _milestones, _persisted, settles) => { gated.push({ md, settles }); return humanApprove; } });
+    const result = await si5276Run(rig, ctx, "#5276 not_code (session-less pending revise)");
+    si5276AssertNotCode(result, emitted, rig, 1);
+    assert.deepEqual(gated, [{ md: SI5276_NOT_CODE_PLAN, settles: 42 }], "the old candidate is never re-presented; the revision settles its input");
+    const text = si5276Text(rig.epochs[0]!.transport.requests.find((r) => r.method === "turn/start"));
+    assert.equal(si5268Count(text, "Diagnose the failure."), 1, "the revision turn carries the CI-fix prompt once");
+    const diagnose = text.indexOf("Diagnose the failure.");
+    const submitted = text.indexOf(`Submitted plan:\n${persisted}`);
+    assert.ok(submitted > diagnose, "the persisted plan follows the CI-fix prompt");
+    assert.ok(text.includes("the failure is a runner outage"), "the owner's revise feedback follows");
+  });
+
+  it("#5276 an approved not_code plan completes the run for a ci_fix context without a pipeline snapshot (executor-level)", async () => {
+    const rig = si5276Rig(() => SI5276_NOT_CODE_PLAN);
+    const { ctx, emitted } = si5276Ctx({ pipeline: undefined });
+    const result = await si5276Run(rig, ctx, "#5276 not_code (no pipeline)");
+    si5276AssertNotCode(result, emitted, rig, 1);
+  });
+
+  it("#5276 an approved not_code ci_fix plan aborts the install before any wait, so a long install never delays the verdict", async () => {
+    const installer = si5276Installer(1500, true);
+    const rig = si5276Rig(() => SI5276_NOT_CODE_PLAN);
+    rig.deps = { ...rig.deps, wallMs: 600_000, installDeps: (_cwd, _env, opts) => installer.install(opts?.signal) };
+    const { ctx, emitted } = si5276Ctx({ gatePlan: async () => { installer.armFallback(); return humanApprove; } });
+    try {
+      const result = await si5276Run(rig, ctx, "#5276 not_code (install abort)");
+      si5276AssertNotCode(result, emitted, rig, 1);
+      assert.equal(installer.came, "abort", "the install was aborted at approval, not waited out until its own fallback fired");
+    } finally { installer.dispose(); }
+  });
+
+  describe("#5276 an owner stop at the approval of a not_code ci_fix plan", () => {
+    it("#5276 a cancel already requested when the gate approves rejects with the cancel reason and no verdict", async () => {
+      let cancelled = false;
+      const rig = si5276Rig(() => SI5276_NOT_CODE_PLAN);
+      const { ctx } = si5276Ctx({ cancelRequested: () => cancelled, gatePlan: async () => { cancelled = true; return humanApprove; } });
+      await assert.rejects(si5276Run(rig, ctx, "#5276 not_code (cancel at approval)"), (error: unknown) => error instanceof Error && error.message === "run cancelled");
+      assert.equal(rig.providerLaunches(), 1, "no replacement provider root was launched");
+    });
+
+    it("#5276 a pause-now already requested when the gate approves rejects with PauseNowSignal and no verdict", async () => {
+      const controller = new AbortController();
+      let pause: "now" | null = null;
+      let interrupt: (() => void) | undefined;
+      const rig = si5276Rig(() => SI5276_NOT_CODE_PLAN);
+      const { ctx } = si5276Ctx({ signal: controller.signal, pauseModeRequested: () => pause, onPauseNow: (cb) => { interrupt = cb; },
+        gatePlan: async () => { pause = "now"; controller.abort(new PauseNowSignal()); interrupt?.(); return humanApprove; } });
+      await assert.rejects(si5276Run(rig, ctx, "#5276 not_code (pause-now at approval)"), PauseNowSignal);
+      assert.equal(rig.providerLaunches(), 1, "no replacement provider root was launched");
+    });
+
+    it("#5276 a cancel requested on a pre-approved not_code claim rejects with the cancel reason and no verdict", async () => {
+      const rig = si5276DoneRig();
+      const { ctx } = si5276Ctx({ planApproved: true, approvedPlan: SI5276_NOT_CODE_PLAN, sessionId: "th-plan", cancelRequested: () => true });
+      await assert.rejects(si5276Run(rig, ctx, "#5276 not_code (pre-approved cancel)"), (error: unknown) => error instanceof Error && error.message === "run cancelled");
+    });
+  });
+
+  describe("#5276 control that arrives while the installer settles for a not_code ci_fix plan", () => {
+    const fixture = (control: "cancel" | "pause-now" | "vault lock") => {
+      const installer = si5276Installer(3000);
+      const controller = new AbortController();
+      let cancelled = false;
+      let pause: "now" | null = null;
+      let interrupt: (() => void) | undefined;
+      const refreshSeen = si5276Barrier<void>();
+      const rig = si5276Rig(() => SI5276_NOT_CODE_PLAN);
+      rig.deps = { ...rig.deps, wallMs: 600_000, installDeps: (_cwd, _env, opts) => installer.install(opts?.signal) };
+      if (control === "vault lock") rig.client.refreshCodex = async () => { refreshSeen.resolve(); throw vaultLocked409("refresh"); };
+      const { ctx } = si5276Ctx({ signal: controller.signal, cancelRequested: () => cancelled, pauseModeRequested: () => pause,
+        onPauseNow: (cb) => { interrupt = cb; }, gatePlan: async () => { installer.armFallback(); return humanApprove; } });
+      /** The control arrives at the install's abort: after the gate closed, before settlement returns. */
+      const raise = async (): Promise<void> => {
+        if (control === "cancel") cancelled = true;
+        else if (control === "pause-now") { pause = "now"; controller.abort(new PauseNowSignal()); interrupt?.(); }
+        else {
+          rig.epochs[0]!.transport.deliverServerRequest({
+            kind: "activity", method: "account/chatgptAuthTokens/refresh", requestId: 91,
+            params: { reason: "unauthorized", previousAccountId: null },
+          });
+          await withTimeout(refreshSeen.promise, 3000, "#5276 the live epoch's refresh call");
+          await tick();
+        }
+      };
+      return { installer, rig, ctx, raise };
+    };
+    for (const [control, expected] of [
+      ["cancel", (error: unknown) => error instanceof Error && error.message === "run cancelled"],
+      ["pause-now", (error: unknown) => error instanceof PauseNowSignal],
+      ["vault lock", (error: unknown) => error instanceof CodexCredentialDeferredError],
+    ] as const) {
+      it(`#5276 ${control} that lands during the install's abort settlement is routed, not swallowed by the verdict`, async () => {
+        const { installer, rig, ctx, raise } = fixture(control);
+        const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx).then((value) => ({ value }), (error: unknown) => ({ error }));
+        try {
+          assert.equal(await withTimeout(installer.first, 5000, "#5276 the install's first event"), "abort", "the install was aborted at approval, not waited out");
+          await raise();
+          installer.release();
+          const outcome = await withTimeout(running, 5000, `#5276 not_code (${control} during settlement)`);
+          assert.ok("error" in outcome, `${control} rejects the run; got ${JSON.stringify("value" in outcome ? outcome.value : null)}`);
+          assert.ok(expected(outcome.error), `the matching typed outcome for ${control}, got ${String(outcome.error)}`);
+        } finally {
+          installer.dispose();
+          await withTimeout(running, 5000, `#5276 ${control} fixture cleanup`);
+        }
+      });
+    }
+
+    it("#5276 a cancel that lands during the install's abort settlement of a pre-approved not_code claim rejects with the cancel reason", async () => {
+      const installer = si5276Installer(3000);
+      let cancelled = false;
+      const rig = si5276DoneRig();
+      rig.deps = { ...rig.deps, wallMs: 600_000, installDeps: (_cwd, _env, opts) => installer.install(opts?.signal) };
+      const { ctx } = si5276Ctx({ planApproved: true, approvedPlan: SI5276_NOT_CODE_PLAN, sessionId: "th-plan", cancelRequested: () => cancelled });
+      installer.armFallback();
+      const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx).then((value) => ({ value }), (error: unknown) => ({ error }));
+      try {
+        assert.equal(await withTimeout(installer.first, 5000, "#5276 the install's first event"), "abort", "the install was aborted, not waited out");
+        cancelled = true;
+        installer.release();
+        const outcome = await withTimeout(running, 5000, "#5276 not_code (pre-approved cancel during settlement)");
+        assert.ok("error" in outcome && outcome.error instanceof Error && outcome.error.message === "run cancelled", `got ${JSON.stringify(outcome)}`);
+      } finally {
+        installer.dispose();
+        await withTimeout(running, 5000, "#5276 pre-approved fixture cleanup");
+      }
+    });
+  });
+
+  it("#5276 a pre-approved ci_fix claim whose approved plan is not_code completes with no thread, no turn and no gate", async () => {
+    const rig = si5276DoneRig();
+    let gates = 0;
+    const { ctx, emitted } = si5276Ctx({ planApproved: true, approvedPlan: SI5276_NOT_CODE_PLAN, sessionId: "th-plan",
+      gatePlan: async () => { gates++; return humanApprove; } });
+    const result = await si5276Run(rig, ctx, "#5276 not_code (pre-approved)");
+    si5276AssertNotCode(result, emitted, rig, 0);
+    assert.equal(gates, 0, "a pre-approved claim opens no gate");
+    for (const method of ["thread/start", "thread/resume", "turn/start"]) {
+      assert.equal(si5276Requests(rig, method).length, 0, `no ${method} reached any epoch`);
+    }
+  });
+
+  describe("#5276 negative controls: these approved plans still implement", () => {
+    function assertImplements(result: Si5276Result, rig: Si5276Rig, planTurns: number): void {
+      assert.equal(result.fixVerdict, undefined, "no not_code verdict");
+      assert.equal(rig.client.releaseCalls.length, 2, "the approved plan replaced the planning epoch");
+      assert.equal(rig.epochs[1]!.transport.requests.filter((r) => r.method === "turn/start").length, 1, "one implementation turn ran");
+      assert.equal(si5276Requests(rig, "turn/start").length, planTurns + 1);
+    }
+
+    it("#5276 a ci_fix plan carrying the marker on its second line is a code plan", async () => {
+      const rig = si5276Rig(() => `Diagnosis first.\n${SI5276_NOT_CODE_PLAN}`);
+      const { ctx, emitted } = si5276Ctx();
+      assertImplements(await si5276Run(rig, ctx, "#5276 control (second line)"), rig, 1);
+      assert.ok(!emitted.some((m) => (m.payload as { text?: unknown }).text === SI5276_NOT_CODE_STATUS), "no diagnosis status");
+    });
+
+    it("#5276 an issue run whose plan carries the marker first is a code plan", async () => {
+      const rig = si5276Rig(() => SI5276_NOT_CODE_PLAN);
+      const { ctx } = si5276Ctx({ kind: "issue", pipeline: undefined });
+      assertImplements(await si5276Run(rig, ctx, "#5276 control (issue kind)"), rig, 1);
+    });
+
+    it("#5276 a ci_fix context without a pipeline snapshot plans from the generic prompt, and a plan without the marker implements", async () => {
+      const rig = si5276Rig(() => SI5276_CODE_PLAN);
+      const { ctx } = si5276Ctx({ pipeline: undefined });
+      assertImplements(await si5276Run(rig, ctx, "#5276 control (no pipeline, no marker)"), rig, 1);
+      const text = si5276Text(rig.epochs[0]!.transport.requests.find((r) => r.method === "turn/start"));
+      assert.equal(si5268Count(text, SI5268_GENERIC_PLAN), 1, "the generic plan line");
+      assert.equal(si5268Count(text, "Diagnose the failure."), 0, "no CI-fix prompt without the pipeline snapshot");
+    });
+
+    it("#5276 the verdict is read from the approved canonical plan, not the local plan the lead submitted", async () => {
+      const rig = si5276Rig(() => SI5276_NOT_CODE_PLAN);
+      const { ctx } = si5276Ctx({ gatePlan: async () => si5276CrossCheck(SI5276_CODE_PLAN) });
+      assertImplements(await si5276Run(rig, ctx, "#5276 control (canonical code plan)"), rig, 1);
+    });
+  });
+
   for (const autoApprove of [false, true]) for (const milestones of [
     [{ id: "server", title: "Persisted normalized milestone", nested: { keep: ["full contract"] } }], [], undefined,
   ]) it(`an enrolled Codex pre-approved resume repeats its persisted contract (${autoApprove}, ${milestones?.length ?? "unknown"})`, async () => {
