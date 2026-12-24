@@ -10363,6 +10363,38 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
         await withTimeout(running, 5000, "#5276 pre-approved fixture cleanup");
       }
     });
+
+    // The first steering check must follow the installer settlement, not precede it: a capture can queue behind the
+    // completion's own settlement and drain the epoch, and a pause-now that is only a MODE (no signal aborts) passes
+    // the replacement's epoch admission. Steering sampled before the settlement would let the replacement release a
+    // fresh credential before the post-replacement check threw.
+    it("#5276 E4d a pause-now mode raised while the approval's installer settles, over an epoch a capture drains behind that settlement, rejects before the replacement releases a credential", async () => {
+      const installer = si5276Installer(3000);
+      let pause: "now" | null = null;
+      const rig = si5276Rig(() => SI5276_NOT_CODE_PLAN);
+      rig.deps = { ...rig.deps, wallMs: 600_000, installDeps: (_cwd, _env, opts) => installer.install(opts?.signal) };
+      const exec = makeExecutor(rig, bindingOf(SUBSCRIPTION));
+      const { ctx } = si5276Ctx({ pauseModeRequested: () => pause, gatePlan: async () => { installer.armFallback(); return humanApprove; } });
+      const running = exec.run(ctx).then((value) => ({ value }), (error: unknown) => ({ error }));
+      try {
+        assert.equal(await withTimeout(installer.first, 5000, "#5276 E4d the install's first event"), "abort", "the install was aborted at approval");
+        const releases = rig.client.releaseCalls.length;
+        assert.equal(releases, 1, "only the planning epoch released a credential so far");
+        // Reserves the capture lane synchronously, so the completion's replacement queues behind it.
+        const capture = exec.withCredentialFreeCapture(1000, async () => undefined).then((r) => r.kind, () => "threw");
+        pause = "now";
+        installer.release();
+        assert.equal(await withTimeout(capture, 5000, "#5276 E4d the capture"), "observed_empty", "the capture drained the planning epoch");
+        const outcome = await withTimeout(running, 5000, "#5276 E4d the run");
+        assert.ok("error" in outcome, `pause-now rejects the run with no verdict; got ${JSON.stringify("value" in outcome ? outcome.value : null)}`);
+        assert.ok(outcome.error instanceof PauseNowSignal, `PauseNowSignal, got ${String(outcome.error)}`);
+        assert.equal(rig.client.releaseCalls.length, releases,
+          "the steering check that follows the installer settlement threw before the replacement released a credential");
+      } finally {
+        installer.dispose();
+        await withTimeout(running, 5000, "#5276 E4d fixture cleanup");
+      }
+    });
   });
 
   it("#5276 a pre-approved ci_fix claim whose approved plan is not_code completes with no thread, no turn and no gate", async () => {
@@ -29690,7 +29722,8 @@ describe("A capture lifecycle public run", () => {
   // replacement would release a fresh Codex credential before the second check threw. The mode is raised before the
   // approval is returned, inside the same drained-epoch gate as the cases above; raising it inside the completion's own
   // installer settlement is not reachable here, because the real capture's drain has already aborted and joined the
-  // installer by then, so the completion's settlement returns at once.
+  // installer by then, so the completion's settlement returns at once. A capture that queues behind the completion's
+  // own settlement is the E4d settlement case, which also pins the check's position after that settlement.
   it("#5276 E4h a pause-now mode raised after a capture drained the epoch rejects the approved not_code plan before the replacement releases a credential", async () => {
     const fx = await fixture([nc5276Plan(), done()]);
     const mark = nc5276Mark();

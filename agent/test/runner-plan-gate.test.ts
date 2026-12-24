@@ -2190,9 +2190,10 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
   const CI_CONFIG_PLAN = `${CI_CONFIG_MARKER}\nEdit .gitlab-ci.yml to add the missing job`;
   const RUN_MS = 60000;
 
-  /** The deferred-teardown finalize runs Git through the executor's effect root. The stub root of codexSummaryDeps
-   *  hands that child a stdout that never ends, so a run that reaches finalize would hang there instead of failing on
-   *  an assertion: this root runs the boundary Git child against the fixture, as runner-ask-user.test.ts does, and
+  /** Under deferred teardown a run whose finalize runs Git (a regression that implements and publishes) runs it through
+   *  the executor's effect root. The stub root of codexSummaryDeps hands that child a stdout that never ends, so such a
+   *  run would hang to the deadline instead of failing on an assertion: this root runs the boundary Git child against
+   *  the fixture, as runner-ask-user.test.ts does, and
    *  treats fileop as inert. The sandbox wrapper names the real command only after `--`. */
   function gitSpawningEffectRoot(): NonNullable<CodexExecutorDeps["launchEffectRoot"]> {
     return async (spec) => {
@@ -2240,7 +2241,7 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
     mrCalls: number;
     /** Boundaries the runner admitted on the safety the executor reported after run() returned. */
     boundaries: string[];
-    /** Boundaries of the dispose calls the runner made on that same safety. */
+    /** `<boundary>:<disposal kind>` of each dispose the runner made on that same safety. */
     disposals: string[];
   }
 
@@ -2273,12 +2274,17 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
       const safety = executor.safety;
       if (safety) {
         const withBoundary = safety.withBoundary.bind(safety);
-        safety.withBoundary = ((request, action) => {
+        // Recorded inside the action, so only an ADMITTED boundary counts (a refused one never enters it).
+        safety.withBoundary = ((request, action) => withBoundary(request, async permit => {
           seen.boundaries.push(request.boundary);
-          return withBoundary(request, action);
-        }) as typeof safety.withBoundary;
+          return action(permit);
+        })) as typeof safety.withBoundary;
         const dispose = safety.dispose.bind(safety);
-        safety.dispose = async request => { seen.disposals.push(request.boundary); return dispose(request); };
+        safety.dispose = async request => {
+          const disposal = await dispose(request);
+          seen.disposals.push(`${request.boundary}:${disposal.kind}`);
+          return disposal;
+        };
       }
       return result;
     };
@@ -2291,7 +2297,7 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
       // A deadline that fired leaves the run live: cancel it and bound the join so a hang stays a named failure.
       if (!finished) api.appendInputs(claim.run_id, [input("cancel")]);
       await within(execution.catch(() => undefined), `${label}: teardown`, 10000).catch(() => undefined);
-      git.pushBranch = pushBranch; // the GitCache is shared by every test in this file
+      git.pushBranch = pushBranch; // symmetry with the pushBranch wrapper earlier in this file
     }
     seen.bodies = api.states.filter(s => s.runId === claim.run_id).map(s => s.body);
     seen.mrCalls = calls.length;
@@ -2308,8 +2314,8 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
     assert.equal(seen.mrCalls, 0, "no merge request was opened");
     assert.ok(seen.boundaries.includes("finalize"),
       `the runner's finalize boundary was admitted on the executor's safety; boundaries: ${seen.boundaries.join(",")}`);
-    assert.ok(seen.disposals.includes("terminal"),
-      `the runner made the terminal dispose on the executor's safety; disposals: ${seen.disposals.join(",")}`);
+    assert.ok(seen.disposals.includes("terminal:disposed"),
+      `the runner's terminal dispose on the executor's safety disposed it; disposals: ${seen.disposals.join(",")}`);
   }
 
   for (const [mode, autoApprove] of [["autopilot", true], ["human-approved", false]] as const) {
