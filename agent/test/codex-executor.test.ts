@@ -29684,6 +29684,31 @@ describe("A capture lifecycle public run", () => {
     }
   });
 
+  // The first steering check of the completion (the one right after the installer settlement) is not redundant with the
+  // one after the replacement: a pause-now that is only a MODE (no signal aborts, onPauseNow never fires) passes the
+  // replacement's epoch admission, which reads pauseModeRequested only under an abort, so without the first check the
+  // replacement would release a fresh Codex credential before the second check threw. The mode is raised before the
+  // approval is returned, inside the same drained-epoch gate as the cases above; raising it inside the completion's own
+  // installer settlement is not reachable here, because the real capture's drain has already aborted and joined the
+  // installer by then, so the completion's settlement returns at once.
+  it("#5276 E4h a pause-now mode raised after a capture drained the epoch rejects the approved not_code plan before the replacement releases a credential", async () => {
+    const fx = await fixture([nc5276Plan(), done()]);
+    const mark = nc5276Mark();
+    let pause: "now" | null = null;
+    const { ctx } = nc5276Ctx({ pauseModeRequested: () => pause,
+      gatePlan: async () => { await nc5276Capture(fx, mark, true); pause = "now"; return approve; } });
+    const running = fx.exec.run(ctx).then(value => ({ value }), (error: unknown) => ({ error }));
+    try {
+      const outcome = await withTimeout(running, 5000, "#5276 E4h pause-now mode before the replacement");
+      assert.ok("error" in outcome, `pause-now rejects the run with no verdict; got ${JSON.stringify("value" in outcome ? outcome.value : null)}`);
+      assert.ok(outcome.error instanceof PauseNowSignal, `PauseNowSignal, got ${String(outcome.error)}`);
+      assert.equal(fx.rig.client.releaseCalls.length, mark.releases,
+        "no replacement epoch was constructed: the steering check before it threw, so no credential was released after the capture");
+      assert.equal(fx.rig.providerLaunches(), mark.launches, "no provider root was launched");
+      assert.equal(fx.rig.epochs.flatMap(e => e.transport.requests.filter(r => r.method === "turn/start")).length, 1, "no implement turn started");
+    } finally { await fx.cleanup(); }
+  });
+
   for (const defer of [false, true]) {
     it(`#5276 E5b a pre-approved not_code ci_fix claim whose epoch a capture drains behind the install settlement completes on an unlaunched replacement (deferRegistryTeardown=${defer})`, async () => {
       const aborted = installerBarrier<void>(), settle = installerBarrier<void>();

@@ -1,6 +1,6 @@
 import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs, { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -17,7 +17,7 @@ import { forceIncompleteHomeHelper } from "./forced-home-helper.js";
 import { scanRunProcesses, reapRunProcesses } from "../src/run-procs.js";
 import { StubExecutor, PlanRejectedError, STUB_FAIL_SENTINEL, STUB_ASK_SENTINEL, type Executor } from "../src/executor.js";
 import { AUTOPILOT_SENTINEL_ANSWER } from "../src/runner.js";
-import { CI_CONFIG_MARKER } from "../src/prompt.js";
+import { CI_CONFIG_MARKER, NOT_CODE_MARKER } from "../src/prompt.js";
 import { SdkExecutor, type SdkQueryFn } from "../src/sdk-executor.js";
 import type { PlanSummaryResult, SummaryRunner } from "../src/summary-runner.js";
 import type { Logger } from "../src/log.js";
@@ -2180,3 +2180,164 @@ for (const harness of SUMMARY_HARNESSES) {
     }
   });
 }
+
+// Issue #5276 m2: a Codex ci_fix run whose approved plan is a `VERDICT: not_code` diagnosis completes with that
+// verdict and implements nothing, through the real RunRunner and a real CodexExecutor. Only the external app-server
+// peer is scripted (summaryPlanProvider). Production defers the registry teardown to the runner (main.ts), so every
+// case here does too; the runner's finalize and terminal dispose then run on the executor's reported safety.
+describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
+  const NOT_CODE_PLAN = `${NOT_CODE_MARKER}\nThe pipeline failed on a runner outage, not on a change in this repository.`;
+  const CI_CONFIG_PLAN = `${CI_CONFIG_MARKER}\nEdit .gitlab-ci.yml to add the missing job`;
+  const RUN_MS = 60000;
+
+  /** The deferred-teardown finalize runs Git through the executor's effect root. The stub root of codexSummaryDeps
+   *  hands that child a stdout that never ends, so a run that reaches finalize would hang there instead of failing on
+   *  an assertion: this root runs the boundary Git child against the fixture, as runner-ask-user.test.ts does, and
+   *  treats fileop as inert. The sandbox wrapper names the real command only after `--`. */
+  function gitSpawningEffectRoot(): NonNullable<CodexExecutorDeps["launchEffectRoot"]> {
+    return async (spec) => {
+      const split = spec.command.endsWith("uzi-codex-command-sandbox") ? spec.args.indexOf("--") : -1;
+      const command = split >= 0 ? spec.args[split + 1]! : spec.command;
+      const args = split >= 0 ? spec.args.slice(split + 2) : spec.args;
+      const fileop = command.includes("fileop");
+      const child = fileop ? undefined : spawn(command, args, { cwd: spec.cwd, env: spec.env, stdio: ["pipe", "pipe", "pipe"] });
+      const terminal = child ? new Promise<{ code: number }>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("exit", (code) => resolve({ code: code ?? 1 }));
+      }) : Promise.resolve({ code: 0 });
+      return {
+        started: { event: "started", supervisorPid: 200, childPid: 201, subreaper: true,
+          nondumpable: true, uid: 10003, liveCapsZero: true, capBoundingSet: "0xc0", noNewPrivs: true },
+        supervisorPid: 200,
+        transport: { stdin: child?.stdin ?? new PassThrough(), stdout: child?.stdout ?? new PassThrough(), stderr: child?.stderr ?? new PassThrough() },
+        snapshot: async () => ({ event: "snapshot", id: 1, processes: [] }),
+        observe: async () => ({ event: "observe", id: 1, state: "unavailable", reason: "unreadable" }),
+        waitChild: async () => ({ event: "child_exit", ...(await terminal) }),
+        dispose: async () => {
+          if (child && child.exitCode === null) child.kill("SIGKILL");
+          await terminal;
+          return { clean: true, event: { event: "dispose", id: 1, state: "drained", authority: "ECHILD+__WALL" } };
+        },
+        failed: undefined, whenFailed: new Promise<Error>(() => {}),
+      };
+    };
+  }
+
+  const pipeline = () => ({
+    id: 5276, ref: "main", sha: "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+    web_url: "https://forge.example.invalid/acme/app/-/pipelines/5276",
+    failed_jobs: [{ name: "unit", stage: "test", web_url: "https://forge.example.invalid/acme/app/-/jobs/1",
+      log_tail: "FAIL src/widget.test.ts" }],
+  });
+
+  interface Observed {
+    bodies: StateRequest[];
+    /** Provider turn/start requests the scripted app-server received. */
+    turnStarts: number;
+    /** pushBranch calls on the run's GitCache. */
+    pushes: unknown[][];
+    /** Merge request writes the fake forge received. */
+    mrCalls: number;
+    /** Boundaries the runner admitted on the safety the executor reported after run() returned. */
+    boundaries: string[];
+    /** Boundaries of the dispose calls the runner made on that same safety. */
+    disposals: string[];
+  }
+
+  /** One real RunRunner + real CodexExecutor run over the scripted provider, bounded by a named deadline. `plans` are
+   *  the plan turns the provider submits, the implementation turn (a report-only done) follows them. */
+  async function runCodexCiFix(label: string, plans: string[], claimOverrides: Record<string, unknown>,
+    verdicts: ReturnType<typeof input>[]): Promise<Observed> {
+    const { gitlab, calls } = fakeGitlab();
+    const codex = { auth_mode: "api_key", access_token: "fixture-codex-access", capability: "fixture-codex-capability" };
+    const claim = gitlabClaim(5276, { kind: "ci_fix", pipeline: pipeline(),
+      secrets: { forge_pat: "fixture-forge-pat-000000", codex }, ...claimOverrides });
+    api.codexAuthModes.set(claim.run_id, "api_key");
+    if (verdicts.length) api.setInputs(claim.run_id, verdicts);
+    const selected = selectCodexBinding({ codex });
+    if (selected.kind !== "codex") throw new Error("invalid fixture binding");
+    const seen: Observed = { bodies: [], turnStarts: 0, pushes: [], mrCalls: 0, boundaries: [], disposals: [] };
+    const deps: CodexExecutorDeps = { ...codexSummaryDeps(plans, async () => { seen.turnStarts++; }),
+      deferRegistryTeardown: true, launchEffectRoot: gitSpawningEffectRoot() };
+    const executor = new CodexExecutor(nullLogger(), homeDir, {
+      binding: selected.binding, client,
+      provider: { name: "openai", baseUrl: "http://127.0.0.1:9/v1", envKey: "OPENAI_API_KEY", model: "gpt-6-astra" },
+    }, deps);
+    const pushBranch = git.pushBranch.bind(git);
+    git.pushBranch = async (...args) => { seen.pushes.push(args); return pushBranch(...args); };
+    // The runner reads executor.safety after run() returns, for its finalize boundary and its terminal dispose: spy on
+    // that very object so the observation is of the runner's own calls.
+    const run = executor.run.bind(executor);
+    executor.run = async ctx => {
+      const result = await run(ctx);
+      const safety = executor.safety;
+      if (safety) {
+        const withBoundary = safety.withBoundary.bind(safety);
+        safety.withBoundary = ((request, action) => {
+          seen.boundaries.push(request.boundary);
+          return withBoundary(request, action);
+        }) as typeof safety.withBoundary;
+        const dispose = safety.dispose.bind(safety);
+        safety.dispose = async request => { seen.disposals.push(request.boundary); return dispose(request); };
+      }
+      return result;
+    };
+    let finished = false;
+    const execution = runnerWith(() => ({ executor }), gitlab).execute(claim).finally(() => { finished = true; });
+    void execution.catch(() => undefined);
+    try {
+      await within(execution, `${label}: execute() settles by itself`, RUN_MS);
+    } finally {
+      // A deadline that fired leaves the run live: cancel it and bound the join so a hang stays a named failure.
+      if (!finished) api.appendInputs(claim.run_id, [input("cancel")]);
+      await within(execution.catch(() => undefined), `${label}: teardown`, 10000).catch(() => undefined);
+      git.pushBranch = pushBranch; // the GitCache is shared by every test in this file
+    }
+    seen.bodies = api.states.filter(s => s.runId === claim.run_id).map(s => s.body);
+    seen.mrCalls = calls.length;
+    return seen;
+  }
+
+  /** The not_code completion: the terminal report carries the verdict, and nothing implemented, pushed or opened. */
+  function assertNotCodeCompletion(seen: Observed, plans: number): void {
+    const last = seen.bodies.at(-1);
+    assert.equal(last?.status, "completed", `the run completed; reports: ${seen.bodies.map(b => b.status).join(",")}`);
+    assert.equal(last?.fix_verdict, "not_code", "the terminal report carries the not_code verdict");
+    assert.equal(seen.turnStarts, plans, "no implementation turn started: only the planning turns did");
+    assert.equal(seen.pushes.length, 0, "nothing was pushed");
+    assert.equal(seen.mrCalls, 0, "no merge request was opened");
+    assert.ok(seen.boundaries.includes("finalize"),
+      `the runner's finalize boundary was admitted on the executor's safety; boundaries: ${seen.boundaries.join(",")}`);
+    assert.ok(seen.disposals.includes("terminal"),
+      `the runner made the terminal dispose on the executor's safety; disposals: ${seen.disposals.join(",")}`);
+  }
+
+  for (const [mode, autoApprove] of [["autopilot", true], ["human-approved", false]] as const) {
+    it(`#5276 R1 an approved not_code ci_fix plan (${mode}) completes with the verdict: no implementation turn, no push, no merge request`, async () => {
+      const seen = await runCodexCiFix(`#5276 R1 ${mode}`, [NOT_CODE_PLAN], { auto_approve: autoApprove },
+        autoApprove ? [] : [input("approve_plan")]);
+      assertNotCodeCompletion(seen, 1);
+      const gated = seen.bodies.some(b => b.status === "awaiting_approval");
+      assert.equal(gated, !autoApprove, autoApprove ? "autopilot never presents the gate" : "the human gate was presented");
+    });
+  }
+
+  it("#5276 R1c a pre-approved not_code ci_fix claim completes with the verdict and starts no provider turn", async () => {
+    const seen = await runCodexCiFix("#5276 R1c", [], { auto_approve: false, plan_approved: true, plan_md: NOT_CODE_PLAN,
+      session_id: "summary-thread" }, []);
+    assertNotCodeCompletion(seen, 0);
+    assert.equal(seen.bodies.some(b => b.status === "awaiting_approval"), false, "a pre-approved claim opens no gate");
+  });
+
+  it("#5276 R2 a CI-config ci_fix plan still parks an autopilot run at the gate, and a reject fails it with no implementation, push or merge request", async () => {
+    const seen = await runCodexCiFix("#5276 R2", [CI_CONFIG_PLAN], { auto_approve: true }, [input("reject_plan")]);
+    assert.ok(seen.bodies.some(b => b.status === "awaiting_approval" && b.plan_md), "the CI-config plan was presented for human review");
+    assert.ok(!seen.bodies.some(b => b.status === "running" && b.plan_md), "no autopilot approval report");
+    assert.ok(seen.bodies.some(b => b.status === "failed"), "the human refusal fails the run");
+    assert.ok(!seen.bodies.some(b => b.status === "completed"), "the refusal never completes");
+    assert.ok(!seen.bodies.some(b => b.fix_verdict !== undefined), "no report carries a verdict");
+    assert.equal(seen.turnStarts, 1, "only the plan turn started");
+    assert.equal(seen.pushes.length, 0, "nothing was pushed");
+    assert.equal(seen.mrCalls, 0, "no merge request was opened");
+  });
+});

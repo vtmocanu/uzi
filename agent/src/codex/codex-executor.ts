@@ -4892,7 +4892,10 @@ export class CodexExecutor implements Executor {
       //      ever drained the epoch. It stays unlaunched: no implementation thread, no pending
       //      phase transition, nothing persisted (persistAfterLaunchOnly);
       //   4. steer again, because the replacement awaits credential release and epoch admission.
-      // Cleanup is the run's existing finally, as for a planning-turn early return.
+      // Cleanup is the run's existing finally, as for a planning-turn early return. Accepted race: a
+      // capture that starts after this completion releases capture ownership but before the run's
+      // finally takes it leaves a drained final epoch, which the runner's finalize then refuses (it
+      // fails closed). Every executor return shares that window.
       const completeNotCode = async (threadId: string | undefined, steer: () => void): Promise<ExecutorResult> => {
         await settleInstall();
         steer();
