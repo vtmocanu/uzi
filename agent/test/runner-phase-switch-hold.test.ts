@@ -140,7 +140,12 @@ describe("phase-switch hold (issue #3252 m4)", () => {
   for (const failOnce of [false, true]) {
     it(`the Paused status send is joined before the hold request (${failOnce ? "send fails" : "acknowledged"}) (#5275)`, async (t) => {
       const statusHold = holdStatusSend(t, client, { match: PAUSED_TEXT, failOnce });
-      const r = await runHold({ iid: 52750 + Number(failOnce), post: [held], statusHold });
+      let r: Awaited<ReturnType<typeof runHold>>;
+      try {
+        r = await runHold({ iid: 52750 + Number(failOnce), post: [held], statusHold });
+      } finally {
+        statusHold.cleanup();
+      }
       assert.equal(statusHold.startedInTimer, true, "the status send was started by the fired batch-timer callback");
       assert.equal(r.posts.length, 1, "the hold request was still dispatched");
       const settled = statusHold.order.indexOf(failOnce ? "status-settled:rejected" : "status-settled:ack");

@@ -362,7 +362,11 @@ for (const failOnce of [false, true]) {
       quiesceRun: async () => ({ process: { state: "unverified", processes: [], killed: [], detail: "iteration fixture proof refused" },
         docker: { state: "not_wired", removed: [], detail: "" } }),
     });
-    await runner.execute(claim);
+    try {
+      await runner.execute(claim);
+    } finally {
+      hold.cleanup();
+    }
 
     assert.equal(outcome, "parked");
     assert.equal(hold.startedInTimer, true, "the status send was started by the fired batch-timer callback");

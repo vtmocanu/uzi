@@ -608,6 +608,8 @@ export interface StatusSendHold {
   readonly bufferedAtStateCall: boolean;
   /** Call at entry of the state-call mock: records it and releases the held POST. */
   stateCall(): void;
+  /** Call from the test's finally: releases the held POST and stops the watchdog and poll (idempotent). */
+  cleanup(): void;
 }
 
 /**
@@ -694,5 +696,6 @@ export function holdStatusSend(t: TestContext, client: WorkerClient, opts: { mat
         (b as unknown as { buffer: { msg: { seq: number } }[] }).buffer.some((x) => x.msg.seq === state.statusSeq));
       release("state-call");
     },
+    cleanup(): void { release("cleanup"); },
   });
 }
