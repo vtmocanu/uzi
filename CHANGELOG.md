@@ -60,6 +60,15 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Subagents are told up front not to read `/proc`, the process environment or credentials ([#5246](https://github.com/vtmocanu/uzi/pull/5246)).**
   Reviewers, auditors and other subagents now get that rule in their worker safety rules, so they stop spending calls on reads the guardrail refuses.
 
+- **The PRD link in an issue is now patched after its run's merge request merges, even when 20 or more older runs in the same repo are still waiting on open or unreadable merge requests ([#5259](https://github.com/vtmocanu/uzi/pull/5259)).**
+  The patch pass now walks a repo's pending runs in bounded rotations instead of re-reading the same oldest 20 every tick, so newer merged runs are no longer starved.
+
+- **A Claude run that hits its time limit while a guarded command cannot be cleaned up now parks or holds instead of failing ([#5220](https://github.com/vtmocanu/uzi/pull/5220), [#5258](https://github.com/vtmocanu/uzi/pull/5258)).**
+  In the implement phase the wall park, or the completion hold after an earlier attempt, is taken without capture, and a refused park stops the flight rather than running another turn on the unsettled command lane.
+
+- **Worker images ship `uuidgen` for changelog fragment names ([#5272](https://github.com/vtmocanu/uzi/pull/5272), [#5273](https://github.com/vtmocanu/uzi/pull/5273)).**
+  The base and jvm worker images install util-linux uuidgen and check it at build time, and the fragment guide adds a Node fallback.
+
 ### Changed
 
 - **Routine dependency updates ([#5245](https://github.com/vtmocanu/uzi/pull/5245)).**
@@ -98,10 +107,16 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **The code cross-check traces changed guards, state and contracts to their nearest callers, alternate paths and consumers ([#5227](https://github.com/vtmocanu/uzi/pull/5227), [#5228](https://github.com/vtmocanu/uzi/pull/5228)).**
   The checker also re-checks after intervening operations and on failure paths, checks the nearest sibling of a defect it finds, and reports instances with one cause and consequence as one finding, without a repository-wide sweep.
 
+- **Self-improvement plans may propose one justified unlisted improvement ([#5255](https://github.com/vtmocanu/uzi/pull/5255), [#5260](https://github.com/vtmocanu/uzi/pull/5260)).**
+  When no listed candidate can be completed and verified in one merge request, the lead records an obstacle for each and the plan checker judges the proposed improvement on its own merits under its normal rules.
+
 ### Security
 
 - **The API, controller and worker now use Go 1.27.5 ([#5106](https://github.com/vtmocanu/uzi/pull/5106), [#5213](https://github.com/vtmocanu/uzi/pull/5213)).**
   The worker includes the patched toolchain on Linux amd64 and arm64 so both modules can build without downloading Go.
+
+- **Worker hono raised to a patched release, and Renovate can open security fixes for npm overrides ([#5221](https://github.com/vtmocanu/uzi/pull/5221), [#5256](https://github.com/vtmocanu/uzi/pull/5256)).**
+  Security updates now bump the override range instead of failing as lockfile-only updates.
 
 ## [0.87.1] - 2026-12-18
 
