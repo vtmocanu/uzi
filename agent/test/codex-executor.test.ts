@@ -28840,6 +28840,115 @@ describe("A capture lifecycle public run", () => {
     }
   }
 
+  // Shared by R3c here and the E4h/E5b cases at the end of this block.
+  const NC5276_PLAN = `${NOT_CODE_MARKER}\nThe pipeline failed on a runner outage, not on a change in this repository.`;
+  const nc5276Pipeline = (): NonNullable<RunContext["pipeline"]> => ({
+    id: 5276, ref: "main", sha: "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+    web_url: "https://forge.example.invalid/acme/app/-/pipelines/5276",
+    failed_jobs: [{ name: "unit", stage: "test", web_url: "https://forge.example.invalid/acme/app/-/jobs/1",
+      log_tail: "FAIL src/widget.test.ts" }],
+  });
+
+  // #5276 R3c: a changed-milestone plan gate on a ci_fix claim, through the real RunRunner and the real Codex executor.
+  // The API derives no checkpoint branch for ci_fix (checkpointBranch has no ci_fix case) and FakeApi has no publisher,
+  // so it answers the runner's checkpoint publish with 404: the runner's own gate checkpoint captures, cannot confirm
+  // the publication, and refuses to present the gate. The run parks at recovery_wait and the not_code plan is never
+  // approved. A control: this test passes with and without the executor's not_code completion.
+  it("#5276 R3c a changed-milestone plan gate of a ci_fix claim captures, finds no confirmed publication and parks at recovery_wait before any approval or verdict", async t => {
+    const diagnostics = recordingLog();
+    const tmp = mock.method(os, "tmpdir", () => path.resolve("../.uzi/scratch"));
+    let repo: ReturnType<typeof makeFixture>;
+    try { repo = makeFixture({}, { testName: "#5276 R3c" }); }
+    finally { tmp.mock.restore(); }
+    const api = new FakeApi("r3c-worker");
+    const url = await api.listen();
+    const client = new WorkerClient(url, "r3c-worker", "test", diagnostics.log,
+      { sleep: async () => {}, terminalRetrySchedule: [1, 1] });
+    client.protocolFeatures = ["run_checkpoint_durability", "milestone_reconciliation_v1"];
+    const changed = [{ id: "m1", title: "Changed" }];
+    const fx = await fixture([
+      epochResponder(thread, "tn-plan-r3c", (tr, th, tn) =>
+        tr.push(toolCall(851, "submit_plan", { plan_md: NC5276_PLAN, milestones: changed }, th, tn, "plan-r3c"))
+          .push(turnCompleted("completed", th, tn))),
+      done(),
+    ], rig => {
+      // Real Git children for the runner's capture, as in SF1: the effect-root fake serves everything else.
+      const launch = rig.deps.launchEffectRoot!;
+      rig.deps = { ...rig.deps, launchEffectRoot: async (spec, deadline) => {
+        const handle = await launch(spec, deadline);
+        const argv = spec.command.endsWith("/uzi-codex-command-sandbox")
+          ? spec.args.slice(spec.args.indexOf("--") + 1) : [spec.command, ...spec.args];
+        if (argv[0] !== "/usr/bin/git" && argv[0] !== "/usr/local/bin/gitleaks") return handle;
+        const child = spawn(argv[0], argv.slice(1), { cwd: spec.cwd, env: spec.env, stdio: "pipe" });
+        const exited = new Promise<{ event: "child_exit"; code: number }>((resolve, reject) => {
+          child.once("error", reject);
+          child.once("close", code => resolve({ event: "child_exit", code: code ?? 1 }));
+        });
+        return { ...handle, transport: { stdin: child.stdin, stdout: child.stdout, stderr: child.stderr },
+          waitChild: async () => exited,
+          dispose: async ms => { await exited; return handle.dispose(ms); } };
+      } };
+    }, client);
+    const git = new GitCache(repo.dataDir, diagnostics.log, undefined, testGitCacheOptions());
+    const pushes: unknown[][] = [];
+    const pushBranch = git.pushBranch.bind(git);
+    git.pushBranch = async (...args) => { pushes.push(args); return pushBranch(...args); };
+    const claim = makeClaim({ kind: "ci_fix", claim_generation: 1,
+      repo: { id: "r1", url: "https://gitlab.example.test/org/repo", clone_url: repo.originPath, default_branch: "main" },
+      pipeline: nc5276Pipeline(), plan_approved: false,
+      execution_milestones: [{ id: "m1", title: "Original" }],
+      secrets: { forge_pat: "fixture-forge-pat-000000", codex: SUBSCRIPTION as never },
+    });
+    api.codexAuthModes.set(claim.run_id, "subscription");
+    api.setOwnershipStatus(claim.run_id, "running", 1);
+    // Observe the gate from inside the real executor's run: the wrapped gatePlan is the runner's own.
+    const events: string[] = [];
+    let gateError: unknown;
+    const capture = fx.exec.withCredentialFreeCapture.bind(fx.exec);
+    t.mock.method(fx.exec, "withCredentialFreeCapture", async (...args: Parameters<typeof capture>) => {
+      events.push("capture");
+      return capture(...args);
+    });
+    const run = fx.exec.run.bind(fx.exec);
+    fx.exec.run = async ctx => {
+      const gate = ctx.gatePlan!;
+      ctx.gatePlan = async (...args) => {
+        try { return await gate(...args); }
+        catch (error) { gateError = error; events.push("gate-rejected"); throw error; }
+      };
+      return run(ctx);
+    };
+    const runner = new RunRunner(client, git, () => ({ executor: fx.exec, homeDir: fx.homeRoot }),
+      diagnostics.log, 20, undefined, { pollMs: 5, recoveryRetryMs: 1, checkpointTestHooks: { retryBackoffMs: [0, 0] },
+        quiesceRun: async () => ({
+          process: { state: "quiescent", processes: [], killed: [], detail: "fixture roots reaped" },
+          docker: { state: "not_wired", removed: [], detail: "not wired" },
+        }),
+      });
+    const execution = runner.execute(claim);
+    void execution.catch(() => undefined);
+    try {
+      await withTimeout(execution, 60_000, "#5276 R3c execute settles by itself at the recovery_wait park");
+      assert.ok(gateError instanceof TransientRecoveryError, `the gate rejected with TransientRecoveryError, got ${String(gateError)}`);
+      assert.equal(gateError.message, "plan gate checkpoint could not be published and proven recoverable");
+      assert.ok(events.includes("capture"), "the runner captured through the real executor's withCredentialFreeCapture");
+      assert.ok(events.indexOf("capture") < events.indexOf("gate-rejected"), `the capture came before the gate's rejection: ${events.join(",")}`);
+      const bodies = api.states.filter(s => s.runId === claim.run_id).map(s => s.body);
+      assert.ok(bodies.length > 0, "the run reported states");
+      assert.equal(bodies.some(b => b.status === "awaiting_approval"), false, "the gate was never presented");
+      assert.equal(bodies.some(b => b.gate_checkpoint_witness !== undefined), false, "no checkpoint witness was ever reported");
+      assert.equal(bodies.some(b => b.fix_verdict !== undefined), false, "no report carries a fix verdict");
+      assert.equal(bodies.at(-1)?.status, "recovery_wait", "the last report parks the run at recovery_wait");
+      assert.deepEqual(pushes, [], "nothing was pushed");
+      assert.equal(fx.rig.epochs.flatMap(e => e.transport.requests.filter(r => r.method === "turn/start")).length, 1,
+        "only the plan turn started: no implement turn");
+    } finally {
+      runner.shutdown();
+      await execution.catch(() => undefined);
+      await api.close(); repo.cleanup(); await fx.cleanup();
+    }
+  });
+
   // Real executor caller + capture primitive proof; runner publication/ACK is proved separately.
   for (const route of ["immediate", "milestone", "pre-turn"] as const) {
     for (const outcome of ["accepted", "declined", "withdrawn"] as const) {
@@ -29447,6 +29556,173 @@ describe("A capture lifecycle public run", () => {
       if (disposed.kind === "incomplete") assert.match(JSON.stringify(disposed.errors), /terminal cleanup hook failed/);
     } finally { await fx.cleanup(); }
   });
+
+  // ── #5276: a Codex ci_fix not_code completion over an epoch a capture drained ──
+  // For ci_fix a changed-milestone gate capture never reaches an approve in production (the API has no checkpoint
+  // branch for ci_fix, so the gate checkpoint parks the run first; R3c, next to SF1, runs that route through the real
+  // RunRunner). These cases prove the executor's defensive replacement directly: a real public capture drains the
+  // epoch, then an approved not_code plan must finish on a fresh, UNLAUNCHED epoch.
+  const NC5276_STATUS = "diagnosis: not a code problem — completing with no fix";
+  const nc5276Plan = () => epochResponder(thread, "tn-plan-nc", (t, th, tn) =>
+    t.push(toolCall(850, "submit_plan", { plan_md: NC5276_PLAN }, th, tn, "plan-nc")).push(turnCompleted("completed", th, tn)));
+  const nc5276Ctx = (over: Partial<RunContext> = {}) => makeCtx({
+    kind: "ci_fix", issueIid: 42, branch: "uzi/ci-fix/pipeline-5276", pipeline: nc5276Pipeline(),
+    planApproved: false, approvedPlan: undefined, claimGeneration: 7, ...over,
+  });
+  type Nc5276Fixture = Awaited<ReturnType<typeof fixture>>;
+  /** What the test saw the moment its capture finished, before any replacement epoch could exist. */
+  interface Nc5276Mark {
+    safety: CodexExecutor["safety"]; releases: number; launches: number; persists: number; generation: string;
+  }
+  const nc5276Mark = (): Nc5276Mark => ({ safety: undefined, releases: -1, launches: -1, persists: -1, generation: "" });
+  /** A real public capture of the live epoch, as the runner's changed-milestone gate performs it. `launched` says the
+   *  provider root exists, so the drain removed its HOME and the capture body can read the saved generation. */
+  async function nc5276Capture(fx: Nc5276Fixture, mark: Nc5276Mark, launched: boolean): Promise<void> {
+    mark.safety = fx.exec.safety;
+    const captured = await fx.exec.withCredentialFreeCapture(1000, async () => {
+      if (!launched) return;
+      assert.match(await fx.saved(), /epoch-1/, "the capture's drain saved the live epoch's session");
+      await assert.rejects(fs.access(fx.homes[0]!), { code: "ENOENT" });
+      mark.generation = await fx.generation();
+    });
+    assert.equal(captured.kind, "observed_empty", "the real capture drained the epoch");
+    mark.releases = fx.rig.client.releaseCalls.length;
+    mark.launches = fx.rig.providerLaunches();
+    mark.persists = fx.persists.length;
+  }
+  /** The after-capture epoch assertion: exactly one replacement epoch was constructed locally (one more credential
+   *  release with the subscription binding), launched no provider root, prepared no implementation thread (no request
+   *  of any kind reached an epoch past the launched ones) and no implement turn started. */
+  function nc5276AssertUnlaunchedReplacement(fx: Nc5276Fixture, mark: Nc5276Mark, planTurns: number): void {
+    assert.equal(fx.rig.client.releaseCalls.length, mark.releases + 1,
+      "exactly one replacement epoch was constructed: one more credential release");
+    assert.equal(fx.rig.client.releaseCalls.at(-1)?.capability, SUBSCRIPTION.capability, "the replacement released the subscription binding");
+    assert.equal(fx.rig.providerLaunches(), mark.launches, "the replacement launched no provider root");
+    fx.rig.epochs.forEach((epoch, index) => {
+      if (index >= mark.launches) assert.deepEqual(epoch.transport.requests, [], `epoch ${index} was never launched: no thread/resume and no turn/start reached it`);
+    });
+    assert.equal(fx.rig.epochs.flatMap(e => e.transport.requests.filter(r => r.method === "turn/start")).length, planTurns,
+      "no implement turn/start: only the planning turns started");
+    assert.equal(fx.persists.length, mark.persists, "the unlaunched replacement persisted no session");
+  }
+  const nc5276Completed = (result: Awaited<ReturnType<CodexExecutor["run"]>>, emitted: EmittedMessage[]): void => {
+    assert.equal(result.fixVerdict, "not_code", "the approved not_code plan completes the run with the verdict");
+    assert.equal(emitted.filter(m => m.kind === "status" && (m.payload as { text?: unknown }).text === NC5276_STATUS).length, 1,
+      "the diagnosis status is emitted once");
+  };
+  /** Under deferRegistryTeardown the run's result keeps its registry for the runner's finalize: it is neither
+   *  poisoned nor disposed, and a finalize boundary is admitted on the facade the executor reports. */
+  async function nc5276AssertFinalizeAdmitted(fx: Nc5276Fixture): Promise<void> {
+    const safety = fx.exec.safety;
+    assert.ok(safety, "the executor reports the replacement's safety");
+    const registry = [...fx.exec["epochSafeties"]].find(([, facade]) => facade === safety)?.[0];
+    assert.ok(registry, "the reported safety belongs to a live epoch registry");
+    assert.ok(registry.state() !== "poisoned" && registry.state() !== "disposed", `the reported registry is ${registry.state()}`);
+    let entered = 0;
+    await safety.withBoundary({ boundary: "finalize", deadlineMs: 1000 }, async () => { entered++; });
+    assert.equal(entered, 1, "a finalize boundary is admitted on the reported safety");
+    assert.equal((await safety.dispose({ boundary: "terminal", deadlineMs: 1000 })).kind, "disposed");
+  }
+
+  for (const defer of [false, true]) {
+    it(`#5276 E4h an approved not_code ci_fix plan after a capture drained the epoch completes on an unlaunched replacement (deferRegistryTeardown=${defer})`, async () => {
+      const fx = await fixture([nc5276Plan(), done()], rig => { if (defer) rig.deps = { ...rig.deps, deferRegistryTeardown: true }; });
+      const mark = nc5276Mark();
+      const { ctx, emitted } = nc5276Ctx({ gatePlan: async () => { await nc5276Capture(fx, mark, true); return approve; } });
+      try {
+        const result = await withTimeout(fx.exec.run(ctx), 5000, "#5276 E4h not_code after a drained epoch");
+        nc5276Completed(result, emitted);
+        nc5276AssertUnlaunchedReplacement(fx, mark, 1);
+        assert.notEqual(fx.exec.safety, mark.safety, "the run reports the replacement's safety, not the drained epoch's");
+        assert.equal(await fx.generation(), mark.generation, "no session generation was written after the capture's");
+        assert.deepEqual(fx.persists, fx.homes, "the only persist was the capture's drain of the launched HOME");
+        assert.deepEqual(fx.missing, [], "no persist read a removed HOME");
+        if (defer) await nc5276AssertFinalizeAdmitted(fx);
+      } finally { await fx.cleanup(); }
+    });
+  }
+
+  describe("#5276 E4h an owner stop during the replacement epoch's construction", () => {
+    for (const [control, routedBy] of [
+      // No signal aborts and onPauseNow never fires: the replacement's own epoch admission reads pauseModeRequested only
+      // under an abort, so it lets this through and only the steering check AFTER the replacement can see it.
+      ["pause-now", "the steering check after the replacement"],
+      ["cancel", "the replacement's epoch admission"],
+      ["vault lock", "the replacement's typed credential refusal"],
+    ] as const) {
+      it(`#5276 E4h a ${control} that lands inside the replacement's credential release rejects the run with no verdict, routed by ${routedBy}`, async () => {
+        const fx = await fixture([nc5276Plan(), done()]);
+        const mark = nc5276Mark();
+        let captured = false, cancelled = false, pause: "now" | null = null;
+        const release = fx.rig.client.releaseCodex.bind(fx.rig.client);
+        // The release AFTER the capture is the replacement epoch's: that is where each control lands.
+        fx.rig.client.releaseCodex = async (id, request) => {
+          if (captured && control === "vault lock") throw vaultLocked409("release");
+          const result = await release(id, request);
+          if (captured && control === "cancel") cancelled = true;
+          if (captured && control === "pause-now") pause = "now";
+          return result;
+        };
+        const { ctx } = nc5276Ctx({ cancelRequested: () => cancelled, pauseModeRequested: () => pause,
+          gatePlan: async () => { await nc5276Capture(fx, mark, true); captured = true; return approve; } });
+        const running = fx.exec.run(ctx).then(value => ({ value }), (error: unknown) => ({ error }));
+        try {
+          const outcome = await withTimeout(running, 5000, `#5276 E4h ${control} inside the replacement's release`);
+          assert.ok("error" in outcome, `${control} rejects the run with no verdict; got ${JSON.stringify("value" in outcome ? outcome.value : null)}`);
+          const error = outcome.error;
+          if (control === "pause-now") assert.ok(error instanceof PauseNowSignal, `PauseNowSignal, got ${String(error)}`);
+          else if (control === "cancel") assert.ok(error instanceof Error && error.message === "run cancelled", `the cancel reason, got ${String(error)}`);
+          else {
+            assert.ok(error instanceof CodexCredentialDeferredError, `a vault deferral, got ${String(error)}`);
+            assert.equal(error.name, "CodexCredentialDeferredError");
+            assert.equal(error.deferral, "vault_locked");
+          }
+          assert.equal(fx.rig.providerLaunches(), mark.launches, "no provider root was launched for the replacement");
+          assert.equal(fx.rig.epochs.flatMap(e => e.transport.requests.filter(r => r.method === "turn/start")).length, 1, "no implement turn started");
+        } finally { await fx.cleanup(); }
+      });
+    }
+  });
+
+  for (const defer of [false, true]) {
+    it(`#5276 E5b a pre-approved not_code ci_fix claim whose epoch a capture drains behind the install settlement completes on an unlaunched replacement (deferRegistryTeardown=${defer})`, async () => {
+      const aborted = installerBarrier<void>(), settle = installerBarrier<void>();
+      const fx = await fixture([done(), done()], rig => {
+        rig.deps = { ...rig.deps, ...(defer ? { deferRegistryTeardown: true } : {}),
+          // The install's abort handler blocks on `settle`: completeNotCode's settlement cannot return until the test
+          // lets it, so the capture below can reserve the capture lane while the run is inside that settlement.
+          installDeps: async (_cwd, _env, opts) => {
+            opts?.signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+            await settle.promise;
+            return { results: [], truncated: false };
+          } };
+      });
+      const { ctx, emitted } = nc5276Ctx({ planApproved: true, approvedPlan: NC5276_PLAN, sessionId: thread });
+      const running = fx.exec.run(ctx).then(value => ({ value }), (error: unknown) => ({ error }));
+      try {
+        await withTimeout(aborted.promise, 5000, "#5276 E5b the install's abort at the not_code completion");
+        const mark = nc5276Mark();
+        mark.safety = fx.exec.safety;
+        mark.releases = fx.rig.client.releaseCalls.length;
+        mark.launches = fx.rig.providerLaunches();
+        assert.equal(mark.releases, 1, "only the run's first epoch released a credential so far");
+        let bodies = 0;
+        // withCredentialFreeCapture reserves the capture lane synchronously, before the installer can settle. Its
+        // drain (the session save) precedes the body, so the persist count read there is the capture's own.
+        const capture = fx.exec.withCredentialFreeCapture(1000, async () => { bodies++; mark.persists = fx.persists.length; });
+        settle.resolve();
+        assert.equal((await withTimeout(capture, 5000, "#5276 E5b the capture")).kind, "observed_empty");
+        assert.equal(bodies, 1, "the capture's own body ran once");
+        const outcome = await withTimeout(running, 5000, "#5276 E5b not_code completion behind the capture");
+        assert.ok("value" in outcome, `the claim completes; got ${String("error" in outcome ? outcome.error : null)}`);
+        nc5276Completed(outcome.value, emitted);
+        nc5276AssertUnlaunchedReplacement(fx, mark, 0);
+        assert.notEqual(fx.exec.safety, mark.safety, "the run reports the replacement's safety, not the drained epoch's");
+        assert.equal(fx.rig.providerLaunches(), 0, "no provider root was ever launched");
+        if (defer) await nc5276AssertFinalizeAdmitted(fx);
+      } finally { settle.resolve(); await running; await fx.cleanup(); }
+    });
+  }
 
 });
 
