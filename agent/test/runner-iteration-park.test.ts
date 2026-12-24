@@ -8,7 +8,7 @@ import { WorkerClient } from "../src/client.js";
 import type { SteeringChannel } from "../src/steering.js";
 import { recordingLogger } from "./helpers.js";
 import { quiesceRunAttempt } from "../src/run-quiescence.js";
-import { api, client, fakeGitlab, fx, git, gitlabClaim, homeDir, installHarness, runnerWith, worktreeDirFor } from "./runner-harness.js";
+import { api, client, fakeGitlab, fx, git, gitlabClaim, holdStatusSend, homeDir, installHarness, runnerWith, worktreeDirFor } from "./runner-harness.js";
 import { commitInTree, drain, enabledRecovery, GIT_ENV, installRecoveryRootCleanup, spyCustodySettle } from "./runner-codex-sinks-fixture.js";
 
 installHarness();
@@ -328,6 +328,49 @@ for (const mode of cases) {
       assert.equal(readGit(bare, "show", requests[0]!.body.head + ":DIRTY.txt"), bytes.trim());
     }
     if (mode === "permanent failure during sink") assert.equal(hookCalls, 1, "permanent-failure hook actually ran inside sink");
+  });
+}
+
+// Issue #5275: a degraded iteration park's status rides the batch timer's send; the park report must wait for that
+// send (its acknowledgment, or its first failure) instead of racing it. The timer is fired by hand at the flush's
+// entry, so the timer owns the network send exactly as in production.
+for (const failOnce of [false, true]) {
+  it(`iteration park: the degraded status send is joined before the report (${failOnce ? "send fails" : "acknowledged"}) (#5275)`, async t => {
+    const claim = gitlabClaim(359790 + 10 + Number(failOnce), { kind: "issue", claim_generation: 7,
+      config: { iteration_park_version: 1 } });
+    const { gitlab } = fakeGitlab();
+    const { coord } = enabledRecovery();
+    const { logger } = recordingLogger();
+    const hold = holdStatusSend(t, client, { match: /could not be verified/, failOnce });
+    const report = client.reportIterationPark.bind(client);
+    let reports = 0;
+    t.mock.method(client, "reportIterationPark", async (...args: Parameters<typeof report>) => {
+      reports++;
+      hold.stateCall();
+      return report(...args);
+    });
+    let outcome: IterationParkOutcome | undefined;
+    const runner = runnerWith(() => ({ homeDir, executor: {
+      run: async (ctx): Promise<ExecutorResult> => {
+        try {
+          outcome = await ctx.parkForIteration!(at);
+          return { branch: ctx.branch, iterationParked: { outcome } };
+        } catch (error) { callbackErrors.push(error); throw error; }
+      },
+    } }), gitlab, undefined, logger, {
+      recovery: coord, checkpointIntervalMs: 0, recoveryRetryMs: 1,
+      quiesceRun: async () => ({ process: { state: "unverified", processes: [], killed: [], detail: "iteration fixture proof refused" },
+        docker: { state: "not_wired", removed: [], detail: "" } }),
+    });
+    await runner.execute(claim);
+
+    assert.equal(outcome, "parked");
+    assert.equal(hold.startedInTimer, true, "the status send was started by the fired batch-timer callback");
+    assert.equal(reports, 1, "the report was still dispatched");
+    const settled = hold.order.indexOf(failOnce ? "status-settled:rejected" : "status-settled:ack");
+    assert.ok(settled >= 0 && settled < hold.order.indexOf("state-call"), `the status send settled before the report: ${hold.order}`);
+    assert.equal(hold.reason, "joined", `the flush joined the send (not released by the state call or watchdog): ${hold.order}`);
+    if (failOnce) assert.equal(hold.bufferedAtStateCall, true, "the failed status stays buffered for the existing retry");
   });
 }
 

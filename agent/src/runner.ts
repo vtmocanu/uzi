@@ -30072,9 +30072,13 @@ export class RunRunner {
         runLog.warn("phase switch hold: checkpoint capture failed; holding without a head", { run_id: runId, error: errMessage(error) });
       }
     }
-    // 3. Status line, flushed ahead of the hold request.
-    batcher.emit({ kind: "status", agent: "worker", payload: { text: phaseSwitchHoldText(phase, cause, requested, observed, flight.redactText) } });
-    await batcher.flush(AbortSignal.timeout(this.completionHoldReconcileTimeoutMs)).catch(() => undefined);
+    // 3. Status line, flushed ahead of the hold request. Issue #5275: emitted numbered so the flush can join a
+    //    batch-timer send already carrying it (plain flush() returns at once while another send owns the batcher).
+    //    One signal bounds the flush and the join together.
+    const statusSeq = batcher.emitNumbered({ kind: "status", agent: "worker", payload: { text: phaseSwitchHoldText(phase, cause, requested, observed, flight.redactText) } });
+    const statusFlushSignal = AbortSignal.timeout(this.completionHoldReconcileTimeoutMs);
+    if (statusSeq !== undefined) await batcher.flushJoined(statusSeq, statusFlushSignal).catch(() => undefined);
+    else await batcher.flush(statusFlushSignal).catch(() => undefined);
     // 4. The hold request, retried against ownership evidence.
     const deadline = Date.now() + this.phaseSwitchHoldDeadlineMs;
     const perRequest = (): AbortSignal =>
@@ -30354,12 +30358,15 @@ export class RunRunner {
     }
     const head = captured?.verified ? captured.head : null;
     const published = head !== null && captured?.published === true;
-    if (head === null) {
-      flight.batcher.emit({ kind: "status", agent: "worker", payload: {
+    // Issue #5275: the degraded status is emitted numbered so the flush can join a batch-timer send already
+    // carrying it before the park report; a verified park emits nothing and keeps the plain flush.
+    const statusSeq = head === null
+      ? flight.batcher.emitNumbered({ kind: "status", agent: "worker", payload: {
         text: "Reached the iteration limit. The latest local work could not be verified and is retained on this worker.",
-      } });
-    }
-    await flight.batcher.flush(options.signal).catch(() => undefined);
+      } })
+      : undefined;
+    if (statusSeq !== undefined) await flight.batcher.flushJoined(statusSeq, options.signal).catch(() => undefined);
+    else await flight.batcher.flush(options.signal).catch(() => undefined);
     const report = {
       claim_generation: flight.claimGeneration,
       iteration_count: at.iterationCount,
