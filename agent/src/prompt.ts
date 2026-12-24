@@ -3151,6 +3151,10 @@ export interface CIFixPlanPromptInput {
    *  tells the lead there is no human and to decide open questions on best judgment.
    *  Absent/false ⇒ byte-identical to before. */
   autoApprove?: boolean;
+  /** Issue #5276: the run-start environment facts, rendered by buildEnvironmentFactsBlock right after the
+   *  dependencies note, as buildPlanPrompt does. The Codex lead passes it; the Claude lead does not. Absent,
+   *  or a block-less facts object ⇒ nothing is added. */
+  environmentFacts?: EnvFacts;
 }
 
 // CI job logs are the most attacker-influenceable text uzi ever feeds an agent:
@@ -3189,6 +3193,30 @@ const CI_EMPTY_LOG_TAIL_NOTE =
  * an issue run.
  */
 export function buildCIFixPlanPrompt(input: CIFixPlanPromptInput): string {
+  return ciFixPlanCore(
+    input,
+    delegatesLine(input.subagentNames, input.subagentCanWrite),
+  );
+}
+
+/**
+ * Issue #5276: the same CI-fix plan prompt for the Codex lead. Codex's buildRunRequest (codex-executor.ts)
+ * appends the subagent roster line itself, so this variant omits it; everything else is the Claude prompt
+ * (both verdict markers, the diagnosis instructions, the nonce-fenced job logs), plus the Codex-only
+ * `environmentFacts` block when supplied.
+ */
+export function buildCodexCIFixPlanPrompt(
+  input: Omit<CIFixPlanPromptInput, "subagentNames" | "subagentCanWrite">,
+): string {
+  return ciFixPlanCore(input, undefined);
+}
+
+// The shared body of the two builders above. `roster` is the whole subagent roster line, or undefined when the
+// caller appends its own; the input type omits the roster fields so this body can only reach them through it.
+function ciFixPlanCore(
+  input: Omit<CIFixPlanPromptInput, "subagentNames" | "subagentCanWrite">,
+  roster: string | undefined,
+): string {
   // Per-prompt random fence tag: the attacker cannot predict it, so a job trace
   // cannot forge a closing delimiter to break out (covers all </job_log> variants).
   const nonce = fenceNonce();
@@ -3234,12 +3262,16 @@ export function buildCIFixPlanPrompt(input: CIFixPlanPromptInput): string {
   if (memoryBlock) lines.push(memoryBlock, "");
   const runEnvBlock = buildRunEnvBlock(input.runEnv);
   if (runEnvBlock) lines.push(runEnvBlock, "");
+  // Issue #5276: the Codex lead's run-start environment facts ("" ⇒ nothing added, the Claude lead's prompt is
+  // unchanged); uzi's own text, placed right after the dependencies note like buildPlanPrompt's.
+  const envFactsBlock = buildEnvironmentFactsBlock(input.environmentFacts);
   lines.push(
-    delegatesLine(input.subagentNames, input.subagentCanWrite),
+    ...(roster !== undefined ? [roster] : []),
     "Diagnose the failure. You may re-run the failing commands locally (tests,",
     "linters) to reproduce it; you cannot touch the forge or network.",
     "",
     depsProvisionPlanNote(),
+    ...(envFactsBlock ? ["", envFactsBlock] : []),
   );
   // PRD #501 REC B: on an autopilot run only, add the no-human-in-the-loop note so
   // the lead resolves open decisions up front instead of parking on `ask_user`.

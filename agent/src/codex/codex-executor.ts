@@ -139,7 +139,7 @@ import {
   type TurnStreamEnd,
 } from "../harness.js";
 import { RunTurnReducerImpl } from "../harness-reducer.js";
-import { buildCodexSelfImprovePlanPrompt, buildRepoInstructionsContext, interruptedSnapshotNote, interruptedCallsNote, NON_CLOSING_REMINDER, COMPLETION_CONTRACT_GUIDANCE, CURRENT_EXECUTION_STATE_GUIDANCE, depsProvisionPlanNote, depsProvisionImplementNote, buildIssueContext, buildIssueCommentsContext, buildReviewCommentsContext, buildEnvironmentFactsBlock, buildLeadSystemPrompt, delegatesLine, REPO_SUBAGENT_UNTRUSTED_APPEND, REPO_SUBAGENT_PLANNING_APPEND, buildRevisePlanPrompt, buildAutomaticRevisionPrompt, renderPlanApprovalAdvice, milestoneStatusNote, PR_SUMMARY_GUIDANCE, publishedTipNote, dockerScratchResumeNote, renderFollowUpBatch, REVIEWED_RESUME_APPROVAL_GUIDANCE, selectPriorOwnerHistory, renderPriorOwnerHistory } from "../prompt.js";
+import { buildCodexSelfImprovePlanPrompt, buildCodexCIFixPlanPrompt, buildRepoInstructionsContext, interruptedSnapshotNote, interruptedCallsNote, NON_CLOSING_REMINDER, COMPLETION_CONTRACT_GUIDANCE, CURRENT_EXECUTION_STATE_GUIDANCE, depsProvisionPlanNote, depsProvisionImplementNote, buildIssueContext, buildIssueCommentsContext, buildReviewCommentsContext, buildEnvironmentFactsBlock, buildLeadSystemPrompt, delegatesLine, REPO_SUBAGENT_UNTRUSTED_APPEND, REPO_SUBAGENT_PLANNING_APPEND, buildRevisePlanPrompt, buildAutomaticRevisionPrompt, renderPlanApprovalAdvice, milestoneStatusNote, PR_SUMMARY_GUIDANCE, publishedTipNote, dockerScratchResumeNote, renderFollowUpBatch, REVIEWED_RESUME_APPROVAL_GUIDANCE, selectPriorOwnerHistory, renderPriorOwnerHistory } from "../prompt.js";
 import { environmentFactsSummary, ProbeCleanupError, runEnvProbe, type EnvFacts, type EnvProbeSpawner } from "../env-probe.js";
 import { makeProgressObserver } from "../milestone-progress-observer.js";
 import { RUNNER_UID, WORKER_UID, uidSplitActive } from "../runner-uid.js";
@@ -7759,12 +7759,19 @@ export class CodexExecutor implements Executor {
 
   /** Issue #1866 M2: `facts` appends the run-start environment facts block (empty ⇒ unchanged). */
   private planPrompt(ctx: RunContext, facts?: EnvFacts): string {
+    const prompt = this.planPromptBody(ctx, facts);
+    const dockerResume = dockerScratchResumeNote(ctx.dockerScratchResume);
+    return dockerResume ? `${prompt}\n\n${dockerResume}` : prompt;
+  }
+
+  /** The kind-specific plan prompt, before the Docker scratch resume note planPrompt appends to every kind. */
+  private planPromptBody(ctx: RunContext, facts?: EnvFacts): string {
     if (ctx.kind === "self_improve") {
       // Issue #5268: a self_improve lead plans from the same self-improvement prompt the Claude lead gets
       // (the "pick ONE improvement" directive, the standing rules, the fenced backlog), never the generic
       // issue prompt: ctx.issueDescription is the untrusted recommendations backlog, not an issue body. The
       // subagent roster is not part of this prompt: buildRunRequest appends the roster line itself.
-      const prompt = buildCodexSelfImprovePlanPrompt({
+      return buildCodexSelfImprovePlanPrompt({
         branch: ctx.branch,
         recommendations: ctx.issueDescription,
         memory: ctx.memory,
@@ -7781,8 +7788,33 @@ export class CodexExecutor implements Executor {
         environmentFacts: facts,
         reviewComments: ctx.reviewComments,
       });
-      const resumeNote = dockerScratchResumeNote(ctx.dockerScratchResume);
-      return resumeNote ? `${prompt}\n\n${resumeNote}` : prompt;
+    }
+    if (ctx.kind === "ci_fix" && ctx.pipeline != null) {
+      // Issue #5276: a ci_fix lead plans from the same CI-fix prompt the Claude lead gets (both verdict
+      // markers, the diagnosis instructions, the job logs inside their nonce'd untrusted fence), never the
+      // generic issue prompt: ctx.issueDescription is not an issue body there, and the pipeline snapshot is
+      // the evidence. Same inputs as sdk-executor.ts's isCIFix branch; the subagent roster is not part of
+      // this prompt, buildRunRequest appends the roster line itself. A ci_fix ctx with no pipeline snapshot
+      // keeps the generic prompt below.
+      return buildCodexCIFixPlanPrompt({
+        ref: ctx.pipeline.ref,
+        branch: ctx.branch,
+        pipelineWebURL: ctx.pipeline.web_url,
+        failedJobs: ctx.pipeline.failed_jobs.map((j) => ({
+          name: j.name,
+          stage: j.stage,
+          logTail: j.log_tail,
+        })),
+        memory: ctx.memory,
+        priorWork: ctx.priorWork,
+        interruptedSnapshot: ctx.interruptedSnapshot,
+        baseCommit: ctx.baseCommit,
+        defaultBranchCommit: ctx.defaultBranchCommit,
+        publishedTip: ctx.publishedTip,
+        autoApprove: ctx.autoApprove,
+        runEnv: ctx.injectedRunEnv,
+        environmentFacts: facts,
+      });
     }
     const head = ctx.issueIid != null
       ? [buildIssueContext(ctx.issueTitle, ctx.issueDescription, ctx.issueIid, ctx.issueKey), buildIssueCommentsContext(ctx.issueComments)].filter(Boolean).join("\n\n")
@@ -7798,9 +7830,7 @@ export class CodexExecutor implements Executor {
     // #1416 (MR-rework): thread autoApprove so an autopilot Codex run gets the autopilot-safe
     // rewrite guidance, not the human-only `ask_user` wording (matches the SDK builders).
     const note = publishedTipNote(ctx.publishedTip, ctx.defaultBranchCommit, ctx.autoApprove);
-    const prompt = note ? `${note}\n\n${body}` : body;
-    const dockerResume = dockerScratchResumeNote(ctx.dockerScratchResume);
-    return dockerResume ? `${prompt}\n\n${dockerResume}` : prompt;
+    return note ? `${note}\n\n${body}` : body;
   }
 
   /** `gatedPlan` is the plan this run's in-process gate approved (#1586). When present it is
