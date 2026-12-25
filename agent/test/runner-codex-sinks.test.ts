@@ -977,15 +977,16 @@ describe("RunRunner issue #1784 - Codex finalize boundary on a hold or wall park
     });
   }
 
-// A wall report can commit even when its acknowledgment is lost. The finalize credential reconcile
-// requires proof that this exact generation is still running after any unresolved report.
+// A wall report can commit even when its acknowledgment is lost. An unresolved report never admits the
+// finalize boundary, even when the ownership probe proves this exact generation still running (#5276):
+// the park's capture may already have drained the epoch, and the outcome stays unresolved.
 describe("RunRunner uncertain wall park", () => {
   for (const scenario of [
     { name: "committed park lost acknowledgment", iid: 20901, lost: true, status: 200, owner: "paused", finalize: false, requests: 2 },
     { name: "repeated wall report outage", iid: 20902, lost: false, status: 503, owner: "failedProbe", finalize: false, requests: 2 },
     { name: "transient wall report 404", iid: 20903, lost: false, status: 404, owner: "notOwned", finalize: false, requests: 2 },
     { name: "stale same-worker 409 paused", iid: 20904, lost: false, status: 409, owner: "paused", finalize: false, requests: 1 },
-    { name: "proven same-generation running after outage", iid: 20905, lost: false, status: 503, owner: "running", finalize: true, requests: 2 },
+    { name: "same-generation running after outage remains uncertain", iid: 20905, lost: false, status: 503, owner: "running", finalize: false, requests: 2 },
     { name: "running at a later generation remains uncertain", iid: 20906, lost: false, status: 503, owner: "laterGeneration", finalize: false, requests: 2 },
     { name: "running without a generation remains uncertain", iid: 20907, lost: false, status: 503, owner: "unknownGeneration", finalize: false, requests: 2 },
     { name: "409 running at a later generation remains uncertain", iid: 20908, lost: false, status: 409, owner: "laterGeneration", finalize: false, requests: 1 },
@@ -1012,7 +1013,7 @@ describe("RunRunner uncertain wall park", () => {
         assert.equal(api.wallParkRequests.length, scenario.requests, "wall report has one bounded retry on throw");
         if (scenario.requests === 2) assert.deepEqual(api.wallParkRequests[0]?.body, api.wallParkRequests[1]?.body);
         assert.deepEqual(api.ownershipRequests, scenario.lost ? [] : [claim.run_id], "only unresolved reports need one ownership probe");
-        assert.equal(rig.boundaries.includes("finalize"), scenario.finalize, "finalize needs same-generation running proof");
+        assert.equal(rig.boundaries.includes("finalize"), scenario.finalize, "an unresolved wall park never admits finalize");
         assert.equal(calls.length, 0, "no push/MR");
         assertKept(scenario.iid, claim.run_id, runHome, rig);
       } finally {

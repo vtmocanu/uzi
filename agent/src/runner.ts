@@ -3812,7 +3812,7 @@ function publicationOnlyExecutor(claim: Pick<ClaimResponse, "publication_resume"
  * credential-switch release) each already reported their own non-terminal state and finalize
  * nothing. Both the finalize-pending write and phasePublish use this predicate: a non-terminal
  * result never writes a finalize record or finalizes. An owner pause, confirmed hold/park, or
- * unresolved wall park without same-generation running proof bypasses the Codex finalize boundary.
+ * unresolved (undeliverable) wall park bypasses the Codex finalize boundary.
  * A credential-switch release still passes through it and takes phasePublish's early return.
  */
 export function isFinalizeBoundResult(
@@ -8372,9 +8372,9 @@ export class RunRunner {
       // PRD #1171 m4: the finalize sink. phasePreflightHandoff already ran the
       // security-boundary reap (its killAgentTree?.() — no-op for Codex); this wrapper adds the
       // Codex-ONLY finalize withBoundary so that, for a Codex run, the WHOLE phasePublish
-      // (push/base-align/MR, or the not_code/report-only/undeliverable-park/switch-release early
+      // (push/base-align/MR, or the not_code/report-only/switch-release early
       // returns) runs under the held permit (an owner pause, any completionHeld result,
-      // confirmed wall park, or unresolved wall park without same-generation running proof bypasses it).
+      // confirmed wall park, or unresolved (undeliverable) wall park bypasses it).
       // Its per-sink reconcile and quiesce/reap close admission and tear down the
       // provider root before any PAT git op. For Claude/stub this is a plain call (the legacy
       // reap already happened at the untouched security boundary). A CodexBoundaryError before
@@ -12499,8 +12499,8 @@ export class RunRunner {
       // push, no MR, no terminal report). Reap + close the batcher and return; the finally preserves
       // clone + HOME when capture/delivery requires retention, including a live hold refusal;
       // terminal refusals keep their existing cleanup rules. Issue #1784: a Codex run whose park
-      // the server confirmed (`paused`) reaches here via the finalize-boundary bypass in executeClaim;
-      // an undeliverable park still arrives inside the boundary. Keyed on the executor's result so no
+      // the server confirmed (`paused`) reaches here via the finalize-boundary bypass in executeClaim,
+      // and so does an undeliverable park (uncertainWallPark). Keyed on the executor's result so no
       // non-wall path can reach this branch.
       if (result.walled) {
         this.retainUnsettledWallStopLane(flight, executor, result, runLog);
