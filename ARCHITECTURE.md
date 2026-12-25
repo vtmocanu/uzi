@@ -1048,9 +1048,14 @@ not a defect, while violating an applicable safety, security or
 data-integrity constraint in code the plan touches, or omitting its required
 safeguard, stays an error requiring REVISE
 (see [Cross-check](docs/cross-check.md#self-improvement-candidate-lists)).
-Coverage alone never justifies REVISE or BLOCK. Defects take priority within
-the 20-item cap; spare slots hold coverage, with overflow summarized literally
-as `N coverage notes omitted`. Coverage and its count do not displace defects.
+Coverage alone never justifies REVISE or BLOCK. A finding confined to
+explicitly optional advice about a diagnostic for a future run is likewise at
+most a warning, unless the plan relies on it, treats it as verification or
+claims it was performed; security, data-integrity, credential, isolation and
+explicit owner or repository constraint findings keep their grading (#5282).
+Defects take priority within the 20-item cap; spare slots hold coverage, with
+overflow summarized literally as `N coverage notes omitted`. Coverage and its
+count do not displace defects.
 
 Each new plan round also stores one immutable, bounded snapshot of the run
 owner's own answers and revise feedback in the child table

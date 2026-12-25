@@ -455,7 +455,7 @@ describe("decline-addressed checker guidance (#5238)", () => {
       required_tools: [], size_class: "s", ...(leadKind ? { lead_kind: leadKind } : {}) },
   });
   for (const tools of ["Read and Search", "Read, Grep and Glob"]) {
-    test(`the ordinary brief differs from the pre-#5238 base by exactly the decline-addressed line (${tools})`, () => {
+    test(`the ordinary brief differs from the pre-#5238 base by exactly the decline-addressed and #5282 lines (${tools})`, () => {
       const brief = crossCheckBrief(tools);
       assert.equal(brief.split(DECLINE_ADDRESSED_CHECKER).length, 2, "the checker line appears exactly once");
       assert.equal(brief.split(OPTIONAL_DIAGNOSTIC_CHECKER).length, 2, "the #5282 line appears exactly once");

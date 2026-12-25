@@ -426,7 +426,7 @@ it("rounds 1-5 send the smallest-remedy line once with the defect and coverage r
 
 // Issue #5238: the real Codex developer instructions carry the decline-addressed line exactly once in every round
 // of ordinary and self-improvement claims; removing it and the #5282 line recovers the pre-#5238 bytes.
-it("ordinary plan instructions differ from the pre-#5238 base by exactly the decline-addressed line", async () => {
+it("ordinary plan instructions differ from the pre-#5238 base by exactly the decline-addressed and #5282 lines", async () => {
  const text = await planDeveloperInstructions(planClaimWith({}));
  assert.equal(text.split(DECLINE_ADDRESSED_CHECKER).length, 2, "decline-addressed line exactly once");
  assert.equal(text.split(OPTIONAL_DIAGNOSTIC_CHECKER).length, 2, "optional-diagnostic line exactly once");
