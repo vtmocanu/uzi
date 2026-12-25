@@ -437,6 +437,65 @@ it("a sticky cancel keeps precedence over a real receipt give-up on the pending 
   } finally { await g.end(); }
 });
 
+// The error reaches the seam through steering's own receipt wait, with no mock on reportState or awaitReceiptSettlement.
+// A pending applied receipt is put on the flight's steering channel (the ready lane's in-flight APPLIED marker, the state a
+// gate input's APPLIED request holds while it is out) with a short receipt deadline; the real waiter then times out, and steering
+// itself aborts the terminal lifecycle with the give-up and rejects the waiter.
+type SteeringInternals = { readyInFlight: boolean; receiptDeadlineMs: number; receiptFailure?: unknown; fence?: string };
+const pendReceipt = (f: { steering: () => SteeringChannel }, deadlineMs = 40) => {
+  const s = f.steering() as unknown as SteeringInternals;
+  s.readyInFlight = true;
+  s.receiptDeadlineMs = deadlineMs;
+};
+const isReceiptGiveUp = (f: { steering: () => SteeringChannel }) => (e: unknown) => {
+  const s = f.steering() as unknown as SteeringInternals;
+  assert.ok(e instanceof Error && e.name === "InputReceiptError", `an InputReceiptError, got ${String(e)}`);
+  assert.strictEqual(e, s.receiptFailure, "steering's recorded receipt failure");
+  assert.strictEqual(e, f.steering().terminalLifecycleSignal().reason, "the terminal lifecycle was aborted with that error");
+  assert.equal(e instanceof RetainedRecoveryStop, false);
+  return true;
+};
+
+it("a real pending receipt that steering gives up on its deadline is rethrown as is on the non-latch arm", async () => {
+  const f = await liveFlight();
+  try {
+    pendReceipt(f);
+    await assert.rejects(f.confirm(), isReceiptGiveUp(f));
+  } finally { await f.end(); }
+});
+
+it("a real pending receipt that steering gives up on its deadline is rethrown as is on the pending latch arm", async () => {
+  const f = await liveFlight();
+  try {
+    f.armLatchOnConfirm();
+    pendReceipt(f);
+    await assert.rejects(f.confirm(), isReceiptGiveUp(f));
+  } finally { await f.end(); }
+});
+
+it("a claim fence keeps precedence over a real receipt give-up on the non-latch arm", async () => {
+  const f = await liveFlight();
+  try {
+    pendReceipt(f);
+    const seam = f.confirm();
+    (f.steering() as unknown as SteeringInternals).fence = "stale";
+    await assert.rejects(seam, (e: unknown) => e instanceof RetainedRecoveryStop && (e as Error).name !== "InputReceiptError");
+    assert.equal(f.steering().terminalLifecycleSignal().reason, (f.steering() as unknown as SteeringInternals).receiptFailure, "the give-up did abort the lifecycle");
+  } finally { await f.end(); }
+});
+
+it("a claim fence keeps precedence over a real receipt give-up on the pending latch arm", async () => {
+  const f = await liveFlight();
+  try {
+    f.armLatchOnConfirm();
+    pendReceipt(f);
+    const seam = f.confirm();
+    (f.steering() as unknown as SteeringInternals).fence = "stale";
+    await assert.rejects(seam, (e: unknown) => e instanceof RetainedRecoveryStop && (e as Error).name !== "InputReceiptError");
+    assert.equal(f.steering().terminalLifecycleSignal().reason, (f.steering() as unknown as SteeringInternals).receiptFailure, "the give-up did abort the lifecycle");
+  } finally { await f.end(); }
+});
+
 it("an unrelated terminal abort keeps precedence over a receipt error on the non-latch arm", async t => {
   const f = await liveFlight();
   const unrelated = Object.assign(new Error("an unrelated give-up"), { name: "InputReceiptError", definitive: false });

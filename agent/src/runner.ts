@@ -27252,10 +27252,7 @@ export class RunRunner {
     // shutdown and any other terminal abort keep their precedence.
     const localPrecedence = (receipt?: unknown): void => {
       try {
-        if (receipt !== undefined && steering.terminalLifecycleSignal().reason === receipt) {
-          if (flight.active?.shuttingDown || this.shuttingDownGlobal || steering.claimFence() !== undefined) throw new RetainedRecoveryStop();
-          if (steering.isCancelled()) throw new RetainedRecoveryCancelled();
-        } else this.retainedTerminalGuard(flight);
+        this.retainedTerminalGuard(flight, receipt);
       } catch (stop) { throw marked(stop as Error); }
       const lifecycle = steering.lifecycleSignal();
       // A wall pause input aborts the lifecycle with its own PauseNowSignal: that is the trip this park handles,
@@ -27289,8 +27286,8 @@ export class RunRunner {
         // rejects the waiters, so the give-up usually arrives wrapped in ReceiptWaitInterrupted: unwrap it.
         const interruption = error instanceof Error && error.name === "ReceiptWaitInterrupted"
           ? (error as { interruption?: unknown }).interruption : undefined;
-        // Cancel, a claim fence and shutdown keep precedence over the give-up, as on the non-latch arm; the lifecycle
-        // reason here is the receipt error itself, which localPrecedence ignores.
+        // Cancel, a claim fence and shutdown keep precedence over the give-up, as on the non-latch arm; localPrecedence(given)
+        // ignores that one terminal abort (the give-up's own).
         if (isInputReceiptError(interruption) || isInputReceiptError(error)) {
           const given = isInputReceiptError(interruption) ? interruption : error;
           localPrecedence(given);
@@ -32317,10 +32314,16 @@ export class RunRunner {
     throw new TerminalReportUnresolvedError(flight.terminalUnresolved.refusal);
   }
 
-  private retainedTerminalGuard(flight: RunFlight): void {
+  /**
+   * `spentReason`: one terminal abort reason the caller is itself handling (an input-receipt give-up it rethrows as
+   * is); an abort with exactly that reason does not read as a terminal stop. Shutdown, a claim fence, cancel and any
+   * other terminal abort still throw.
+   */
+  private retainedTerminalGuard(flight: RunFlight, spentReason?: unknown): void {
     if (flight.active?.shuttingDown || this.shuttingDownGlobal || flight.steering.claimFence() !== undefined) throw new RetainedRecoveryStop();
     if (flight.steering.isCancelled()) throw new RetainedRecoveryCancelled();
-    if (flight.steering.terminalLifecycleSignal().aborted) throw new RetainedRecoveryStop();
+    const t = flight.steering.terminalLifecycleSignal();
+    if (t.aborted && (spentReason === undefined || t.reason !== spentReason)) throw new RetainedRecoveryStop();
   }
 
   private retainedLifecycleSignals(flight: RunFlight): AbortSignal[] {
