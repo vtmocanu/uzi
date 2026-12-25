@@ -1712,6 +1712,8 @@ custody_case "fixture decision rejects failed owner RPC" fail 'disposition faile
 custody_case "fixture decision requires positive owner ACK" fail 'not acknowledged' fixture_owner_decision ack-false
 custody_case "fixture decision rechecks exact discarded row" fail 'no exact discarded row' fixture_owner_decision post-state
 custody_case "fixture decision tolerates a sibling archive expired as published-redundant" pass 'exact fixture generation resolved' fixture_owner_decision redundant-expiry
+custody_case "fixture decision evidence names a changed archive id" fail '"id":"moved-archive"' fixture_owner_decision available-id-changed
+custody_case "fixture decision evidence names the failing before row" fail '"failed_count":1' fixture_owner_decision archive-changed
 for mode in archive-lost archive-changed expired-other discarded-archive available-size-changed available-id-changed \
   redundant-metadata-changed redundant-size-changed lost-with-unrelated-redundant; do
   custody_case "fixture decision detects $mode evidence" fail 'changed an available archive' fixture_owner_decision "$mode"

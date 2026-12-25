@@ -1583,11 +1583,18 @@ resolve_fixture_source_hold() {
        .id==$archive.id and .checksum==$archive.checksum and .byte_size==$archive.byte_size
        and ((.state=="available" and {id,checksum,byte_size}==$archive)
             or (.state=="expired" and .reason=="published_redundant"))))' >/dev/null; then
-    # Identifies which row changed and how; says nothing about read ordering.
+    # Identifies which rows changed and how (the first 20 failing before rows, plus after rows that
+    # share their id or match no before id); says nothing about read ordering.
     printf 'fixture owner disposition archive evidence: %s\n' \
       "$(printf '%s' "$after" | jq -c --argjson before "$before" \
-        '($before[:20]|map(.id)) as $ids | {before_count:($before|length), before:$before[:20],
-          after:[.archives[]|select(.id as $i|any($ids[];.==$i))|{id,state,reason,checksum,byte_size}]}' 2>/dev/null \
+        '[.archives[]] as $after | ($before|map(.id)) as $ids
+         | [$before[] | . as $archive | select(any($after[];
+             .id==$archive.id and .checksum==$archive.checksum and .byte_size==$archive.byte_size
+             and ((.state=="available" and {id,checksum,byte_size}==$archive)
+                  or (.state=="expired" and .reason=="published_redundant"))) | not)] as $failed
+         | {before_count:($before|length), failed_count:($failed|length), failed:$failed[:20],
+            after:[$after[] | select(.id as $i | any($failed[:20][]; .id==$i) or (any($ids[]; .==$i) | not))
+                   | {id,state,reason,checksum,byte_size}][:20]}' 2>/dev/null \
         || echo unavailable)"
     fail "fixture owner disposition changed an available archive: run=$run hold=$id"
   fi
