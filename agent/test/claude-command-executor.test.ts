@@ -1638,6 +1638,7 @@ describe("an implement-phase wall stop on an unsettled lane parks (#5220)", () =
   it("P1 control: a declined `now` pause on a settled lane still restarts the turn", async () => {
     const controller = new AbortController();
     const mode: { value: PauseMode | null } = { value: null };
+    let pausePark = 0;
     const { queryFn, seen } = fakeTurns([
       planTurn(),
       // eslint-disable-next-line require-yield
@@ -1650,9 +1651,10 @@ describe("an implement-phase wall stop on an unsettled lane parks (#5220)", () =
     ]);
     const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(makeCtx({
       capturedMemory: fakeCapture().capture, signal: controller.signal, pauseModeRequested: () => mode.value,
-      parkForPause: async () => false,
+      parkForPause: async () => { pausePark++; return false; },
     })).then(() => undefined, (err: unknown) => err);
     assert.equal(outcome, undefined, String(outcome));
+    assert.equal(pausePark, 1, "the restart went through the declined pause");
     assert.equal(seen.length, 3);
   });
 
@@ -1660,7 +1662,7 @@ describe("an implement-phase wall stop on an unsettled lane parks (#5220)", () =
     it(`P2 (#5267): a ${switchOutcome} credential switch on an unsettled lane restarts no turn`, async (t) => {
       const breaker: JoinBreaker = { thrown: [] };
       const cancel = new AbortController();
-      const switches: boolean[] = [];
+      const switches: Array<boolean | undefined> = [];
       const { queryFn, seen } = fakeTurns([
         planTurn(),
         // eslint-disable-next-line require-yield
@@ -1673,7 +1675,7 @@ describe("an implement-phase wall stop on an unsettled lane parks (#5220)", () =
       ]);
       const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(makeCtx({
         capturedMemory: fakeCapture().capture, signal: cancel.signal,
-        attemptCredentialSwitch: async (opts) => { switches.push(opts?.laneSettled ?? true); return switchOutcome; },
+        attemptCredentialSwitch: async (opts) => { switches.push(opts?.laneSettled); return switchOutcome; },
       })).then(() => undefined, (err: unknown) => err);
       assert.equal(seen.length, 2, "no provider turn after the switch on an unsettled lane");
       assert.deepEqual(switches, [false]);
@@ -1684,7 +1686,7 @@ describe("an implement-phase wall stop on an unsettled lane parks (#5220)", () =
 
   it("P2 control: a gave_up credential switch on a settled lane still restarts the turn", async () => {
     const cancel = new AbortController();
-    const switches: boolean[] = [];
+    const switches: Array<boolean | undefined> = [];
     const { queryFn, seen } = fakeTurns([
       planTurn(),
       // eslint-disable-next-line require-yield
@@ -1696,7 +1698,7 @@ describe("an implement-phase wall stop on an unsettled lane parks (#5220)", () =
     ]);
     const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(makeCtx({
       capturedMemory: fakeCapture().capture, signal: cancel.signal,
-      attemptCredentialSwitch: async (opts) => { switches.push(opts?.laneSettled ?? true); return "gave_up"; },
+      attemptCredentialSwitch: async (opts) => { switches.push(opts?.laneSettled); return "gave_up"; },
     })).then(() => undefined, (err: unknown) => err);
     assert.equal(outcome, undefined, String(outcome));
     assert.equal(seen.length, 3);
