@@ -4906,10 +4906,12 @@ export class CodexExecutor implements Executor {
         return { branch: ctx.branch, fixVerdict: "not_code" };
       };
       // A pre-approved claim (a resume after approval) opens no gate: its approved plan is the verdict.
-      // Cancel is the only stop it can owe here; pause and vault handling live at the implement-loop top.
+      // It skips the implement loop, whose top would otherwise route pause-now and a latched vault
+      // lock, so it steers like the gated approval below: cancel, pause-now and a vault lock all throw.
       if (preApproved && ciFixNotCode(ctx.approvedPlan)) {
         return await completeNotCode(lastSessionId, () => {
-          if (ctx.cancelRequested?.() || lifecycleSignal.aborted) throw new Error(REASON_CANCEL);
+          if (lifecycleSignal.aborted) throw new Error(REASON_CANCEL);
+          this.approvalSteering(ctx, pauseNow, wall);
         });
       }
       if (!preApproved && ctx.gatePlan) {

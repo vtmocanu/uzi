@@ -10364,6 +10364,55 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
       }
     });
 
+    // Review of PR #5280: a pre-approved claim skips the implement loop, so its completion must route the same owner
+    // stops as the gated approval (pause-now and a latched vault lock as well as cancel), not only cancel.
+    it("#5276 a pause-now that lands during the install's abort settlement of a pre-approved not_code claim rejects with PauseNowSignal", async () => {
+      const installer = si5276Installer(3000);
+      const controller = new AbortController();
+      let pause: "now" | null = null;
+      let interrupt: (() => void) | undefined;
+      const rig = si5276DoneRig();
+      rig.deps = { ...rig.deps, wallMs: 600_000, installDeps: (_cwd, _env, opts) => installer.install(opts?.signal) };
+      const { ctx } = si5276Ctx({ planApproved: true, approvedPlan: SI5276_NOT_CODE_PLAN, sessionId: "th-plan", signal: controller.signal,
+        pauseModeRequested: () => pause, onPauseNow: (cb) => { interrupt = cb; } });
+      installer.armFallback();
+      const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx).then((value) => ({ value }), (error: unknown) => ({ error }));
+      try {
+        assert.equal(await withTimeout(installer.first, 5000, "#5276 the install's first event"), "abort", "the install was aborted, not waited out");
+        pause = "now";
+        controller.abort(new PauseNowSignal());
+        interrupt?.();
+        installer.release();
+        const outcome = await withTimeout(running, 5000, "#5276 not_code (pre-approved pause-now during settlement)");
+        assert.ok("error" in outcome, `pause-now rejects the run with no verdict; got ${JSON.stringify("value" in outcome ? outcome.value : null)}`);
+        assert.ok(outcome.error instanceof PauseNowSignal, `PauseNowSignal, got ${String(outcome.error)}`);
+      } finally {
+        installer.dispose();
+        await withTimeout(running, 5000, "#5276 pre-approved pause-now fixture cleanup");
+      }
+    });
+
+    it("#5276 a pause-now mode alone raised during the settlement of a pre-approved not_code claim rejects with PauseNowSignal", async () => {
+      const installer = si5276Installer(3000);
+      let pause: "now" | null = null;
+      const rig = si5276DoneRig();
+      rig.deps = { ...rig.deps, wallMs: 600_000, installDeps: (_cwd, _env, opts) => installer.install(opts?.signal) };
+      const { ctx } = si5276Ctx({ planApproved: true, approvedPlan: SI5276_NOT_CODE_PLAN, sessionId: "th-plan", pauseModeRequested: () => pause });
+      installer.armFallback();
+      const running = makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx).then((value) => ({ value }), (error: unknown) => ({ error }));
+      try {
+        assert.equal(await withTimeout(installer.first, 5000, "#5276 the install's first event"), "abort", "the install was aborted, not waited out");
+        pause = "now";
+        installer.release();
+        const outcome = await withTimeout(running, 5000, "#5276 not_code (pre-approved pause-now mode during settlement)");
+        assert.ok("error" in outcome, `pause-now rejects the run with no verdict; got ${JSON.stringify("value" in outcome ? outcome.value : null)}`);
+        assert.ok(outcome.error instanceof PauseNowSignal, `PauseNowSignal, got ${String(outcome.error)}`);
+      } finally {
+        installer.dispose();
+        await withTimeout(running, 5000, "#5276 pre-approved pause-now mode fixture cleanup");
+      }
+    });
+
     // The first steering check must follow the installer settlement, not precede it: a capture can queue behind the
     // completion's own settlement and drain the epoch, and a pause-now that is only a MODE (no signal aborts) passes
     // the replacement's epoch admission. Steering sampled before the settlement would let the replacement release a
