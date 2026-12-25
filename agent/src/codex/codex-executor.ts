@@ -4895,8 +4895,15 @@ export class CodexExecutor implements Executor {
         // Before any await: the interrupt generation this park handles.
         const token = pauseNow.capture();
         // Once per completion: a proven running row stays proven for a second park.
-        if (!wallRunningProven) wallRunningProven = await ctx.confirmRunningForWallPark?.() ?? false;
-        // Thrown typed stops (ServerWallParkedError, StaleClaimError) propagate from the seam. Steer again:
+        if (!wallRunningProven && ctx.confirmRunningForWallPark) {
+          // The seam resolves true only on proof and throws a typed stop otherwise. A resolution that is not
+          // true is a contract breach: fail closed, never complete as though the wall were not pending.
+          if ((await ctx.confirmRunningForWallPark()) !== true) {
+            throw new TrustedExecutionRefusal("wall park running state unconfirmed");
+          }
+          wallRunningProven = true;
+        }
+        // Thrown typed stops (ServerWallParkedError, StaleClaimError, the retention and terminal stops) propagate from the seam. Steer again:
         // a cancel or pause-now the confirmation observed throws here and never completes not_code. A mode
         // that left "wall" during the await (a later owner pause overwrote it) takes no wall park: the
         // caller's loop re-steers.
@@ -4905,8 +4912,10 @@ export class CodexExecutor implements Executor {
           return {};
         }
         if (!wallRunningProven) {
-          // A wall park on a non-running row is "undeliverable", which parkAtWall maps to parked and so
-          // strands the run: do not park, and complete as if the wall were not pending.
+          // Reached only when the context has no confirmation seam (a stub/test context): nothing can prove the
+          // row is running, and a wall park on a non-running row is "undeliverable", which parkAtWall maps to
+          // parked and so strands the run: do not park, and complete as if the wall were not pending. A present
+          // seam never gets here: it proves running or throws.
           pauseNow.consume(token);
           return { settled: true };
         }

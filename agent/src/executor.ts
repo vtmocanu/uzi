@@ -827,10 +827,14 @@ export interface RunContext {
   /**
    * Called before a wall park to prove the run's server row is `running` at this claim generation (a wall
    * park on a non-running row answers "undeliverable", which strands the run). Resolves true only when the
-   * row is proven `running`; rethrows ServerWallParkedError and StaleClaimError; every other outcome
-   * resolves false. Absent => not proven: the caller must not park.
+   * row is proven `running`; every other outcome throws a typed stop and never resolves: ServerWallParkedError
+   * (a server wall park), StaleClaimError (another claim generation), RetainedRecoveryCancelled (a cancelled
+   * row), RunningAckTerminalError (a completed/failed row), the input-receipt error unchanged, the cancel /
+   * pause-now stops that take precedence, and ApprovedRunningUnconfirmedStop (held, gone, or still unknown
+   * after a bounded retry; a retained-recovery stop). A failed confirmation therefore never authorizes the
+   * caller to complete the run. Absent => not proven: the caller must not park.
    */
-  confirmRunningForWallPark?(): Promise<boolean>;
+  confirmRunningForWallPark?(): Promise<true>;
   /** Iteration exhaustion sink: every outcome stops the flight, including refusals and unknown ACKs. */
   parkForIteration?(at: { iterationCount: number; maxIterations: number }): Promise<IterationParkOutcome>;
   /**

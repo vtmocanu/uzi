@@ -10514,8 +10514,10 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
           if (confirm === "wall-parked-error") throw new ServerWallParkedError();
           if (confirm === "cancel") w.cancelled = true;
           if (confirm === "unwall") w.mode = null;
+          // The seam's contract is Promise<true>: "false" breaches it on purpose (a runner never resolves anything but true).
+          if (confirm === "false") return false as unknown as true;
           // cancel and unwall still report a running row: the re-steer after the seam is what must stop the park.
-          return confirm === "true" || confirm === "cancel" || confirm === "unwall";
+          return true;
         };
       }
       if (o.parks !== "unwired") {
@@ -10772,16 +10774,26 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
       noImplementation(fx.rig, "gated");
     });
 
-    for (const confirm of ["false", "absent"] as const) {
-      it(`#5276 a wall pause whose running row is not proven never parks, and the not_code verdict completes (confirm ${confirm})`, async () => {
-        const fx = wallFixture({ path: "gated", confirm });
-        const result = settled(await fx.run());
-        assert.equal(result.fixVerdict, "not_code");
-        assert.equal(fx.w.parks, 0, "no wall park was requested");
-        assert.equal(fx.w.confirms, confirm === "false" ? 1 : 0, "the running confirmation is asked once per completion");
-        noImplementation(fx.rig, "gated");
-      });
-    }
+    it("#5276 a present running confirmation that resolves anything but true fails closed: no verdict, no park, no implementation turn", async () => {
+      const fx = wallFixture({ path: "gated", confirm: "false" });
+      const outcome = await fx.run();
+      assert.ok("error" in outcome, "the run rejects");
+      assert.ok(outcome.error instanceof TrustedExecutionRefusal, `TrustedExecutionRefusal, got ${String(outcome.error)}`);
+      assert.equal((outcome.error as Error).message, "wall park running state unconfirmed");
+      assert.equal(fx.w.confirms, 1);
+      assert.equal(fx.w.parks, 0, "no wall park was requested");
+      assert.ok(!fx.w.log.includes("status:not_code"), "no diagnosis status was emitted");
+      noImplementation(fx.rig, "gated");
+    });
+
+    it("#5276 a wall pause with no running-confirmation seam wired never parks, and the not_code verdict completes", async () => {
+      const fx = wallFixture({ path: "gated", confirm: "absent" });
+      const result = settled(await fx.run());
+      assert.equal(result.fixVerdict, "not_code");
+      assert.equal(fx.w.parks, 0, "no wall park was requested");
+      assert.equal(fx.w.confirms, 0);
+      noImplementation(fx.rig, "gated");
+    });
 
     for (const path of ["gated", "pre-approved"] as const) {
       it(`#5276 a not_code completion with no wall-park seam wired completes with the verdict (${path})`, async () => {
