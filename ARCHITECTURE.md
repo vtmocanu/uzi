@@ -1049,10 +1049,11 @@ data-integrity constraint in code the plan touches, or omitting its required
 safeguard, stays an error requiring REVISE
 (see [Cross-check](docs/cross-check.md#self-improvement-candidate-lists)).
 Coverage alone never justifies REVISE or BLOCK. A finding confined to
-explicitly optional advice about a diagnostic for a future run is likewise at
-most a warning, unless the plan relies on it to meet a requirement, treats it
-as verification or claims it was performed; security, data-integrity, credential, isolation and
-explicit owner or repository constraint findings keep their grading (#5282).
+explicitly optional advice about a diagnostic for a future run is at most a
+warning and cannot by itself justify REVISE or BLOCK, unless the plan relies
+on it to meet a requirement, treats it as verification or claims it was
+performed; security, data-integrity, credential, isolation and explicit owner
+or repository constraint findings keep their grading (#5282).
 Defects take priority within the 20-item cap; spare slots hold coverage, with
 overflow summarized literally as `N coverage notes omitted`. Coverage and its
 count do not displace defects.
