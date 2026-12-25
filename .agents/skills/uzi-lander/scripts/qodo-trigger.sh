@@ -14,9 +14,11 @@
 #     path (references/qodo.md step 5);
 #   - this state dir has not already posted one for that head (an atomic per-head marker).
 # It does not detect a review in progress that a PR open started: run it after a push.
-# Limits: a push between the final head read and the POST, or a POST that lands but reports
-# an error (the marker is then released), can cost one extra Qodo run on another head. The
-# exact-head gate in watch-pr.sh --require-qodo and merge.sh stays the safeguard.
+# Limits: each can cost one extra Qodo run, never a missing one: a push between the final head read
+# and the POST; a POST that lands but reports an error (the marker is then released); two callers
+# with different state dirs (separate clones) racing on one head. A SIGKILL between the marker and
+# the POST leaves the marker, so later calls skip; post by hand then. The exact-head gate in
+# watch-pr.sh --require-qodo and merge.sh stays the safeguard.
 #
 # Usage: qodo-trigger.sh OWNER/REPO PR --expect-head SHA
 # Prints one line: QODO_TRIGGER=posted|skipped|ambiguous|failed reason=<why> head=<sha>
@@ -81,10 +83,15 @@ mkdir -p "$sd/qodo-trigger" || { say failed state_unavailable; exit 3; }
 marker="$sd/qodo-trigger/${REPO//\//_}-$PR-$HEAD"
 atomic_mkdir "$marker" 2>/dev/null || { say skipped already_posted; exit 0; }
 release() { rmdir "$marker" 2>/dev/null || true; }
+# An interrupt before the POST settles releases the marker, so a later call can retry. SIGKILL cannot
+# be trapped: a killed call leaves the marker and later calls report already_posted.
+trap 'release; exit 130' INT
+trap 'release; exit 143' TERM HUP
 live=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha 2>/dev/null) || { release; say failed head_unreadable; exit 3; }
 [ "$live" = "$HEAD" ] || { release; say failed "head_moved(live=$live)"; exit 3; }
 
 if gh api -X POST "repos/$REPO/issues/$PR/comments" -f body=/agentic_review >/dev/null 2>&1; then
+  trap - INT TERM HUP
   say posted new_head
 else
   release

@@ -16,7 +16,9 @@ cat > "$WORK/bin/gh" <<'STUB'
 set -eu
 case "$*" in
   *'-X POST repos/o/r/issues/7/comments'*)
-    echo "$*" >> "$FAKE/posts"; [ "${POST_FAIL:-0}" = 1 ] && exit 1; echo '{}' ;;
+    echo "$*" >> "$FAKE/posts"
+    if [ "${POST_KILL:-0}" = 1 ]; then kill -TERM "$PPID"; exit 1; fi
+    [ "${POST_FAIL:-0}" = 1 ] && exit 1; echo '{}' ;;
   'api repos/o/r/pulls/7 --jq .head.sha')
     [ "${PR_FAIL:-0}" = 1 ] && exit 1
     n=$(cat "$FAKE/reads" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$FAKE/reads"
@@ -55,11 +57,15 @@ run moved-before-post 3 'QODO_TRIGGER=failed reason=head_moved' LIVE2=3333333333
 [ "$(posts)" = 0 ] || fail "head moved before the post, still posted"
 run post-fails 4 'QODO_TRIGGER=failed reason=post_failed' POST_FAIL=1
 [ "$(posts)" = 1 ] || fail "failed post not attempted once"
+rc=0; env PATH="$WORK/bin:$PATH" FAKE="$WORK" LIVE="$H" UZI_LANDER_STATE_DIR="$WORK/state" POST_KILL=1 \
+  bash "$SCRIPT" o/r 7 --expect-head "$H" > "$WORK/out" 2>&1 || rc=$?
+[ "$rc" = 143 ] || fail "interrupted post: rc=$rc want 143: $(cat "$WORK/out")"
+[ "$(posts)" = 2 ] || fail "interrupted post not attempted once"
 run first 0 'QODO_TRIGGER=posted reason=new_head'
-[ "$(posts)" = 2 ] || fail "retry after a failed post did not post"
+[ "$(posts)" = 3 ] || fail "retry after a failed or interrupted post did not post"
 grep -q 'body=/agentic_review' "$WORK/posts" || fail "wrong comment body: $(cat "$WORK/posts")"
 run again 0 'QODO_TRIGGER=skipped reason=already_posted'
-[ "$(posts)" = 2 ] || fail "second call for the same head posted"
+[ "$(posts)" = 3 ] || fail "second call for the same head posted"
 
 rm -rf "$WORK/state" "$WORK/posts"
 cat > "$WORK/comments.json" <<'JSON'
@@ -91,4 +97,4 @@ JSON
 run older-or-bot-trigger 0 'QODO_TRIGGER=posted reason=new_head'
 [ "$(posts)" = 1 ] || fail "an older human or a bot trigger suppressed the post"
 
-echo "PASS qodo-trigger: once per head, refuses moved/unreadable heads (also right before posting), ties a pending trigger to the force push of this head or reports it ambiguous, retries after a failed post"
+echo "PASS qodo-trigger: once per head, refuses moved/unreadable heads (also right before posting), ties a pending trigger to the force push of this head or reports it ambiguous, retries after a failed or interrupted post"
