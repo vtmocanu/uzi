@@ -125,7 +125,7 @@ pending request is cleared without changing the status to `paused`, and the
 run's activity feed carries the reason (*"Could not pause: the checkpoint
 could not be published. The run is still running and has restarted the
 interrupted step."*). An ordinary owner pause restarts work; the dependency
-path above waits for an answer instead. The `pause_failed` report itself sends no Slack
+path above waits for an answer instead. In a Claude run's implementation phase, if the interrupted step's guarded command could not be confirmed stopped when the step ended, the worker stops before restarting that step; the feed line above is written before that decision. The `pause_failed` report itself sends no Slack
 DM because it is not a status transition; its reason is in the activity feed.
 
 ## Resuming
