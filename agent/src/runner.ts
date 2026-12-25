@@ -27247,8 +27247,16 @@ export class RunRunner {
     const { runId, steering } = flight;
     const marked = <T extends Error>(stop: T): T => { APPROVED_RUNNING_ERRORS.add(stop); return stop; };
     // Same precedence as approvedRunningStop, but thrown: local controls first, then the lifecycle reasons.
-    const localPrecedence = (): void => {
-      try { this.retainedTerminalGuard(flight); } catch (stop) { throw marked(stop as Error); }
+    // `receipt`: an input-receipt give-up being rethrown as is. Steering aborts the terminal lifecycle with that very
+    // error before it rejects the waiters, so that one abort must not read as a terminal stop; cancel, a claim fence,
+    // shutdown and any other terminal abort keep their precedence.
+    const localPrecedence = (receipt?: unknown): void => {
+      try {
+        if (receipt !== undefined && steering.terminalLifecycleSignal().reason === receipt) {
+          if (flight.active?.shuttingDown || this.shuttingDownGlobal || steering.claimFence() !== undefined) throw new RetainedRecoveryStop();
+          if (steering.isCancelled()) throw new RetainedRecoveryCancelled();
+        } else this.retainedTerminalGuard(flight);
+      } catch (stop) { throw marked(stop as Error); }
       const lifecycle = steering.lifecycleSignal();
       // A wall pause input aborts the lifecycle with its own PauseNowSignal: that is the trip this park handles,
       // so under the pending wall mode it must not preempt the classification below.
@@ -27284,8 +27292,9 @@ export class RunRunner {
         // Cancel, a claim fence and shutdown keep precedence over the give-up, as on the non-latch arm; the lifecycle
         // reason here is the receipt error itself, which localPrecedence ignores.
         if (isInputReceiptError(interruption) || isInputReceiptError(error)) {
-          localPrecedence();
-          throw isInputReceiptError(interruption) ? interruption : error;
+          const given = isInputReceiptError(interruption) ? interruption : error;
+          localPrecedence(given);
+          throw given;
         }
         // confirmApprovedRunning maps report errors into a marked stop, so key on the latch itself.
         if (flight.terminalUnresolved !== undefined || error instanceof TerminalReportUnresolvedError) throw unresolved();
@@ -27321,7 +27330,7 @@ export class RunRunner {
         if (flight.terminalUnresolved !== undefined) throw unresolved();
         return true;
       }
-      localPrecedence();
+      localPrecedence(confirm.kind === "receipt_failed" ? confirm.error : undefined);
       switch (confirm.kind) {
         case "wall_parked": throw marked(new ServerWallParkedError());
         case "stop": throw marked(new StaleClaimError());

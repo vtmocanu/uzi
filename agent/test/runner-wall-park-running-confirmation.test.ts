@@ -385,6 +385,71 @@ it("a sticky cancel keeps precedence over a wrapped input-receipt give-up on a p
   } finally { await f.end(); }
 });
 
+/** A REAL give-up: steering's own failReceipts aborts the terminal lifecycle with the error, then rejects the waiters. */
+const realGiveUp = (f: { steering: () => SteeringChannel }, message: string) => {
+  const given = Object.assign(new Error(message), { name: "InputReceiptError", definitive: false });
+  (f.steering() as unknown as { failReceipts: (e: Error) => void }).failReceipts(given);
+  return given;
+};
+
+it("a real receipt give-up that aborted the terminal lifecycle is rethrown as is on the non-latch arm", async t => {
+  const f = await liveFlight();
+  let given: Error | undefined;
+  const r = scriptReports(t, [async () => { given = realGiveUp(f, "real give-up (non-latch)"); throw given; }]);
+  try {
+    r.arm();
+    await assert.rejects(f.confirm(), (e: unknown) => given !== undefined && e === given);
+    assert.equal(f.steering().terminalLifecycleSignal().reason, given, "the terminal lifecycle was aborted by that same error");
+  } finally { await f.end(); }
+});
+
+it("a real receipt give-up that aborted the terminal lifecycle is rethrown as is on the pending latch arm", async t => {
+  const f = await liveFlight();
+  let given: Error | undefined;
+  t.mock.method(f.steering(), "awaitReceiptSettlement", async () => {
+    given = realGiveUp(f, "real give-up (latch)");
+    throw receiptWaitInterrupted(given);
+  });
+  try {
+    f.armLatchOnConfirm();
+    await assert.rejects(f.confirm(), (e: unknown) => given !== undefined && e === given);
+    assert.equal(f.steering().terminalLifecycleSignal().reason, given, "the terminal lifecycle was aborted by that same error");
+  } finally { await f.end(); }
+});
+
+it("a sticky cancel keeps precedence over a real receipt give-up on the non-latch arm", async t => {
+  const f = await liveFlight();
+  const r = scriptReports(t, [async () => { throw realGiveUp(f, "real give-up (cancel, non-latch)"); }]);
+  try {
+    f.steering().markCancelled();
+    r.arm();
+    await assert.rejects(f.confirm(), (e: unknown) => isNamed(e, "RetainedRecoveryCancelled"));
+  } finally { await f.end(); }
+});
+
+it("a sticky cancel keeps precedence over a real receipt give-up on the pending latch arm", async t => {
+  const g = await liveFlight();
+  t.mock.method(g.steering(), "awaitReceiptSettlement", async () => { throw receiptWaitInterrupted(realGiveUp(g, "real give-up (cancel, latch)")); });
+  try {
+    g.armLatchOnConfirm();
+    g.steering().markCancelled();
+    await assert.rejects(g.confirm(), (e: unknown) => isNamed(e, "RetainedRecoveryCancelled"));
+  } finally { await g.end(); }
+});
+
+it("an unrelated terminal abort keeps precedence over a receipt error on the non-latch arm", async t => {
+  const f = await liveFlight();
+  const unrelated = Object.assign(new Error("an unrelated give-up"), { name: "InputReceiptError", definitive: false });
+  const r = scriptReports(t, [async () => {
+    (f.steering() as unknown as { failReceipts: (e: Error) => void }).failReceipts(unrelated);
+    throw Object.assign(new Error("a different receipt error"), { name: "InputReceiptError", definitive: false });
+  }]);
+  try {
+    r.arm();
+    await assert.rejects(f.confirm(), (e: unknown) => e instanceof RetainedRecoveryStop);
+  } finally { await f.end(); }
+});
+
 it("under a wall trip a pending latch whose receipt wait is interrupted by the wall pause retains with the retention stop", async t => {
   const f = await liveFlight();
   t.mock.method(f.steering(), "awaitReceiptSettlement", async () => { throw receiptWaitInterrupted(new PauseNowSignal()); });
