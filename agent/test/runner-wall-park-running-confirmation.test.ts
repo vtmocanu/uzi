@@ -212,6 +212,29 @@ it("a cancelled ack observes the cancellation and rejects with RetainedRecoveryC
   } finally { await f.end(); }
 });
 
+// The terminal cancelled branch retains (never completes) when the cancel is the server's own plan expiry: that is not an
+// owner cancel, so it stays unobserved as one and local precedence does not throw RetainedRecoveryCancelled.
+it("a cancelled ack with terminal outcome plan_expiry retains with the retention stop and observes no owner cancel", async t => {
+  const f = await liveFlight();
+  const r = scriptReports(t, [async () => ({ status: "cancelled", applied: false, terminalOutcome: "plan_expiry" } as unknown as Ack)]);
+  try {
+    r.arm();
+    await assert.rejects(f.confirm(), retentionStop);
+    assert.equal(f.steering().isCancelled(), false, "the plan expiry is not observed as an owner cancel");
+  } finally { await f.end(); }
+});
+
+it("a transport error with the ownership probe cancelled by plan expiry retains with the retention stop", async t => {
+  const f = await liveFlight();
+  const r = scriptReports(t, [transport]);
+  scriptProbe(t, () => Promise.resolve({ status: "cancelled", claim_generation: 1, plan_expired: true }));
+  try {
+    r.arm();
+    await assert.rejects(f.confirm(), retentionStop);
+    assert.equal(f.steering().isCancelled(), false, "the plan expiry is not observed as an owner cancel");
+  } finally { await f.end(); }
+});
+
 it("a completed ack rejects with RunningAckTerminalError", async t => {
   const f = await liveFlight();
   const r = scriptReports(t, [async () => ({ status: "completed", applied: false } as unknown as Ack)]);
@@ -409,11 +432,16 @@ it("a seam stop through executeClaim reports no failed or completed state (reten
     },
   };
   const runner = runnerWith(() => ({ executor }), fakeGitlab().gitlab, undefined, undefined, { recoveryRetryMs: 5 });
+  let timer: NodeJS.Timeout | undefined;
   try {
-    await Promise.race([runner.execute(claim).then(() => undefined, () => undefined), new Promise(res => setTimeout(res, 15_000))]);
+    const settled = await Promise.race([
+      runner.execute(claim).then(() => "settled", () => "settled"),
+      new Promise<string>(res => { timer = setTimeout(() => res("timeout"), 15_000); }),
+    ]);
+    assert.equal(settled, "settled", "execute settled before the 15s bound");
     assert.ok(retentionStop(thrown), "the seam raised the retention stop");
     const reported = api.states.filter(s => s.runId === claim.run_id).map(s => s.body.status);
     assert.equal(reported.includes("failed"), false, JSON.stringify(reported));
     assert.equal(reported.includes("completed"), false, JSON.stringify(reported));
-  } finally { runner.shutdown(); }
+  } finally { clearTimeout(timer); runner.shutdown(); }
 });

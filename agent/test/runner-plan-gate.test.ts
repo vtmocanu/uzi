@@ -2243,12 +2243,16 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
     boundaries: string[];
     /** `<boundary>:<disposal kind>` of each dispose the runner made on that same safety. */
     disposals: string[];
+    /** The flight the runner passed to its wall-park sink (undefined when no park was attempted). */
+    flight?: { preserveRecoveryClone: boolean; preserveSession: boolean; uncertainWallPark: boolean };
+    /** What each wall-park sink call returned. */
+    parkOutcomes: unknown[];
   }
 
   /** One real RunRunner + real CodexExecutor run over the scripted provider, bounded by a named deadline. `plans` are
    *  the plan turns the provider submits, the implementation turn (a report-only done) follows them. */
   async function runCodexCiFix(label: string, plans: string[], claimOverrides: Record<string, unknown>,
-    verdicts: ReturnType<typeof input>[]): Promise<Observed> {
+    verdicts: ReturnType<typeof input>[], setup?: (runId: string, generation: number | undefined) => void): Promise<Observed> {
     const { gitlab, calls } = fakeGitlab();
     const codex = { auth_mode: "api_key", access_token: "fixture-codex-access", capability: "fixture-codex-capability" };
     const claim = gitlabClaim(5276, { kind: "ci_fix", pipeline: pipeline(),
@@ -2257,7 +2261,8 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
     if (verdicts.length) api.setInputs(claim.run_id, verdicts);
     const selected = selectCodexBinding({ codex });
     if (selected.kind !== "codex") throw new Error("invalid fixture binding");
-    const seen: Observed = { bodies: [], turnStarts: 0, pushes: [], mrCalls: 0, boundaries: [], disposals: [] };
+    setup?.(claim.run_id, claim.claim_generation);
+    const seen: Observed = { bodies: [], turnStarts: 0, pushes: [], mrCalls: 0, boundaries: [], disposals: [], parkOutcomes: [] };
     const deps: CodexExecutorDeps = { ...codexSummaryDeps(plans, async () => { seen.turnStarts++; }),
       deferRegistryTeardown: true, launchEffectRoot: gitSpawningEffectRoot() };
     const executor = new CodexExecutor(nullLogger(), homeDir, {
@@ -2289,7 +2294,16 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
       return result;
     };
     let finished = false;
-    const execution = runnerWith(() => ({ executor }), gitlab).execute(claim).finally(() => { finished = true; });
+    const underTest = runnerWith(() => ({ executor }), gitlab);
+    // Observe the runner's own wall-park sink: the flight it received and what it answered (the original still runs).
+    const enterWallPark = Reflect.get(underTest, "enterWallPark").bind(underTest) as (flight: NonNullable<Observed["flight"]>, ...rest: unknown[]) => Promise<unknown>;
+    Reflect.set(underTest, "enterWallPark", async (flight: NonNullable<Observed["flight"]>, ...rest: unknown[]) => {
+      seen.flight = flight;
+      const outcome = await enterWallPark(flight, ...rest);
+      seen.parkOutcomes.push(outcome);
+      return outcome;
+    });
+    const execution = underTest.execute(claim).finally(() => { finished = true; });
     void execution.catch(() => undefined);
     try {
       await within(execution, `${label}: execute() settles by itself`, RUN_MS);
@@ -2346,4 +2360,49 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
     assert.equal(seen.pushes.length, 0, "nothing was pushed");
     assert.equal(seen.mrCalls, 0, "no merge request was opened");
   });
+
+  // A pending wall pause at the not_code completion parks the run. When the park's outcome stays unresolved while the
+  // ownership probe still shows this generation running (a lost ACK, or a 409 that is not a running refusal), the
+  // capture has drained the executor's epoch, so the runner must keep custody: no finalize boundary, no completion and
+  // no terminal failure.
+  const unresolvedParks: Array<[string, (attempts: { n: number }) => () => void]> = [
+    ["a lost ACK (the park report fails in transport on both attempts)", attempts => {
+      const original = client.reportWallPark;
+      client.reportWallPark = async () => { attempts.n++; throw new Error("socket hang up"); };
+      return () => { client.reportWallPark = original; };
+    }],
+    ["a 409 not-applied answer at awaiting_approval", attempts => {
+      const before = api.wallParkRequests.length;
+      api.setWallParkResponse("awaiting_approval", 409);
+      return () => { attempts.n = api.wallParkRequests.length - before; api.setWallParkResponse("paused", 200); };
+    }],
+  ];
+  for (const [label, arrange] of unresolvedParks) {
+    it(`#5276 R3 an unresolved wall park (${label}) with ownership running at this generation retains custody: no completion, no failure, no finalize`, async () => {
+      const attempts = { n: 0 };
+      const restore = arrange(attempts);
+      let seen: Observed;
+      try {
+        seen = await runCodexCiFix("#5276 R3", [], { auto_approve: false, plan_approved: true, plan_md: NOT_CODE_PLAN,
+          session_id: "summary-thread", pause_pending: true, pause_mode: "wall", claim_generation: 1 },
+        [], (runId, generation) => api.setOwnershipStatus(runId, "running", generation));
+      } finally { restore(); }
+      const statuses = seen.bodies.map(b => b.status);
+      assert.ok(attempts.n >= 1, "the wall park report was attempted");
+      assert.ok(seen.parkOutcomes.length >= 1 && seen.parkOutcomes.every(o => o === "undeliverable"),
+        `every park outcome stayed unresolved: ${seen.parkOutcomes.join(",")}`);
+      assert.ok(!statuses.includes("completed"), `no completion; reports: ${statuses.join(",")}`);
+      assert.ok(!statuses.includes("failed"), `no terminal failure; reports: ${statuses.join(",")}`);
+      assert.ok(!seen.bodies.some(b => b.fix_verdict !== undefined), "no report carries a verdict");
+      assert.equal(seen.turnStarts, 0, "no provider turn started");
+      assert.equal(seen.pushes.length, 0, "nothing was pushed");
+      assert.equal(seen.mrCalls, 0, "no merge request was opened");
+      assert.ok(!seen.boundaries.includes("finalize"),
+        `the finalize boundary was not admitted on the drained epoch; boundaries: ${seen.boundaries.join(",")}`);
+      assert.equal(seen.flight?.uncertainWallPark, true, "the unresolved park marks the flight uncertain");
+      assert.equal(seen.flight?.preserveRecoveryClone, true, "the clone is preserved for the resume");
+      assert.equal(seen.flight?.preserveSession, true, "the session is preserved for the resume");
+      assert.ok(fs.existsSync(path.join(path.dirname(worktreeDirFor(5276)), "ci-fix-pipeline-5276")),"the ci_fix clone is retained");
+    });
+  }
 });

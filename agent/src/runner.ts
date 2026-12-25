@@ -3390,7 +3390,8 @@ interface RunFlight {
   holdOrWallParkConfirmed: boolean;
   /** Process-local hold proof; unresolved retains artifacts without claiming a park. */
   completionHoldOutcome: "none" | "unresolved" | "confirmed" | "refused";
-  /** Wall report outcome could not be proven; finalize may run only after an exact-generation probe. */
+  /** The wall park ended unresolved (a lost ACK, a non-running refusal or an unproven probe): the capture drained the
+   *  executor's epoch, so the walled result keeps custody and never reaches finalize. */
   uncertainWallPark: boolean;
   /** Latched before sink admission; every entered iteration sink retains custody. */
   iterationParkState: "none" | "entered" | "confirmed" | "retained";
@@ -8397,8 +8398,9 @@ export class RunRunner {
         // Call it OUTSIDE the Codex finalize boundary: that boundary's per-sink
         // credential reconcile (refreshCodex/releaseCodex) is refused by the server once the run is
         // `paused` (not an actively-claimed status), which would fail a durably parked run. An
-        // unresolved wall park bypasses it unless the ownership probe proves this generation is
-        // still running. A credential-switch release goes through the boundary.
+        // unresolved wall park always bypasses it, whatever the ownership probe saw: the park's
+        // capture already drained the executor's epoch, and only a refusal proven running at this
+        // generation continues the executor (so never reaches here with a walled result). A credential-switch release goes through the boundary.
         // The finally's terminal safety.dispose still tears the Codex registry down. For Claude/stub the boundary wrapper
         // is a plain call, so this path is unchanged for them.
         await this.phasePublish(claim, flight, undefined, undefined);
@@ -27274,8 +27276,10 @@ export class RunRunner {
         case "stop": throw marked(new StaleClaimError());
         case "receipt_failed": throw confirm.error;
         case "terminal":
-          // A cancelled row was observed at its source (the report choke point, or the guarded probe path), so an
-          // owner cancel already threw RetainedRecoveryCancelled via localPrecedence; anything else retains.
+          // A cancelled row was observed at its source (the report choke point, or the ownership probe's
+          // observeCancellation in confirmRunningForCredentialPark), so an owner cancel already threw
+          // RetainedRecoveryCancelled via localPrecedence. What reaches here is effectively a plan_expiry cancel (the
+          // server's own expiry terminal, which is not an owner cancel and stays unobserved as one): retain.
           if (confirm.status === "cancelled") throw retain("cancelled");
           throw marked(new RunningAckTerminalError(confirm.status, "wall park running confirmation"));
         case "unknown":
@@ -30703,9 +30707,11 @@ export class RunRunner {
       }
       // A 409/running can belong to a newer claim on this same worker. Continue the executor
       // only when the probe proves this flight's generation; every other unresolved answer
-      // remains nonterminal and bypasses finalize unless that same proof was obtained.
+      // (a lost ACK included, even with the probe seeing this generation running) remains
+      // nonterminal and bypasses finalize: the capture already drained the executor's epoch,
+      // and only a refusal that proved running lets the executor continue on it.
       if (!refusedRunning || !provedRunning) {
-        flight.uncertainWallPark = !provedRunning;
+        flight.uncertainWallPark = true;
         runLog.warn("wall park outcome uncertain; retaining local work", { run_id: flight.runId });
         return "undeliverable";
       }
