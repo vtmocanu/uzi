@@ -4897,8 +4897,13 @@ export class CodexExecutor implements Executor {
         // Once per completion: a proven running row stays proven for a second park.
         if (!wallRunningProven) wallRunningProven = await ctx.confirmRunningForWallPark?.() ?? false;
         // Thrown typed stops (ServerWallParkedError, StaleClaimError) propagate from the seam. Steer again:
-        // a cancel or pause-now the confirmation observed throws here and never completes not_code.
-        steer();
+        // a cancel or pause-now the confirmation observed throws here and never completes not_code. A mode
+        // that left "wall" during the await (a later owner pause overwrote it) takes no wall park: the
+        // caller's loop re-steers.
+        if (steer() !== "wall") {
+          pauseNow.consume(token);
+          return {};
+        }
         if (!wallRunningProven) {
           // A wall park on a non-running row is "undeliverable", which parkAtWall maps to parked and so
           // strands the run: do not park, and complete as if the wall were not pending.

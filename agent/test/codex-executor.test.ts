@@ -10469,7 +10469,9 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
     interface WallOpts {
       path: WallPath;
       mode?: "wall" | null;
-      confirm?: "true" | "false" | "absent" | "wall-parked-error" | "cancel";
+      confirm?: "true" | "false" | "absent" | "wall-parked-error" | "cancel" | "unwall";
+      /** Wire no clearWallMode seam, so a refused park leaves the mode sticky at "wall". */
+      noClear?: boolean;
       /** Outcomes the park stub answers, in order; it throws once they run out, so a runaway loop fails instead of spinning. */
       parks?: ("refused" | "parked")[] | "unwired";
       /** The park stub runs a real capture first, as the runner's own park does, which drains the epoch. */
@@ -10486,15 +10488,17 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
       const seams: Partial<RunContext> = {
         pauseModeRequested: () => w.mode,
         cancelRequested: () => w.cancelled,
-        clearWallMode: () => { w.clears++; w.log.push("clearWallMode"); w.mode = null; },
       };
+      if (!o.noClear) seams.clearWallMode = () => { w.clears++; w.log.push("clearWallMode"); w.mode = null; };
       const confirm = o.confirm ?? "true";
       if (confirm !== "absent") {
         seams.confirmRunningForWallPark = async () => {
           w.confirms++; w.log.push("confirm");
           if (confirm === "wall-parked-error") throw new ServerWallParkedError();
           if (confirm === "cancel") w.cancelled = true;
-          return confirm === "true";
+          if (confirm === "unwall") w.mode = null;
+          // cancel and unwall still report a running row: the re-steer after the seam is what must stop the park.
+          return confirm === "true" || confirm === "cancel" || confirm === "unwall";
         };
       }
       if (o.parks !== "unwired") {
@@ -10608,11 +10612,68 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
         const result = settled(await fx.run());
         assert.equal(result.fixVerdict, "not_code");
         assert.deepEqual(fx.w.log, ["confirm", "park", "clearWallMode", "status:not_code"]);
-        assert.equal(fx.w.confirms, 1, "the running confirmation is reused for the second check");
+        assert.equal(fx.w.confirms, 1, "the running confirmation was asked once, for the one park taken");
         assert.equal(fx.rig.client.releaseCalls.length, 3, "a second replacement followed the refused park's capture");
         assert.equal(fx.exec["unverifiedEpochRegistries"].size, 0);
         noImplementation(fx.rig, "gated");
       });
+    });
+
+    describe("a wall mode pending while a gate capture drained the epoch", () => {
+      /** The gate's capture drains the epoch, so the completion would replace it; the wall mode is pending from the start. */
+      const drainedAtGate = (o: Partial<WallOpts>) => {
+        const fx = wallFixture({ path: "gated", gatePlan: async () => {
+          await fx.exec.withCredentialFreeCapture(1000, async () => undefined);
+          return humanApprove;
+        }, ...o });
+        return fx;
+      };
+
+      it("#5276 the park before the replacement ends the run walled before any replacement released a credential", async () => {
+        const fx = drainedAtGate({ parks: ["parked"] });
+        const result = settled(await fx.run());
+        assert.deepEqual(result.walled, { reason: SI5276_WALL_REASON });
+        assertNoVerdict(result, fx.w);
+        assert.equal(fx.rig.client.releaseCalls.length, 1, "the park came before the drained epoch was replaced");
+        noImplementation(fx.rig, "gated");
+      });
+
+      it("#5276 a refused park whose mode is raised again parks a second time on the cached running confirmation", async () => {
+        const fx = drainedAtGate({ parks: ["refused", "parked"], drain: true });
+        let raisedOnce = false;
+        const release = fx.rig.client.releaseCodex.bind(fx.rig.client);
+        fx.rig.client.releaseCodex = async (id, request) => {
+          const result = await release(id, request);
+          if (fx.w.clears > 0 && !raisedOnce) { raisedOnce = true; fx.w.mode = "wall"; }
+          return result;
+        };
+        const result = settled(await fx.run());
+        assert.deepEqual(result.walled, { reason: SI5276_WALL_REASON });
+        assertNoVerdict(result, fx.w);
+        assert.equal(fx.w.confirms, 1, "the running confirmation is cached across both parks");
+        assert.equal(fx.w.parks, 2);
+        assert.equal(fx.w.clears, 1);
+      });
+    });
+
+    it("#5276 a refused park with no clearWallMode seam, the mode sticky at wall, is not retried and not_code completes", async () => {
+      const fx = wallFixture({ path: "gated", parks: ["refused"], noClear: true });
+      const result = settled(await fx.run());
+      assert.equal(result.fixVerdict, "not_code");
+      assert.equal(result.walled, undefined);
+      assert.equal(fx.w.parks, 1, "the sticky mode is parked once, never looped");
+      assert.equal(fx.w.confirms, 1);
+      noImplementation(fx.rig, "gated");
+    });
+
+    it("#5276 a wall mode that left wall during the running confirmation takes no park and not_code completes", async () => {
+      const fx = wallFixture({ path: "gated", confirm: "unwall" });
+      const result = settled(await fx.run());
+      assert.equal(result.fixVerdict, "not_code");
+      assert.equal(result.walled, undefined);
+      assert.equal(fx.w.parks, 0, "no wall park was requested");
+      assert.equal(fx.w.confirms, 1);
+      noImplementation(fx.rig, "gated");
     });
 
     it("#5276 a wall park refused into the completion hold ends the run held with no verdict", async () => {
