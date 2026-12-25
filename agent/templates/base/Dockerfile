@@ -34,18 +34,21 @@ WORKDIR /app
 # /bin/stat and /usr/bin/timeout (busybox applets) are the fixed runner-uid helpers agent/src/claude-global-config.ts runs
 # (a bounded `stat -c` probe and the timeout wrapper); the assertion fails the build if either is missing or
 # `stat -c` does not print the expected fields.
+# Each assertion runs in its own `{ ... || fail "<label>"; }` group, so a failed build prints one
+# `worker image assertion failed: <label>` line naming it; the root-ownership label also prints the record
+# the build step observed for / (the builder's view only, not proof of a host cause). Acceptance is unchanged.
 # acl (#4486): /usr/bin/getfacl is the managed-bare ACL observer the epoch proof runs by absolute path.
 # git-daemon: Alpine ships git-http-backend only in this subpackage; native smart-HTTP tests
 # (handler recovery-restore LiveDB, pushbroker, e2e/forge-fake mr-get) need it. Inert: nothing starts git-daemon.
 # uuidgen (#5272): names changelog fragment files as the fragment guide documents (util-linux subpackage; busybox has no applet).
-RUN n=0; until apk add --no-cache git git-daemon bash tini curl xz tar setpriv acl uuidgen docker-cli docker-cli-compose docker-cli-buildx; do n=$((n+1)); [ "$n" -ge 5 ] && { echo "apk add: giving up after $n attempts" >&2; exit 1; }; echo "apk add failed (attempt $n/5); retrying in $((n*3))s" >&2; sleep "$((n*3))"; done \
-    && /bin/setpriv --help 2>&1 | grep -q -- --reuid \
-    && test -x /bin/stat && test -x /usr/bin/timeout \
-    && /usr/bin/timeout -s KILL 2 /bin/stat -c '%u|%g|%a|%F|%n' -- / | grep -q '^0|0|[0-7]*|directory|/$' \
-    && test -x /usr/bin/getfacl && /usr/bin/getfacl --version | grep -q '^getfacl ' \
-    && test -x /usr/bin/setfacl \
-    && test -x "$(git --exec-path)/git-http-backend" \
-    && uuidgen --random | grep -E -q '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+RUN fail() { echo "worker image assertion failed: $*" >&2; exit 1; }; n=0; until apk add --no-cache git git-daemon bash tini curl xz tar setpriv acl uuidgen docker-cli docker-cli-compose docker-cli-buildx; do n=$((n+1)); [ "$n" -ge 5 ] && { echo "apk add: giving up after $n attempts" >&2; exit 1; }; echo "apk add failed (attempt $n/5); retrying in $((n*3))s" >&2; sleep "$((n*3))"; done \
+    && { /bin/setpriv --help 2>&1 | grep -q -- --reuid || fail "setpriv lacks --reuid"; } \
+    && { test -x /bin/stat && test -x /usr/bin/timeout || fail "stat/timeout helpers missing"; } \
+    && { root_stat=$(/usr/bin/timeout -s KILL 2 /bin/stat -c '%u|%g|%a|%F|%n' -- /) || :; printf '%s\n' "$root_stat" | grep -q '^0|0|[0-7]*|directory|/$' || fail "builder root ownership: stat of / in the build step printed '$root_stat', want 0|0|<mode>|directory|/ (see e2e/codex-private-ca/README.md 'Build failure triage')"; } \
+    && { test -x /usr/bin/getfacl && /usr/bin/getfacl --version | grep -q '^getfacl ' || fail "getfacl missing or unexpected"; } \
+    && { test -x /usr/bin/setfacl || fail "setfacl missing"; } \
+    && { test -x "$(git --exec-path)/git-http-backend" || fail "git-http-backend missing"; } \
+    && { uuidgen --random | grep -E -q '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' || fail "uuidgen output not a lowercase v4 UUID"; }
 
 # Three runtime uids (PRD #51 A1 + PRD #1171 M1). `worker` (uid 10001) holds the run
 # credentials (join token, forge PAT, Anthropic token) and does all credentialed work;

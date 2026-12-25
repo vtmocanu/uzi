@@ -212,4 +212,5 @@ test("private CA launcher: the Dockerfile's first RUN still carries the root-own
   while (end < lines.length && lines[end].trimEnd().endsWith("\\")) end++;
   const firstRun = lines.slice(start, end + 1).join("\n");
   assert.ok(firstRun.includes("/bin/stat -c '%u|%g|%a|%F|%n' -- /"));
+  assert.ok(firstRun.includes('fail "builder root ownership:'), "the root-ownership assertion must name itself on failure");
 });
