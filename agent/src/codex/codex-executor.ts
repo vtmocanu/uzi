@@ -4881,26 +4881,87 @@ export class CodexExecutor implements Executor {
       // to push, as in SdkExecutor. The guard is the run kind alone, with no pipeline-snapshot
       // requirement (SdkExecutor's isCIFix has one): the marker is the lead's own plan text.
       const ciFixNotCode = (plan: string | undefined): boolean => ctx.kind === "ci_fix" && !!plan && isNotCodePlan(plan);
+      // A pending wall pause (pauseModeRequested "wall") at the not_code completion. approvalSteering
+      // returns that mode without throwing, so without this the verdict would end a run the sweep has
+      // already asked to park. Returns `result` when the run ended here (walled or held), `settled`
+      // when no park is to be taken and the completion must not ask again.
+      // Deliberately omitted, both on purpose:
+      //   - The loop-top stopAtWall(): it requires isIssueRun, which is always false for ci_fix, and the
+      //     only completion-hold route here is parkAtWall's own refused branch.
+      //   - The own timer's REASON_WALL with no wall MODE: only a pending wall mode is parked; an
+      //     expired own timer alone does not, since the issue covers the wall mode.
+      let wallRunningProven = false;
+      const notCodeWallPark = async (steer: () => PauseMode | undefined): Promise<{ result?: ExecutorResult; settled?: boolean }> => {
+        // Before any await: the interrupt generation this park handles.
+        const token = pauseNow.capture();
+        // Once per completion: a proven running row stays proven for a second park.
+        if (!wallRunningProven) wallRunningProven = await ctx.confirmRunningForWallPark?.() ?? false;
+        // Thrown typed stops (ServerWallParkedError, StaleClaimError) propagate from the seam. Steer again:
+        // a cancel or pause-now the confirmation observed throws here and never completes not_code.
+        steer();
+        if (!wallRunningProven) {
+          // A wall park on a non-running row is "undeliverable", which parkAtWall maps to parked and so
+          // strands the run: do not park, and complete as if the wall were not pending.
+          pauseNow.consume(token);
+          return { settled: true };
+        }
+        const total = (approvedMilestones ?? ctx.frozenMilestones ?? undefined)?.length;
+        const outcome = await this.parkAtWall(ctx, { completedCount: 0, total }, beforeReapingSink, pauseNow, token, wall, completion);
+        if (outcome === "parked") return { result: { branch: ctx.branch, walled: { reason: REASON_WALL } } };
+        if (outcome === "held") return { result: { branch: ctx.branch, completionHeld: { reason: REASON_WALL } } };
+        pauseNow.consume(token);
+        // "refused" cleared the wall mode through clearWallMode, but a context without that seam keeps a
+        // sticky mode that would loop; "unwired" has nothing to park with.
+        return { settled: outcome === "unwired" || !ctx.clearWallMode };
+      };
       // Completes the run with the not_code verdict. `steer` throws the owner stop the caller's
-      // boundary owes (cancel, pause-now, a latched vault lock). Order matters:
+      // boundary owes (cancel, pause-now, a latched vault lock) and returns the pause mode it sampled.
+      // Order matters:
       //   1. settleInstall aborts the installer and joins it, so no wait runs out behind the install;
-      //   2. steer, because a stop can land during that join;
-      //   3. replace the epoch, but only when a capture drained it. Defensive: for ci_fix a
+      //   2. steer, because a stop can land during that join. A pending `wall` mode parks the run
+      //      (notCodeWallPark) once its row is proven running, instead of completing. A refused
+      //      park's beforeReapingSink already closed the plan summary: harmless, the runner closes it
+      //      again at the not_code branch;
+      //   3. replace the epoch, but only when a capture drained it (a refused park's capture
+      //      included). Defensive: for ci_fix a
       //      changed-milestone gate capture cannot reach an approve (the API has no checkpoint branch
       //      for ci_fix, so the gate checkpoint throws TransientRecoveryError before awaiting_approval).
       //      The replacement keeps the runner's finalize from meeting a poisoned registry if a capture
       //      ever drained the epoch. It stays unlaunched: no implementation thread, no pending
       //      phase transition, nothing persisted (persistAfterLaunchOnly);
-      //   4. steer again, because the replacement awaits credential release and epoch admission.
+      //   4. steer again, because the replacement awaits credential release and epoch admission; a
+      //      wall mode raised in that window parks here, and a refused park re-enters step 3.
+      // Every park runs OUTSIDE withCaptureOwnership: inside it the park's capture would queue on the
+      // same tail and deadlock. The implement turn is never started.
       // Cleanup is the run's existing finally, as for a planning-turn early return. Accepted race: a
       // capture that starts after this completion releases capture ownership but before the run's
       // finally takes it leaves a drained final epoch, which the runner's finalize then refuses (it
       // fails closed). Every executor return shares that window.
-      const completeNotCode = async (threadId: string | undefined, steer: () => void): Promise<ExecutorResult> => {
+      const completeNotCode = async (threadId: string | undefined, steer: () => PauseMode | undefined): Promise<ExecutorResult> => {
         await settleInstall();
-        steer();
-        await this.withCaptureOwnership(() => replaceApprovalEpoch(threadId, true));
-        steer();
+        let wallSettled = false;
+        // Each pass either parks (returns), settles the wall for good (no further park this completion) or
+        // continues to the next check. Bounded: a park is retried only after a refusal that cleared the mode.
+        for (;;) {
+          // Check 1, before any epoch replacement.
+          if (steer() === "wall" && !wallSettled) {
+            const parked = await notCodeWallPark(steer);
+            if (parked.result) return parked.result;
+            if (parked.settled) wallSettled = true;
+            continue;
+          }
+          // Replaces an epoch a capture (a refused park's included) drained. Never inside a park: the park's
+          // capture queues on the same capture-ownership tail and would deadlock.
+          await this.withCaptureOwnership(() => replaceApprovalEpoch(threadId, true));
+          // Check 2, after the replacement's awaits.
+          if (steer() === "wall" && !wallSettled) {
+            const parked = await notCodeWallPark(steer);
+            if (parked.result) return parked.result;
+            if (parked.settled) wallSettled = true;
+            continue;
+          }
+          break;
+        }
         ctx.emit({ kind: "status", agent: "worker", payload: { text: "diagnosis: not a code problem — completing with no fix" } });
         this.log.info("ci_fix run: not_code verdict", { run_id: ctx.runId });
         return { branch: ctx.branch, fixVerdict: "not_code" };
@@ -4911,7 +4972,7 @@ export class CodexExecutor implements Executor {
       if (preApproved && ciFixNotCode(ctx.approvedPlan)) {
         return await completeNotCode(lastSessionId, () => {
           if (lifecycleSignal.aborted) throw new Error(REASON_CANCEL);
-          this.approvalSteering(ctx, pauseNow, wall);
+          return this.approvalSteering(ctx, pauseNow, wall).mode;
         });
       }
       if (!preApproved && ctx.gatePlan) {
@@ -5048,7 +5109,7 @@ export class CodexExecutor implements Executor {
         // Before the approval join: the not_code path settles the installer itself (abort first),
         // so an approved verdict never waits behind a long install.
         if (ciFixNotCode(gatedPlan)) {
-          return await completeNotCode(savedPlanThreadId, () => { this.approvalSteering(ctx, pauseNow, wall); });
+          return await completeNotCode(savedPlanThreadId, () => this.approvalSteering(ctx, pauseNow, wall).mode);
         }
         await this.awaitApprovalDepsInstall(ctx, pauseNow, wall);
         // Issue #1766 (B1): this recreation runs BEFORE the first reportIteration, i.e. before

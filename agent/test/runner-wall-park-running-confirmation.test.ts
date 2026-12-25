@@ -102,6 +102,42 @@ it("a run parked server-side at its wall rejects with ServerWallParkedError", as
   } finally { await f.end(); }
 });
 
+for (const status of ["completed", "cancelled"]) {
+  it(`a transport error with the ownership probe at the terminal status ${status} is not proof: false`, async t => {
+    const f = await liveFlight();
+    const arm = scriptRunning(t, async () => { throw new Error("socket hang up"); });
+    try {
+      api.setOwnershipStatus(f.claim.run_id, status, 1);
+      arm();
+      assert.equal(await f.confirm(), false);
+      assert.equal(f.lines.some(l => l.msg === WARN), true, "the not-confirmed warning was logged");
+    } finally { await f.end(); }
+  });
+}
+
+it("a transport error with the ownership probe still at claimed is not proof: false", async t => {
+  const f = await liveFlight();
+  const arm = scriptRunning(t, async () => { throw new Error("socket hang up"); });
+  try {
+    api.setOwnershipStatus(f.claim.run_id, "claimed", 1);
+    arm();
+    assert.equal(await f.confirm(), false);
+    assert.equal(f.lines.some(l => l.msg === WARN), true, "the not-confirmed warning was logged");
+  } finally { await f.end(); }
+});
+
+it("an aborted lifecycle signal with the report failing in transport and ownership running at this generation: true", async t => {
+  const f = await liveFlight();
+  const arm = scriptRunning(t, async () => { throw new Error("socket hang up"); });
+  try {
+    api.setOwnershipStatus(f.claim.run_id, "running", 1);
+    f.steering().abortLifecycle();
+    assert.equal(f.steering().lifecycleSignal().aborted, true, "the lifecycle signal is aborted");
+    arm();
+    assert.equal(await f.confirm(), true, "the probe carries no abort signal, so the aborted lifecycle does not fail it");
+  } finally { await f.end(); }
+});
+
 it("an already aborted lifecycle signal (a wall pause trip) still confirms: true", async () => {
   const f = await liveFlight();
   try {

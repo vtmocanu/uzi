@@ -67,7 +67,7 @@ import {
 } from "../src/codex/codex-executor.js";
 import { WorkerClient, RequestError, CodexRequestFailure } from "../src/client.js";
 import { PolicyContinuationRejected, ProviderPolicyRefusal } from "../src/provider-policy-refusal.js";
-import { RunRunner } from "../src/runner.js";
+import { RunRunner, ServerWallParkedError } from "../src/runner.js";
 import { Worker } from "../src/worker.js";
 import type { Config } from "../src/config.js";
 import { Outbox } from "../src/outbox.js";
@@ -10456,6 +10456,212 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
     assert.equal(gates, 0, "a pre-approved claim opens no gate");
     for (const method of ["thread/start", "thread/resume", "turn/start"]) {
       assert.equal(si5276Requests(rig, method).length, 0, `no ${method} reached any epoch`);
+    }
+  });
+
+  // A pending wall pause (the sweep's wall-clock park) must not be swallowed by the not_code verdict: a completion
+  // ending the run on a row that is parked, or about to be, strands it. The completion parks first, but only once the
+  // server row is proven running (ctx.confirmRunningForWallPark), because a wall park on a non-running row comes back
+  // "undeliverable", which the executor treats as parked.
+  describe("#5276 a pending wall pause at a not_code completion", () => {
+    const SI5276_WALL_REASON = "codex run wall-clock timeout";
+    type WallPath = "gated" | "pre-approved";
+    interface WallOpts {
+      path: WallPath;
+      mode?: "wall" | null;
+      confirm?: "true" | "false" | "absent" | "wall-parked-error" | "cancel";
+      /** Outcomes the park stub answers, in order; it throws once they run out, so a runaway loop fails instead of spinning. */
+      parks?: ("refused" | "parked")[] | "unwired";
+      /** The park stub runs a real capture first, as the runner's own park does, which drains the epoch. */
+      drain?: boolean;
+      interlock?: boolean;
+      gatePlan?: RunContext["gatePlan"];
+    }
+    const wallFixture = (o: WallOpts) => {
+      const rig = o.path === "gated" ? si5276Rig(() => SI5276_NOT_CODE_PLAN) : si5276DoneRig();
+      const exec = makeExecutor(rig, bindingOf(SUBSCRIPTION));
+      const w = { log: [] as string[], parks: 0, clears: 0, confirms: 0, cancelled: false, captureKinds: [] as string[],
+        mode: (o.mode === undefined ? "wall" : o.mode) as "wall" | null };
+      const outcomes = o.parks === "unwired" ? [] : [...(o.parks ?? ["parked"])];
+      const seams: Partial<RunContext> = {
+        pauseModeRequested: () => w.mode,
+        cancelRequested: () => w.cancelled,
+        clearWallMode: () => { w.clears++; w.log.push("clearWallMode"); w.mode = null; },
+      };
+      const confirm = o.confirm ?? "true";
+      if (confirm !== "absent") {
+        seams.confirmRunningForWallPark = async () => {
+          w.confirms++; w.log.push("confirm");
+          if (confirm === "wall-parked-error") throw new ServerWallParkedError();
+          if (confirm === "cancel") w.cancelled = true;
+          return confirm === "true";
+        };
+      }
+      if (o.parks !== "unwired") {
+        seams.parkForWall = async () => {
+          w.parks++; w.log.push("park");
+          if (o.drain) w.captureKinds.push((await exec.withCredentialFreeCapture(1000, async () => undefined)).kind);
+          const outcome = outcomes.shift();
+          if (outcome === undefined) throw new Error("si5276 park stub exhausted: an unexpected extra park");
+          return outcome;
+        };
+      }
+      if (o.interlock) {
+        seams.completionInterlock = true;
+        seams.takeWallParkRefresh = () => ({ completionAttempts: 1, totalSeconds: 60, usedSeconds: 0 });
+        seams.enterCompletionHold = async () => { w.log.push("hold"); return true; };
+      }
+      const base: Partial<RunContext> = o.path === "gated"
+        ? { gatePlan: o.gatePlan ?? (async () => humanApprove) }
+        : { planApproved: true, approvedPlan: SI5276_NOT_CODE_PLAN, sessionId: "th-plan" };
+      const { ctx, emitted } = si5276Ctx({ ...base, ...seams });
+      const baseEmit = ctx.emit;
+      ctx.emit = (m) => {
+        if (m.kind === "status" && (m.payload as { text?: unknown }).text === SI5276_NOT_CODE_STATUS) w.log.push("status:not_code");
+        baseEmit(m);
+      };
+      const run = () => withTimeout(exec.run(ctx), 8000, `#5276 wall at not_code (${o.path})`).then(
+        (value) => ({ value }), (error: unknown) => ({ error }));
+      return { rig, exec, w, ctx, emitted, run };
+    };
+    const planTurns = (path: WallPath): number => path === "gated" ? 1 : 0;
+    const settled = (outcome: { value: Si5276Result } | { error: unknown }): Si5276Result => {
+      assert.ok("value" in outcome, `the run completes; got ${String("error" in outcome ? outcome.error : null)}`);
+      return outcome.value;
+    };
+    function assertNoVerdict(result: Si5276Result, w: { log: string[] }): void {
+      assert.equal(result.fixVerdict, undefined, "no not_code verdict");
+      assert.ok(!w.log.includes("status:not_code"), "no diagnosis status was emitted");
+    }
+    const noImplementation = (rig: Si5276Rig, path: WallPath): void =>
+      assert.equal(si5276Requests(rig, "turn/start").length, planTurns(path), "no implementation turn started");
+
+    it("#5276 a pending wall pause at a gated not_code approval parks the run, after confirming the row is running, with no verdict", async () => {
+      const fx = wallFixture({ path: "gated" });
+      const result = settled(await fx.run());
+      assert.deepEqual(result.walled, { reason: SI5276_WALL_REASON });
+      assertNoVerdict(result, fx.w);
+      assert.deepEqual(fx.w.log, ["confirm", "park"], "the park follows the running confirmation");
+      assert.equal(fx.w.parks, 1);
+      assert.equal(fx.w.confirms, 1);
+      noImplementation(fx.rig, "gated");
+    });
+
+    it("#5276 a pending wall pause at a pre-approved not_code claim parks the run with no verdict and no thread or turn", async () => {
+      const fx = wallFixture({ path: "pre-approved" });
+      const result = settled(await fx.run());
+      assert.deepEqual(result.walled, { reason: SI5276_WALL_REASON });
+      assertNoVerdict(result, fx.w);
+      assert.deepEqual(fx.w.log, ["confirm", "park"]);
+      for (const method of ["thread/start", "thread/resume", "turn/start"]) {
+        assert.equal(si5276Requests(fx.rig, method).length, 0, `no ${method} reached any epoch`);
+      }
+    });
+
+    for (const path of ["gated", "pre-approved"] as const) {
+      it(`#5276 a refused wall park that a capture drained still completes not_code on a replacement epoch (${path})`, async () => {
+        const fx = wallFixture({ path, parks: ["refused"], drain: true });
+        const result = settled(await fx.run());
+        assert.equal(result.fixVerdict, "not_code");
+        assert.equal(result.walled, undefined);
+        assert.deepEqual(fx.w.log, ["confirm", "park", "clearWallMode", "status:not_code"]);
+        assert.equal(fx.w.parks, 1);
+        assert.equal(fx.w.clears, 1);
+        assert.deepEqual(fx.w.captureKinds, ["observed_empty"], "the park's capture drained the epoch");
+        assert.equal(fx.rig.client.releaseCalls.length, 2, "the drained epoch was replaced once, after the refused park");
+        assert.equal(fx.exec["unverifiedEpochRegistries"].size, 0, "no epoch registry is left unverified");
+        noImplementation(fx.rig, path);
+      });
+    }
+
+    describe("a wall mode raised while the replacement epoch is built", () => {
+      /** A capture drains the epoch at the gate, so the completion replaces it; the replacement's first credential
+       *  release raises the wall mode, which only the check after the replacement can see. */
+      const raised = (parks: ("refused" | "parked")[]) => {
+        const fx = wallFixture({ path: "gated", mode: null, parks, drain: true, gatePlan: async () => {
+          await fx.exec.withCredentialFreeCapture(1000, async () => undefined);
+          drained = true;
+          return humanApprove;
+        } });
+        let drained = false, raisedOnce = false;
+        const release = fx.rig.client.releaseCodex.bind(fx.rig.client);
+        fx.rig.client.releaseCodex = async (id, request) => {
+          const result = await release(id, request);
+          if (drained && !raisedOnce) { raisedOnce = true; fx.w.mode = "wall"; }
+          return result;
+        };
+        return fx;
+      };
+
+      it("#5276 a park taken after the replacement ends the run walled with no verdict", async () => {
+        const fx = raised(["parked"]);
+        const result = settled(await fx.run());
+        assert.deepEqual(result.walled, { reason: SI5276_WALL_REASON });
+        assertNoVerdict(result, fx.w);
+        assert.deepEqual(fx.w.log, ["confirm", "park"]);
+        assert.equal(fx.rig.client.releaseCalls.length, 2, "the drained epoch was replaced before the wall mode was seen");
+        noImplementation(fx.rig, "gated");
+      });
+
+      it("#5276 a park refused after the replacement replaces the epoch its capture drained, then completes not_code", async () => {
+        const fx = raised(["refused"]);
+        const result = settled(await fx.run());
+        assert.equal(result.fixVerdict, "not_code");
+        assert.deepEqual(fx.w.log, ["confirm", "park", "clearWallMode", "status:not_code"]);
+        assert.equal(fx.w.confirms, 1, "the running confirmation is reused for the second check");
+        assert.equal(fx.rig.client.releaseCalls.length, 3, "a second replacement followed the refused park's capture");
+        assert.equal(fx.exec["unverifiedEpochRegistries"].size, 0);
+        noImplementation(fx.rig, "gated");
+      });
+    });
+
+    it("#5276 a wall park refused into the completion hold ends the run held with no verdict", async () => {
+      const fx = wallFixture({ path: "gated", parks: ["refused"], interlock: true });
+      const result = settled(await fx.run());
+      assert.deepEqual(result.completionHeld, { reason: SI5276_WALL_REASON });
+      assertNoVerdict(result, fx.w);
+      assert.deepEqual(fx.w.log, ["confirm", "park", "hold"]);
+      noImplementation(fx.rig, "gated");
+    });
+
+    for (const confirm of ["false", "absent"] as const) {
+      it(`#5276 a wall pause whose running row is not proven never parks, and the not_code verdict completes (confirm ${confirm})`, async () => {
+        const fx = wallFixture({ path: "gated", confirm });
+        const result = settled(await fx.run());
+        assert.equal(result.fixVerdict, "not_code");
+        assert.equal(fx.w.parks, 0, "no wall park was requested");
+        assert.equal(fx.w.confirms, confirm === "false" ? 1 : 0, "the running confirmation is asked once per completion");
+        noImplementation(fx.rig, "gated");
+      });
+    }
+
+    for (const path of ["gated", "pre-approved"] as const) {
+      it(`#5276 a not_code completion with no wall-park seam wired completes with the verdict (${path})`, async () => {
+        const fx = wallFixture({ path, parks: "unwired" });
+        const result = settled(await fx.run());
+        assert.equal(result.fixVerdict, "not_code");
+        assert.equal(result.walled, undefined);
+        assert.deepEqual(fx.w.log, ["confirm", "status:not_code"]);
+        noImplementation(fx.rig, path);
+      });
+
+      it(`#5276 a typed wall-parked stop thrown by the running confirmation rejects the run with no verdict (${path})`, async () => {
+        const fx = wallFixture({ path, confirm: "wall-parked-error" });
+        const outcome = await fx.run();
+        assert.ok("error" in outcome, "the run rejects");
+        assert.ok(outcome.error instanceof ServerWallParkedError, `ServerWallParkedError, got ${String(outcome.error)}`);
+        assert.equal(fx.w.parks, 0);
+        assert.ok(!fx.w.log.includes("status:not_code"));
+      });
+
+      it(`#5276 a cancel the running confirmation observed rejects the run with the cancel reason, not the verdict (${path})`, async () => {
+        const fx = wallFixture({ path, confirm: "cancel" });
+        const outcome = await fx.run();
+        assert.ok("error" in outcome, `the run rejects; got ${JSON.stringify("value" in outcome ? outcome.value : null)}`);
+        assert.ok(outcome.error instanceof Error && outcome.error.message === "run cancelled", `the cancel reason, got ${String(outcome.error)}`);
+        assert.equal(fx.w.parks, 0);
+        assert.ok(!fx.w.log.includes("status:not_code"));
+      });
     }
   });
 
