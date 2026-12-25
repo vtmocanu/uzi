@@ -6,8 +6,9 @@
 # head. This script posts it only when all of these hold:
 #   - the PR head equals --expect-head, read once at the start and again right before posting;
 #   - Qodo has not already reviewed that head (lib/qodo-review.sh);
-#   - no human `/agentic_review` is pending for that head: newer than the force-push event
-#     that moved the PR to this exact SHA. Without such an event (a fast-forward push) only
+#   - no human `/agentic_review` is pending for that head: newer than the PR's latest
+#     force-push event, when that event moved the PR to this exact SHA. Otherwise (a
+#     fast-forward push, or a later force push elsewhere followed by a fast-forward) only
 #     the head commit's committer date is known; a human trigger newer than it cannot be tied
 #     to this head, so the script reports QODO_TRIGGER=ambiguous and leaves it to the manual
 #     path (references/qodo.md step 5);
@@ -53,8 +54,10 @@ pushed=$(gh api graphql -f 'query=query($o:String!,$r:String!,$n:Int!){repositor
   -f "o=${REPO%/*}" -f "r=${REPO#*/}" -F "n=$PR" 2>/dev/null \
   | jq -r --arg h "$HEAD" '
       if (.errors // [] | length) != 0 then error("graphql") else . end
-      | [.data.repository.pullRequest.timelineItems.nodes[] | select(.afterCommit.oid == $h) | .createdAt]
-      | max // ""') || { say failed push_event_unreadable; exit 3; }
+      | [.data.repository.pullRequest.timelineItems.nodes[] | select(.createdAt != null)]
+      | (max_by(.createdAt) // null)
+      | if . != null and .afterCommit.oid == $h then .createdAt else "" end') \
+  || { say failed push_event_unreadable; exit 3; }
 exact=1
 since=$pushed
 if [ -z "$since" ]; then

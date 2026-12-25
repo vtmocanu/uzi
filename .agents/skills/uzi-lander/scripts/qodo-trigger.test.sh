@@ -41,8 +41,8 @@ posts() { [ -f "$WORK/posts" ] && wc -l < "$WORK/posts" | tr -d ' ' || echo 0; }
 
 pushes() { # the force-push events GraphQL returns: "" or "<createdAt> <afterOid>"
   if [ -z "$1" ]; then echo '{"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[]}}}}}'
-  else jq -n --arg at "${1% *}" --arg oid "${1#* }" \
-    '{data:{repository:{pullRequest:{timelineItems:{nodes:[{createdAt:$at,afterCommit:{oid:$oid}}]}}}}}'; fi > "$WORK/pushes.json"
+  else printf '%s\n' "$@" | jq -R 'split(" ") | {createdAt:.[0],afterCommit:{oid:.[1]}}' | jq -s \
+    '{data:{repository:{pullRequest:{timelineItems:{nodes:.}}}}}'; fi > "$WORK/pushes.json"
 }
 pushes ""
 echo '[]' > "$WORK/comments.json"
@@ -76,6 +76,11 @@ run old-commit-pushed-after-trigger 0 'QODO_TRIGGER=posted reason=new_head'
 rm -rf "$WORK/state" "$WORK/posts"
 pushes "2026-12-25T10:10:00Z 4444444444444444444444444444444444444444"
 run force-push-to-other-head 5 'QODO_TRIGGER=ambiguous reason=pending_trigger_unproven'
+# Force-pushed to H, then reset to ancestor A (the latest event), a review was requested while
+# A was live, then fast-forwarded back to H: the stale event for H must not prove the trigger.
+pushes "2026-12-25T10:01:00Z $H" "2026-12-25T10:02:00Z 5555555555555555555555555555555555555555"
+run stale-force-push-to-head 5 'QODO_TRIGGER=ambiguous reason=pending_trigger_unproven'
+[ "$(posts)" = 0 ] || fail "stale force-push event for the head proved a trigger"
 
 rm -rf "$WORK/state" "$WORK/posts"
 pushes ""
