@@ -4947,17 +4947,38 @@ export class CodexExecutor implements Executor {
         let wallSettled = false;
         // Each pass either parks (returns), settles the wall for good (no further park this completion) or
         // continues to the next check. Bounded: a park is retried only after a refusal that cleared the mode.
+        // The PauseNowSignal a replacement threw under a pending wall mode. Once set, the replacement is never
+        // retried: the first attempt disposed the old epoch before admission threw, so a park's capture over
+        // it leaves a capture-only registry that replaceApprovalEpoch refuses (fail closed). A park that ends
+        // the run still returns; any other outcome rethrows this signal unchanged, the run's route before the
+        // wall park was taken here (the runner's non-terminal PauseNowSignal handler).
+        let interruptedReplacement: PauseNowSignal | undefined;
         for (;;) {
           // Check 1, before any epoch replacement.
           if (steer() === "wall" && !wallSettled) {
             const parked = await notCodeWallPark(steer);
             if (parked.result) return parked.result;
+            if (interruptedReplacement) throw interruptedReplacement;
             if (parked.settled) wallSettled = true;
             continue;
           }
+          // The mode left wall (or the wall settled) after an interrupted replacement: do not retry it.
+          if (interruptedReplacement) throw interruptedReplacement;
           // Replaces an epoch a capture (a refused park's included) drained. Never inside a park: the park's
           // capture queues on the same capture-ownership tail and would deadlock.
-          await this.withCaptureOwnership(() => replaceApprovalEpoch(threadId, true));
+          try {
+            await this.withCaptureOwnership(() => replaceApprovalEpoch(threadId, true));
+          } catch (error) {
+            // A live wall interrupt during the replacement (mode "wall", the shared signal aborted with a
+            // PauseNowSignal, onPauseNow fired) makes the epoch admission throw PauseNowSignal. That belongs
+            // to the capture-first wall park, not the runner's owner pause park: re-enter check 1, which parks
+            // outside the capture-ownership lock. Any other error, or a wall already settled, routes as before.
+            if (error instanceof PauseNowSignal && ctx.pauseModeRequested?.() === "wall" && !wallSettled) {
+              interruptedReplacement = error;
+              continue;
+            }
+            throw error;
+          }
           // Check 2, after the replacement's awaits.
           if (steer() === "wall" && !wallSettled) {
             const parked = await notCodeWallPark(steer);

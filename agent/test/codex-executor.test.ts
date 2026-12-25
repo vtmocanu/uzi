@@ -10478,9 +10478,26 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
       drain?: boolean;
       interlock?: boolean;
       gatePlan?: RunContext["gatePlan"];
+      /** The run keeps its final registry for the runner's finalize, as the runner wires the executor. */
+      defer?: boolean;
+    }
+    /** Under deferRegistryTeardown the not_code result keeps its registry for the runner's finalize: the reported
+     *  safety belongs to a live registry that is neither poisoned nor disposed, a finalize boundary is admitted on
+     *  it once, and it then disposes. */
+    async function assertFinalizeAdmitted(exec: CodexExecutor): Promise<void> {
+      const safety = exec.safety;
+      assert.ok(safety, "the executor reports the replacement's safety");
+      const registry = [...exec["epochSafeties"]].find(([, facade]) => facade === safety)?.[0];
+      assert.ok(registry, "the reported safety belongs to a live epoch registry");
+      assert.ok(registry.state() !== "poisoned" && registry.state() !== "disposed", `the reported registry is ${registry.state()}`);
+      let entered = 0;
+      await safety.withBoundary({ boundary: "finalize", deadlineMs: 1000 }, async () => { entered++; });
+      assert.equal(entered, 1, "a finalize boundary is admitted on the reported safety");
+      assert.equal((await safety.dispose({ boundary: "terminal", deadlineMs: 1000 })).kind, "disposed");
     }
     const wallFixture = (o: WallOpts) => {
       const rig = o.path === "gated" ? si5276Rig(() => SI5276_NOT_CODE_PLAN) : si5276DoneRig();
+      if (o.defer) rig.deps = { ...rig.deps, deferRegistryTeardown: true };
       const exec = makeExecutor(rig, bindingOf(SUBSCRIPTION));
       const w = { log: [] as string[], parks: 0, clears: 0, confirms: 0, cancelled: false, captureKinds: [] as string[],
         mode: (o.mode === undefined ? "wall" : o.mode) as "wall" | null };
@@ -10576,7 +10593,77 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
         assert.equal(fx.exec["unverifiedEpochRegistries"].size, 0, "no epoch registry is left unverified");
         noImplementation(fx.rig, path);
       });
+
+      it(`#5276 a refused wall park that a capture drained leaves a registry the runner's finalize admits (${path}, deferRegistryTeardown)`, async () => {
+        const fx = wallFixture({ path, parks: ["refused"], drain: true, defer: true });
+        const result = settled(await fx.run());
+        assert.equal(result.fixVerdict, "not_code");
+        assert.equal(fx.w.parks, 1);
+        assert.equal(fx.rig.client.releaseCalls.length, 2, "the drained epoch was replaced once, after the refused park");
+        await assertFinalizeAdmitted(fx.exec);
+      });
     }
+
+    describe("a live wall interrupt while the replacement epoch is built", () => {
+      /** A capture drains the epoch at the gate, so the completion replaces it; the replacement's first credential
+       *  release lands a REAL live wall steering action: the mode is wall, the shared signal aborts with a
+       *  PauseNowSignal and the callback the executor registered through onPauseNow fires. */
+      const live = (parks: ("refused" | "parked")[], defer = false) => {
+        const controller = new AbortController();
+        let interrupt: (() => void) | undefined;
+        let drained = false, raisedOnce = false;
+        const fx = wallFixture({ path: "gated", mode: null, parks, drain: true, defer, gatePlan: async () => {
+          await fx.exec.withCredentialFreeCapture(1000, async () => undefined);
+          drained = true;
+          return humanApprove;
+        } });
+        fx.ctx.signal = controller.signal;
+        fx.ctx.onPauseNow = cb => { interrupt = cb; };
+        const release = fx.rig.client.releaseCodex.bind(fx.rig.client);
+        fx.rig.client.releaseCodex = async (id, request) => {
+          const result = await release(id, request);
+          if (drained && !raisedOnce) {
+            raisedOnce = true;
+            fx.w.mode = "wall";
+            controller.abort(new PauseNowSignal());
+            interrupt?.();
+          }
+          return result;
+        };
+        return fx;
+      };
+
+      it("#5276 a live wall interrupt during the replacement parks the run walled, not through the owner pause park", async () => {
+        const fx = live(["parked"]);
+        const result = settled(await fx.run());
+        assert.deepEqual(result.walled, { reason: SI5276_WALL_REASON });
+        assertNoVerdict(result, fx.w);
+        assert.equal(fx.w.parks, 1, "the wall park was taken once");
+        noImplementation(fx.rig, "gated");
+      });
+
+      it("#5276 a live wall interrupt during the replacement whose park is refused rethrows the interrupt's PauseNowSignal and never retries the replacement", async () => {
+        const fx = live(["refused"]);
+        const logAtRelease = fx.rig.client.releaseCodex.bind(fx.rig.client);
+        fx.rig.client.releaseCodex = async (id, request) => {
+          fx.w.log.push("release");
+          return logAtRelease(id, request);
+        };
+        const outcome = await fx.run();
+        assert.ok("error" in outcome, "the run rejects");
+        assert.ok(outcome.error instanceof PauseNowSignal, "the run rejects with a PauseNowSignal");
+        assert.match(String((outcome.error as Error).stack), /epochAdmission/, "the signal is the one the replacement's epoch admission threw");
+        assert.equal(fx.w.parks, 1, "the park was taken once");
+        const log = fx.w.log;
+        const parkAt = log.indexOf("park");
+        const clearAt = log.indexOf("clearWallMode");
+        assert.ok(parkAt >= 0 && clearAt > parkAt, `the park was refused before the rejection: ${log.join(",")}`);
+        assert.ok(!log.slice(clearAt).includes("release"), "no second replacement credential release after the refusal");
+        assert.ok(!log.includes("status:not_code"), "no diagnosis status was emitted");
+        assert.equal(fx.emitted.filter(m => m.kind === "status" && (m.payload as { text?: unknown }).text === SI5276_NOT_CODE_STATUS).length, 0);
+        noImplementation(fx.rig, "gated");
+      });
+    });
 
     describe("a wall mode raised while the replacement epoch is built", () => {
       /** A capture drains the epoch at the gate, so the completion replaces it; the replacement's first credential

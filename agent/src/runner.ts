@@ -20637,6 +20637,7 @@ export class RunRunner {
           runLog,
           undefined,
           "wall park",
+          true,
         );
         if (confirm.kind === "confirmed") return true;
         if (confirm.kind === "wall_parked") throw new ServerWallParkedError();
@@ -27167,6 +27168,9 @@ export class RunRunner {
     runLog: Logger,
     signal?: AbortSignal,
     label = "credential recovery park",
+    // Opt-in for the wall seam only: a paused + budget_exhausted ack or probe at this generation is a
+    // server wall park, not "held"/"unknown". The credential-park callers keep their classification.
+    classifyWallPark = false,
   ): Promise<
     | { kind: "confirmed" | "unknown" | "stop" | "gone" | "terminal" | "held" | "wall_parked" }
     | { kind: "receipt_failed"; error: unknown }
@@ -27187,6 +27191,7 @@ export class RunRunner {
     if (ack?.status && TERMINAL_RUN_STATUSES.has(ack.status)) return { kind: "terminal" };
     // The server answered our running report with another live status (paused, held,
     // awaiting_approval, ...): it is not resolvable to running, so never park over it.
+    if (classifyWallPark && ack?.status === "paused" && ack.holdReason === "budget_exhausted") return { kind: "wall_parked" };
     if (ack?.status) return { kind: "held" };
     let own: RunOwnershipResponse;
     try {
@@ -27202,6 +27207,9 @@ export class RunRunner {
     if (TERMINAL_RUN_STATUSES.has(own.status)) return { kind: "terminal" };
     if (own.status === "running" && own.claim_generation === flight.claimGeneration) {
       return { kind: "confirmed" };
+    }
+    if (classifyWallPark && own.claim_generation === flight.claimGeneration && own.status === "paused" && own.hold_reason === "budget_exhausted") {
+      return { kind: "wall_parked" };
     }
     // Running with no generation on the probe, or a live non-running status our report may still
     // resolve: not proven either way. Retry.

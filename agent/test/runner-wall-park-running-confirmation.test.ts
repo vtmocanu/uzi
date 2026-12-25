@@ -102,6 +102,36 @@ it("a run parked server-side at its wall rejects with ServerWallParkedError", as
   } finally { await f.end(); }
 });
 
+it("a paused + budget_exhausted ack that returns normally rejects with ServerWallParkedError", async t => {
+  const f = await liveFlight();
+  const arm = scriptRunning(t, async () => ({ status: "paused", holdReason: "budget_exhausted" } as unknown as Awaited<ReturnType<Report>>));
+  try {
+    arm();
+    await assert.rejects(f.confirm(), ServerWallParkedError);
+  } finally { await f.end(); }
+});
+
+it("a transport error with the ownership probe paused + budget_exhausted at this generation rejects with ServerWallParkedError", async t => {
+  const f = await liveFlight();
+  const arm = scriptRunning(t, async () => { throw new Error("socket hang up"); });
+  try {
+    api.setOwnershipStatus(f.claim.run_id, "paused", 1, undefined, "budget_exhausted");
+    arm();
+    await assert.rejects(f.confirm(), ServerWallParkedError);
+  } finally { await f.end(); }
+});
+
+it("a transport error with the ownership probe paused for another hold reason is not proof: false", async t => {
+  const f = await liveFlight();
+  const arm = scriptRunning(t, async () => { throw new Error("socket hang up"); });
+  try {
+    api.setOwnershipStatus(f.claim.run_id, "paused", 1);
+    arm();
+    assert.equal(await f.confirm(), false);
+    assert.equal(f.lines.some(l => l.msg === WARN), true, "the not-confirmed warning was logged");
+  } finally { await f.end(); }
+});
+
 for (const status of ["completed", "cancelled"]) {
   it(`a transport error with the ownership probe at the terminal status ${status} is not proof: false`, async t => {
     const f = await liveFlight();
