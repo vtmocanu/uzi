@@ -4,6 +4,7 @@
 // run): server wall park, stale claim, cancel / terminal rows, input-receipt failure, and the retained-recovery stop for held, gone and
 // a probe that stays unknown after a bounded 3 attempts.
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { afterEach, it, type TestContext } from "node:test";
 import { api, client, fakeGitlab, installHarness, runnerWith } from "./runner-harness.js";
 import { freshClaim, newApi, until } from "./gate-revision-harness.js";
@@ -527,6 +528,10 @@ type LatchedFlight = {
 async function latchScenario(t: TestContext, opts: {
   latchBeforeConfirm?: boolean; latchBeforePark?: boolean; armLatch?: boolean; cancel?: boolean;
   latchDuringReport?: boolean; cancelBeforePark?: boolean;
+  /** Hold the sink gate so parkForWall queues behind it, latch while queued, then release the gate. */
+  queueWait?: boolean;
+  /** After a successful confirmation, latch and raise an owner now pause before parkForWall. */
+  ownerPauseBeforePark?: boolean;
 }) {
   newApi();
   const claim = freshClaim(1, { kind: "issue", auto_approve: true });
@@ -570,18 +575,39 @@ async function latchScenario(t: TestContext, opts: {
       return original.call(this, fl, ...rest);
     };
   }
-  const seen = { confirmThrown: undefined as unknown, parkReached: false, parkThrown: undefined as unknown, confirmed: false };
+  const seen = { confirmThrown: undefined as unknown, parkReached: false, parkThrown: undefined as unknown, confirmed: false, ownershipReads: -1, worktreePath: "" };
   const executor: Executor = {
     run: async (c: RunContext) => {
+      seen.worktreePath = c.worktreePath;
       api.setOwnershipStatus(claim.run_id, "running", 1);
       steering = (runner as unknown as { activeRuns: Map<string, { steering: SteeringChannel }> }).activeRuns.get(claim.run_id)?.steering;
       if (opts.latchBeforeConfirm) flight!.terminalUnresolved = { refusal: "not_applied" };
       if (opts.cancel) steering!.markCancelled();
       reportArmed = true;
-      try { await c.confirmRunningForWallPark!(); seen.confirmed = true; } catch (e) { seen.confirmThrown = e; throw e; }
+      const readsBefore = api.ownershipRequests.length;
+      try { await c.confirmRunningForWallPark!(); seen.confirmed = true; } catch (e) { seen.confirmThrown = e; throw e; } finally { seen.ownershipReads = api.ownershipRequests.length - readsBefore; }
       if (opts.latchBeforePark) flight!.terminalUnresolved = { refusal: "not_applied" };
       if (opts.cancelBeforePark) steering!.markCancelled();
+      if (opts.ownerPauseBeforePark) {
+        flight!.terminalUnresolved = { refusal: "not_applied" };
+        steering!.seedPauseRequested("now");
+        steering!.abortLifecycle(new PauseNowSignal(), false);
+      }
       seen.parkReached = true;
+      if (opts.queueWait) {
+        let release!: () => void;
+        const gate = new Promise<void>(res => { release = res; });
+        const held = priv["runGatedSink"]!.call(runner, flight, () => gate) as Promise<void>;
+        const parked = c.parkForWall!({ completedCount: 0 });
+        parked.catch(() => undefined);
+        // Let parkForWall reach the gate queue (it cannot run its admission while the gate is held).
+        await new Promise(res => setTimeout(res, 50));
+        flight!.terminalUnresolved = { refusal: "not_applied" };
+        release();
+        await held;
+        try { await parked; } catch (e) { seen.parkThrown = e; throw e; }
+        return { branch: c.branch };
+      }
       try { await c.parkForWall!({ completedCount: 0 }); } catch (e) { seen.parkThrown = e; throw e; }
       return { branch: c.branch };
     },
@@ -598,12 +624,17 @@ async function latchScenario(t: TestContext, opts: {
   return { flight: flight!, seen, calls: { quiesce: quiesce.mock.calls.filter(c => (c.arguments[2] as { site?: string } | undefined)?.site === "wall_park").length, hold: hold.mock.callCount(), publish: publish.mock.callCount() }, states, claim };
 }
 
-function assertNoCaptureNoTerminal(r: Awaited<ReturnType<typeof latchScenario>>) {
+function assertNoCaptureNoTerminal(r: Awaited<ReturnType<typeof latchScenario>>, opts: { allowPausedState?: boolean } = {}) {
+  assert.equal(fs.existsSync(r.seen.worktreePath), true, "the clone is kept");
   assert.equal(r.calls.quiesce, 0, "no quiesce");
   assert.equal(r.calls.hold, 0, "no capture hold context");
   assert.equal(r.calls.publish, 0, "no checkpoint publish");
   assert.equal(api.wallParkRequests.length, 0, "no wall park request");
-  for (const bad of ["failed", "completed", "paused", "cancelled"]) assert.equal(r.states.includes(bad), false, `no ${bad} state: ${JSON.stringify(r.states)}`);
+  for (const bad of ["failed", "completed", "paused", "cancelled"]) {
+    if (bad === "paused" && opts.allowPausedState) continue;
+    assert.equal(r.states.includes(bad), false, `no ${bad} state: ${JSON.stringify(r.states)}`);
+  }
+  assert.equal(api.states.some(s => s.runId === r.claim.run_id && ["failed", "completed", "cancelled"].includes(String(s.body.status))), false, "no terminal request on the wire");
 }
 
 const unresolvedError = (e: unknown) => e instanceof TerminalReportUnresolvedError;
@@ -617,6 +648,7 @@ it("a latched terminal refusal before the seam rejects it with TerminalReportUnr
   assert.equal(r.flight.preserveRecoveryClone, true);
   assert.equal(r.flight.preserveSession, true);
   assert.equal(r.flight.keepGuardedInventoryOpen, true);
+  assert.equal(r.seen.ownershipReads, 0, "the typed refusal passes through without any ownership read");
   assertNoCaptureNoTerminal(r);
 });
 
@@ -647,6 +679,8 @@ it("a sticky cancel wins over the latched refusal at the seam", async t => {
   const r = await latchScenario(t, { latchBeforeConfirm: true, cancel: true });
   assert.ok(isNamed(r.seen.confirmThrown, "RetainedRecoveryCancelled"), String(r.seen.confirmThrown));
   assert.equal(r.seen.parkReached, false);
+  assert.equal(r.flight.preserveRecoveryClone, true);
+  assert.equal(r.flight.preserveSession, true);
   assertNoCaptureNoTerminal(r);
 });
 
@@ -675,5 +709,26 @@ it("a sticky cancel wins over the latched refusal at wall-capture admission", as
   assert.ok(isNamed(r.seen.parkThrown, "RetainedRecoveryCancelled"), String(r.seen.parkThrown));
   // The cancel stop is thrown before the admission retention records its site.
   assert.notEqual(r.flight.terminalUnresolved?.retainedAt, "wall_capture_admission");
+  assert.equal(r.flight.preserveRecoveryClone, true);
+  assert.equal(r.flight.preserveSession, true);
   assertNoCaptureNoTerminal(r);
+});
+
+it("a latch set while parkForWall waits in the sink gate queue is refused at admission", async t => {
+  const r = await latchScenario(t, { queueWait: true });
+  assert.equal(r.seen.confirmed, true);
+  assert.ok(unresolvedError(r.seen.parkThrown), String(r.seen.parkThrown));
+  assert.equal(r.flight.terminalUnresolved?.retainedAt, "wall_capture_admission");
+  assert.equal(r.flight.preserveRecoveryClone, true);
+  assert.equal(r.flight.preserveSession, true);
+  assertNoCaptureNoTerminal(r);
+});
+
+it("an owner now pause keeps precedence over the latched refusal at wall-capture admission", async t => {
+  const r = await latchScenario(t, { ownerPauseBeforePark: true });
+  assert.equal(r.seen.confirmed, true);
+  assert.ok(r.seen.parkThrown instanceof PauseNowSignal, String(r.seen.parkThrown));
+  assert.notEqual(r.flight.terminalUnresolved?.retainedAt, "wall_capture_admission");
+  // The owner pause may legitimately report its own paused state; nothing else may reach the wire.
+  assertNoCaptureNoTerminal(r, { allowPausedState: true });
 });

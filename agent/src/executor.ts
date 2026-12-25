@@ -832,7 +832,10 @@ export interface RunContext {
    * row), RunningAckTerminalError (a completed/failed row), the input-receipt error unchanged, the cancel /
    * pause-now stops that take precedence, and ApprovedRunningUnconfirmedStop (held, gone, or still unknown
    * after a bounded retry; a retained-recovery stop). A failed confirmation therefore never authorizes the
-   * caller to complete the run. Absent => not proven: the caller must not park.
+   * caller to complete the run. A latched unjournaled terminal refusal rejects with TerminalReportUnresolvedError
+   * (the runner retains the clone and custody and sends no park or terminal report); the runner's parkForWall
+   * also refuses capture admission with the same error while that latch is set. Absent => not proven: the
+   * caller must not park.
    */
   confirmRunningForWallPark?(): Promise<true>;
   /** Iteration exhaustion sink: every outcome stops the flight, including refusals and unknown ACKs. */

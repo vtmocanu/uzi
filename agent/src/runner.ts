@@ -32296,8 +32296,14 @@ export class RunRunner {
    */
   private admitWallCapture(flight: RunFlight): void {
     if (flight.terminalUnresolved === undefined) return;
-    // Shutdown, claim fence and cancel throw their own stops first.
+    // Shutdown, claim fence and cancel throw their own stops first, then an owner pause-now or a stale claim
+    // (thrown as is), mirroring confirmRunningForWallPark's localPrecedence. The wall's own trip (pause mode
+    // "wall" with a PauseNowSignal reason) is the park being admitted, so it does not preempt.
     this.retainedTerminalGuard(flight);
+    const lifecycle = flight.steering.lifecycleSignal();
+    const wallTrip = flight.steering.getPauseMode() === "wall" && lifecycle.reason instanceof PauseNowSignal;
+    if (lifecycle.aborted && !wallTrip && (lifecycle.reason instanceof PauseNowSignal || lifecycle.reason instanceof StaleClaimError))
+      throw lifecycle.reason as Error;
     this.retainUnresolvedTerminal(flight, "wall_capture_admission");
     throw new TerminalReportUnresolvedError(flight.terminalUnresolved.refusal);
   }
