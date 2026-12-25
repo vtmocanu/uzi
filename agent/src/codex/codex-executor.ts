@@ -2619,11 +2619,14 @@ export class CodexExecutor implements Executor {
   /** Registries the capture path created as its own capture-only root lane (no provider epoch behind them). */
   private readonly captureOnlyRegistries = new Set<ExecutionRegistry>();
 
-  /** Tears down every outstanding capture-only registry. Each is accepted only through tearDownEpoch's
-   *  completed-capture proof; one that cannot be proven stays in the unverified set (fail closed). */
+  /** Tears down every outstanding capture-only registry, only one whose completed-capture proof is present and
+   *  accepted by the registry; one without it is left alone and stays in the unverified set (fail closed), so
+   *  the ordinary quiesce/reap/dispose path never clears it. */
   private async settleCaptureOnlyRegistries(deadlineMs: number): Promise<void> {
     for (const registry of this.captureOnlyRegistries) {
       if (this.unverifiedEpochRegistries.has(registry)) {
+        const proof = this.completedCaptures.get(registry);
+        if (proof === undefined || !registry.acceptsCompletedCapture(proof)) continue;
         const clean = await this.tearDownEpoch(registry, undefined, undefined, deadlineMs, true).catch(() => false);
         if (!clean) continue;
       }

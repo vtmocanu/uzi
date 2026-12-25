@@ -329,6 +329,30 @@ it("a pending latch whose confirmation is deferred retains instead of completing
   } finally { await f.end(); }
 });
 
+/** An untyped receipt-wait rejection as steering raises it: named ReceiptWaitInterrupted, the interruption as its cause. */
+const receiptWaitInterrupted = (interruption: unknown) =>
+  Object.assign(new Error("receipt wait interrupted"), { name: "ReceiptWaitInterrupted", interruption });
+
+it("a pending latch whose receipt wait is interrupted by an owner now pause rejects with PauseNowSignal", async t => {
+  const f = await liveFlight();
+  t.mock.method(f.steering(), "awaitReceiptSettlement", async () => { throw receiptWaitInterrupted(new PauseNowSignal()); });
+  try {
+    f.armLatchOnConfirm();
+    f.steering().seedPauseRequested("now");
+    f.steering().abortLifecycle(new PauseNowSignal(), false);
+    await assert.rejects(f.confirm(), PauseNowSignal);
+  } finally { await f.end(); }
+});
+
+it("a pending latch whose receipt wait is interrupted with no pause mode retains with the retention stop", async t => {
+  const f = await liveFlight();
+  t.mock.method(f.steering(), "awaitReceiptSettlement", async () => { throw receiptWaitInterrupted(new PauseNowSignal()); });
+  try {
+    f.armLatchOnConfirm();
+    await assert.rejects(f.confirm(), retentionStop);
+  } finally { await f.end(); }
+});
+
 it("an aborted lifecycle signal with the report failing in transport and ownership running at this generation: true", async t => {
   const f = await liveFlight();
   const arm = scriptRunning(t, async () => { throw new Error("socket hang up"); });

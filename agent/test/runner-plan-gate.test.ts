@@ -6,6 +6,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { createInterface } from "node:readline";
 import { CodexExecutor, type CodexExecutorDeps } from "../src/codex/codex-executor.js";
+import { CodexSessionStore } from "../src/codex/session-state.js";
 import { createCodexTransport } from "../src/codex/transport.js";
 import { selectCodexBinding } from "../src/codex/select.js";
 import { RequestError, type WorkerClient } from "../src/client.js";
@@ -224,19 +225,19 @@ function summaryPlanProvider(
         result = { userAgent: "codex/test", codexHome: "/owned/codex", platformFamily: "unix", platformOs: "linux" };
       else if (request.method === "account/login/start") result = { type: request.params.type };
       else if (request.method === "thread/start" || request.method === "thread/resume")
-        result = { thread: { id: "summary-thread" }, model: request.params.model };
+        result = { thread: { id: SUMMARY_THREAD }, model: request.params.model };
       else if (request.method === "turn/start") {
         const index = turns++;
         const turnId = `summary-turn-${index}`;
         result = { turn: { id: turnId } };
-        frame({ method: "turn/started", params: { threadId: "summary-thread", turn: { id: turnId } } });
+        frame({ method: "turn/started", params: { threadId: SUMMARY_THREAD, turn: { id: turnId } } });
         frame({ id: 100 + index, method: "item/tool/call", params: {
-          threadId: "summary-thread", turnId, callId: `summary-call-${index}`,
+          threadId: SUMMARY_THREAD, turnId, callId: `summary-call-${index}`,
           tool: index < plans.length ? "submit_plan" : "signal_done",
           arguments: index < plans.length ? { plan_md: plans[index] } : { report_only: true, summary: "Done" },
         } });
         frame({ method: "turn/completed", params: {
-          threadId: "summary-thread", turn: { id: turnId, status: "completed" },
+          threadId: SUMMARY_THREAD, turn: { id: turnId, status: "completed" },
         } });
       }
       frame({ id: request.id, result });
@@ -249,6 +250,9 @@ function summaryPlanProvider(
     };
   };
 }
+
+/** The scripted provider's thread id; UUID-shaped so a runner-owned HOME's session store can resolve it on a resume. */
+const SUMMARY_THREAD = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
 function codexSummaryDeps(plans: string[], onTurn?: (index: number) => Promise<void>): CodexExecutorDeps {
   return {
@@ -2247,6 +2251,10 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
     flight?: { preserveRecoveryClone: boolean; preserveSession: boolean; uncertainWallPark: boolean };
     /** What each wall-park sink call returned. */
     parkOutcomes: unknown[];
+    /** The run id and its per-run HOME (holding a sentinel file written before the run started). */
+    runId: string;
+    home: string;
+    sentinel: string;
   }
 
   /** One real RunRunner + real CodexExecutor run over the scripted provider, bounded by a named deadline. `plans` are
@@ -2262,10 +2270,27 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
     const selected = selectCodexBinding({ codex });
     if (selected.kind !== "codex") throw new Error("invalid fixture binding");
     setup?.(claim.run_id, claim.claim_generation);
-    const seen: Observed = { bodies: [], turnStarts: 0, pushes: [], mrCalls: 0, boundaries: [], disposals: [], parkOutcomes: [] };
+    const seen: Observed = { bodies: [], turnStarts: 0, pushes: [], mrCalls: 0, boundaries: [], disposals: [], parkOutcomes: [],
+      runId: claim.run_id, home: "", sentinel: "" };
     const deps: CodexExecutorDeps = { ...codexSummaryDeps(plans, async () => { seen.turnStarts++; }),
       deferRegistryTeardown: true, launchEffectRoot: gitSpawningEffectRoot() };
-    const executor = new CodexExecutor(nullLogger(), homeDir, {
+    // A per-run HOME the runner owns through its factory (as runner-wall-park.test.ts wires it), with a sentinel inside.
+    const runHome = path.join(homeDir, `home-${claim.run_id}`);
+    fs.mkdirSync(runHome, { recursive: true });
+    const sentinel = path.join(runHome, "sentinel.txt");
+    fs.writeFileSync(sentinel, "run HOME sentinel\n");
+    if (claim.session_id) {
+      // A resumed claim's saved thread must be present in the runner-owned HOME's session store.
+      const source = path.join(runHome, "..", `session-source-${claim.run_id}`);
+      fs.mkdirSync(path.join(source, "sessions"), { recursive: true });
+      fs.writeFileSync(path.join(source, "sessions", `rollout-${claim.session_id}.jsonl`),
+        JSON.stringify({ type: "session_meta", payload: { id: claim.session_id, cwd: homeDir } }) + "\n");
+      await CodexSessionStore.persist(source, path.join(runHome, "codex-session-store"));
+    }
+    seen.runId = claim.run_id;
+    seen.home = runHome;
+    seen.sentinel = sentinel;
+    const executor = new CodexExecutor(nullLogger(), runHome, {
       binding: selected.binding, client,
       provider: { name: "openai", baseUrl: "http://127.0.0.1:9/v1", envKey: "OPENAI_API_KEY", model: "gpt-6-astra" },
     }, deps);
@@ -2294,7 +2319,7 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
       return result;
     };
     let finished = false;
-    const underTest = runnerWith(() => ({ executor }), gitlab);
+    const underTest = runnerWith(() => ({ executor, homeDir: runHome }), gitlab);
     // Observe the runner's own wall-park sink: the flight it received and what it answered (the original still runs).
     const enterWallPark = Reflect.get(underTest, "enterWallPark").bind(underTest) as (flight: NonNullable<Observed["flight"]>, ...rest: unknown[]) => Promise<unknown>;
     Reflect.set(underTest, "enterWallPark", async (flight: NonNullable<Observed["flight"]>, ...rest: unknown[]) => {
@@ -2330,6 +2355,7 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
       `the runner's finalize boundary was admitted on the executor's safety; boundaries: ${seen.boundaries.join(",")}`);
     assert.ok(seen.disposals.includes("terminal:disposed"),
       `the runner's terminal dispose on the executor's safety disposed it; disposals: ${seen.disposals.join(",")}`);
+    assert.equal(fs.existsSync(seen.sentinel), false, "a completed run's HOME was cleaned (calibrates the R3 retention check)");
   }
 
   for (const [mode, autoApprove] of [["autopilot", true], ["human-approved", false]] as const) {
@@ -2344,7 +2370,7 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
 
   it("#5276 R1c a pre-approved not_code ci_fix claim completes with the verdict and starts no provider turn", async () => {
     const seen = await runCodexCiFix("#5276 R1c", [], { auto_approve: false, plan_approved: true, plan_md: NOT_CODE_PLAN,
-      session_id: "summary-thread" }, []);
+      session_id: SUMMARY_THREAD }, []);
     assertNotCodeCompletion(seen, 0);
     assert.equal(seen.bodies.some(b => b.status === "awaiting_approval"), false, "a pre-approved claim opens no gate");
   });
@@ -2365,26 +2391,28 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
   // ownership probe still shows this generation running (a lost ACK, or a 409 that is not a running refusal), the
   // capture has drained the executor's epoch, so the runner must keep custody: no finalize boundary, no completion and
   // no terminal failure.
-  const unresolvedParks: Array<[string, (attempts: { n: number }) => () => void]> = [
-    ["a lost ACK (the park report fails in transport on both attempts)", attempts => {
+  // Each case names how many wall-park sends it produces: a transport loss is retried once (2 sends); a definitive 409 is
+// not resent, the runner reconciles through the ownership probe instead (1 send).
+const unresolvedParks: Array<[string, number, (attempts: { n: number }) => () => void]> = [
+    ["a lost ACK (the park report fails in transport on both attempts)", 2, attempts => {
       const original = client.reportWallPark;
       client.reportWallPark = async () => { attempts.n++; throw new Error("socket hang up"); };
       return () => { client.reportWallPark = original; };
     }],
-    ["a 409 not-applied answer at awaiting_approval", attempts => {
+    ["a 409 not-applied answer at awaiting_approval", 1, attempts => {
       const before = api.wallParkRequests.length;
       api.setWallParkResponse("awaiting_approval", 409);
       return () => { attempts.n = api.wallParkRequests.length - before; api.setWallParkResponse("paused", 200); };
     }],
   ];
-  for (const [label, arrange] of unresolvedParks) {
+  for (const [label, sends, arrange] of unresolvedParks) {
     it(`#5276 R3 an unresolved wall park (${label}) with ownership running at this generation retains custody: no completion, no failure, no finalize`, async () => {
       const attempts = { n: 0 };
       const restore = arrange(attempts);
       let seen: Observed;
       try {
         seen = await runCodexCiFix("#5276 R3", [], { auto_approve: false, plan_approved: true, plan_md: NOT_CODE_PLAN,
-          session_id: "summary-thread", pause_pending: true, pause_mode: "wall", claim_generation: 1 },
+          session_id: SUMMARY_THREAD, pause_pending: true, pause_mode: "wall", claim_generation: 1 },
         [], (runId, generation) => api.setOwnershipStatus(runId, "running", generation));
       } finally { restore(); }
       const statuses = seen.bodies.map(b => b.status);
@@ -2403,6 +2431,9 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
       assert.equal(seen.flight?.preserveRecoveryClone, true, "the clone is preserved for the resume");
       assert.equal(seen.flight?.preserveSession, true, "the session is preserved for the resume");
       assert.ok(fs.existsSync(path.join(path.dirname(worktreeDirFor(5276)), "ci-fix-pipeline-5276")),"the ci_fix clone is retained");
+      assert.ok(fs.existsSync(seen.sentinel), "the run HOME is retained (the sentinel written before the run survives)");
+      assert.ok(api.ownershipRequests.includes(seen.runId), "the park reconciliation read the run's ownership");
+      assert.equal(attempts.n, sends, `the wall park was sent exactly ${sends} time(s)`);
     });
   }
 });

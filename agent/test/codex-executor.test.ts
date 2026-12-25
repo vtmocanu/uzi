@@ -10667,8 +10667,12 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
       /** Logs the capture-only teardown the retried replacement starts with, the first replacement step that
        *  follows check 1: it must never run before steering was read after a refusal. */
       const logSettle = (fx: ReturnType<typeof live>) => {
-        const settle = fx.exec["settleCaptureOnlyRegistries"].bind(fx.exec);
-        fx.exec["settleCaptureOnlyRegistries"] = async (deadlineMs: number) => { fx.w.log.push("settle"); return settle(deadlineMs); };
+        // Only wrap a method the executor under test has: an older tree has no such step, and the test must still
+        // run there and fail on the defect, not at setup.
+        const target = fx.exec as unknown as { settleCaptureOnlyRegistries?: (deadlineMs: number) => Promise<void> };
+        if (typeof target.settleCaptureOnlyRegistries !== "function") return;
+        const settle = target.settleCaptureOnlyRegistries.bind(fx.exec);
+        target.settleCaptureOnlyRegistries = async (deadlineMs: number) => { fx.w.log.push("settle"); return settle(deadlineMs); };
       };
 
       it("#5276 a live wall interrupt during the replacement whose park is refused rechecks steering, then completes not_code with no implementation turn", async () => {
@@ -10737,6 +10741,32 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
           noImplementation(fx.rig, "gated");
         });
       }
+
+      it("#5276 an owner pause-now raised inside the retried replacement rejects with PauseNowSignal, with no verdict and no implementation turn", async () => {
+        const fx = live(["refused"]);
+        const register = fx.ctx.onPauseNow!;
+        let interrupt: (() => void) | undefined;
+        fx.ctx.onPauseNow = cb => { interrupt = cb; register(cb); };
+        const release = fx.rig.client.releaseCodex.bind(fx.rig.client);
+        let fired = false;
+        fx.rig.client.releaseCodex = async (id, request) => {
+          const result = await release(id, request);
+          // The first release after the refused park cleared the wall mode belongs to the retried replacement.
+          if (fx.w.clears > 0 && !fired) {
+            fired = true;
+            (fx.w as { mode: "wall" | "now" | null }).mode = "now";
+            interrupt?.();
+          }
+          return result;
+        };
+        const outcome = await fx.run();
+        assert.ok(fired, "the pause-now landed inside the retried replacement");
+        assert.ok("error" in outcome, "the run rejects");
+        assert.ok(outcome.error instanceof PauseNowSignal, `PauseNowSignal, got ${String(outcome.error)}`);
+        assert.equal(fx.w.parks, 1, "the park was taken once");
+        assert.ok(!fx.w.log.includes("status:not_code"), "no diagnosis status was emitted");
+        noImplementation(fx.rig, "gated");
+      });
 
       it("#5276 a cancel raised during the refused park rejects with the cancel reason, with no verdict and no implementation turn", async () => {
         const fx = live(["refused"]);
@@ -10830,6 +10860,24 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
         assert.equal(fx.w.parks, 2);
         assert.equal(fx.w.clears, 1);
       });
+    });
+
+    it("#5276 a capture-only registry without an accepted completed-capture proof is not torn down and stays unverified", async () => {
+      const fx = wallFixture({ path: "gated" });
+      const exec = fx.exec as unknown as {
+        captureOnlyRegistries: Set<object>; unverifiedEpochRegistries: Set<object>;
+        tearDownEpoch: (...args: unknown[]) => Promise<boolean>;
+        settleCaptureOnlyRegistries: (deadlineMs: number) => Promise<void>;
+      };
+      const registry = {};
+      exec.captureOnlyRegistries.add(registry);
+      exec.unverifiedEpochRegistries.add(registry);
+      let teardowns = 0;
+      exec.tearDownEpoch = async () => { teardowns++; return true; };
+      await exec.settleCaptureOnlyRegistries(Date.now() + 1000);
+      assert.equal(teardowns, 0, "no ordinary teardown ran for a registry with no completed-capture proof");
+      assert.ok(exec.unverifiedEpochRegistries.has(registry), "the registry stays unverified (fail closed)");
+      assert.ok(exec.captureOnlyRegistries.has(registry), "the registry stays tracked");
     });
 
     it("#5276 a refused park with no clearWallMode seam, the mode sticky at wall, is not retried and not_code completes", async () => {

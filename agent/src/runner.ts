@@ -27254,7 +27254,17 @@ export class RunRunner {
     // switch pending) is a deliberate fail-closed departure from reportIteration, which serves the switch in place:
     // here the caller would otherwise complete or park over an unproven row.
     if (flight.implementationAdmission?.pending === true) {
-      const admitted = await enqueueRunningReport(() => this.confirmApprovedRunning(flight, "loop"));
+      let admitted: "confirmed" | "deferred";
+      try {
+        admitted = await enqueueRunningReport(() => this.confirmApprovedRunning(flight, "loop"));
+      } catch (error) {
+        // Typed stops, marked stops and definitive receipt failures pass through; an untyped failure (a
+        // ReceiptWaitInterrupted from the receipt wait) gets the seam's precedence, then the retention stop.
+        if (isInputReceiptError(error) || (typeof error === "object" && error !== null && APPROVED_RUNNING_ERRORS.has(error)) ||
+            error instanceof StaleClaimError || error instanceof ServerWallParkedError || error instanceof RetainedRecoveryStop ||
+            error instanceof PauseNowSignal) throw error;
+        throw retain("receipt_wait", error);
+      }
       if (admitted === "confirmed") return true;
       throw retain("deferred");
     }
