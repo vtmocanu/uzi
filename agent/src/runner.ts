@@ -27258,8 +27258,13 @@ export class RunRunner {
       try {
         admitted = await enqueueRunningReport(() => this.confirmApprovedRunning(flight, "loop"));
       } catch (error) {
-        // Typed stops, marked stops and definitive receipt failures pass through; an untyped failure (a
-        // ReceiptWaitInterrupted from the receipt wait) gets the seam's precedence, then the retention stop.
+        // An input-receipt give-up is rethrown as is, as on the non-latch arm. Steering aborts its lifecycle BEFORE it
+        // rejects the waiters, so the give-up usually arrives wrapped in ReceiptWaitInterrupted: unwrap it.
+        const interruption = error instanceof Error && error.name === "ReceiptWaitInterrupted"
+          ? (error as { interruption?: unknown }).interruption : undefined;
+        if (isInputReceiptError(interruption)) throw interruption;
+        // Typed stops and marked stops pass through; any other untyped failure (a ReceiptWaitInterrupted carrying a
+        // pause or another interruption) gets the seam's precedence, then the retention stop.
         if (isInputReceiptError(error) || (typeof error === "object" && error !== null && APPROVED_RUNNING_ERRORS.has(error)) ||
             error instanceof StaleClaimError || error instanceof ServerWallParkedError || error instanceof RetainedRecoveryStop ||
             error instanceof PauseNowSignal) throw error;
