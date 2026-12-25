@@ -834,7 +834,8 @@ export interface RunContext {
    * after a bounded retry; a retained-recovery stop). A failed confirmation therefore never authorizes the
    * caller to complete the run. A latched unjournaled terminal refusal rejects with TerminalReportUnresolvedError
    * (the runner retains the clone and custody and sends no park or terminal report); the runner's parkForWall
-   * also refuses capture admission with the same error while that latch is set. Absent => not proven: the
+   * also refuses capture admission with the same error while that latch is set, after the same cancel /
+   * claim-fence / shutdown / pause-now / stale-claim precedence as the seam. Absent => not proven: the
    * caller must not park.
    */
   confirmRunningForWallPark?(): Promise<true>;
