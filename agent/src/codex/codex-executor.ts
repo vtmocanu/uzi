@@ -3357,6 +3357,9 @@ export class CodexExecutor implements Executor {
     this.depsInstall = undefined;
     this.safety = undefined;
     this.deferredFinal = undefined;
+    // An earlier leg's capture-only registries are never this leg's to tear down. One that was not proven
+    // clean stays in unverifiedEpochRegistries, which keeps refusing the finalize and the replacement.
+    this.captureOnlyRegistries.clear();
     // Everything that needs the worktree is built at the TOP of run() (the executor is
     // constructed before the claim's worktree exists).
     const { binding, committedGeneration } = authority;

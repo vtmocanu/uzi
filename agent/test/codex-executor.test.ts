@@ -10481,6 +10481,15 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
       /** The run keeps its final registry for the runner's finalize, as the runner wires the executor. */
       defer?: boolean;
     }
+    /** Under deferRegistryTeardown exactly the deferred final registry stays outstanding, and no capture-only registry does. */
+    function assertOnlyDeferredFinalOutstanding(exec: CodexExecutor): void {
+      const outstanding = exec["unverifiedEpochRegistries"];
+      const final = exec["deferredFinal"];
+      assert.ok(final, "the run kept its final epoch for the runner's finalize");
+      assert.equal(outstanding.size, 1, "one registry is outstanding");
+      assert.ok(outstanding.has(final.registry), "the outstanding registry is the deferred final one");
+      assert.equal(exec["captureOnlyRegistries"].size, 0, "no capture-only registry is left behind");
+    }
     /** Under deferRegistryTeardown the not_code result keeps its registry for the runner's finalize: the reported
      *  safety belongs to a live registry that is neither poisoned nor disposed, a finalize boundary is admitted on
      *  it once, and it then disposes. */
@@ -10602,6 +10611,7 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
         assert.equal(result.fixVerdict, "not_code");
         assert.equal(fx.w.parks, 1);
         assert.equal(fx.rig.client.releaseCalls.length, 2, "the drained epoch was replaced once, after the refused park");
+        assertOnlyDeferredFinalOutstanding(fx.exec);
         await assertFinalizeAdmitted(fx.exec);
       });
     }
@@ -10650,6 +10660,15 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
         const cancel = fx.ctx.cancelRequested!;
         fx.ctx.pauseModeRequested = () => { fx.w.log.push("read:mode"); return mode(); };
         fx.ctx.cancelRequested = () => { fx.w.log.push("read:cancel"); return cancel(); };
+        const release = fx.rig.client.releaseCodex.bind(fx.rig.client);
+        fx.rig.client.releaseCodex = async (id, request) => { fx.w.log.push("release"); return release(id, request); };
+        logSettle(fx);
+      };
+      /** Logs the capture-only teardown the retried replacement starts with, the first replacement step that
+       *  follows check 1: it must never run before steering was read after a refusal. */
+      const logSettle = (fx: ReturnType<typeof live>) => {
+        const settle = fx.exec["settleCaptureOnlyRegistries"].bind(fx.exec);
+        fx.exec["settleCaptureOnlyRegistries"] = async (deadlineMs: number) => { fx.w.log.push("settle"); return settle(deadlineMs); };
       };
 
       it("#5276 a live wall interrupt during the replacement whose park is refused rechecks steering, then completes not_code with no implementation turn", async () => {
@@ -10666,6 +10685,9 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
         assert.ok(statusAt > clearAt, "the verdict follows the refusal");
         const between = log.slice(clearAt, statusAt);
         assert.ok(between.includes("read:mode") && between.includes("read:cancel"), `steering was rechecked after the refusal: ${between.join(",")}`);
+        const nextReplacement = Math.min(...["release", "settle"].map(e => between.indexOf(e)).filter(i => i >= 0));
+        assert.ok(nextReplacement > between.indexOf("read:cancel") && nextReplacement > between.indexOf("read:mode"),
+          `steering was read before the retried replacement began: ${between.join(",")}`);
         assert.equal(fx.emitted.filter(m => m.kind === "status" && (m.payload as { text?: unknown }).text === SI5276_NOT_CODE_STATUS).length, 1);
         assert.equal(fx.exec["unverifiedEpochRegistries"].size, 0, "no epoch registry is left unverified");
         noImplementation(fx.rig, "gated");
@@ -10677,8 +10699,43 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
         assert.equal(result.fixVerdict, "not_code");
         assert.equal(fx.w.parks, 1);
         noImplementation(fx.rig, "gated");
+        assertOnlyDeferredFinalOutstanding(fx.exec);
         await assertFinalizeAdmitted(fx.exec);
       });
+
+      /** A cancel or an owner pause-now lands the moment the refused park clears the wall mode. Only the steering
+       *  recheck right after the refusal can stop it before the retried replacement releases a credential. */
+      for (const stop of ["cancel", "pause-now"] as const) {
+        it(`#5276 a ${stop} raised as the refused park clears the wall mode stops the run before the retried replacement releases a credential`, async () => {
+          const fx = live(["refused"]);
+          const clear = fx.ctx.clearWallMode!;
+          let releasesAtClear = -1;
+          logSettle(fx);
+          // The wall interrupt's shared abort is already handled, so a new owner pause-now arrives as a fresh
+          // onPauseNow generation, as the runner delivers it.
+          const register = fx.ctx.onPauseNow!;
+          let interrupt: (() => void) | undefined;
+          fx.ctx.onPauseNow = cb => { interrupt = cb; register(cb); };
+          fx.ctx.clearWallMode = (...args: Parameters<typeof clear>) => {
+            const out = clear(...args);
+            releasesAtClear = fx.rig.client.releaseCalls.length;
+            if (stop === "cancel") fx.w.cancelled = true;
+            else { (fx.w as { mode: "wall" | "now" | null }).mode = "now"; interrupt?.(); }
+            return out;
+          };
+          const outcome = await fx.run();
+          assert.ok("error" in outcome, "the run rejects");
+          if (stop === "cancel") assert.match(String((outcome.error as Error).message), /run cancelled/);
+          else assert.ok(outcome.error instanceof PauseNowSignal, `PauseNowSignal, got ${String(outcome.error)}`);
+          assert.ok(releasesAtClear > 0, "the refused park cleared the wall mode");
+          assert.equal(fx.rig.client.releaseCalls.length, releasesAtClear,
+            "no retried replacement released a credential before steering was rechecked");
+          assert.deepEqual(fx.w.log.slice(fx.w.log.indexOf("clearWallMode")).filter(e => e === "settle"), [],
+            "the retried replacement never began its capture-only teardown before steering was rechecked");
+          assert.ok(!fx.w.log.includes("status:not_code"), "no diagnosis status was emitted");
+          noImplementation(fx.rig, "gated");
+        });
+      }
 
       it("#5276 a cancel raised during the refused park rejects with the cancel reason, with no verdict and no implementation turn", async () => {
         const fx = live(["refused"]);
