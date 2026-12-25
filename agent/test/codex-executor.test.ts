@@ -10686,6 +10686,7 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
         const between = log.slice(clearAt, statusAt);
         assert.ok(between.includes("read:mode") && between.includes("read:cancel"), `steering was rechecked after the refusal: ${between.join(",")}`);
         const nextReplacement = Math.min(...["release", "settle"].map(e => between.indexOf(e)).filter(i => i >= 0));
+        assert.ok(Number.isFinite(nextReplacement), `the retried replacement ran after the refusal: ${between.join(",")}`);
         assert.ok(nextReplacement > between.indexOf("read:cancel") && nextReplacement > between.indexOf("read:mode"),
           `steering was read before the retried replacement began: ${between.join(",")}`);
         assert.equal(fx.emitted.filter(m => m.kind === "status" && (m.payload as { text?: unknown }).text === SI5276_NOT_CODE_STATUS).length, 1);
@@ -10704,9 +10705,9 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
       });
 
       /** A cancel or an owner pause-now lands the moment the refused park clears the wall mode. Only the steering
-       *  recheck right after the refusal can stop it before the retried replacement releases a credential. */
+       *  recheck right after the refusal can stop it before the retried replacement begins. */
       for (const stop of ["cancel", "pause-now"] as const) {
-        it(`#5276 a ${stop} raised as the refused park clears the wall mode stops the run before the retried replacement releases a credential`, async () => {
+        it(`#5276 a ${stop} raised as the refused park clears the wall mode stops the run before the retried replacement begins`, async () => {
           const fx = live(["refused"]);
           const clear = fx.ctx.clearWallMode!;
           let releasesAtClear = -1;
