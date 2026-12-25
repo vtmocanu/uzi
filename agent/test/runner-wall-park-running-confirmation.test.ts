@@ -613,8 +613,9 @@ async function latchScenario(t: TestContext, opts: {
         const held = priv["runGatedSink"]!.call(runner, flight, () => gate) as Promise<void>;
         const parked = c.parkForWall!({ completedCount: 0 });
         parked.catch(() => undefined);
-        // A full event-loop turn first: an admission check placed outside the gate (even behind awaits) would run now,
-        // before the latch exists, and let capture start. Only an admission inside the held gate still sees the latch.
+        // A full event-loop turn first: an admission check placed outside the gate behind microtask awaits would run now,
+        // before the latch exists, and let capture start (a timer-delayed one is not caught here). An admission inside the
+        // held gate still sees the latch.
         await new Promise<void>(res => setImmediate(res));
         flight!.terminalUnresolved = { refusal: "not_applied" };
         release();
