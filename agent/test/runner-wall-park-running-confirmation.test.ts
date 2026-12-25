@@ -528,6 +528,17 @@ it("a receipt give-up during the non-latch ownership probe that then stays unkno
   try { await assert.rejects(seam, isReceiptGiveUp(f)); } finally { await f.end(); }
 });
 
+it("a newer claim generation read by the held probe after a receipt give-up stops as stale, not as the receipt failure", async t => {
+  const reports: string[] = [];
+  const { f, seam } = await receiptGiveUpDuringProbe(t, () => Promise.resolve({ status: "running", claim_generation: 2 }));
+  const real = client.reportState.bind(client);
+  t.mock.method(client, "reportState", async (...args: Parameters<Report>) => { reports.push(args[1].status); return real(...args); });
+  try {
+    await assert.rejects(seam, (e: unknown) => e instanceof StaleClaimError);
+    assert.deepEqual(reports.filter(s => s !== "running"), [], "no park or terminal report");
+  } finally { await f.end(); }
+});
+
 it("a claim fence keeps precedence over a receipt give-up during the non-latch ownership probe", async t => {
   const { f, seam } = await receiptGiveUpDuringProbe(t, () => Promise.resolve({ status: "running", claim_generation: 1 }), true);
   try {

@@ -27338,13 +27338,16 @@ export class RunRunner {
         if (e instanceof TerminalReportUnresolvedError) throw unresolved();
         throw e;
       }
-      const given = confirm.kind === "receipt_failed" ? undefined : receiptAbort();
+      // Only the unproven outcomes read the receipt abort: an authoritative stale claim, server wall park or terminal row keeps
+      // its typed stop.
+      const given = confirm.kind === "confirmed" || confirm.kind === "unknown" ? receiptAbort() : undefined;
       if (given !== undefined) throwReceiptAbort(given);
       if (confirm.kind === "confirmed") {
         if (flight.terminalUnresolved !== undefined) throw unresolved();
         return true;
       }
-      localPrecedence(confirm.kind === "receipt_failed" ? confirm.error : undefined);
+      // The spent receipt abort must not preempt an authoritative typed stop either (stale claim, server wall park, terminal).
+      localPrecedence(confirm.kind === "receipt_failed" ? confirm.error : receiptAbort());
       switch (confirm.kind) {
         case "wall_parked": throw marked(new ServerWallParkedError());
         case "stop": throw marked(new StaleClaimError());
