@@ -518,6 +518,7 @@ it("a seam stop through executeClaim reports no failed or completed state (reten
 
 type LatchedFlight = {
   terminalUnresolved?: { refusal: string; retainedAt?: string };
+  claimGeneration?: number; runId?: string;
   preserveRecoveryClone?: boolean; preserveSession?: boolean; keepGuardedInventoryOpen?: boolean;
   implementationAdmission?: unknown;
 };
@@ -525,6 +526,7 @@ type LatchedFlight = {
 /** Runs a real execute with a stub executor that, like the Codex executor, parks for the wall only after the seam resolves. */
 async function latchScenario(t: TestContext, opts: {
   latchBeforeConfirm?: boolean; latchBeforePark?: boolean; armLatch?: boolean; cancel?: boolean;
+  latchDuringReport?: boolean; cancelBeforePark?: boolean;
 }) {
   newApi();
   const claim = freshClaim(1, { kind: "issue", auto_approve: true });
@@ -540,11 +542,31 @@ async function latchScenario(t: TestContext, opts: {
   const hold = t.mock.method(priv, "captureHoldContext", (...a: unknown[]) => holdOrig(...a));
   const publish = t.mock.method(client, "publishCheckpoint", async () => { throw new Error("publishCheckpoint must not run"); });
   let steering: SteeringChannel | undefined;
+  // The confirmation's own running report sets the latch on the flight and resolves applied, bypassing the real client so its
+  // choke point cannot throw first: only the post-confirmation recheck in the seam can refuse.
+  let reportArmed = false;
+  if (opts.latchDuringReport) {
+    const real = client.reportState.bind(client);
+    t.mock.method(client, "reportState", async (...args: Parameters<WorkerClient["reportState"]>) => {
+      const body = args[1] as { status: string; require_no_switch_pending?: boolean };
+      if (reportArmed && body.status === "running" && (body.require_no_switch_pending === true) === (opts.armLatch === true)) {
+        reportArmed = false;
+        flight!.terminalUnresolved = { refusal: "not_applied" };
+        // The flagged arm needs an ack that proves the presented gate, so the report itself confirms and only the recheck can refuse.
+        const proof = { planCrossCheckSettled: true, claimGeneration: flight!.claimGeneration, gatePresentationId: "p", gateRevision: 1, gatePayloadDigest: "d", currentPlanSHA256: "s" };
+        return { status: "running", applied: true, runId: flight!.runId, reconciliation: proof } as unknown as Awaited<ReturnType<WorkerClient["reportState"]>>;
+      }
+      return real(...args);
+    });
+  }
   if (opts.armLatch) {
     const original = priv["confirmRunningForWallPark"]!;
     priv["confirmRunningForWallPark"] = function (this: unknown, ...args: unknown[]) {
       const [fl, ...rest] = args as [LatchedFlight, ...unknown[]];
-      fl.implementationAdmission = { pending: true, presentedProof: { reconciliation: undefined, gateRevision: undefined, presentationId: undefined } };
+      const reconciliation = { gatePresentationId: "p", gateRevision: 1, gatePayloadDigest: "d", currentPlanSHA256: "s" };
+      fl.implementationAdmission = opts.latchDuringReport
+        ? { pending: true, presentedProof: { reconciliation, gateRevision: 1, presentationId: "p" } }
+        : { pending: true, presentedProof: { reconciliation: undefined, gateRevision: undefined, presentationId: undefined } };
       return original.call(this, fl, ...rest);
     };
   }
@@ -555,8 +577,10 @@ async function latchScenario(t: TestContext, opts: {
       steering = (runner as unknown as { activeRuns: Map<string, { steering: SteeringChannel }> }).activeRuns.get(claim.run_id)?.steering;
       if (opts.latchBeforeConfirm) flight!.terminalUnresolved = { refusal: "not_applied" };
       if (opts.cancel) steering!.markCancelled();
+      reportArmed = true;
       try { await c.confirmRunningForWallPark!(); seen.confirmed = true; } catch (e) { seen.confirmThrown = e; throw e; }
       if (opts.latchBeforePark) flight!.terminalUnresolved = { refusal: "not_applied" };
+      if (opts.cancelBeforePark) steering!.markCancelled();
       seen.parkReached = true;
       try { await c.parkForWall!({ completedCount: 0 }); } catch (e) { seen.parkThrown = e; throw e; }
       return { branch: c.branch };
@@ -623,5 +647,31 @@ it("a sticky cancel wins over the latched refusal at the seam", async t => {
   const r = await latchScenario(t, { latchBeforeConfirm: true, cancel: true });
   assert.ok(isNamed(r.seen.confirmThrown, "RetainedRecoveryCancelled"), String(r.seen.confirmThrown));
   assert.equal(r.seen.parkReached, false);
+  assertNoCaptureNoTerminal(r);
+});
+
+it("a latch set by the in-flight running report is refused after the confirmation (loop arm)", async t => {
+  const r = await latchScenario(t, { latchDuringReport: true });
+  assert.ok(unresolvedError(r.seen.confirmThrown), String(r.seen.confirmThrown));
+  assert.equal(r.seen.confirmed, false);
+  assert.equal(r.seen.parkReached, false);
+  assert.equal(r.flight.terminalUnresolved?.retainedAt, "wall_confirm");
+  assertNoCaptureNoTerminal(r);
+});
+
+it("a latch set by the in-flight flagged running report is refused after the confirmation (latch arm)", async t => {
+  const r = await latchScenario(t, { latchDuringReport: true, armLatch: true });
+  assert.ok(unresolvedError(r.seen.confirmThrown), String(r.seen.confirmThrown));
+  assert.equal(r.seen.confirmed, false);
+  assert.equal(r.seen.parkReached, false);
+  assert.equal(r.flight.terminalUnresolved?.retainedAt, "wall_confirm");
+  assertNoCaptureNoTerminal(r);
+});
+
+it("a sticky cancel wins over the latched refusal at wall-capture admission", async t => {
+  const r = await latchScenario(t, { latchBeforePark: true, cancelBeforePark: true });
+  assert.equal(r.seen.confirmed, true);
+  assert.equal(r.seen.parkReached, true);
+  assert.ok(isNamed(r.seen.parkThrown, "RetainedRecoveryCancelled"), String(r.seen.parkThrown));
   assertNoCaptureNoTerminal(r);
 });
