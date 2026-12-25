@@ -65,7 +65,7 @@ import {
   type CodexExecutorDeps,
   type CodexCommittedGenerationCell,
 } from "../src/codex/codex-executor.js";
-import { WorkerClient, RequestError, CodexRequestFailure } from "../src/client.js";
+import { WorkerClient, RequestError, CodexRequestFailure, TerminalReportUnresolvedError } from "../src/client.js";
 import { PolicyContinuationRejected, ProviderPolicyRefusal } from "../src/provider-policy-refusal.js";
 import { RunRunner, ServerWallParkedError } from "../src/runner.js";
 import { Worker } from "../src/worker.js";
@@ -10469,7 +10469,7 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
     interface WallOpts {
       path: WallPath;
       mode?: "wall" | null;
-      confirm?: "true" | "false" | "absent" | "wall-parked-error" | "cancel" | "unwall";
+      confirm?: "true" | "false" | "absent" | "wall-parked-error" | "terminal-unresolved" | "cancel" | "unwall";
       /** Wire no clearWallMode seam, so a refused park leaves the mode sticky at "wall". */
       noClear?: boolean;
       /** Outcomes the park stub answers, in order; it throws once they run out, so a runaway loop fails instead of spinning. */
@@ -10521,6 +10521,7 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
         seams.confirmRunningForWallPark = async () => {
           w.confirms++; w.log.push("confirm");
           if (confirm === "wall-parked-error") throw new ServerWallParkedError();
+          if (confirm === "terminal-unresolved") throw new TerminalReportUnresolvedError("not_applied");
           if (confirm === "cancel") w.cancelled = true;
           if (confirm === "unwall") w.mode = null;
           // The seam's contract is Promise<true>: "false" breaches it on purpose (a runner never resolves anything but true).
@@ -10945,6 +10946,15 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
         const outcome = await fx.run();
         assert.ok("error" in outcome, "the run rejects");
         assert.ok(outcome.error instanceof ServerWallParkedError, `ServerWallParkedError, got ${String(outcome.error)}`);
+        assert.equal(fx.w.parks, 0);
+        assert.ok(!fx.w.log.includes("status:not_code"));
+      });
+
+      it(`#5276 a latched terminal refusal thrown by the running confirmation rejects the run with no park and no verdict (${path})`, async () => {
+        const fx = wallFixture({ path, confirm: "terminal-unresolved" });
+        const outcome = await fx.run();
+        assert.ok("error" in outcome, "the run rejects");
+        assert.ok(outcome.error instanceof TerminalReportUnresolvedError, `TerminalReportUnresolvedError, got ${String(outcome.error)}`);
         assert.equal(fx.w.parks, 0);
         assert.ok(!fx.w.log.includes("status:not_code"));
       });
