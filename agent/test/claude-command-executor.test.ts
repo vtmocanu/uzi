@@ -1704,4 +1704,119 @@ describe("an implement-phase wall stop on an unsettled lane parks (#5220)", () =
     assert.equal(seen.length, 3);
     assert.deepEqual(switches, [true]);
   });
+
+  // Issue #5291: the plan-phase tests live in this describe to reuse the recording breakLaneJoin / JoinBreaker helpers.
+  for (const switchOutcome of ["gave_up", "applied"] as const) {
+    it(`P3 (#5291): a plan-phase ${switchOutcome} switch on an unsettled lane restarts no planning turn`, async (t) => {
+      const breaker: JoinBreaker = { thrown: [] };
+      const cancel = new AbortController();
+      const calls: Array<{ site: string | undefined; laneSettled: boolean | undefined }> = [];
+      const { queryFn, seen } = fakeTurns([
+        // eslint-disable-next-line require-yield
+        (signal) => (async function* () {
+          breakLaneJoin(t, breaker);
+          cancel.abort(new CredentialSwitchSignal());
+          await hang(signal);
+        })(),
+        planTurn(),
+        finite(),
+      ]);
+      const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(makeCtx({
+        capturedMemory: fakeCapture().capture, signal: cancel.signal,
+        attemptCredentialSwitch: async (opts) => { calls.push({ site: opts?.site, laneSettled: opts?.laneSettled }); return switchOutcome; },
+      })).then(() => undefined, (err: unknown) => err);
+      assert.equal(seen.length, 1, "no second planning turn on an unsettled lane");
+      assert.deepEqual(calls, [{ site: "plan_turn", laneSettled: false }]);
+      assert.ok(outcome instanceof GuardedCommandUnconfirmedError, String(outcome));
+      assert.equal(outcome, breaker.thrown[0], "the FIRST recorded lane failure");
+    });
+
+    it(`P3 control: a plan-phase ${switchOutcome} switch on a settled lane still restarts the planning turn`, async () => {
+      const cancel = new AbortController();
+      const calls: Array<{ site: string | undefined; laneSettled: boolean | undefined }> = [];
+      const { queryFn, seen } = fakeTurns([
+        // eslint-disable-next-line require-yield
+        (signal) => (async function* () {
+          cancel.abort(new CredentialSwitchSignal());
+          await hang(signal);
+        })(),
+        planTurn(),
+        finite(),
+      ]);
+      const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(makeCtx({
+        capturedMemory: fakeCapture().capture, signal: cancel.signal,
+        attemptCredentialSwitch: async (opts) => { calls.push({ site: opts?.site, laneSettled: opts?.laneSettled }); return switchOutcome; },
+      })).then(() => undefined, (err: unknown) => err);
+      assert.equal(outcome, undefined, String(outcome));
+      assert.equal(seen.length, 3);
+      assert.deepEqual(calls, [{ site: "plan_turn", laneSettled: true }]);
+    });
+  }
+
+  it("P3 (#5291): a sticky cancel during a plan-phase switch on an unsettled lane wins over the lane failure", async (t) => {
+    const breaker: JoinBreaker = { thrown: [] };
+    const cancel = new AbortController();
+    let cancelled = false;
+    const { queryFn, seen } = fakeTurns([
+      // eslint-disable-next-line require-yield
+      (signal) => (async function* () {
+        breakLaneJoin(t, breaker);
+        cancel.abort(new CredentialSwitchSignal());
+        await hang(signal);
+      })(),
+      planTurn(),
+      finite(),
+    ]);
+    const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(makeCtx({
+      capturedMemory: fakeCapture().capture, signal: cancel.signal,
+      cancelRequested: () => cancelled,
+      attemptCredentialSwitch: async () => { cancelled = true; return "gave_up"; },
+    })).then(() => undefined, (err: unknown) => err);
+    assert.equal(seen.length, 1);
+    assert.ok(outcome instanceof Error, String(outcome));
+    assert.ok(!(outcome instanceof GuardedCommandUnconfirmedError), "the cancel wins, not the lane failure");
+    assert.equal((outcome as Error).message, "run cancelled");
+  });
+
+  it("T-wall (#5291): a refused planning wall park with a pending switch restarts no planning turn on an unsettled lane", async (t) => {
+    const breaker: JoinBreaker = { thrown: [] };
+    const controller = new AbortController();
+    const mode: { value: PauseMode | null } = { value: null };
+    let wallCleared = false;
+    let parks = 0;
+    let switchPending = false;
+    const calls: Array<{ site: string | undefined; laneSettled: boolean | undefined }> = [];
+    const { queryFn, seen } = fakeTurns([
+      // eslint-disable-next-line require-yield
+      (signal) => (async function* () {
+        breakLaneJoin(t, breaker);
+        mode.value = "wall";
+        controller.abort(new PauseNowSignal());
+        await hang(signal);
+      })(),
+      planTurn(),
+      finite(),
+    ]);
+    const outcome = await new SdkExecutor(nullLogger(), homeDir, { queryFn }).run(makeCtx({
+      capturedMemory: fakeCapture().capture, signal: controller.signal,
+      pauseModeRequested: () => (wallCleared ? null : mode.value),
+      clearWallMode: () => { wallCleared = true; },
+      parkForWall: async () => {
+        parks++;
+        if (parks === 1) { switchPending = true; return "refused"; }
+        return "parked";
+      },
+      credentialSwitchPending: () => switchPending,
+      attemptCredentialSwitch: async (opts) => {
+        switchPending = false;
+        calls.push({ site: opts?.site, laneSettled: opts?.laneSettled });
+        return "gave_up";
+      },
+    })).then(() => undefined, (err: unknown) => err);
+    assert.equal(seen.length, 1, `no second planning turn (parks=${parks}, outcome=${String(outcome)})`);
+    assert.equal(parks, 1);
+    assert.deepEqual(calls, [{ site: "plan_turn", laneSettled: false }]);
+    assert.ok(outcome instanceof GuardedCommandUnconfirmedError, String(outcome));
+    assert.equal(outcome, breaker.thrown[0], "the FIRST recorded lane failure");
+  });
 });
