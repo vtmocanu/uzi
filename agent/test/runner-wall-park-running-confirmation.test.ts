@@ -673,5 +673,7 @@ it("a sticky cancel wins over the latched refusal at wall-capture admission", as
   assert.equal(r.seen.confirmed, true);
   assert.equal(r.seen.parkReached, true);
   assert.ok(isNamed(r.seen.parkThrown, "RetainedRecoveryCancelled"), String(r.seen.parkThrown));
+  // The cancel stop is thrown before the admission retention records its site.
+  assert.notEqual(r.flight.terminalUnresolved?.retainedAt, "wall_capture_admission");
   assertNoCaptureNoTerminal(r);
 });

@@ -27229,8 +27229,10 @@ export class RunRunner {
    *   - an input-receipt failure is rethrown as is;
    *   - a latched unjournaled terminal refusal (flight.terminalUnresolved), seen before or after the confirmation
    *     -> TerminalReportUnresolvedError (retained at "wall_confirm", never wrapped or marked as approved-running);
-   *   - a latch landing while a report is in flight whose answer is not `running` (held, gone, terminal, wall_parked)
-   *     exits through that outcome's own closed stop and is retained later, at dispatch_entry;
+   *   - on the loop arm, a latch landing while a report is in flight whose answer is not `running` (held, gone,
+   *     terminal, wall_parked, stale claim, still unknown) exits through that outcome's own closed stop and is retained
+   *     later, at dispatch_entry; on the pending-latch arm it is retained at "wall_confirm" with
+   *     TerminalReportUnresolvedError;
    *   - held, gone (ownership 404) and a still-unknown probe after 3 attempts -> ApprovedRunningUnconfirmedStop
    *     (the retained-recovery stop: clone, HOME and custody kept, no failed report).
    * Deliberately no abort signal on the reports: a wall PauseNowSignal aborts the shared lifecycle signal for
