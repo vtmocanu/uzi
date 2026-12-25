@@ -3,7 +3,9 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, test } from "node:test";
 import { buildAutomaticRevisionPrompt, buildLeadSystemPrompt, SUBAGENT_SAFETY_APPEND } from "../src/prompt.js";
-import { crossCheckBrief, codeCrossCheckBrief, crossCheckPrompt, planCheckerBrief } from "../src/codex/cross-check.js";
+import { crossCheckBrief, codeCrossCheckBrief, codexCodeCrossCheckBrief, crossCheckPrompt, planCheckerBrief } from "../src/codex/cross-check.js";
+import { BRIEF_TOOLS } from "../src/code-cross-check-replay.js";
+import { REPLAY_PROFILES } from "../src/code-cross-check-replay-profiles.js";
 import type { ClaimResponse } from "../src/protocol.js";
 import { SCRATCH_PLACEMENT_FACT } from "../src/scratch-guidance.js";
 
@@ -69,31 +71,43 @@ const rules = {
   selfImproveNotDisproved: /check that each recorded reason names such an obstacle and is not directly disproved by issue_body, by the sources the plan cites, or by repository evidence you have already inspected while reviewing the plan/,
   selfImprovePreferenceNotObstacle: /a preference for another fix is not such an obstacle/,
   selfImproveReasonNeedNotCite: /a reason need not cite evidence[\s\S]*without searching further to test a decline/,
+  // Issue #5282: optional future-run diagnostic advice, each clause pinned to the one that decides its case.
+  optionalDiagnosticWarning: /An issue confined to explicitly optional advice about a diagnostic for a future run is at most a warning and cannot by itself justify REVISE or BLOCK\./,
+  optionalDiagnosticReliedOn: /If the plan relies on that diagnostic to meet a requirement, treats it as verification, or claims it was performed, apply the existing rules\./,
+  optionalDiagnosticExclusions: /Findings about security, data integrity, credentials, isolation, or explicit owner and repository constraints retain their existing grading\./,
 } satisfies Record<string, RegExp>;
 const selfImproveRules = ["selfImproveChosen", "selfImproveUnchosen", "selfImproveTouched", "selfImproveFallback", "selfImproveUnlisted", "selfImproveUnlistedFallback", "selfImproveDeclinedNotReopened", "selfImproveNoGuarantee", "selfImproveSliceIsListed", "selfImproveNotDisproved", "selfImprovePreferenceNotObstacle", "selfImproveReasonNeedNotCite"] as const satisfies readonly (keyof typeof rules)[];
 // sha256 of crossCheckBrief(tools) with no lead kind, computed on the base commit before issue #5168 and
-// never recomputed from this tree. #5203 and #5238 each insert exactly one line, so this is now the base the
-// pre-#5203 removal test below recovers once both inserted lines are removed.
+// never recomputed from this tree. #5203, #5238 and #5282 each insert exactly one line, so this is now the base the
+// pre-#5203 removal test below recovers once all three inserted lines are removed.
 const PRE_5203_PLAN_BRIEF_SHA256: Record<string, string> = {
   "Read and Search": "9353763ae1a8c1ac857206cbb42051c9cbd5090a5903c6fe6454866018bb3f0e",
   "Read, Grep and Glob": "fcf1c513f7dae437fb0a3f03b9db5a5097b6c3c2ea03819ecb3a487ed379ce40",
 };
 // sha256 of the ordinary crossCheckBrief(tools) after #5203 and before #5238. #5238 inserts exactly one line, so
-// this is now the base the decline-addressed removal test below recovers.
+// this is the base the decline-addressed removal test below recovers once the #5282 line is also removed.
 const PRE_5238_PLAN_BRIEF_SHA256: Record<string, string> = {
   "Read and Search": "992b8311fb91752e4498903fee83651110cbc1fedfde4185e5f4ddfbc9d3d83e",
   "Read, Grep and Glob": "e180104806fb2b1d739b5a0a83efabf60c5fa72be22ee9b78549c18a204cc807",
 };
-// sha256 of the ordinary crossCheckBrief(tools) after #5238, recomputed from the candidate: it guards only
-// against drift. That it differs from PRE_5238 by exactly the decline-addressed line is proved by the removal test.
-const GOLDEN_PLAN_BRIEF_SHA256: Record<string, string> = {
+// sha256 of the ordinary crossCheckBrief(tools) after #5238 and before #5282. #5282 inserts exactly one line, so
+// this is the base the optional-diagnostic removal test below recovers.
+const PRE_5282_PLAN_BRIEF_SHA256: Record<string, string> = {
   "Read and Search": "0aa0e79f8484002c901ba02624b3f831a75fada1060085b1e5d74a81c4c2f4db",
   "Read, Grep and Glob": "148a7b3c0a1f2aeba1ab47c0d6118c25e5cd41c58b4927a53de13e5cdb31067f",
+};
+// sha256 of the ordinary crossCheckBrief(tools) after #5282, recomputed from the candidate: it guards only
+// against drift. That it differs from PRE_5282 by exactly the optional-diagnostic line is proved by the removal test.
+const GOLDEN_PLAN_BRIEF_SHA256: Record<string, string> = {
+  "Read and Search": "15d65c74db9afbd18f82ad4c20cd8bd6b1f6790ecdced70805ba856cfb87319f",
+  "Read, Grep and Glob": "fb06d83806b648f5ab552ec9e94dcb54cde811d08c25844a22c8ad1c2599d47a",
 };
 // The approved #5203 checker line, typed independently of the source.
 const SMALLEST_REMEDY_CHECKER = "In any round, when the current plan makes an unsupported guarantee, name in that item's rationale the smallest remedy the evidence supports, and recommend narrowing the claim when the narrowed claim still satisfies the governing requirements. This changes no severity or verdict rule: an unsupported guarantee is graded under this brief's existing severity and verdict rules, and narrowing never waives a mandatory requirement. Do not infer in which round or revision a defect was introduced.";
 // The approved #5238 checker line, typed independently of the source.
 const DECLINE_ADDRESSED_CHECKER = "Before repeating a finding that a supplied disposition declines, name in that item's rationale the evidence or scope ruling the decline cites and explain why it does not resolve the finding; accept the decline when its inspectable evidence resolves the finding. Unchanged evidence can still support REVISE for a demonstrated defect under this brief's existing rules, BLOCK stays BLOCK, and a decline never turns an unresolved defect against a mandatory requirement into approve; all other severity and verdict rules are unchanged.";
+// The approved #5282 checker line, typed independently of the source.
+const OPTIONAL_DIAGNOSTIC_CHECKER = "An issue confined to explicitly optional advice about a diagnostic for a future run is at most a warning and cannot by itself justify REVISE or BLOCK. If the plan relies on that diagnostic to meet a requirement, treats it as verification, or claims it was performed, apply the existing rules. Findings about security, data integrity, credentials, isolation, or explicit owner and repository constraints retain their existing grading.";
 const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
 
 function trusted(text: string): string {
@@ -118,6 +132,7 @@ test("guidance fixture loader has the exact nonempty case set", () => {
     "tool-output-without-evidence", "plan-log-outside-scratch", "relocation-changes-config-or-narrows-tests",
     "self-improve-chosen-candidate",
     "self-improve-justified-unlisted", "self-improve-unlisted-uncited-reason", "self-improve-unlisted-no-reason", "self-improve-unlisted-preference-reason", "self-improve-unlisted-disproved-reason", "self-improve-slice-of-declined",
+    "optional-future-diagnostic", "optional-diagnostic-relied-on", "optional-diagnostic-security",
   ].sort());
   for (const c of fixtures) {
     assert.ok(c.plan.trim() && c.expected.trim() && c.rules.length);
@@ -401,11 +416,13 @@ describe("smallest-remedy checker guidance (#5203)", () => {
       required_tools: [], size_class: "s", ...(leadKind ? { lead_kind: leadKind } : {}) },
   });
   for (const tools of ["Read and Search", "Read, Grep and Glob"]) {
-    test(`the ordinary brief differs from the pre-#5203 base by exactly the remedy and #5238 lines (${tools})`, () => {
+    test(`the ordinary brief differs from the pre-#5203 base by exactly the remedy, #5238 and #5282 lines (${tools})`, () => {
       const brief = crossCheckBrief(tools);
       assert.equal(brief.split(SMALLEST_REMEDY_CHECKER).length, 2, "the checker line appears exactly once");
-      assert.equal(sha256(brief.replace(SMALLEST_REMEDY_CHECKER + "\n", "").replace(DECLINE_ADDRESSED_CHECKER + "\n", "")),
-        PRE_5203_PLAN_BRIEF_SHA256[tools], "removing the two inserted lines leaves the base brief byte for byte");
+      assert.equal(brief.split(OPTIONAL_DIAGNOSTIC_CHECKER).length, 2, "the #5282 line appears exactly once");
+      assert.equal(sha256(brief.replace(SMALLEST_REMEDY_CHECKER + "\n", "").replace(DECLINE_ADDRESSED_CHECKER + "\n", "")
+        .replace(OPTIONAL_DIAGNOSTIC_CHECKER + "\n", "")),
+        PRE_5203_PLAN_BRIEF_SHA256[tools], "removing the three inserted lines leaves the base brief byte for byte");
       assert.equal(sha256(brief), GOLDEN_PLAN_BRIEF_SHA256[tools]);
     });
     for (const leadKind of [undefined, "self_improve"] as const) {
@@ -441,8 +458,10 @@ describe("decline-addressed checker guidance (#5238)", () => {
     test(`the ordinary brief differs from the pre-#5238 base by exactly the decline-addressed line (${tools})`, () => {
       const brief = crossCheckBrief(tools);
       assert.equal(brief.split(DECLINE_ADDRESSED_CHECKER).length, 2, "the checker line appears exactly once");
-      assert.equal(sha256(brief.replace(DECLINE_ADDRESSED_CHECKER + "\n", "")), PRE_5238_PLAN_BRIEF_SHA256[tools],
-        "removing the one inserted line leaves the pre-#5238 brief byte for byte");
+      assert.equal(brief.split(OPTIONAL_DIAGNOSTIC_CHECKER).length, 2, "the #5282 line appears exactly once");
+      assert.equal(sha256(brief.replace(DECLINE_ADDRESSED_CHECKER + "\n", "").replace(OPTIONAL_DIAGNOSTIC_CHECKER + "\n", "")),
+        PRE_5238_PLAN_BRIEF_SHA256[tools],
+        "removing the decline-addressed and #5282 lines leaves the pre-#5238 brief byte for byte");
       assert.equal(sha256(brief), GOLDEN_PLAN_BRIEF_SHA256[tools]);
     });
     for (const leadKind of [undefined, "self_improve"] as const) {
@@ -464,4 +483,57 @@ describe("decline-addressed checker guidance (#5238)", () => {
       assert.ok(!codeCrossCheckBrief(tools).includes(DECLINE_ADDRESSED_CHECKER));
     });
   }
+});
+
+// Issue #5282: explicitly optional advice about a diagnostic for a future run is at most a warning, while reliance
+// on the diagnostic and security, data-integrity, credential, isolation and owner or repository constraints keep
+// their existing grading. Every round, both families, both lead kinds; the code stage is unchanged.
+describe("optional future-diagnostic grading (#5282)", () => {
+  const planClaimFor = (round: number, leadKind?: "self_improve"): ClaimResponse => ({
+    kind: "cross_check", run_id: "check", issue_iid: null, issue_title: "issue", issue_description: "body",
+    repo: { id: "repo", url: "https://example.test/owner/repo", clone_url: "https://example.test/owner/repo.git", default_branch: "main" },
+    secrets: { forge_pat: "" }, last_seq: 0, agents: [],
+    cross_check: { stage: "plan", round, lead_run_id: "lead", candidate_digest: "digest", deadline_at: "2099-01-01T00:00:00Z",
+      base_commit: "a".repeat(40), planning_diff: "diff", plan_md: "plan", milestones: [], required_capabilities: [],
+      required_tools: [], size_class: "s", ...(leadKind ? { lead_kind: leadKind } : {}) },
+  });
+  for (const tools of ["Read and Search", "Read, Grep and Glob"]) {
+    test(`the ordinary brief differs from the pre-#5282 base by exactly the optional-diagnostic line (${tools})`, () => {
+      const brief = crossCheckBrief(tools);
+      assert.equal(brief.split(OPTIONAL_DIAGNOSTIC_CHECKER).length, 2, "the checker line appears exactly once");
+      assert.equal(sha256(brief.replace(OPTIONAL_DIAGNOSTIC_CHECKER + "\n", "")), PRE_5282_PLAN_BRIEF_SHA256[tools],
+        "removing the one inserted line leaves the pre-#5282 brief byte for byte");
+      assert.equal(sha256(brief), GOLDEN_PLAN_BRIEF_SHA256[tools]);
+    });
+    for (const leadKind of [undefined, "self_improve"] as const) {
+      test(`rounds 1-5 carry the optional-diagnostic line after the coverage rule and keep the existing rules (${tools}, ${leadKind ?? "ordinary"})`, () => {
+        for (let round = 1; round <= 5; round++) {
+          const brief = trusted(planCheckerBrief(tools, planClaimFor(round, leadKind)));
+          assert.equal(brief.split(OPTIONAL_DIAGNOSTIC_CHECKER).length, 2, `round ${round}: optional-diagnostic line exactly once`);
+          assert.ok(brief.includes("Coverage alone NEVER justifies REVISE or BLOCK.\n" + OPTIONAL_DIAGNOSTIC_CHECKER + "\n"), `round ${round}: directly follows the coverage rule`);
+          assert.ok(brief.includes("An issue confined to explicitly optional advice about a diagnostic for a future run is at most a warning and cannot by itself justify REVISE or BLOCK."), `round ${round}: warning-only sentence`);
+          assert.ok(brief.includes("If the plan relies on that diagnostic to meet a requirement, treats it as verification, or claims it was performed, apply the existing rules."), `round ${round}: reliance sentence`);
+          assert.ok(brief.includes("Findings about security, data integrity, credentials, isolation, or explicit owner and repository constraints retain their existing grading."), `round ${round}: exclusions sentence`);
+          requireRules(brief, ["safety", "defectRuleUnchanged", "regressionTests", "advisory", "coverageDisposition", "cap", "declines"]);
+          assert.ok(brief.includes("Flag a missing property, failure model, mechanism or required ordering, or support that mismatches the claimed property or failure model, as a defect: error, REVISE."), `round ${round}: crash-claim defect rule`);
+          assert.ok(brief.includes("A supported decline cannot waive a mandatory defect requirement."), `round ${round}: decline rule`);
+        }
+      });
+    }
+    test(`the code checker brief is unchanged and carries no optional-diagnostic line (${tools})`, () => {
+      const brief = codeCrossCheckBrief(tools);
+      assert.ok(!brief.includes(OPTIONAL_DIAGNOSTIC_CHECKER));
+      assert.ok(!brief.includes("optional advice about a diagnostic"));
+    });
+  }
+  test("the executing code briefs are byte-identical to the pinned revised replay profile", () => {
+    const claude = codeCrossCheckBrief(BRIEF_TOOLS.claude);
+    const codex = codexCodeCrossCheckBrief();
+    for (const brief of [claude, codex]) {
+      assert.ok(!brief.includes(OPTIONAL_DIAGNOSTIC_CHECKER));
+      assert.ok(!brief.includes("optional advice about a diagnostic"));
+    }
+    assert.equal(sha256(claude), REPLAY_PROFILES.revised.claude);
+    assert.equal(sha256(codex), REPLAY_PROFILES.revised.codex);
+  });
 });
