@@ -33,11 +33,16 @@ function mockCheckout(t: TestContext): string {
   return root;
 }
 
-function runRecipe(text: string, cwd: string, command: string): number | null {
+/**
+ * Runs the recipe with `<command>` replaced by a literal probe. Fixture paths travel as
+ * positional arguments ("$1", "$2"), never spliced into shell source, so a TMPDIR path
+ * holding a quote or a `$&`-style replacement token cannot change what the shell parses.
+ */
+function runRecipe(text: string, cwd: string, command: string, args: string[]): number | null {
   const { alloc, run } = extractRecipe(text);
   assert.ok(run.includes("<command>"));
-  const script = `${alloc}\n${run.replace("<command>", command)}\n`;
-  const r = spawnSync("/bin/sh", ["-c", script], {
+  const script = `${alloc}\n${run.replace("<command>", () => command)}\n`;
+  const r = spawnSync("/bin/sh", ["-c", script, "sh", ...args], {
     cwd,
     env: { ...process.env, PWD: cwd },
     encoding: "utf8",
@@ -55,8 +60,8 @@ describe("scratch TMPDIR recipe executes fail-closed (#5283)", () => {
     it(`${label}: a missing .uzi/scratch keeps the command from starting`, (t) => {
       const root = mockCheckout(t);
       const marker = join(root, "launched");
-      const status = runRecipe(text, root, `touch '${marker}'`);
-      assert.notEqual(status, 0, "the recipe must fail when allocation fails");
+      const status = runRecipe(text, root, `touch "$1"`, [marker]);
+      assert.equal(status, 1, "the recipe must exit 1 when allocation fails");
       assert.equal(existsSync(marker), false, "the command must not start");
     });
 
@@ -65,8 +70,8 @@ describe("scratch TMPDIR recipe executes fail-closed (#5283)", () => {
       mkdirSync(join(root, ".uzi"));
       writeFileSync(join(root, ".uzi", "scratch"), "not a directory\n");
       const marker = join(root, "launched");
-      const status = runRecipe(text, root, `touch '${marker}'`);
-      assert.notEqual(status, 0, "the recipe must fail when allocation fails");
+      const status = runRecipe(text, root, `touch "$1"`, [marker]);
+      assert.equal(status, 1, "the recipe must exit 1 when allocation fails");
       assert.equal(existsSync(marker), false, "the command must not start");
     });
 
@@ -78,7 +83,8 @@ describe("scratch TMPDIR recipe executes fail-closed (#5283)", () => {
       const status = runRecipe(
         text,
         root,
-        `sh -c 'printf "%s" "$TMPDIR" > "$1"; cd / && mktemp > "$2"' sh '${seen}' '${made}'`,
+        `sh -c 'printf "%s" "$TMPDIR" > "$1"; cd / && mktemp > "$2"' sh "$1" "$2"`,
+        [seen, made],
       );
       assert.equal(status, 0, "the recipe must succeed when scratch exists");
       const dir = readFileSync(seen, "utf8");
