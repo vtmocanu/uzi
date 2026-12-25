@@ -324,8 +324,10 @@ at most a warning and cannot by itself justify REVISE or BLOCK. If the plan
 relies on that diagnostic to meet a requirement, treats it as verification, or
 claims it was performed, the existing rules apply, and findings about
 security, data integrity, credentials, isolation, or explicit owner and
-repository constraints keep their existing grading. The gate is unchanged: a
-plan the checker does not approve still parks for a human.
+repository constraints keep their existing grading. The round cap and the human
+fallback are unchanged: a plan the checker never approves still reaches the
+human gate or its existing fallback. This is an instruction; fewer revision
+rounds are not measured.
 
 This is a prompt contract: dispositions remain inside the exact candidate
 digest as untrusted plan content, not authorization. It adds no fields, parser,

@@ -1027,7 +1027,7 @@ The checker judges such a plan on its own stated improvement under the brief's n
 
 ## Amendment 2026-12-25 — #5282: optional future-diagnostic advice is at most a warning
 
-**Context.** On one CI-repair run (E2E #287), five `error` items in rounds 2 to 5 targeted a diagnostic command that the plan only offered as optional advice for a later run to use. The run never executed it. Each revision of such a command added new surface for the next round to find, so the #5219 smallest-remedy steering could not converge it, and those errors alone kept the verdict at REVISE until the automatic revisions were exhausted and the run parked for a human. This is one incident, not a measured rate.
+**Context.** On one CI-repair run (E2E #287), five `error` items in rounds 2 to 5 targeted a diagnostic command that the plan only offered as optional advice for a later run to use. The run never executed it. Each revision of such a command added new surface for the next round to find, so the #5203 smallest-remedy steering (PR #5219) could not converge it, and those errors alone kept the verdict at REVISE until the automatic revisions were exhausted and the run parked for a human. This is one incident, not a measured rate.
 
 **Decision.** The shared plan checker brief (`crossCheckBrief` in `agent/src/codex/cross-check.ts`, both checker families, every round, every lead kind) gains one line directly after "Coverage alone NEVER justifies REVISE or BLOCK." and before the 20-item cap sentence. It has three parts:
 
@@ -1035,7 +1035,7 @@ The checker judges such a plan on its own stated improvement under the brief's n
 - If the plan relies on that diagnostic to meet a requirement, treats it as verification, or claims it was performed, the existing rules apply.
 - Findings about security, data integrity, credentials, isolation, or explicit owner and repository constraints retain their existing grading.
 
-**Unchanged.** The verdict schema, the verdicts and their parsing, and every other severity rule. The code-stage briefs are byte-identical. The lead's prompts, including the automatic plan revision prompt, are unchanged, as are the round cap, exact-candidate approval and the human fallback gate: a run still parks when the checker does not approve. This is an instruction change only.
+**Unchanged.** The verdict schema, the verdicts and their parsing, and every other severity rule. The code-stage briefs are byte-identical. The lead's prompts, including the automatic plan revision prompt, are unchanged, as are the round cap, exact-candidate approval and the human fallback gate: a run whose plan the checker never approves still reaches the human gate or its existing fallback. This is an instruction change only; the verdict is still whatever the checker returns.
 
 **Re-baselined pins.** The ordinary plan brief goldens (`plan-cross-check-guidance`, `plan-cross-check-lead-kind`, `claude-cross-check`) and the Codex plan developer instructions golden are re-baselined from the candidate. The previous values are kept as pre-#5282 constants, and presence-guarded removal tests (they assert the line occurs exactly once, then remove it) prove that removing exactly the new line recovers them. The pre-#5203 and pre-#5238 removal tests now also strip the #5282 line.
 
