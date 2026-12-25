@@ -824,6 +824,13 @@ export interface RunContext {
    * legacy behaviour (the caller treats the absent seam as "no park").
    */
   parkForWall?(at: { completedCount: number; total?: number; laneUnsettled?: boolean }): Promise<WallParkOutcome>;
+  /**
+   * Called before a wall park to prove the run's server row is `running` at this claim generation (a wall
+   * park on a non-running row answers "undeliverable", which strands the run). Resolves true only when the
+   * row is proven `running`; rethrows ServerWallParkedError and StaleClaimError; every other outcome
+   * resolves false. Absent => not proven: the caller must not park.
+   */
+  confirmRunningForWallPark?(): Promise<boolean>;
   /** Iteration exhaustion sink: every outcome stops the flight, including refusals and unknown ACKs. */
   parkForIteration?(at: { iterationCount: number; maxIterations: number }): Promise<IterationParkOutcome>;
   /**

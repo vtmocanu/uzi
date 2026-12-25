@@ -20627,6 +20627,23 @@ export class RunRunner {
           return undefined;
         }
       },
+      // The Codex executor calls this before a wall park: a wall park on a non-running row is
+      // "undeliverable". Deliberately no abort signal: a wall PauseNowSignal aborts the shared lifecycle
+      // signal for good, which would fail the report chain and the receipt wait at once.
+      confirmRunningForWallPark: async () => {
+        const confirm = await this.confirmRunningForCredentialPark(
+          flight,
+          body => enqueueRunningReport(() => reportState(body)),
+          runLog,
+          undefined,
+          "wall park",
+        );
+        if (confirm.kind === "confirmed") return true;
+        if (confirm.kind === "wall_parked") throw new ServerWallParkedError();
+        if (confirm.kind === "stop") throw new StaleClaimError();
+        runLog.warn("wall park: running not confirmed", { run_id: flight.runId, kind: confirm.kind });
+        return false;
+      },
       // PRD #1064 M1 (Decision 1): push the observed milestone progress to the server the
       // MOMENT the scan loop sees a `report_progress` signal — a `running` report carrying
       // the milestone fields and NO `iteration_count`, exactly the shape the checkpoint
@@ -27149,6 +27166,7 @@ export class RunRunner {
     reportState: (body: StateRequest) => Promise<StateAck>,
     runLog: Logger,
     signal?: AbortSignal,
+    label = "credential recovery park",
   ): Promise<
     | { kind: "confirmed" | "unknown" | "stop" | "gone" | "terminal" | "held" | "wall_parked" }
     | { kind: "receipt_failed"; error: unknown }
@@ -27160,7 +27178,7 @@ export class RunRunner {
       if (e instanceof StaleClaimError) return { kind: "stop" };
       if (e instanceof ServerWallParkedError) return { kind: "wall_parked" };
       if (isInputReceiptError(e)) return { kind: "receipt_failed", error: e };
-      runLog.warn("credential recovery park: could not confirm the running state; probing ownership", {
+      runLog.warn(`${label}: could not confirm the running state; probing ownership`, {
         run_id: flight.runId,
         error: errMessage(e),
       });
