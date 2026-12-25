@@ -363,16 +363,17 @@ describe("worker template Dockerfiles keep guardrail layers", () => {
       assert.equal(syntax.status, 0, `${name}/Dockerfile's first RUN must parse under /bin/sh: ${syntax.stderr}`);
 
       // Candidate behaviour: run fail() plus the root-ownership group with stub helpers. The extraction
-      // rewrites the absolute /usr/bin/timeout and /bin/stat paths to stubs in a temp dir.
+      // rewrites the absolute /usr/bin/timeout and /bin/stat paths to quoted "$STUB_DIR/..." stubs in a
+      // temp dir (passed through the environment, so a TMPDIR containing spaces still works).
       const rootGroup = groups[ASSERTION_GROUPS.findIndex(([label]) => label === "builder root ownership")]!;
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uzi-root-label-"));
       try {
         fs.writeFileSync(path.join(dir, "timeout"), '#!/bin/sh\nshift 3\nexec "$@"\n', { mode: 0o755 });
         fs.writeFileSync(path.join(dir, "stat"), '#!/bin/sh\n[ -n "$STUB_OUT" ] && printf \'%s\\n\' "$STUB_OUT"\nexit "$STUB_RC"\n', { mode: 0o755 });
         const stubbed = (script: string): string =>
-          script.replaceAll("/usr/bin/timeout", path.join(dir, "timeout")).replaceAll("/bin/stat", path.join(dir, "stat"));
+          script.replaceAll("/usr/bin/timeout", '"$STUB_DIR/timeout"').replaceAll("/bin/stat", '"$STUB_DIR/stat"');
         const run = (script: string, out: string, rc: number) => spawnSync("/bin/sh", ["-c", stubbed(script)], {
-          encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", STUB_OUT: out, STUB_RC: String(rc) },
+          encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", STUB_DIR: dir, STUB_OUT: out, STUB_RC: String(rc) },
         });
         const candidate = `${FAIL_DEF} ${rootGroup}`;
         const mismatch = run(candidate, "0|10001|2755|directory|/", 0);
