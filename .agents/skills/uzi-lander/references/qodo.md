@@ -21,8 +21,10 @@ Qodo verdict, but its comments still gate (below).
    any push to a high-stakes PR, ask once on the final head: `land-prep.sh --require-qodo`
    does it after its own push; after any other push run `scripts/qodo-trigger.sh OWNER/REPO
    PR --expect-head SHA`. It posts `/agentic_review` only when Qodo has not reviewed that
-   head, no human trigger is newer than the head commit and this state dir has not posted
-   for it. Never re-trigger a review still in progress (a "Qodo is busy working" comment exists).
+   head, no human trigger is newer than the force push that moved the PR to it, and this
+   state dir has not posted for it. `QODO_TRIGGER=ambiguous` (exit 5): a human trigger may
+   already cover the head; decide by hand. The script cannot see a review in progress
+   (a "Qodo is busy working" comment): never re-trigger one by hand either.
 3. The small-fix rule, the rebase lane and the docs-only re-review call waive a
    CodeRabbit or Greptile re-review only, never Qodo.
 4. While Qodo is pending, keep the default 10-minute `--reviewer-grace`, also on the
