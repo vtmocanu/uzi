@@ -12,6 +12,7 @@ import { recordingLogger } from "./helpers.js";
 import type { Executor, RunContext } from "../src/executor.js";
 import type { SteeringChannel } from "../src/steering.js";
 import { RetainedRecoveryStop, ServerWallParkedError, StaleClaimError } from "../src/runner.js";
+import { PauseNowSignal } from "../src/steering.js";
 import { RequestError, type WorkerClient } from "../src/client.js";
 
 afterEach(shutdownRigs);
@@ -317,7 +318,7 @@ it("an aborted lifecycle signal with the report failing in transport and ownersh
   } finally { await f.end(); }
 });
 
-it("an already aborted lifecycle signal (a wall pause trip) still confirms: true", async () => {
+it("an already aborted lifecycle signal (no wall mode) still confirms: true", async () => {
   const f = await liveFlight();
   try {
     // The ownership probe cannot prove running here, so only the report itself can confirm: a report chained on the aborted signal
@@ -327,4 +328,92 @@ it("an already aborted lifecycle signal (a wall pause trip) still confirms: true
     assert.equal(f.steering().lifecycleSignal().aborted, true, "the lifecycle signal is aborted");
     assert.equal(await f.confirm(), true);
   } finally { await f.end(); }
+});
+
+// The wall pause input aborts the lifecycle with its own PauseNowSignal; under the pending wall mode that trip must not
+// preempt the running-confirmation classification.
+const wallTrip = (f: { steering: () => SteeringChannel }) => {
+  f.steering().seedPauseRequested("wall");
+  f.steering().abortLifecycle(new PauseNowSignal(), false);
+  assert.equal(f.steering().getPauseMode(), "wall");
+  assert.equal(f.steering().lifecycleSignal().aborted, true);
+};
+const retentionStop = (e: unknown) => e instanceof RetainedRecoveryStop && isNamed(e, "ApprovedRunningUnconfirmedStop");
+
+it("under a wall trip a paused + budget_exhausted ack rejects with ServerWallParkedError, not PauseNowSignal", async t => {
+  const f = await liveFlight();
+  const arm = scriptRunning(t, async () => ({ status: "paused", holdReason: "budget_exhausted" } as unknown as Ack));
+  try {
+    wallTrip(f);
+    arm();
+    await assert.rejects(f.confirm(), ServerWallParkedError);
+  } finally { await f.end(); }
+});
+
+it("under a wall trip a held ack retains with the retention stop after one attempt", async t => {
+  const f = await liveFlight();
+  const r = scriptReports(t, [async () => ({ status: "awaiting_approval", applied: false } as unknown as Ack)]);
+  try {
+    wallTrip(f);
+    r.arm();
+    await assert.rejects(f.confirm(), retentionStop);
+    assert.equal(r.seen.plain, 1);
+  } finally { await f.end(); }
+});
+
+it("under a wall trip a completed ack rejects with RunningAckTerminalError", async t => {
+  const f = await liveFlight();
+  const r = scriptReports(t, [async () => ({ status: "completed", applied: false } as unknown as Ack)]);
+  try {
+    wallTrip(f);
+    r.arm();
+    await assert.rejects(f.confirm(), (e: unknown) => isNamed(e, "RunningAckTerminalError"));
+  } finally { await f.end(); }
+});
+
+it("under a wall trip an unknown probe makes exactly 3 attempts, then the retention stop", async t => {
+  const f = await liveFlight();
+  const r = scriptReports(t, [transport]);
+  const probe = scriptProbe(t, claimedProbe);
+  try {
+    wallTrip(f);
+    r.arm();
+    await assert.rejects(f.confirm(), retentionStop);
+    assert.equal(r.seen.plain, 3);
+    assert.equal(probe.reads, 3);
+  } finally { await f.end(); }
+});
+
+it("control: an owner now pause trip still rejects with PauseNowSignal", async t => {
+  const f = await liveFlight();
+  const r = scriptReports(t, [async () => ({ status: "awaiting_approval", applied: false } as unknown as Ack)]);
+  try {
+    f.steering().seedPauseRequested("now");
+    f.steering().abortLifecycle(new PauseNowSignal(), false);
+    r.arm();
+    await assert.rejects(f.confirm(), PauseNowSignal);
+  } finally { await f.end(); }
+});
+
+it("a seam stop through executeClaim reports no failed or completed state (retention)", async t => {
+  newApi();
+  const claim = freshClaim(1, { kind: "issue", auto_approve: true });
+  const r = scriptReports(t, [async () => ({ status: "awaiting_approval", applied: false } as unknown as Ack)]);
+  let thrown: unknown;
+  const executor: Executor = {
+    run: async (c: RunContext) => {
+      api.setOwnershipStatus(claim.run_id, "running", 1);
+      r.arm();
+      try { await c.confirmRunningForWallPark!(); } catch (e) { thrown = e; throw e; }
+      return { branch: c.branch };
+    },
+  };
+  const runner = runnerWith(() => ({ executor }), fakeGitlab().gitlab, undefined, undefined, { recoveryRetryMs: 5 });
+  try {
+    await Promise.race([runner.execute(claim).then(() => undefined, () => undefined), new Promise(res => setTimeout(res, 15_000))]);
+    assert.ok(retentionStop(thrown), "the seam raised the retention stop");
+    const reported = api.states.filter(s => s.runId === claim.run_id).map(s => s.body.status);
+    assert.equal(reported.includes("failed"), false, JSON.stringify(reported));
+    assert.equal(reported.includes("completed"), false, JSON.stringify(reported));
+  } finally { runner.shutdown(); }
 });

@@ -27235,7 +27235,10 @@ export class RunRunner {
     const localPrecedence = (): void => {
       try { this.retainedTerminalGuard(flight); } catch (stop) { throw marked(stop as Error); }
       const lifecycle = steering.lifecycleSignal();
-      if (lifecycle.aborted && (lifecycle.reason instanceof PauseNowSignal || lifecycle.reason instanceof StaleClaimError))
+      // A wall pause input aborts the lifecycle with its own PauseNowSignal: that is the trip this park handles,
+      // so under the pending wall mode it must not preempt the classification below.
+      const wallTrip = steering.getPauseMode() === "wall" && lifecycle.reason instanceof PauseNowSignal;
+      if (lifecycle.aborted && !wallTrip && (lifecycle.reason instanceof PauseNowSignal || lifecycle.reason instanceof StaleClaimError))
         throw marked(lifecycle.reason as Error);
     };
     const retain = (kind: string, cause?: unknown): ApprovedRunningUnconfirmedStop => {
@@ -27271,10 +27274,9 @@ export class RunRunner {
         case "stop": throw marked(new StaleClaimError());
         case "receipt_failed": throw confirm.error;
         case "terminal":
-          if (confirm.status === "cancelled") {
-            this.observeCancellation(flight);
-            throw marked(new RetainedRecoveryCancelled());
-          }
+          // A cancelled row was observed at its source (the report choke point, or the guarded probe path), so an
+          // owner cancel already threw RetainedRecoveryCancelled via localPrecedence; anything else retains.
+          if (confirm.status === "cancelled") throw retain("cancelled");
           throw marked(new RunningAckTerminalError(confirm.status, "wall park running confirmation"));
         case "unknown":
           if (attempt < attempts) {
