@@ -363,6 +363,27 @@ it("a pending latch whose receipt wait carries an input-receipt give-up rethrows
   } finally { await f.end(); }
 });
 
+it("a pending latch whose receipt wait carries a non-definitive input-receipt give-up rethrows that receipt error as is", async t => {
+  const f = await liveFlight();
+  const given = Object.assign(new Error("input receipt deadline"), { name: "InputReceiptError", definitive: false });
+  t.mock.method(f.steering(), "awaitReceiptSettlement", async () => { throw receiptWaitInterrupted(given); });
+  try {
+    f.armLatchOnConfirm();
+    await assert.rejects(f.confirm(), (e: unknown) => e === given);
+  } finally { await f.end(); }
+});
+
+it("a sticky cancel keeps precedence over a wrapped input-receipt give-up on a pending latch", async t => {
+  const f = await liveFlight();
+  const given = Object.assign(new Error("input receipt given up"), { name: "InputReceiptError", definitive: true });
+  t.mock.method(f.steering(), "awaitReceiptSettlement", async () => { throw receiptWaitInterrupted(given); });
+  try {
+    f.armLatchOnConfirm();
+    f.steering().markCancelled();
+    await assert.rejects(f.confirm(), (e: unknown) => e instanceof RetainedRecoveryStop && isNamed(e, "RetainedRecoveryCancelled"));
+  } finally { await f.end(); }
+});
+
 it("under a wall trip a pending latch whose receipt wait is interrupted by the wall pause retains with the retention stop", async t => {
   const f = await liveFlight();
   t.mock.method(f.steering(), "awaitReceiptSettlement", async () => { throw receiptWaitInterrupted(new PauseNowSignal()); });

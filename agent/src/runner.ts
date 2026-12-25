@@ -27262,7 +27262,12 @@ export class RunRunner {
         // rejects the waiters, so the give-up usually arrives wrapped in ReceiptWaitInterrupted: unwrap it.
         const interruption = error instanceof Error && error.name === "ReceiptWaitInterrupted"
           ? (error as { interruption?: unknown }).interruption : undefined;
-        if (isInputReceiptError(interruption)) throw interruption;
+        // Cancel, a claim fence and shutdown keep precedence over the give-up, as on the non-latch arm; the lifecycle
+        // reason here is the receipt error itself, which localPrecedence ignores.
+        if (isInputReceiptError(interruption) || isInputReceiptError(error)) {
+          localPrecedence();
+          throw isInputReceiptError(interruption) ? interruption : error;
+        }
         // Typed stops and marked stops pass through; any other untyped failure (a ReceiptWaitInterrupted carrying a
         // pause or another interruption) gets the seam's precedence, then the retention stop.
         if (isInputReceiptError(error) || (typeof error === "object" && error !== null && APPROVED_RUNNING_ERRORS.has(error)) ||
