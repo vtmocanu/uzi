@@ -496,6 +496,45 @@ it("a claim fence keeps precedence over a real receipt give-up on the pending la
   } finally { await f.end(); }
 });
 
+// #5280 round 4: a receipt give-up that lands while the non-latch arm's ownership probe is in flight. The running report fails in
+// transport, the probe is held, and steering's own receipt wait gives up meanwhile (it aborts the terminal lifecycle with that error).
+// The seam must rethrow the original error at the post-await boundary: not RetainedRecoveryStop, and never a confirmed row.
+async function receiptGiveUpDuringProbe(t: TestContext, probeAnswer: () => Promise<unknown>, fence?: boolean) {
+  const f = await liveFlight();
+  let releaseProbe!: () => void;
+  const probeHeld = new Promise<void>(resolve => { releaseProbe = resolve; });
+  let probing!: () => void;
+  const probeStarted = new Promise<void>(resolve => { probing = resolve; });
+  const arm = scriptRunning(t, transport);
+  t.mock.method(client, "getRunOwnership", async () => { probing(); await probeHeld; return probeAnswer() as never; });
+  arm();
+  const seam = f.confirm();
+  seam.catch(() => undefined);
+  await probeStarted;
+  pendReceipt(f, 20);
+  await assert.rejects(f.steering().awaitReceiptSettlement(), (e: unknown) => e instanceof Error && e.name === "InputReceiptError");
+  if (fence) (f.steering() as unknown as SteeringInternals).fence = "stale";
+  releaseProbe();
+  return { f, seam };
+}
+
+it("a receipt give-up during the non-latch ownership probe that then reads running is rethrown as is, never confirmed", async t => {
+  const { f, seam } = await receiptGiveUpDuringProbe(t, () => Promise.resolve({ status: "running", claim_generation: 1 }));
+  try { await assert.rejects(seam, isReceiptGiveUp(f)); } finally { await f.end(); }
+});
+
+it("a receipt give-up during the non-latch ownership probe that then stays unknown is rethrown as is, not a retained stop", async t => {
+  const { f, seam } = await receiptGiveUpDuringProbe(t, claimedProbe);
+  try { await assert.rejects(seam, isReceiptGiveUp(f)); } finally { await f.end(); }
+});
+
+it("a claim fence keeps precedence over a receipt give-up during the non-latch ownership probe", async t => {
+  const { f, seam } = await receiptGiveUpDuringProbe(t, () => Promise.resolve({ status: "running", claim_generation: 1 }), true);
+  try {
+    await assert.rejects(seam, (e: unknown) => e instanceof RetainedRecoveryStop && (e as Error).name !== "InputReceiptError");
+  } finally { await f.end(); }
+});
+
 it("an unrelated terminal abort keeps precedence over a receipt error on the non-latch arm", async t => {
   const f = await liveFlight();
   const unrelated = Object.assign(new Error("an unrelated give-up"), { name: "InputReceiptError", definitive: false });

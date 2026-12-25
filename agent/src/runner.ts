@@ -27267,8 +27267,9 @@ export class RunRunner {
       return marked(new ApprovedRunningUnconfirmedStop("wall_park", { cause: cause ?? new Error(`wall park running confirmation: ${kind}`) }));
     };
     // A latched terminal refusal: cancel / claim fence / shutdown keep precedence, then retain and fail closed.
-    const unresolved = (): TerminalReportUnresolvedError => {
-      localPrecedence();
+    // `receipt`: a receipt give-up that also aborted the terminal lifecycle, so that one abort does not mask the retention.
+    const unresolved = (receipt?: unknown): TerminalReportUnresolvedError => {
+      localPrecedence(receipt);
       this.retainUnresolvedTerminal(flight, "wall_confirm");
       return new TerminalReportUnresolvedError(flight.terminalUnresolved?.refusal);
     };
@@ -27307,6 +27308,20 @@ export class RunRunner {
       throw retain("deferred");
     }
 
+    // An input-receipt give-up that landed while an await was in flight (the running report, the ownership probe or the
+    // retry wait): steering aborts the terminal lifecycle with that error. Read it at every post-await boundary so it is
+    // rethrown as is, never masked as RetainedRecoveryStop and never admitted as a confirmed running row. Cancel, claim
+    // fencing, shutdown and a latched terminal refusal keep precedence.
+    const receiptAbort = (): unknown => {
+      const t = steering.terminalLifecycleSignal();
+      return t.aborted && isInputReceiptError(t.reason) ? t.reason : undefined;
+    };
+    const throwReceiptAbort = (given: unknown): never => {
+      localPrecedence(given);
+      if (flight.terminalUnresolved !== undefined) throw unresolved(given);
+      throw given;
+    };
+
     const attempts = 3;
     for (let attempt = 1; ; attempt++) {
       let confirm: Awaited<ReturnType<typeof this.confirmRunningForCredentialPark>>;
@@ -27323,6 +27338,8 @@ export class RunRunner {
         if (e instanceof TerminalReportUnresolvedError) throw unresolved();
         throw e;
       }
+      const given = confirm.kind === "receipt_failed" ? undefined : receiptAbort();
+      if (given !== undefined) throwReceiptAbort(given);
       if (confirm.kind === "confirmed") {
         if (flight.terminalUnresolved !== undefined) throw unresolved();
         return true;
@@ -27342,6 +27359,8 @@ export class RunRunner {
         case "unknown":
           if (attempt < attempts) {
             await this.waitRecoveryRetry(flight, true);
+            const waited = receiptAbort();
+            if (waited !== undefined) throwReceiptAbort(waited);
             localPrecedence();
             continue;
           }
