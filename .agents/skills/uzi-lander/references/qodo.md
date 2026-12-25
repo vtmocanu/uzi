@@ -18,15 +18,20 @@ Qodo verdict, but its comments still gate (below).
    watcher). The flag adds a gate and changes no other: ready also needs a completed Qodo
    review naming the full current head, newer than the newest `/agentic_review`.
 2. Qodo auto-reviews when a PR opens, reopens or becomes ready, not on later pushes. After
-   any push to a high-stakes PR, post `/agentic_review` once on the final head. Never
-   re-trigger a review still in progress (a "Qodo is busy working" comment exists).
+   any push to a high-stakes PR, ask once on the final head: `land-prep.sh --require-qodo`
+   does it after its own push; after any other push run `scripts/qodo-trigger.sh OWNER/REPO
+   PR --expect-head SHA`. It posts `/agentic_review` only when Qodo has not reviewed that
+   head, no human trigger is newer than the force push that moved the PR to it, and this
+   state dir has not posted for it. `QODO_TRIGGER=ambiguous` (exit 5): a human trigger may
+   already cover the head; decide by hand. The script cannot see a review in progress
+   (a "Qodo is busy working" comment): never re-trigger one by hand either.
 3. The small-fix rule, the rebase lane and the docs-only re-review call waive a
    CodeRabbit or Greptile re-review only, never Qodo.
 4. While Qodo is pending, keep the default 10-minute `--reviewer-grace`, also on the
    Greptile fallback, instead of the usual `--reviewer-grace 2`.
 5. `RESULT=no_reviewer reason=qodo_missing` (exit 6): the primary reviewer gate cleared but
-   Qodo has not reviewed the head. If no `/agentic_review` is newer than the head's push,
-   post one and re-run with the same flags. Still absent after that: hold the PR and ask
+   Qodo has not reviewed the head. Run `qodo-trigger.sh` on the head (it skips when a
+   trigger is already pending) and re-run with the same flags. Still absent after that: hold the PR and ask
    the user. Only their explicit exception lands it without Qodo; say so in the merge note.
    A buddy review does not substitute.
 6. Findings: `pr-findings.sh` prints `Qodo: reviewed this head (comment cID)`. Read it with
