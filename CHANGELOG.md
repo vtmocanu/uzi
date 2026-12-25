@@ -69,6 +69,15 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Worker images ship `uuidgen` for changelog fragment names ([#5272](https://github.com/vtmocanu/uzi/pull/5272), [#5273](https://github.com/vtmocanu/uzi/pull/5273)).**
   The base and jvm worker images install util-linux uuidgen and check it at build time, and the fragment guide adds a Node fallback.
 
+- **A degraded iteration-limit park and a phase-switch hold now wait for their status message before reporting, when its send is already in flight ([#5275](https://github.com/vtmocanu/uzi/pull/5275), [#5277](https://github.com/vtmocanu/uzi/pull/5277)).**
+  When an eligible in-flight batch-timer send carries the status, the report waits once, until that send acknowledges it, fails or ends, or the existing deadline expires (a send that already failed earlier is not waited on); after an aborted iteration park nothing is reported, while a timed-out phase-switch status flush still lets the hold request go out.
+
+- **A degraded wall park now waits for its pending-time-limit warning before reporting the park ([#5263](https://github.com/vtmocanu/uzi/pull/5263), [#5266](https://github.com/vtmocanu/uzi/pull/5266)).**
+  When the batch timer is already sending the warning, the park report waits until that send acknowledges the warning, fails, or ends; a failed send does not delay it further.
+
+- **A Codex self-improvement run now plans from the same self-improvement directive as a Claude one ([#5268](https://github.com/vtmocanu/uzi/pull/5268), [#5274](https://github.com/vtmocanu/uzi/pull/5274)).**
+  The Codex lead used to get the generic issue plan prompt plus only the unlisted-improvement paragraph; it now gets the pick-one directive, the standing rules and the fenced recommendations. Two limits remain: the code-stage checker can still raise declined candidates, and a plan revision that falls back to a fresh session after a provider-rejected resume still carries no plan-prompt instruction.
+
 ### Changed
 
 - **Routine dependency updates ([#5245](https://github.com/vtmocanu/uzi/pull/5245)).**
