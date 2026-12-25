@@ -325,12 +325,13 @@ describe("ClaudeCrossCheck.run", () => {
   // Issue #5168: the self-improvement candidate-list rule is selected only by the server's typed lead_kind on a
   // plan claim. The literals are typed independently of the source. The golden was first the base commit's
   // crossCheckBrief("Read, Grep and Glob"); #5203 re-baselined it from the candidate after inserting exactly one
-  // smallest-remedy line, and #5238 again after inserting exactly one decline-addressed line (each proved by a removal
-  // test in plan-cross-check-guidance.test.ts), so it guards drift only.
+  // smallest-remedy line, #5238 again after inserting exactly one decline-addressed line, and #5282 again after
+  // inserting exactly one optional-diagnostic line (each proved by a removal test in
+  // plan-cross-check-guidance.test.ts), so it guards drift only.
   describe("self-improvement candidate-list rule", () => {
     const L1 = "Self-improvement candidate list: the server set this claim's lead kind to self-improvement";
     const L2 = "is not a Requirement gap or a defect and is not itemised";
-    const GOLDEN_CLAUDE_PLAN_BRIEF = "148a7b3c0a1f2aeba1ab47c0d6118c25e5cd41c58b4927a53de13e5cdb31067f";
+    const GOLDEN_CLAUDE_PLAN_BRIEF = "fb06d83806b648f5ab552ec9e94dcb54cde811d08c25844a22c8ad1c2599d47a";
     const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
     const withoutRule = (text: string) => text.split("\n").filter((line) => !line.startsWith("Self-improvement candidate list:")).join("\n");
 
@@ -428,6 +429,18 @@ describe("ClaudeCrossCheck.run", () => {
           assert.ok(text.includes("A supported decline cannot waive a mandatory defect requirement."), `${label}: decline rule`);
           assert.ok(text.includes("Coverage alone NEVER justifies REVISE or BLOCK."), `${label}: coverage rule`);
         }
+      }
+    });
+
+    // Issue #5282: the optional future-diagnostic line reaches the real Claude system append directly after the
+    // coverage rule, for ordinary and self-improvement claims. Typed independently of the source.
+    it("ordinary and self-improvement plan claims send the optional-diagnostic line once, after the coverage rule (#5282)", async () => {
+      const OPTIONAL_DIAGNOSTIC = "An issue confined to explicitly optional advice about a diagnostic for a future run is at most a warning and cannot by itself justify REVISE or BLOCK. If the plan relies on that diagnostic to meet a requirement, treats it as verification, or claims it was performed, apply the existing rules. Findings about security, data integrity, credentials, isolation, or explicit owner and repository constraints retain their existing grading.";
+      for (const lead_kind of [undefined, "self_improve"] as const) {
+        const text = await appendOf(claudeClaim({}, lead_kind ? { lead_kind } : {}));
+        const label = lead_kind ?? "ordinary";
+        assert.equal(text.split(OPTIONAL_DIAGNOSTIC).length, 2, `${label}: optional-diagnostic line exactly once`);
+        assert.ok(text.includes("Coverage alone NEVER justifies REVISE or BLOCK.\n" + OPTIONAL_DIAGNOSTIC + "\n"), `${label}: directly after the coverage rule`);
       }
     });
 
