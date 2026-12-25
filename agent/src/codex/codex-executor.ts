@@ -2616,6 +2616,20 @@ export class CodexExecutor implements Executor {
    *  epochs whose teardown was verified clean. Capture consults this set when no safety exists;
    *  cancel proves every outstanding registry even when the current safety is healthy. */
   private readonly unverifiedEpochRegistries = new Set<ExecutionRegistry>();
+  /** Registries the capture path created as its own capture-only root lane (no provider epoch behind them). */
+  private readonly captureOnlyRegistries = new Set<ExecutionRegistry>();
+
+  /** Tears down every outstanding capture-only registry. Each is accepted only through tearDownEpoch's
+   *  completed-capture proof; one that cannot be proven stays in the unverified set (fail closed). */
+  private async settleCaptureOnlyRegistries(deadlineMs: number): Promise<void> {
+    for (const registry of this.captureOnlyRegistries) {
+      if (this.unverifiedEpochRegistries.has(registry)) {
+        const clean = await this.tearDownEpoch(registry, undefined, undefined, deadlineMs, true).catch(() => false);
+        if (!clean) continue;
+      }
+      this.captureOnlyRegistries.delete(registry);
+    }
+  }
   private readonly ownedSummaryRegistries = new WeakSet<ExecutionRegistry>();
   // Completed teardown selects capture-only construction; it grants no capture or normal authority.
   private readonly verifiedDisposedCaptureFacades = new WeakMap<CodexExecutionSafetyImpl, () => boolean>();
@@ -2862,6 +2876,7 @@ export class CodexExecutor implements Executor {
             this.opts.commandSandbox ?? "required", this.log), undefined, undefined,
           { reaperAttempt: () => this.captureReaperAttempt ?? this.reaperAttempt });
         this.unverifiedEpochRegistries.add(registry);
+        this.captureOnlyRegistries.add(registry);
         if (!(safety instanceof CodexExecutionSafetyImpl)) return incomplete("codex capture: production safety unavailable");
         this.epochSafeties.set(registry, safety);
         this.safety = safety;
@@ -4588,6 +4603,11 @@ export class CodexExecutor implements Executor {
       // (withCaptureOwnership). It replaces the plan epoch with a fresh, locally constructed one
       // for `threadId`; unlike recreateEpochAfterReap it never prepares an implementation thread.
       // With `onlyAfterCapture` it leaves an epoch no capture drained alone and returns false.
+      // Retry safety: an epoch whose disposal already proved clean in an interrupted attempt (the fresh
+      // epoch's admission threw afterwards) is never disposed again. A second teardown over that
+      // capture-poisoned registry reruns disposeTools and could fail to prove it, re-adding it to the
+      // unverified set.
+      const provenDisposedEpochs = new WeakSet<ProviderEpoch>();
       const replaceApprovalEpoch = async (threadId: string | undefined, onlyAfterCapture = false): Promise<boolean> => {
         const old = epoch!;
         // Ordinary approval keeps plan advice alive during implementation. A
@@ -4597,7 +4617,14 @@ export class CodexExecutor implements Executor {
         if (onlyAfterCapture && !captured) return false;
         if (!captured) await old.persistSession();
         else {
-          await old.dispose();
+          if (!provenDisposedEpochs.has(old)) {
+            await old.dispose();
+            if (!this.unverifiedEpochRegistries.has(old.registry)) provenDisposedEpochs.add(old);
+          }
+          // A refused wall park's capture over the already-disposed epoch leaves a capture-only registry
+          // behind. Tear it down on its own completed-capture proof; anything unproven stays outstanding
+          // and keeps the refusal below.
+          await this.settleCaptureOnlyRegistries(boundaryDeadlineMs);
           if (this.unverifiedEpochRegistries.size !== 0) {
             throw new TrustedExecutionRefusal("prior Codex epoch cleanup unproven");
           }
@@ -4955,24 +4982,18 @@ export class CodexExecutor implements Executor {
         await settleInstall();
         let wallSettled = false;
         // Each pass either parks (returns), settles the wall for good (no further park this completion) or
-        // continues to the next check. Bounded: a park is retried only after a refusal that cleared the mode.
-        // The PauseNowSignal a replacement threw under a pending wall mode. Once set, the replacement is never
-        // retried: the first attempt disposed the old epoch before admission threw, so a park's capture over
-        // it leaves a capture-only registry that replaceApprovalEpoch refuses (fail closed). A park that ends
-        // the run still returns; any other outcome rethrows this signal unchanged, the run's route before the
-        // wall park was taken here (the runner's non-terminal PauseNowSignal handler).
-        let interruptedReplacement: PauseNowSignal | undefined;
+        // continues to the next check. Bounded: a park is retried only after a refusal that cleared the mode,
+        // and the replacement is retried only after that refusal.
         for (;;) {
-          // Check 1, before any epoch replacement.
+          // Check 1, before any epoch replacement. After a refused park (also one taken because a live wall
+          // interrupt aborted the replacement) the loop re-enters here: steer() rechecks cancel, pause-now and
+          // the vault, a wall that is still pending parks again, and only then is the replacement retried.
           if (steer() === "wall" && !wallSettled) {
             const parked = await notCodeWallPark(steer);
             if (parked.result) return parked.result;
-            if (interruptedReplacement) throw interruptedReplacement;
             if (parked.settled) wallSettled = true;
             continue;
           }
-          // The mode left wall (or the wall settled) after an interrupted replacement: do not retry it.
-          if (interruptedReplacement) throw interruptedReplacement;
           // Replaces an epoch a capture (a refused park's included) drained. Never inside a park: the park's
           // capture queues on the same capture-ownership tail and would deadlock.
           try {
@@ -4981,11 +5002,13 @@ export class CodexExecutor implements Executor {
             // A live wall interrupt during the replacement (mode "wall", the shared signal aborted with a
             // PauseNowSignal, onPauseNow fired) makes the epoch admission throw PauseNowSignal. That belongs
             // to the capture-first wall park, not the runner's owner pause park: re-enter check 1, which parks
-            // outside the capture-ownership lock. Any other error, or a wall already settled, routes as before.
-            if (error instanceof PauseNowSignal && ctx.pauseModeRequested?.() === "wall" && !wallSettled) {
-              interruptedReplacement = error;
-              continue;
-            }
+            // outside the capture-ownership lock. If the park is refused the replacement is retried:
+            // replaceApprovalEpoch skips the disposal that already proved clean and tears the park's
+            // capture-only registry down first. Any other error, or a wall already settled, routes as
+            // before. In particular a PauseNowSignal thrown by the retried replacement while the mode is no
+            // longer "wall" propagates to the runner's owner-pause route (the own timer's REASON_WALL is
+            // documented as not taking that route).
+            if (error instanceof PauseNowSignal && ctx.pauseModeRequested?.() === "wall" && !wallSettled) continue;
             throw error;
           }
           // Check 2, after the replacement's awaits.

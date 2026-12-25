@@ -10644,25 +10644,54 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
         noImplementation(fx.rig, "gated");
       });
 
-      it("#5276 a live wall interrupt during the replacement whose park is refused rethrows the interrupt's PauseNowSignal and never retries the replacement", async () => {
+      /** Logs every steering read the completion makes, so a recheck after the refusal is observable. */
+      const instrumentSteering = (fx: ReturnType<typeof live>) => {
+        const mode = fx.ctx.pauseModeRequested!;
+        const cancel = fx.ctx.cancelRequested!;
+        fx.ctx.pauseModeRequested = () => { fx.w.log.push("read:mode"); return mode(); };
+        fx.ctx.cancelRequested = () => { fx.w.log.push("read:cancel"); return cancel(); };
+      };
+
+      it("#5276 a live wall interrupt during the replacement whose park is refused rechecks steering, then completes not_code with no implementation turn", async () => {
         const fx = live(["refused"]);
-        const logAtRelease = fx.rig.client.releaseCodex.bind(fx.rig.client);
-        fx.rig.client.releaseCodex = async (id, request) => {
-          fx.w.log.push("release");
-          return logAtRelease(id, request);
+        instrumentSteering(fx);
+        const result = settled(await fx.run());
+        assert.equal(result.fixVerdict, "not_code");
+        assert.equal(result.walled, undefined);
+        assert.equal(fx.w.parks, 1, "the park was taken once");
+        const log = fx.w.log;
+        const clearAt = log.indexOf("clearWallMode");
+        assert.ok(log.indexOf("park") >= 0 && clearAt > log.indexOf("park"), `the park was refused: ${log.join(",")}`);
+        const statusAt = log.indexOf("status:not_code");
+        assert.ok(statusAt > clearAt, "the verdict follows the refusal");
+        const between = log.slice(clearAt, statusAt);
+        assert.ok(between.includes("read:mode") && between.includes("read:cancel"), `steering was rechecked after the refusal: ${between.join(",")}`);
+        assert.equal(fx.emitted.filter(m => m.kind === "status" && (m.payload as { text?: unknown }).text === SI5276_NOT_CODE_STATUS).length, 1);
+        assert.equal(fx.exec["unverifiedEpochRegistries"].size, 0, "no epoch registry is left unverified");
+        noImplementation(fx.rig, "gated");
+      });
+
+      it("#5276 a live wall interrupt whose park is refused leaves a registry the runner's finalize admits (deferRegistryTeardown)", async () => {
+        const fx = live(["refused"], true);
+        const result = settled(await fx.run());
+        assert.equal(result.fixVerdict, "not_code");
+        assert.equal(fx.w.parks, 1);
+        noImplementation(fx.rig, "gated");
+        await assertFinalizeAdmitted(fx.exec);
+      });
+
+      it("#5276 a cancel raised during the refused park rejects with the cancel reason, with no verdict and no implementation turn", async () => {
+        const fx = live(["refused"]);
+        const park = fx.ctx.parkForWall!;
+        fx.ctx.parkForWall = async (...args: Parameters<typeof park>) => {
+          fx.w.cancelled = true;
+          return park(...args);
         };
         const outcome = await fx.run();
         assert.ok("error" in outcome, "the run rejects");
-        assert.ok(outcome.error instanceof PauseNowSignal, "the run rejects with a PauseNowSignal");
-        assert.match(String((outcome.error as Error).stack), /epochAdmission/, "the signal is the one the replacement's epoch admission threw");
-        assert.equal(fx.w.parks, 1, "the park was taken once");
-        const log = fx.w.log;
-        const parkAt = log.indexOf("park");
-        const clearAt = log.indexOf("clearWallMode");
-        assert.ok(parkAt >= 0 && clearAt > parkAt, `the park was refused before the rejection: ${log.join(",")}`);
-        assert.ok(!log.slice(clearAt).includes("release"), "no second replacement credential release after the refusal");
-        assert.ok(!log.includes("status:not_code"), "no diagnosis status was emitted");
-        assert.equal(fx.emitted.filter(m => m.kind === "status" && (m.payload as { text?: unknown }).text === SI5276_NOT_CODE_STATUS).length, 0);
+        assert.match(String((outcome.error as Error).message), /run cancelled/);
+        assert.equal(fx.w.parks, 1);
+        assert.ok(!fx.w.log.includes("status:not_code"), "no diagnosis status was emitted");
         noImplementation(fx.rig, "gated");
       });
     });
