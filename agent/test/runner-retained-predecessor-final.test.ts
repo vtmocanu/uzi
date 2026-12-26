@@ -32,8 +32,9 @@ const it = (name: string, fn: () => Promise<void>): void => { nodeIt(name, { ski
 
 const JOURNAL_KEY = "fixture-journal-key";
 const REPO_ID = "00000000-0000-4000-8000-000000002969";
-// issue #5309: the production Codex boundary. A shorter one also bounds each remediation restriction read, so a slow
-// read on a loaded host failed the retained recovery closed before any successor.
+// issue #5309: the production Codex boundary. A shorter one also bounds each remediation restriction read: an injected
+// 1.5 s read delay at the former 1 s value failed the retained recovery closed before any successor (the regression case
+// below). That is the reproduced cause; the trigger of the original CI failure is inferred from the matching signature.
 const CODEX_BOUNDARY_MS = 30_000;
 
 function command(cwd: string, ...args: string[]): string {
