@@ -49,9 +49,11 @@ func TestPriceEveryRowMatchesTheFetchedTable(t *testing.T) {
 	want := map[string]row{
 		"claude-fable-5-2":          {8, 0.20, 10, 16, 40},
 		"claude-fable-5-1":          {10, 0.25, 12.5, 20, 50},
+		"claude-opus-5-6":           {4, 0.20, 5, 8, 20},
 		"claude-opus-5-5":           {4, 0.20, 5, 8, 20},
 		"claude-opus-5":             {5, 0.50, 6.25, 10, 25},
 		"claude-opus-4-8":           {5, 0.50, 6.25, 10, 25},
+		"claude-sonnet-5-6":         {2, 0.10, 2.5, 4, 10},
 		"claude-sonnet-5-5":         {2, 0.10, 2.5, 4, 10},
 		"claude-haiku-5-5":          {0.10, 0.01, 0.125, 0.20, 0.50},
 		"claude-haiku-4-5":          {1, 0.10, 1.25, 2, 5},
@@ -157,7 +159,7 @@ func TestPriceNotAvailableInferenceGeoUsesStandardRates(t *testing.T) {
 }
 
 func TestPriceNotAvailableInferenceGeoOnCapableModelsStaysUnpriced(t *testing.T) {
-	for _, model := range []string{"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-sonnet-5-5", "claude-haiku-5-5"} {
+	for _, model := range []string{"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8", "claude-sonnet-5-6", "claude-sonnet-5-5", "claude-haiku-5-5"} {
 		t.Run(model, func(t *testing.T) {
 			if _, ok := Price(Usage{Model: model, InputTokens: 100, InferenceGeo: "not_available"}); ok {
 				t.Fatal("missing geography evidence on a geo-capable model must stay unpriced")
@@ -219,7 +221,7 @@ func TestPriceHostileTokenCountsDoNotOverflow(t *testing.T) {
 }
 
 func TestProvenanceConstants(t *testing.T) {
-	if AnthropicPriceTableVersion == "" || AnthropicPriceSourceURL == "" || AnthropicPriceFetchedAt != "2026-11-23" {
+	if AnthropicPriceTableVersion == "" || AnthropicPriceSourceURL == "" || AnthropicPriceFetchedAt != "2026-12-26" {
 		t.Fatal("price provenance constants must be set")
 	}
 }

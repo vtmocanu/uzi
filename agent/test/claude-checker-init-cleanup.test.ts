@@ -87,7 +87,7 @@ describe("documented offline probe invocation", () => {
   // Exercise the documented example. No Docker access, including when setup fails and T would be empty.
   const recipe = readFileSync(path.join(testDir, "claude-checker-init.probe.ts"), "utf8")
     .split("\n").filter((line) => line.startsWith("//   ")).map((line) => line.slice(5)).join("\n")
-    .replace("[--compare-settings-delivery]", "").replace("<cli ver> <sdk ver>", "2.1.346 0.3.346");
+    .replace("[--compare-settings-delivery]", "").replace("<cli ver> <sdk ver>", "2.1.358 0.3.358");
 
   function invoke(failure: string, shell = "bash") {
     const root = track(mkdtempSync(path.join(tmpdir(), "cci-recipe-")));

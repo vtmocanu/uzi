@@ -1374,7 +1374,7 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
       it("a fresh restart whose settings do not match holds before its prompt, with no third query", async () => {
         const r = await drivePlan([
           { refusalOf: "S" },
-          { script: freshPlan, applied: () => ({ model: "claude-sonnet-5-5", effort: "high" }) },
+          { script: freshPlan, applied: () => ({ model: "claude-sonnet-5-6", effort: "high" }) },
           { script: doneTurn("S2") },
         ]);
         assert.ok(r.outcome instanceof PhaseSwitchUnverifiedError, String(r.outcome));
@@ -1468,7 +1468,7 @@ describe("SdkExecutor — an applied in-place credential switch (issue #4201)", 
           { script: [initS, submitPlan("# Plan", "S"), resultSuccess("S")] },
           { script: [initS, resultSuccess("S")] },
           { script: [refusalFrame("S")] },
-          { script: freshImpl, applied: () => ({ model: "claude-opus-5-5", effort: "high" }) },
+          { script: freshImpl, applied: () => ({ model: "claude-opus-5-6", effort: "high" }) },
           { script: doneTurn("S2") },
         ]);
         const { ctx } = makeCtx({

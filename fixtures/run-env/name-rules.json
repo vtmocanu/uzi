@@ -1,6 +1,6 @@
 {
   "harness_versions": {
-    "claude_agent_sdk": "0.3.346",
+    "claude_agent_sdk": "0.3.358",
     "codex": "0.177.3"
   },
   "invariants": [
@@ -1261,6 +1261,18 @@
       "harness": "claude",
       "decision": "allowed",
       "reason": "read by the CLI only with the Vertex selector, which is denied by the CLAUDE_ prefix"
+    },
+    {
+      "name": "VERTEX_REGION_CLAUDE_5_6_OPUS",
+      "harness": "claude",
+      "decision": "allowed",
+      "reason": "Opus 5.6 region override read by the CLI only with the Vertex selector, which is denied by the CLAUDE_ prefix"
+    },
+    {
+      "name": "VERTEX_REGION_CLAUDE_5_6_SONNET",
+      "harness": "claude",
+      "decision": "allowed",
+      "reason": "Sonnet 5.6 region override read by the CLI only with the Vertex selector, which is denied by the CLAUDE_ prefix"
     },
     {
       "name": "CLAUDE_CODE_USE_BEDROCK",
@@ -2845,6 +2857,24 @@
       "harness": "claude",
       "decision": "allowed",
       "reason": "Windows shell configuration, like MSYSTEM, with no role in provider or credential selection on Linux workers"
+    },
+    {
+      "name": "CLAUDE_CODE_AUTO_BACKGROUND_TIMEOUT_MS",
+      "harness": "claude",
+      "decision": "denied",
+      "reason": "the CLAUDE_ prefix reserves the CLI setting that controls automatic backgrounding of shell commands"
+    },
+    {
+      "name": "CLAUDE_CODE_MODEL_CATALOG",
+      "harness": "claude",
+      "decision": "denied",
+      "reason": "the CLAUDE_ prefix reserves the CLI switch that enables provider model-catalog discovery"
+    },
+    {
+      "name": "CLAUDE_CODE_WEB_SEARCH_MODEL",
+      "harness": "claude",
+      "decision": "denied",
+      "reason": "the CLAUDE_ prefix reserves the CLI setting that chooses the model for web search"
     },
     {
       "name": "CLAUDE_CODE_ENABLE_BG_SHELL_PRESSURE_REAP",

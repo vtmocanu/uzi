@@ -110,7 +110,7 @@ test("the prompt is withheld until the verdict, then released exactly once", asy
   await tick();
   assert.equal(r.messages, 0, "no prompt consumed before the verdict");
   assert.equal(r.settingsCalls, 1);
-  answer({ applied: { model: "claude-opus-5-5", effort: "high" } });
+  answer({ applied: { model: "claude-opus-5-6", effort: "high" } });
   assert.deepEqual(await done, {});
   assert.equal(r.messages, 1);
   assert.equal(r.verified, 1);
@@ -118,9 +118,9 @@ test("the prompt is withheld until the verdict, then released exactly once", asy
 });
 
 test("a model mismatch holds with the observed model and never releases the prompt", async () => {
-  const err = await expectHold(rig({ getSettings: applied("claude-sonnet-5-5", "high") }), "model_mismatch");
+  const err = await expectHold(rig({ getSettings: applied("claude-sonnet-5-6", "high") }), "model_mismatch");
   assert.deepEqual(err.requested, { model: "opus", effort: "high" });
-  assert.deepEqual(err.observed, { model: "claude-sonnet-5-5", effort: "high" });
+  assert.deepEqual(err.observed, { model: "claude-sonnet-5-6", effort: "high" });
 });
 
 test("a third model is a model mismatch too", async () => {
@@ -129,7 +129,7 @@ test("a third model is a model mismatch too", async () => {
 });
 
 test("an effort mismatch holds", async () => {
-  const err = await expectHold(rig({ getSettings: applied("claude-opus-5-5", "medium") }), "effort_mismatch");
+  const err = await expectHold(rig({ getSettings: applied("claude-opus-5-6", "medium") }), "effort_mismatch");
   assert.equal(err.observed.effort, "medium");
 });
 
@@ -153,13 +153,13 @@ test("a getSettings that never answers times out through the injected timer", as
 test("malformed answers hold: no applied object, a rejected call, a missing field", async () => {
   await expectHold(rig({ getSettings: async () => ({}) }), "malformed");
   await expectHold(rig({ getSettings: async () => { throw new Error("boom"); } }), "malformed");
-  await expectHold(rig({ getSettings: applied("claude-opus-5-5", undefined) }), "malformed");
+  await expectHold(rig({ getSettings: applied("claude-opus-5-6", undefined) }), "malformed");
   await expectHold(rig({ getSettings: applied(undefined, "high") }), "malformed");
 });
 
 test("a known alias absent from the characterized table has no expectation", async () => {
   const err = await expectHold(
-    rig({ getSettings: applied("claude-opus-5-5", "high"), verify: { model: "opusplan", effort: "high" } }),
+    rig({ getSettings: applied("claude-opus-5-6", "high"), verify: { model: "opusplan", effort: "high" } }),
     "no_characterized_expectation",
   );
   assert.equal(err.requested.model, "opusplan");
@@ -175,24 +175,24 @@ test("a full custom id is expected verbatim", async () => {
 test("an omitted model is not compared, an omitted effort uses the per-model default", async () => {
   const noModel = rig({ getSettings: applied("anything-the-session-kept", "high"), verify: { effort: "high" } });
   assert.deepEqual(await noModel.drive(), {});
-  const omitted = rig({ getSettings: applied("claude-opus-5-5", "medium"), verify: { model: "opus" } });
+  const omitted = rig({ getSettings: applied("claude-opus-5-6", "medium"), verify: { model: "opus" } });
   assert.deepEqual(await omitted.drive(), {});
-  await expectHold(rig({ getSettings: applied("claude-opus-5-5", "high"), verify: { model: "opus" } }), "effort_mismatch");
+  await expectHold(rig({ getSettings: applied("claude-opus-5-6", "high"), verify: { model: "opus" } }), "effort_mismatch");
   await expectHold(rig({ getSettings: applied("acme-model-1", "medium"), verify: { model: "acme-model-1" } }), "no_characterized_expectation");
 });
 
 test("an init contradicting the admitted pair after release stops the query", async () => {
   const wrongModel = rig({
-    getSettings: applied("claude-opus-5-5", "high"),
-    frames: [init({ model: "claude-sonnet-5-5" }), result],
+    getSettings: applied("claude-opus-5-6", "high"),
+    frames: [init({ model: "claude-sonnet-5-6" }), result],
   });
   const { error } = await wrongModel.drive();
   assert.ok(error instanceof PhaseSwitchUnverifiedError);
   assert.equal(error.cause, "model_mismatch");
   assert.equal(wrongModel.aborted(), true);
   const wrongEffort = rig({
-    getSettings: applied("claude-opus-5-5", "high"),
-    frames: [init({ model: "claude-opus-5-5", effort: "low" }), result],
+    getSettings: applied("claude-opus-5-6", "high"),
+    frames: [init({ model: "claude-opus-5-6", effort: "low" }), result],
   });
   const second = await wrongEffort.drive();
   assert.ok(second.error instanceof PhaseSwitchUnverifiedError);
@@ -200,7 +200,7 @@ test("an init contradicting the admitted pair after release stops the query", as
 });
 
 test("missing optional init fields are not a contradiction", async () => {
-  const r = rig({ getSettings: applied("claude-opus-5-5", "high"), frames: [init(), result] });
+  const r = rig({ getSettings: applied("claude-opus-5-6", "high"), frames: [init(), result] });
   assert.deepEqual(await r.drive(), {});
   assert.equal(r.aborted(), false);
 });

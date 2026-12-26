@@ -10,6 +10,9 @@ const DISABLED_ISOLATED_BUILTINS = {
   "cc-plugin-plugin-authoring@builtin": false,
   // CLI 2.1.337 (SDK 0.3.337) loads this builtin by default; an isolated init admits only the lane's expected plugins.
   "cc-plugin-verbs@builtin": false,
+  // CLI 2.1.358 (SDK 0.3.358) loads both builtins by default.
+  "cc-plugin-flag-gate@builtin": false,
+  "cc-plugin-flag@builtin": false,
 } as const;
 
 /**

@@ -256,10 +256,12 @@ a table characterized on the pinned CLI. Only a match sends the prompt.
 
 | Alias | Expected model | Effort when none is sent |
 | --- | --- | --- |
-| `opus` | `claude-opus-5-5` | `medium` |
-| `sonnet` | `claude-sonnet-5-5` | `medium` |
+| `opus` | `claude-opus-5-6` | `medium` |
+| `sonnet` | `claude-sonnet-5-6` | `medium` |
 | `haiku` | `claude-haiku-5-5` | `medium` |
 | `fable` | `claude-fable-5-2` | `medium` |
+
+Claude Opus 5.6 requires 30-day data retention unless your organization qualifies to use it with zero data retention. The Claude API returns HTTP 400 when the workspace's retention settings don't meet that requirement. [Opus 5.6 retention requirements](https://platform.claude.com/docs/en/models/opus-5-6/overview)
 
 A full model id, or one mapped by a provider setting, is compared verbatim.
 Anything that cannot be verified holds the run (below); it never implements on
@@ -274,8 +276,8 @@ Known limits:
   subscription auth is not separately proven.
 - With no implementation effort sent, the expected effort comes from the model
   the runtime reports. A provider run holds unless its provider maps the alias
-  (`ANTHROPIC_DEFAULT_<ALIAS>_MODEL`, compared as given) to one of the four
-  characterized model ids.
+  (`ANTHROPIC_DEFAULT_<ALIAS>_MODEL`, compared as given) to a model id with
+  a characterized default. This includes Opus 5.5 and Sonnet 5.5 by full id.
 - The refusal of a planning model with no implementation model is skipped on
   provider runs, because the provider map always yields an explicit model or
   fails with `provider_model_unmapped`.

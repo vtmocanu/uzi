@@ -1,0 +1,53 @@
+{
+  "before": {
+    "type": "system",
+    "subtype": "init",
+    "claude_code_version": "2.1.358",
+    "tools": [
+      "Glob",
+      "Grep",
+      "Read"
+    ],
+    "agents": [
+      "claude",
+      "general-purpose",
+      "statusline-setup"
+    ],
+    "mcp_servers": [],
+    "skills": [
+      "doctor"
+    ],
+    "plugins": [
+      {
+        "name": "cc-plugin-flag-gate",
+        "path": "builtin",
+        "source": "cc-plugin-flag-gate@builtin"
+      },
+      {
+        "name": "cc-plugin-flag",
+        "path": "builtin",
+        "source": "cc-plugin-flag@builtin"
+      }
+    ]
+  },
+  "after": {
+    "type": "system",
+    "subtype": "init",
+    "claude_code_version": "2.1.358",
+    "tools": [
+      "Glob",
+      "Grep",
+      "Read"
+    ],
+    "agents": [
+      "claude",
+      "general-purpose",
+      "statusline-setup"
+    ],
+    "mcp_servers": [],
+    "skills": [
+      "doctor"
+    ],
+    "plugins": []
+  }
+}

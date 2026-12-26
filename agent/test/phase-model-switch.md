@@ -2,7 +2,7 @@
 
 These are maintainer-only probes. They are not gate targets and never run from CI
 or uzi. The ordinary characterization tests use dummy credentials and loopback
-providers. They pin SDK 0.3.346 (bundled CLI 2.1.346) and Codex 0.177.3.
+providers. They pin SDK 0.3.358 (bundled CLI 2.1.358) and Codex 0.177.3.
 
 Run from this worktree's `agent/` directory. The user supplies credentials at run
 time; neither command reads or prints a credential file in the calling session.
