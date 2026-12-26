@@ -34,7 +34,7 @@ const EVIDENCE_DEADLINE_MS = 8_000;
  *  rather than imported so the driver stays a self-contained test artifact. */
 function setprivRunnerArgs(): string[] {
   return ["--reuid", "runner", "--regid", "runner", "--init-groups",
-    "--bounding-set", "-all", "--inh-caps", "-all", "--ambient-caps", "-all", "--"];
+    "--inh-caps", "-all", "--ambient-caps", "-all", "--"];
 }
 const SETPRIV = "/bin/setpriv";
 

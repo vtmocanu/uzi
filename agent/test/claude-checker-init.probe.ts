@@ -17,7 +17,7 @@
 //     rc=0
 //     timeout -k 30 1500 docker run --rm --init --name "$NAME" --cidfile "$CID" --network none \
 //       --user "$(id -u):$(id -g)" -v "${W}:${W}:ro" -v "$T/work:$T/work" -e TMPDIR="$T/work" -w "$W/agent" \
-//       node@sha256:40cd011b55415bc894e45b02fdd5a5dfde056921b7d23a64c74f80497af48797 \
+//       node@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 \
 //       node test/claude-checker-init.probe.ts [--compare-settings-delivery] "$W/agent/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64-musl/claude" <cli ver> <sdk ver> || rc=$?
 //     bash agent/test/claude-checker-init-cleanup.sh "$T" "$NAME" || exit 1
 //     exit "$rc"

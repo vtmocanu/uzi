@@ -8,7 +8,7 @@
 # of truth for the common layers; keep this in lockstep with it (a test pins the
 # devbox install + DEVBOX_VERSION match), and never drop a guardrail-relevant layer
 # to add a dependency.
-FROM node:26-alpine@sha256:40cd011b55415bc894e45b02fdd5a5dfde056921b7d23a64c74f80497af48797 AS runtime
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS runtime
 WORKDIR /app
 
 # git for clone/fetch/worktree (git-daemon for git-http-backend); bash for the SDK Bash tool; tini as PID 1; curl +

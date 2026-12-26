@@ -46,9 +46,9 @@ it can reach runner-group trees; `runner` is **not** in group `worker`.
   [`agent/src/runner-uid.ts`](https://github.com/vtmocanu/uzi/blob/main/agent/src/runner-uid.ts)
   wraps every untrusted spawn (SDK CLI, checks + `npm ci`, provision hooks, the
   runner-clone seed clone/checkout) in `setpriv --reuid runner --regid runner
-  --init-groups --bounding-set -all --inh-caps -all --ambient-caps -all` (the
-  `--bounding-set -all` is a documented no-op — the worker lacks CAP_SETPCAP to
-  shrink the child's bounding set — kept for intent). The inheritable+ambient
+  --init-groups --inh-caps -all --ambient-caps -all`. It passes no
+  `--bounding-set`: the worker lacks CAP_SETPCAP to shrink the child's bounding
+  set, and newer `setpriv` releases exit on the attempt. The inheritable+ambient
   cap clear is load-bearing: a plain reuid from a uid holding ambient CAP_SETUID
   would let the child setuid back, so without the clear the split would be
   defeated. The runner child ends `CapEff=CapPrm=CapAmb=0`, and — since the image

@@ -11,7 +11,7 @@
 # Agent SDK spawns a real Bash tool and the git flow needs git + coreutils. This
 # is a minimal Node 26 + git + bash base (digest shared with web/Dockerfile), run
 # as a non-root user (PRD §Worker runtime).
-FROM node:26-alpine@sha256:40cd011b55415bc894e45b02fdd5a5dfde056921b7d23a64c74f80497af48797 AS runtime
+FROM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS runtime
 WORKDIR /app
 
 # git for clone/fetch/worktree (git-daemon for git-http-backend); bash for the SDK Bash tool (M3); tini as PID 1 so
