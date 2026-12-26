@@ -253,30 +253,42 @@ func Links(description string) []string {
 // EVERY occurrence, not just the first. A description linking the same PRD twice
 // (once bare, once as a blob URL) would otherwise be left half-broken.
 //
-// ONE EXCEPTION: an occurrence that is the TAIL of a full, path-aligned occurrence
-// of newPath is left alone. A newPath that ends with `/` + oldPath (linked
-// `prds/x.md`, declared `prds/done/prds/x.md`) still contains oldPath at a `/`
-// boundary after the rewrite, and the PRD-link patch pass replays this call when
-// its settle fails after a successful write (#5270). Without the exception each
-// replay nested the path once more (`prds/done/prds/done/prds/x.md`). Every
-// independent oldPath occurrence is still rewritten.
-//
-// The leading occurrence of a newPath that also starts with oldPath
-// (`prds/x.md/prds/x.md`) is kept the same way.
-//
-// KNOWN RESIDUAL, out of scope by design: an oldPath occurrence strictly inside
-// newPath (neither its start nor its tail, e.g. `a/prds/x.md/b/prds/x.md`) is still
-// exposed to a replay.
+// ONE EXCEPTION: an occurrence that lies inside a full, path-aligned occurrence of
+// newPath is left alone. A newPath that contains oldPath at `/` boundaries (linked
+// `prds/x.md`, declared `prds/done/prds/x.md`, `prds/x.md/prds/x.md` or
+// `prds/a/prds/x.md/x.md`) still contains it after the rewrite, and the PRD-link patch
+// pass replays this call when its settle fails after a successful write (#5270).
+// Without the exception each replay nested the path once more
+// (`prds/done/prds/done/prds/x.md`). Every independent oldPath occurrence is still
+// rewritten.
 func ReplacePath(description, oldPath, newPath string) (string, int) {
 	// Nothing to do, and a span already equal to newPath is not a change.
 	if oldPath == "" || oldPath == newPath {
 		return description, 0
 	}
-	// p > 0 only when newPath ends with oldPath; it is how far back from an oldPath
-	// match a candidate newPath occurrence would start.
-	p := 0
-	if len(newPath) > len(oldPath) && strings.HasSuffix(newPath, oldPath) {
-		p = len(newPath) - len(oldPath)
+	// The spans of the description that already hold an aligned newPath. Only a newPath
+	// longer than oldPath can contain it, so the scan is skipped otherwise.
+	var kept [][2]int
+	if len(newPath) > len(oldPath) && strings.Contains(newPath, oldPath) {
+		for k := 0; k < len(description); {
+			j := strings.Index(description[k:], newPath)
+			if j < 0 {
+				break
+			}
+			s := k + j
+			if boundaryAligned(description, s, s+len(newPath)) {
+				kept = append(kept, [2]int{s, s + len(newPath)})
+			}
+			k = s + 1
+		}
+	}
+	inKept := func(start, end int) bool {
+		for _, r := range kept {
+			if start >= r[0] && end <= r[1] {
+				return true
+			}
+		}
+		return false
 	}
 	var b strings.Builder
 	changed := 0
@@ -290,23 +302,13 @@ func ReplacePath(description, oldPath, newPath string) (string, int) {
 		end := start + len(oldPath)
 		b.WriteString(description[i:start])
 		if boundaryAligned(description, start, end) {
-			if len(newPath) > len(oldPath) && strings.HasPrefix(description[start:], newPath) &&
-				boundaryAligned(description, start, start+len(newPath)) {
-				// Already the leading part of an aligned newPath (a declared path that starts with
-				// the linked one, e.g. prds/x.md/prds/x.md): keep it byte-identical.
+			if inKept(start, end) {
+				// Already part of an aligned newPath: keep it byte-identical.
 				b.WriteString(oldPath)
-				i = end
-				continue
+			} else {
+				b.WriteString(newPath)
+				changed++
 			}
-			if p > 0 && start >= p && description[start-p:end] == newPath &&
-				boundaryAligned(description, start-p, end) {
-				// Already the tail of an aligned newPath: keep it byte-identical.
-				b.WriteString(oldPath)
-				i = end
-				continue
-			}
-			b.WriteString(newPath)
-			changed++
 			i = end
 			continue
 		}

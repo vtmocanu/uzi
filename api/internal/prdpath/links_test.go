@@ -265,6 +265,20 @@ func TestReplacePathReplayDoesNotNestADeclaredPathStartingWithTheLinkedPath(t *t
 	}
 }
 
+// A declared path holding the linked path strictly inside it (neither its start nor its
+// tail) is not nested by a replay either.
+func TestReplacePathReplayDoesNotNestAnInteriorOccurrence(t *testing.T) {
+	const old, nu = "prds/x.md", "prds/a/prds/x.md/x.md"
+	once, n1 := prdpath.ReplacePath("Implements prds/x.md.", old, nu)
+	if want := "Implements prds/a/prds/x.md/x.md."; once != want || n1 != 1 {
+		t.Fatalf("first pass = (%q, %d), want (%q, 1)", once, n1, want)
+	}
+	twice, n2 := prdpath.ReplacePath(once, old, nu)
+	if twice != once || n2 != 0 {
+		t.Errorf("replay = (%q, %d), want (%q, 0) — the patched path was nested", twice, n2, once)
+	}
+}
+
 // A replay on a description holding one patched and one unpatched occurrence leaves
 // the patched one byte-identical and rewrites exactly the unpatched one.
 func TestReplacePathMixedPatchedAndUnpatched(t *testing.T) {
