@@ -273,7 +273,7 @@ a harness-owned volume at the data root (the persisted DinD PVC) and another at
 
 | | rootless | rootful |
 |---|---|---|
-| image | `docker:29-dind-rootless@sha256:e17fa54c...` | `docker:29-dind@sha256:5efed980...` |
+| image | `PE_ROOTLESS_IMAGE` in [`lib.sh`](lib.sh) | `PE_ROOTFUL_IMAGE` in [`lib.sh`](lib.sh) |
 | flags | `--privileged --user 1000:1000`, `XDG_RUNTIME_DIR=/run/dind`, `DOCKER_TLS_CERTDIR=` | `--privileged` |
 | data root | `/home/rootless/.local/share/docker` | `/var/lib/docker` |
 | endpoint | `unix:///run/dind-sock/docker.sock` | `tcp://127.0.0.1:2375` |
