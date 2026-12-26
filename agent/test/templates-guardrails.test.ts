@@ -1126,10 +1126,17 @@ describe("the shared root-entry drop wrapper", () => {
       fs.writeFileSync(stubId, "#!/bin/sh\necho 10001\n", { mode: 0o755 });
       fs.writeFileSync(stubTini, "#!/bin/sh\nenv\n", { mode: 0o755 });
       const script = path.join(dir, "entrypoint.sh");
+      // The stub paths reach the script through STUB_ID / STUB_TINI and are referenced
+      // quoted, never spliced into its text: os.tmpdir() may contain a space or a quote,
+      // which an unquoted `ID=<path>` assignment would split (#5310).
       const patched = entrypoint
-        .replace("ID=/usr/bin/id", `ID=${stubId}`)
-        .replace("TINI=/sbin/tini", `TINI=${stubTini}`);
-      assert.ok(patched.includes(stubId) && patched.includes(stubTini), "both constants must be stubbed");
+        .replace("ID=/usr/bin/id", 'ID="$STUB_ID"')
+        .replace("TINI=/sbin/tini", 'TINI="$STUB_TINI"');
+      assert.ok(
+        patched.includes('ID="$STUB_ID"') && patched.includes('TINI="$STUB_TINI"') &&
+          !patched.includes("ID=/usr/bin/id") && !patched.includes("TINI=/sbin/tini"),
+        "both constants must be stubbed",
+      );
       fs.writeFileSync(script, patched, { mode: 0o755 });
 
       // The image PATH as the entrypoint sees it (before the CMD's npm mutates it), plus
@@ -1139,6 +1146,8 @@ describe("the shared root-entry drop wrapper", () => {
         encoding: "utf8",
         env: {
           PATH: IMAGE_PATH,
+          STUB_ID: stubId,
+          STUB_TINI: stubTini,
           UZI_UID_SPLIT: "1",
           UZI_RUNNER_PATH: "/stray/operator/value",
           UZI_RUNNER_TMPDIR: "/stray/operator/tmp",
