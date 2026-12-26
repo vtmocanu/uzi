@@ -1,11 +1,12 @@
 import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs, { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import { createInterface } from "node:readline";
 import { CodexExecutor, type CodexExecutorDeps } from "../src/codex/codex-executor.js";
+import { CodexSessionStore } from "../src/codex/session-state.js";
 import { createCodexTransport } from "../src/codex/transport.js";
 import { selectCodexBinding } from "../src/codex/select.js";
 import { RequestError, type WorkerClient } from "../src/client.js";
@@ -17,7 +18,7 @@ import { forceIncompleteHomeHelper } from "./forced-home-helper.js";
 import { scanRunProcesses, reapRunProcesses } from "../src/run-procs.js";
 import { StubExecutor, PlanRejectedError, STUB_FAIL_SENTINEL, STUB_ASK_SENTINEL, type Executor } from "../src/executor.js";
 import { AUTOPILOT_SENTINEL_ANSWER } from "../src/runner.js";
-import { CI_CONFIG_MARKER } from "../src/prompt.js";
+import { CI_CONFIG_MARKER, NOT_CODE_MARKER } from "../src/prompt.js";
 import { SdkExecutor, type SdkQueryFn } from "../src/sdk-executor.js";
 import type { PlanSummaryResult, SummaryRunner } from "../src/summary-runner.js";
 import type { Logger } from "../src/log.js";
@@ -224,19 +225,19 @@ function summaryPlanProvider(
         result = { userAgent: "codex/test", codexHome: "/owned/codex", platformFamily: "unix", platformOs: "linux" };
       else if (request.method === "account/login/start") result = { type: request.params.type };
       else if (request.method === "thread/start" || request.method === "thread/resume")
-        result = { thread: { id: "summary-thread" }, model: request.params.model };
+        result = { thread: { id: SUMMARY_THREAD }, model: request.params.model };
       else if (request.method === "turn/start") {
         const index = turns++;
         const turnId = `summary-turn-${index}`;
         result = { turn: { id: turnId } };
-        frame({ method: "turn/started", params: { threadId: "summary-thread", turn: { id: turnId } } });
+        frame({ method: "turn/started", params: { threadId: SUMMARY_THREAD, turn: { id: turnId } } });
         frame({ id: 100 + index, method: "item/tool/call", params: {
-          threadId: "summary-thread", turnId, callId: `summary-call-${index}`,
+          threadId: SUMMARY_THREAD, turnId, callId: `summary-call-${index}`,
           tool: index < plans.length ? "submit_plan" : "signal_done",
           arguments: index < plans.length ? { plan_md: plans[index] } : { report_only: true, summary: "Done" },
         } });
         frame({ method: "turn/completed", params: {
-          threadId: "summary-thread", turn: { id: turnId, status: "completed" },
+          threadId: SUMMARY_THREAD, turn: { id: turnId, status: "completed" },
         } });
       }
       frame({ id: request.id, result });
@@ -249,6 +250,9 @@ function summaryPlanProvider(
     };
   };
 }
+
+/** The scripted provider's thread id; UUID-shaped so a runner-owned HOME's session store can resolve it on a resume. */
+const SUMMARY_THREAD = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 
 function codexSummaryDeps(plans: string[], onTurn?: (index: number) => Promise<void>): CodexExecutorDeps {
   return {
@@ -2180,3 +2184,256 @@ for (const harness of SUMMARY_HARNESSES) {
     }
   });
 }
+
+// Issue #5276 m2: a Codex ci_fix run whose approved plan is a `VERDICT: not_code` diagnosis completes with that
+// verdict and implements nothing, through the real RunRunner and a real CodexExecutor. Only the external app-server
+// peer is scripted (summaryPlanProvider). Production defers the registry teardown to the runner (main.ts), so every
+// case here does too; the runner's finalize and terminal dispose then run on the executor's reported safety.
+describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
+  const NOT_CODE_PLAN = `${NOT_CODE_MARKER}\nThe pipeline failed on a runner outage, not on a change in this repository.`;
+  const CI_CONFIG_PLAN = `${CI_CONFIG_MARKER}\nEdit .gitlab-ci.yml to add the missing job`;
+  const RUN_MS = 60000;
+
+  /** Under deferred teardown a run whose finalize runs Git (a regression that implements and publishes) runs it through
+   *  the executor's effect root. The stub root of codexSummaryDeps hands that child a stdout that never ends, so such a
+   *  run would hang to the deadline instead of failing on an assertion: this root runs the boundary Git child against
+   *  the fixture, as runner-ask-user.test.ts does, and
+   *  treats fileop as inert. The sandbox wrapper names the real command only after `--`. */
+  function gitSpawningEffectRoot(): NonNullable<CodexExecutorDeps["launchEffectRoot"]> {
+    return async (spec) => {
+      const split = spec.command.endsWith("uzi-codex-command-sandbox") ? spec.args.indexOf("--") : -1;
+      const command = split >= 0 ? spec.args[split + 1]! : spec.command;
+      const args = split >= 0 ? spec.args.slice(split + 2) : spec.args;
+      const fileop = command.includes("fileop");
+      const child = fileop ? undefined : spawn(command, args, { cwd: spec.cwd, env: spec.env, stdio: ["pipe", "pipe", "pipe"] });
+      const terminal = child ? new Promise<{ code: number }>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("exit", (code) => resolve({ code: code ?? 1 }));
+      }) : Promise.resolve({ code: 0 });
+      return {
+        started: { event: "started", supervisorPid: 200, childPid: 201, subreaper: true,
+          nondumpable: true, uid: 10003, liveCapsZero: true, capBoundingSet: "0xc0", noNewPrivs: true },
+        supervisorPid: 200,
+        transport: { stdin: child?.stdin ?? new PassThrough(), stdout: child?.stdout ?? new PassThrough(), stderr: child?.stderr ?? new PassThrough() },
+        snapshot: async () => ({ event: "snapshot", id: 1, processes: [] }),
+        observe: async () => ({ event: "observe", id: 1, state: "unavailable", reason: "unreadable" }),
+        waitChild: async () => ({ event: "child_exit", ...(await terminal) }),
+        dispose: async () => {
+          if (child && child.exitCode === null) child.kill("SIGKILL");
+          await terminal;
+          return { clean: true, event: { event: "dispose", id: 1, state: "drained", authority: "ECHILD+__WALL" } };
+        },
+        failed: undefined, whenFailed: new Promise<Error>(() => {}),
+      };
+    };
+  }
+
+  const pipeline = () => ({
+    id: 5276, ref: "main", sha: "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",
+    web_url: "https://forge.example.invalid/acme/app/-/pipelines/5276",
+    failed_jobs: [{ name: "unit", stage: "test", web_url: "https://forge.example.invalid/acme/app/-/jobs/1",
+      log_tail: "FAIL src/widget.test.ts" }],
+  });
+
+  interface Observed {
+    bodies: StateRequest[];
+    /** Provider turn/start requests the scripted app-server received. */
+    turnStarts: number;
+    /** pushBranch calls on the run's GitCache. */
+    pushes: unknown[][];
+    /** Merge request writes the fake forge received. */
+    mrCalls: number;
+    /** Boundaries the runner admitted on the safety the executor reported after run() returned. */
+    boundaries: string[];
+    /** `<boundary>:<disposal kind>` of each dispose the runner made on that same safety. */
+    disposals: string[];
+    /** The flight the runner passed to its wall-park sink (undefined when no park was attempted). */
+    flight?: { preserveRecoveryClone: boolean; preserveSession: boolean; uncertainWallPark: boolean };
+    /** What each wall-park sink call returned. */
+    parkOutcomes: unknown[];
+    /** The run id and its per-run HOME (holding a sentinel file written before the run started). */
+    runId: string;
+    home: string;
+    sentinel: string;
+  }
+
+  /** One real RunRunner + real CodexExecutor run over the scripted provider, bounded by a named deadline. `plans` are
+   *  the plan turns the provider submits, the implementation turn (a report-only done) follows them. */
+  async function runCodexCiFix(label: string, plans: string[], claimOverrides: Record<string, unknown>,
+    verdicts: ReturnType<typeof input>[], setup?: (runId: string, generation: number | undefined) => void): Promise<Observed> {
+    const { gitlab, calls } = fakeGitlab();
+    const codex = { auth_mode: "api_key", access_token: "fixture-codex-access", capability: "fixture-codex-capability" };
+    const claim = gitlabClaim(5276, { kind: "ci_fix", pipeline: pipeline(),
+      secrets: { forge_pat: "fixture-forge-pat-000000", codex }, ...claimOverrides });
+    api.codexAuthModes.set(claim.run_id, "api_key");
+    if (verdicts.length) api.setInputs(claim.run_id, verdicts);
+    const selected = selectCodexBinding({ codex });
+    if (selected.kind !== "codex") throw new Error("invalid fixture binding");
+    setup?.(claim.run_id, claim.claim_generation);
+    const seen: Observed = { bodies: [], turnStarts: 0, pushes: [], mrCalls: 0, boundaries: [], disposals: [], parkOutcomes: [],
+      runId: claim.run_id, home: "", sentinel: "" };
+    const deps: CodexExecutorDeps = { ...codexSummaryDeps(plans, async () => { seen.turnStarts++; }),
+      deferRegistryTeardown: true, launchEffectRoot: gitSpawningEffectRoot() };
+    // A per-run HOME the runner owns through its factory (as runner-wall-park.test.ts wires it), with a sentinel inside.
+    const runHome = path.join(homeDir, `home-${claim.run_id}`);
+    fs.mkdirSync(runHome, { recursive: true });
+    const sentinel = path.join(runHome, "sentinel.txt");
+    fs.writeFileSync(sentinel, "run HOME sentinel\n");
+    if (claim.session_id) {
+      // A resumed claim's saved thread must be present in the runner-owned HOME's session store.
+      const source = path.join(runHome, "..", `session-source-${claim.run_id}`);
+      fs.mkdirSync(path.join(source, "sessions"), { recursive: true });
+      fs.writeFileSync(path.join(source, "sessions", `rollout-${claim.session_id}.jsonl`),
+        JSON.stringify({ type: "session_meta", payload: { id: claim.session_id, cwd: homeDir } }) + "\n");
+      await CodexSessionStore.persist(source, path.join(runHome, "codex-session-store"));
+    }
+    seen.runId = claim.run_id;
+    seen.home = runHome;
+    seen.sentinel = sentinel;
+    const executor = new CodexExecutor(nullLogger(), runHome, {
+      binding: selected.binding, client,
+      provider: { name: "openai", baseUrl: "http://127.0.0.1:9/v1", envKey: "OPENAI_API_KEY", model: "gpt-6-astra" },
+    }, deps);
+    const pushBranch = git.pushBranch.bind(git);
+    git.pushBranch = async (...args) => { seen.pushes.push(args); return pushBranch(...args); };
+    // The runner reads executor.safety after run() returns, for its finalize boundary and its terminal dispose: spy on
+    // that very object so the observation is of the runner's own calls.
+    const run = executor.run.bind(executor);
+    executor.run = async ctx => {
+      const result = await run(ctx);
+      const safety = executor.safety;
+      if (safety) {
+        const withBoundary = safety.withBoundary.bind(safety);
+        // Recorded inside the action, so only an ADMITTED boundary counts (a refused one never enters it).
+        safety.withBoundary = ((request, action) => withBoundary(request, async permit => {
+          seen.boundaries.push(request.boundary);
+          return action(permit);
+        })) as typeof safety.withBoundary;
+        const dispose = safety.dispose.bind(safety);
+        safety.dispose = async request => {
+          const disposal = await dispose(request);
+          seen.disposals.push(`${request.boundary}:${disposal.kind}`);
+          return disposal;
+        };
+      }
+      return result;
+    };
+    let finished = false;
+    const underTest = runnerWith(() => ({ executor, homeDir: runHome }), gitlab);
+    // Observe the runner's own wall-park sink: the flight it received and what it answered (the original still runs).
+    const enterWallPark = Reflect.get(underTest, "enterWallPark").bind(underTest) as (flight: NonNullable<Observed["flight"]>, ...rest: unknown[]) => Promise<unknown>;
+    Reflect.set(underTest, "enterWallPark", async (flight: NonNullable<Observed["flight"]>, ...rest: unknown[]) => {
+      seen.flight = flight;
+      const outcome = await enterWallPark(flight, ...rest);
+      seen.parkOutcomes.push(outcome);
+      return outcome;
+    });
+    const execution = underTest.execute(claim).finally(() => { finished = true; });
+    void execution.catch(() => undefined);
+    try {
+      await within(execution, `${label}: execute() settles by itself`, RUN_MS);
+    } finally {
+      // A deadline that fired leaves the run live: cancel it and bound the join so a hang stays a named failure.
+      if (!finished) api.appendInputs(claim.run_id, [input("cancel")]);
+      await within(execution.catch(() => undefined), `${label}: teardown`, 10000).catch(() => undefined);
+      git.pushBranch = pushBranch; // symmetry with the pushBranch wrapper earlier in this file
+    }
+    seen.bodies = api.states.filter(s => s.runId === claim.run_id).map(s => s.body);
+    seen.mrCalls = calls.length;
+    return seen;
+  }
+
+  /** The not_code completion: the terminal report carries the verdict, and nothing implemented, pushed or opened. */
+  function assertNotCodeCompletion(seen: Observed, plans: number): void {
+    const last = seen.bodies.at(-1);
+    assert.equal(last?.status, "completed", `the run completed; reports: ${seen.bodies.map(b => b.status).join(",")}`);
+    assert.equal(last?.fix_verdict, "not_code", "the terminal report carries the not_code verdict");
+    assert.equal(seen.turnStarts, plans, "no implementation turn started: only the planning turns did");
+    assert.equal(seen.pushes.length, 0, "nothing was pushed");
+    assert.equal(seen.mrCalls, 0, "no merge request was opened");
+    assert.ok(seen.boundaries.includes("finalize"),
+      `the runner's finalize boundary was admitted on the executor's safety; boundaries: ${seen.boundaries.join(",")}`);
+    assert.ok(seen.disposals.includes("terminal:disposed"),
+      `the runner's terminal dispose on the executor's safety disposed it; disposals: ${seen.disposals.join(",")}`);
+    assert.equal(fs.existsSync(seen.sentinel), false, "a completed run's HOME was cleaned (calibrates the R3 retention check)");
+  }
+
+  for (const [mode, autoApprove] of [["autopilot", true], ["human-approved", false]] as const) {
+    it(`#5276 R1 an approved not_code ci_fix plan (${mode}) completes with the verdict: no implementation turn, no push, no merge request`, async () => {
+      const seen = await runCodexCiFix(`#5276 R1 ${mode}`, [NOT_CODE_PLAN], { auto_approve: autoApprove },
+        autoApprove ? [] : [input("approve_plan")]);
+      assertNotCodeCompletion(seen, 1);
+      const gated = seen.bodies.some(b => b.status === "awaiting_approval");
+      assert.equal(gated, !autoApprove, autoApprove ? "autopilot never presents the gate" : "the human gate was presented");
+    });
+  }
+
+  it("#5276 R1c a pre-approved not_code ci_fix claim completes with the verdict and starts no provider turn", async () => {
+    const seen = await runCodexCiFix("#5276 R1c", [], { auto_approve: false, plan_approved: true, plan_md: NOT_CODE_PLAN,
+      session_id: SUMMARY_THREAD }, []);
+    assertNotCodeCompletion(seen, 0);
+    assert.equal(seen.bodies.some(b => b.status === "awaiting_approval"), false, "a pre-approved claim opens no gate");
+  });
+
+  it("#5276 R2 a CI-config ci_fix plan still parks an autopilot run at the gate, and a reject fails it with no implementation, push or merge request", async () => {
+    const seen = await runCodexCiFix("#5276 R2", [CI_CONFIG_PLAN], { auto_approve: true }, [input("reject_plan")]);
+    assert.ok(seen.bodies.some(b => b.status === "awaiting_approval" && b.plan_md), "the CI-config plan was presented for human review");
+    assert.ok(!seen.bodies.some(b => b.status === "running" && b.plan_md), "no autopilot approval report");
+    assert.ok(seen.bodies.some(b => b.status === "failed"), "the human refusal fails the run");
+    assert.ok(!seen.bodies.some(b => b.status === "completed"), "the refusal never completes");
+    assert.ok(!seen.bodies.some(b => b.fix_verdict !== undefined), "no report carries a verdict");
+    assert.equal(seen.turnStarts, 1, "only the plan turn started");
+    assert.equal(seen.pushes.length, 0, "nothing was pushed");
+    assert.equal(seen.mrCalls, 0, "no merge request was opened");
+  });
+
+  // A pending wall pause at the not_code completion parks the run. When the park's outcome stays unresolved while the
+  // ownership probe still shows this generation running (a lost ACK, or a 409 that is not a running refusal), the
+  // capture has drained the executor's epoch, so the runner must keep custody: no finalize boundary, no completion and
+  // no terminal failure.
+  // Each case names how many wall-park sends it produces: a transport loss is retried once (2 sends); a definitive 409 is
+// not resent, the runner reconciles through the ownership probe instead (1 send).
+const unresolvedParks: Array<[string, number, (attempts: { n: number }) => () => void]> = [
+    ["a lost ACK (the park report fails in transport on both attempts)", 2, attempts => {
+      const original = client.reportWallPark;
+      client.reportWallPark = async () => { attempts.n++; throw new Error("socket hang up"); };
+      return () => { client.reportWallPark = original; };
+    }],
+    ["a 409 not-applied answer at awaiting_approval", 1, attempts => {
+      const before = api.wallParkRequests.length;
+      api.setWallParkResponse("awaiting_approval", 409);
+      return () => { attempts.n = api.wallParkRequests.length - before; api.setWallParkResponse("paused", 200); };
+    }],
+  ];
+  for (const [label, sends, arrange] of unresolvedParks) {
+    it(`#5276 R3 an unresolved wall park (${label}) with ownership running at this generation retains custody: no completion, no failure, no finalize`, async () => {
+      const attempts = { n: 0 };
+      const restore = arrange(attempts);
+      let seen: Observed;
+      try {
+        seen = await runCodexCiFix("#5276 R3", [], { auto_approve: false, plan_approved: true, plan_md: NOT_CODE_PLAN,
+          session_id: SUMMARY_THREAD, pause_pending: true, pause_mode: "wall", claim_generation: 1 },
+        [], (runId, generation) => api.setOwnershipStatus(runId, "running", generation));
+      } finally { restore(); }
+      const statuses = seen.bodies.map(b => b.status);
+      assert.ok(attempts.n >= 1, "the wall park report was attempted");
+      assert.ok(seen.parkOutcomes.length >= 1 && seen.parkOutcomes.every(o => o === "undeliverable"),
+        `every park outcome stayed unresolved: ${seen.parkOutcomes.join(",")}`);
+      assert.ok(!statuses.includes("completed"), `no completion; reports: ${statuses.join(",")}`);
+      assert.ok(!statuses.includes("failed"), `no terminal failure; reports: ${statuses.join(",")}`);
+      assert.ok(!seen.bodies.some(b => b.fix_verdict !== undefined), "no report carries a verdict");
+      assert.equal(seen.turnStarts, 0, "no provider turn started");
+      assert.equal(seen.pushes.length, 0, "nothing was pushed");
+      assert.equal(seen.mrCalls, 0, "no merge request was opened");
+      assert.ok(!seen.boundaries.includes("finalize"),
+        `the finalize boundary was not admitted on the drained epoch; boundaries: ${seen.boundaries.join(",")}`);
+      assert.equal(seen.flight?.uncertainWallPark, true, "the unresolved park marks the flight uncertain");
+      assert.equal(seen.flight?.preserveRecoveryClone, true, "the clone is preserved for the resume");
+      assert.equal(seen.flight?.preserveSession, true, "the session is preserved for the resume");
+      assert.ok(fs.existsSync(path.join(path.dirname(worktreeDirFor(5276)), "ci-fix-pipeline-5276")),"the ci_fix clone is retained");
+      assert.ok(fs.existsSync(seen.sentinel), "the run HOME is retained (the sentinel written before the run survives)");
+      assert.ok(api.ownershipRequests.includes(seen.runId), "the park reconciliation read the run's ownership");
+      assert.equal(attempts.n, sends, `the wall park was sent exactly ${sends} time(s)`);
+    });
+  }
+});
