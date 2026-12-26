@@ -36,7 +36,8 @@ const it = (name: string, fn: () => Promise<void>): void => { nodeIt(name, { ski
 
 const JOURNAL_KEY = "fixture-journal-key";
 const REPO_ID = "00000000-0000-4000-8000-000000002969";
-const CODEX_BOUNDARY_MS = 1_000;
+// issue #5309: the production Codex boundary; one case below overrides it per drive (codexBoundaryMs).
+const CODEX_BOUNDARY_MS = 30_000;
 const FAR = "2099-01-01T00:00:00Z";
 const FEATURES = ["recovery_inventory_v1", "claim_generation_fence", "recovery_held_publication_v2"];
 const holdId = (generation: number): string => `00000000-0000-4000-8000-0000000001${String(generation).padStart(2, "0")}`;
@@ -183,6 +184,8 @@ afterEach(async () => {
 
 interface Opts {
   generations?: number[];
+  /** Per-case Codex boundary (issue #5309); defaults to CODEX_BOUNDARY_MS, the production 30 s. */
+  codexBoundaryMs?: number;
   claimGeneration?: number;
   budget?: { successorPrepAllowanceMs?: number; actionCapMs?: number; settlementMarginMs?: number };
   /** Awaited once the world exists and before the run starts: the earlier history of the frozen generations. */
@@ -272,9 +275,10 @@ async function drive(o: Opts = {}) {
     return { homeDir: path.join(homeDir, runId), executor: { run } };
   };
   const runner = runnerWith(make, fakeGitlab().gitlab, JOURNAL_KEY, logs.logger, {
-    recoveryRetryMs: 1, quiesceRun: quiesceRunAttempt, codexBoundaryDeadlineMs: CODEX_BOUNDARY_MS,
+    recoveryRetryMs: 1, quiesceRun: quiesceRunAttempt, codexBoundaryDeadlineMs: o.codexBoundaryMs ?? CODEX_BOUNDARY_MS,
     predecessorFinalForTests: true, // the pass is disabled in production (issue #2969 fallback)
-    // issue #4528: the blocker write in fail() keeps the production budget; every other boundary stays at CODEX_BOUNDARY_MS.
+    // issue #4528: the blocker write in fail() keeps its own production budget explicitly; the Codex boundary is the
+    // production 30 s unless a case sets codexBoundaryMs (issue #5309).
     retainedBlockerPersistDeadlineMs: 30_000,
     ...(o.budget ? { predecessorFinalBudgetMs: o.budget } : {}),
   } as never);
@@ -336,8 +340,22 @@ function assertStopped(r: Result, reason?: RegExp): void {
   assert.equal(pass(r)?.verdict, "stop");
   if (reason) assert.match(String(pass(r).stop_reason), reason);
 }
+/**
+ * Why no successor was prepared (issue #5309): the FINAL pass's verdict and stop reason (null when absent), and the
+ * runner's logged stop reasons.
+ */
+function stopDiagnostics(r: Result): string {
+  const lines = r.logs.lines as Array<Record<string, any>>;
+  const last = lines.filter(l => l.msg === "retained predecessor FINAL pass").at(-1);
+  return JSON.stringify({
+    verdict: last?.verdict ?? null,
+    stop_reason: last?.stop_reason ?? null,
+    lines: lines.filter(l => l.msg === "remediation restriction read unavailable" ||
+      String(l.msg).startsWith("retained recovery iteration failed") || String(l.msg).startsWith("Retained recovery blocked")),
+  });
+}
 function assertProceeded(r: Result): void {
-  assert.ok(r.events.includes("prepare"), "the successor was prepared");
+  assert.ok(r.events.includes("prepare"), `the successor was prepared: ${stopDiagnostics(r)}`);
   assert.equal(r.models(), 1, "the successor reached its model");
   assert.notEqual(journal(r.bare, r.clone.branch).recovery?.blocker, "quiescence_failed");
 }
@@ -623,18 +641,23 @@ for (const [name, reason, setup, arm] of integrity) {
 }
 
 // issue #4528: a slow blocker write in fail() (a loaded CI shard) must still land. The write runs inside its own bounded
-// recovery operation; with the test's 1s Codex boundary as that bound, a write slower than 1s expired and the journal
-// stayed at `captured`. The delay is installed once the world exists and strikes only the stop's quiescence_failed write.
+// recovery operation; with a 1s Codex boundary as that bound, a write slower than 1s expired and the journal stayed at
+// `captured`. The delay is installed once the world exists and strikes only the stop's quiescence_failed write.
+// issue #5309: this case alone keeps a 1 s Codex boundary, so the injected boundaryMs + 500 write is still slower than
+// the boundary, which is what it exercises. A restriction read slower than that boundary would instead stop the flight
+// earlier, and the specific assertions below (record_unauthenticated, one delayed write) would fail loudly.
 it("integrity (auth loss) stop whose blocker write is slower than the Codex boundary still persists blocked", async () => {
+  const boundaryMs = 1_000;
   let world!: Pre;
   let delayed = 0;
   const r = await drive({
+    codexBoundaryMs: boundaryMs,
     arrange: (server, w) => {
       world = w;
       integrity.find(([name]) => name === "auth loss on the record after selection")![3]!(server, () => world);
       const block = git.blockRecoveryEpisode;
       git.blockRecoveryEpisode = async function (this: typeof git, ...args: Parameters<typeof block>) {
-        if (args[4] === "quiescence_failed") { delayed++; await sleep(CODEX_BOUNDARY_MS + 500); }
+        if (args[4] === "quiescence_failed") { delayed++; await sleep(boundaryMs + 500); }
         return block.apply(this, args);
       };
       cleanups.push(() => { git.blockRecoveryEpisode = block; });

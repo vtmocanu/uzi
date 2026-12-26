@@ -95,7 +95,7 @@ async function drive(o: Opts = {}) {
   };
   const logs = recordingLogger();
   const runner = runnerWith(make, fakeGitlab().gitlab, JOURNAL_KEY, logs.logger, {
-    recoveryRetryMs: 1, quiesceRun: quiesceRunAttempt, codexBoundaryDeadlineMs: 1_000, ...o.runnerOpts,
+    recoveryRetryMs: 1, quiesceRun: quiesceRunAttempt, codexBoundaryDeadlineMs: 30_000, ...o.runnerOpts,
   } as never);
   const recovery = Reflect.get(runner, "recovery") as RecoveryCoordinator;
   const internals = runner as unknown as Internals;
@@ -141,12 +141,27 @@ type Result = Awaited<ReturnType<typeof drive>>;
 const logged = (r: Result, msg: string): Array<Record<string, any>> => (r.logs.lines as Array<Record<string, any>>).filter(l => l.msg === msg);
 const skipReasons = (r: Result): string[] => logged(r, "retained predecessor FINAL skipped").map(l => l.reason as string);
 
+/**
+ * Why no successor was prepared (issue #5309): the FINAL pass's verdict and stop reason (null when absent), and the
+ * runner's logged stop reasons.
+ */
+function stopDiagnostics(r: Result): string {
+  const lines = r.logs.lines as Array<Record<string, any>>;
+  const pass = lines.filter(l => l.msg === "retained predecessor FINAL pass").at(-1);
+  return JSON.stringify({
+    verdict: pass?.verdict ?? null,
+    stop_reason: pass?.stop_reason ?? null,
+    lines: lines.filter(l => l.msg === "remediation restriction read unavailable" ||
+      String(l.msg).startsWith("retained recovery iteration failed") || String(l.msg).startsWith("Retained recovery blocked")),
+  });
+}
+
 function assertZeroPredecessorEffects(r: Result): void {
   assert.deepEqual(skipReasons(r), ["command_uid_unproven"]);
   assert.deepEqual(r.calls, { registrations: 0, operations: 0, identityReads: 0, freeCaptures: 0 },
     "the gate precedes the Codex identity read, the predecessor free capture, the boundary registration and every coordinator operation");
   assert.equal(logged(r, "retained predecessor FINAL pass").length, 0, "the pass never ran");
-  assert.ok(r.events.includes("prepare"), "the successor was prepared");
+  assert.ok(r.events.includes("prepare"), `the successor was prepared: ${stopDiagnostics(r)}`);
   assert.equal(r.models(), 1, "the successor reached its model");
   assert.notEqual(journal(r.bare, r.clone.branch).recovery?.blocker, "quiescence_failed");
 }
