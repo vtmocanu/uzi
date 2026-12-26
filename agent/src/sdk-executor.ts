@@ -3025,7 +3025,8 @@ export class SdkExecutor implements Executor {
           // planning turn (a live turn, or its own ask_user park). Handle it IN PLACE via
           // runThroughSwitch: "released" → reclaim re-plans on the new token (surface switchReleased
           // and end), "gave_up" → restart the planning turn on the OLD token (re-run drivePlanningTurn,
-          // like the pause_failed turn restart).
+          // like the pause_failed turn restart), "applied" → the same restart on the NEW token. Exception
+          // (#5291): a guarded lane whose turn-end join failed raises its failure instead of restarting.
           // Issue #2083: the memo block is in planPrompt only on the plain issue/prompt/rework
           // path (the ci_fix and self_improve builders take none). Announced here, where the
           // prompt is actually sent, not when the runner fetched it.
@@ -5474,7 +5475,9 @@ export class SdkExecutor implements Executor {
    * does not immediately re-throw the next SDK turn — the same re-arm the pause_failed continue does)
    * and RE-RUNS `run`: a re-presented gate/question/follow-up wait, or a restarted planning turn, on
    * the OLD token. The server already cleared the switch stamp and the runner cleared the flight's
-   * preserve flags, so a later NORMAL completion cleans up as usual.
+   * preserve flags, so a later NORMAL completion cleans up as usual. Exception (#5291): on the
+   * `plan_turn` site, a give-up or applied switch over a guarded lane whose turn-end join failed
+   * raises that lane failure instead of re-running (a sticky cancel wins over it).
    *
    * With no attemptCredentialSwitch hook wired (stub/test executor) it re-throws the signal, so it
    * reaches the runner's outer catch byte-identically to the pre-fix behaviour.
@@ -5503,6 +5506,13 @@ export class SdkExecutor implements Executor {
           // PRD #1809 D4: a `disk` stop that landed during the switch attempt lost its trip to the
           // switch's; it parks now instead of re-running the wait.
           throwIfDiskStop(ctx);
+          // Issue #5291: a switch tripped a planning turn whose guarded-lane join then failed. The switch kept its
+          // first-wins carrier, so clearTrip above does not raise the lane failure. Restart no turn on a lane that
+          // refuses every command (the planning twin of the implement loop's stopIfLaneUnsettled, #5267).
+          if (options.site === "plan_turn" && state.laneSettlementFailure) {
+            if (ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
+            throw state.laneSettlementFailure;
+          }
           if (options.reopenPlanSummary) this.reopenPlanSummary(ctx);
           const guardedRun = (): Promise<T> => {
             this.throwIfTerminal(ctx);
