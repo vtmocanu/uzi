@@ -261,9 +261,12 @@ func Links(description string) []string {
 // replay nested the path once more (`prds/done/prds/done/prds/x.md`). Every
 // independent oldPath occurrence is still rewritten.
 //
-// KNOWN RESIDUAL, out of scope by design: only the tail is protected. A newPath
-// that also contains oldPath elsewhere (`prds/x.md/prds/x.md`) still exposes its
-// leading occurrence, which boundaryAligned accepts, so a replay can rewrite it.
+// The leading occurrence of a newPath that also starts with oldPath
+// (`prds/x.md/prds/x.md`) is kept the same way.
+//
+// KNOWN RESIDUAL, out of scope by design: an oldPath occurrence strictly inside
+// newPath (neither its start nor its tail, e.g. `a/prds/x.md/b/prds/x.md`) is still
+// exposed to a replay.
 func ReplacePath(description, oldPath, newPath string) (string, int) {
 	// Nothing to do, and a span already equal to newPath is not a change.
 	if oldPath == "" || oldPath == newPath {
@@ -287,6 +290,14 @@ func ReplacePath(description, oldPath, newPath string) (string, int) {
 		end := start + len(oldPath)
 		b.WriteString(description[i:start])
 		if boundaryAligned(description, start, end) {
+			if len(newPath) > len(oldPath) && strings.HasPrefix(description[start:], newPath) &&
+				boundaryAligned(description, start, start+len(newPath)) {
+				// Already the leading part of an aligned newPath (a declared path that starts with
+				// the linked one, e.g. prds/x.md/prds/x.md): keep it byte-identical.
+				b.WriteString(oldPath)
+				i = end
+				continue
+			}
 			if p > 0 && start >= p && description[start-p:end] == newPath &&
 				boundaryAligned(description, start-p, end) {
 				// Already the tail of an aligned newPath: keep it byte-identical.
