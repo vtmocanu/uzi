@@ -15,7 +15,7 @@
 //     NAME="cdr-probe-${T##*/}"
 //     CID="$T/cid"
 //     rc=0
-//     timeout -k 30 1500 docker run --rm --init --name "$NAME" --cidfile "$CID" --network none \
+//     timeout -k 30 2200 docker run --rm --init --name "$NAME" --cidfile "$CID" --network none \
 //       --user "$(id -u):$(id -g)" -v "${W}:${W}:ro" -v "$T/work:$T/work" -e TMPDIR="$T/work" -w "$W/agent" \
 //       node@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 \
 //       node test/claude-checker-init.probe.ts [--compare-settings-delivery] "$W/agent/node_modules/@anthropic-ai/claude-agent-sdk-linux-x64-musl/claude" <cli ver> <sdk ver> || rc=$?
@@ -27,9 +27,9 @@
 // Keep the same Docker daemon for the entire run and any cleanup retry. Without a valid recorded ID,
 // cleanup retains "$T". Manually confirm the container is gone on the original daemon before removing "$T".
 //
-// Without the flag it runs the original matrix: for each checker schema variant (none, plan, code, grade) three legs against
-// checkerSurface(): the unchanged production options must be accepted, and removing ONE builtin denial (plugin-authoring or verbs,
-// the two a CLI loads by default) must be refused with exactly that builtin loaded. With --compare-settings-delivery each cell
+// Without the flag it runs five legs per checker schema variant (none, plan, code, grade) against checkerSurface().
+// The production options must be accepted. Each control removes one of the four builtin denials and must be refused
+// with exactly that builtin loaded. With --compare-settings-delivery each cell
 // instead runs twice, settingsDelivery "argv" and "initialize", and the two effective init surfaces must be identical.
 //
 // Only a last stdout line `{"probe":"ok",...}` (or `{"probe":"compare-ok",...}`) together with exit code 0 is a pass. Every other
@@ -45,7 +45,7 @@ import path from "node:path";
 
 const COMPARE_FLAG = "--compare-settings-delivery";
 export const SCHEMA_NAMES = ["none", "plan", "code", "grade"] as const;
-export const CONTROLS = ["production", "plugin-authoring", "verbs"] as const;
+export const CONTROLS = ["production", "plugin-authoring", "verbs", "flag-gate", "flag"] as const;
 export type SchemaName = typeof SCHEMA_NAMES[number];
 export type Control = typeof CONTROLS[number];
 export type Mode = "argv" | "initialize";
@@ -56,6 +56,8 @@ export const REMOVED_BUILTIN: Readonly<Record<Control, string | undefined>> = {
   production: undefined,
   "plugin-authoring": "cc-plugin-plugin-authoring@builtin",
   verbs: "cc-plugin-verbs@builtin",
+  "flag-gate": "cc-plugin-flag-gate@builtin",
+  flag: "cc-plugin-flag@builtin",
 };
 
 /** THE matrix, in run order. Shortening it shortens the driver's work and the expected sequence together. */
@@ -199,7 +201,7 @@ export function parseProbeArgs(args: readonly string[]): ProbeArgs | undefined {
 export interface SuperviseOptions extends ProbeArgs {
   /** Test seam: the driver to launch (default: claude-checker-init-driver.ts beside this file). */
   driverPath?: string;
-  /** Test seam: the overall deadline in ms (default 630000 original, 1230000 compare). */
+  /** Test seam: override the overall deadline in ms. */
   deadlineMs?: number;
   /** Test seam: told the driver's pid (also its process group id) right after launch. */
   onSpawn?: (pid: number) => void;
@@ -231,7 +233,9 @@ export function supervise(opts: SuperviseOptions): Promise<SuperviseResult> {
   const versions: Versions = { cliVersion: opts.cliVersion, sdkVersion: opts.sdkVersion };
   const expected = expectedSequence(opts.mode, versions);
   const driverPath = opts.driverPath ?? path.join(import.meta.dirname, "claude-checker-init-driver.ts");
-  const deadlineMs = opts.deadlineMs ?? (opts.mode === "compare" ? 1_230_000 : 630_000);
+  // Budget 45 seconds for startup and 5 for cleanup per arm, plus 30 for the driver.
+  const arms = MATRIX.length * (opts.mode === "compare" ? 2 : 1);
+  const deadlineMs = opts.deadlineMs ?? 30_000 + arms * 50_000;
   const originalArgs = [...(opts.mode === "compare" ? [COMPARE_FLAG] : []), opts.cli, opts.cliVersion, opts.sdkVersion];
   const validated: string[] = [];
   // The driver's files, its HOME and every CLI home live under TMPDIR, so a missing or relative one is refused here, before

@@ -126,6 +126,14 @@ describe("runReadOnlyModelPass — isolation-shape characterization pin", () => 
     assert.equal(options.permissionMode, "bypassPermissions");
     assert.equal(options.allowDangerouslySkipPermissions, true);
     assert.equal(options.includePartialMessages, false);
+    assert.deepEqual((options.settings as { enabledPlugins: Record<string, boolean> }).enabledPlugins, {
+      "agents-md@builtin": false,
+      "cc-plugin-plugin-authoring@builtin": false,
+      "cc-plugin-verbs@builtin": false,
+      "cc-plugin-flag-gate@builtin": false,
+      "cc-plugin-flag@builtin": false,
+      "cc-plugin-privacy@builtin": false,
+    });
 
     const hook = options.hooks?.PreToolUse?.[0]?.hooks?.[0];
     assert.equal(typeof hook, "function", "a PreToolUse hook function is installed");

@@ -53,16 +53,21 @@ it("waits for ESRCH if a dying group briefly reports EPERM", async (t) => {
 });
 
 describe("the expected sequence", () => {
-  it("is the matrix in order, schemas none, plan, code, grade by controls production, plugin-authoring, verbs", () => {
-    assert.deepEqual([...SCHEMA_NAMES], ["none", "plan", "code", "grade"]);
-    assert.deepEqual([...CONTROLS], ["production", "plugin-authoring", "verbs"]);
-    assert.deepEqual(REMOVED_BUILTIN, { production: undefined, "plugin-authoring": "cc-plugin-plugin-authoring@builtin", verbs: "cc-plugin-verbs@builtin" });
-    // The complete ordered matrix, written out independently of how MATRIX is built.
-    assert.deepEqual(MATRIX, ["none", "plan", "code", "grade"].flatMap((schema) =>
-      [{ schema, control: "production" }, { schema, control: "plugin-authoring" }, { schema, control: "verbs" }]));
-    assert.equal(MATRIX.length, 12);
-    assert.deepEqual(expectedSequence("original", VERSIONS).at(-1), { probe: "ok", legs: 12, cliVersion: VERSIONS.cliVersion, sdkPackageVersion: VERSIONS.sdkVersion });
-    assert.deepEqual(expectedSequence("compare", VERSIONS).at(-1), { probe: "compare-ok", arms: 24, pairs: 12, cliVersion: VERSIONS.cliVersion, sdkPackageVersion: VERSIONS.sdkVersion });
+  it("covers every checker schema with production settings and each single-plugin control in order", () => {
+    const schemas = ["none", "plan", "code", "grade"];
+    const controls = ["production", "plugin-authoring", "verbs", "flag-gate", "flag"];
+    assert.deepEqual([...SCHEMA_NAMES], schemas);
+    assert.deepEqual([...CONTROLS], controls);
+    assert.deepEqual(REMOVED_BUILTIN, {
+      production: undefined,
+      "plugin-authoring": "cc-plugin-plugin-authoring@builtin",
+      verbs: "cc-plugin-verbs@builtin",
+      "flag-gate": "cc-plugin-flag-gate@builtin",
+      flag: "cc-plugin-flag@builtin",
+    });
+    assert.deepEqual(MATRIX, schemas.flatMap((schema) => controls.map((control) => ({ schema, control }))));
+    assert.deepEqual(expectedSequence("original", VERSIONS).at(-1), { probe: "ok", legs: 20, cliVersion: VERSIONS.cliVersion, sdkPackageVersion: VERSIONS.sdkVersion });
+    assert.deepEqual(expectedSequence("compare", VERSIONS).at(-1), { probe: "compare-ok", arms: 40, pairs: 20, cliVersion: VERSIONS.cliVersion, sdkPackageVersion: VERSIONS.sdkVersion });
   });
 
   it("derives every count from the matrix: legs plus a terminal, or two arms and a pair per cell plus a terminal", () => {
