@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Pins match deploy/chart/values.yaml and docker-compose.yml.
-readonly DIND_IMAGE='docker:29-dind@sha256:5efed980cba3fc126cf54e21a5a6ff8849d05b6e0623d6e7612f48e9cd6cd17e'
+readonly DIND_IMAGE='docker:29-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c'
 readonly FIXTURE_IMAGE='alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6'
 command -v timeout >/dev/null || { echo 'FAIL: timeout is required' >&2; exit 1; }
 command -v docker >/dev/null || { echo 'FAIL: docker is required' >&2; exit 1; }
