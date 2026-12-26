@@ -10758,7 +10758,7 @@ describe("SdkExecutor settings barrier on a phase switch (PRD #3252 m4)", () => 
   };
   const approve: PlanVerdict = { kind: "approve", selection: { status: "absent" } };
   const fast = { emptyTurnBackoffBaseMs: 0 };
-  const PLANNING_ID = "claude-opus-5-5";
+  const PLANNING_ID = "claude-opus-5-6";
 
   function barrierTurns(scripts: Script[], answer?: Parameters<typeof withAppliedSettings>[1]) {
     const base = fakeTurns(scripts);
@@ -10786,7 +10786,7 @@ describe("SdkExecutor settings barrier on a phase switch (PRD #3252 m4)", () => 
   it("an effort mismatch on the implement turn holds with cause effort_mismatch", async () => {
     const { queryFn } = barrierTurns(
       [[submitPlan("plan"), resultSuccess()], [signalDone(), resultSuccess()]],
-      () => ({ model: "claude-sonnet-5-5", effort: "high" }),
+      () => ({ model: "claude-sonnet-5-6", effort: "high" }),
     );
     const { ctx } = makeCtx({ agents: [lead, coder], config: PHASE_CONFIG }, approve);
     const result = await new SdkExecutor(nullLogger(), homeDir, { queryFn, ...fast }).run(ctx);
@@ -10819,7 +10819,7 @@ describe("SdkExecutor settings barrier on a phase switch (PRD #3252 m4)", () => 
   it("a plan turn that resumes a session on the kept implementation model throws instead of planning", async () => {
     const { queryFn, turns } = barrierTurns(
       [[submitPlan("plan"), resultSuccess()]],
-      () => ({ model: "claude-sonnet-5-5", effort: "medium" }),
+      () => ({ model: "claude-sonnet-5-6", effort: "medium" }),
     );
     const { ctx } = makeCtx({ agents: [lead, coder], config: PHASE_CONFIG, sessionId: "sess-1" }, approve);
     const err = await new SdkExecutor(nullLogger(), homeDir, { queryFn, ...fast }).run(ctx).then(() => undefined, (e: unknown) => e);
@@ -10847,7 +10847,7 @@ describe("SdkExecutor settings barrier on a phase switch (PRD #3252 m4)", () => 
     assert.equal(ok.turns[0]!.options.model, "opus", "the revise turn resumed the session with the planning pair");
     // A barrier that cannot prove the planning pair holds the run before the turn and before any settle.
     const heldSettled: Array<number | undefined> = [];
-    const bad = barrierTurns([[submitPlan("revised"), resultSuccess()]], () => ({ model: "claude-sonnet-5-5", effort: "medium" }));
+    const bad = barrierTurns([[submitPlan("revised"), resultSuccess()]], () => ({ model: "claude-sonnet-5-6", effort: "medium" }));
     const err = await new SdkExecutor(nullLogger(), homeDir, { queryFn: bad.queryFn, ...fast })
       .run(makeCtx(resumedGate(heldSettled)).ctx).then(() => undefined, (e: unknown) => e);
     assert.ok(err instanceof PhaseSwitchUnverifiedError, `got ${String(err)}`);

@@ -17,7 +17,7 @@ import { countsFor, fullLines } from "./fixtures/checker-init-supervisor/sequenc
 
 const AGENT_DIR = path.resolve(import.meta.dirname, "..");
 const FIXTURE = path.join(import.meta.dirname, "fixtures", "checker-init-supervisor", "driver.ts");
-const VERSIONS = { cliVersion: "2.1.346", sdkVersion: "0.3.346" };
+const VERSIONS = { cliVersion: "2.1.358", sdkVersion: "0.3.358" };
 const MODES: RunMode[] = ["original", "compare"];
 let unique = 0;
 
@@ -78,17 +78,17 @@ describe("the expected sequence", () => {
 
 describe("parseProbeArgs", () => {
   it("accepts the original and the compare form", () => {
-    assert.deepEqual(parseProbeArgs(["/abs/claude", "2.1.346", "0.3.346"]), { mode: "original", cli: "/abs/claude", cliVersion: "2.1.346", sdkVersion: "0.3.346" });
-    assert.equal(parseProbeArgs(["--compare-settings-delivery", "/abs/claude", "2.1.346", "0.3.346"])?.mode, "compare");
+    assert.deepEqual(parseProbeArgs(["/abs/claude", "2.1.358", "0.3.358"]), { mode: "original", cli: "/abs/claude", cliVersion: "2.1.358", sdkVersion: "0.3.358" });
+    assert.equal(parseProbeArgs(["--compare-settings-delivery", "/abs/claude", "2.1.358", "0.3.358"])?.mode, "compare");
   });
 
   it("refuses everything else", () => {
     const bad: string[][] = [
-      [], ["/abs/claude", "2.1.346"], ["/abs/claude", "2.1.346", "0.3.346", "extra"], ["relative/claude", "2.1.346", "0.3.346"],
-      ["/abs/claude", "2.1", "0.3.346"], ["/abs/claude", "2.1.346", "v0.3.346"], ["/abs/claude", "2.1.346", "0.3.346-rc.1"],
-      ["--bogus", "/abs/claude", "2.1.346", "0.3.346"], ["--compare-settings-delivery=1", "/abs/claude", "2.1.346", "0.3.346"],
-      ["--compare-settings-delivery", "--compare-settings-delivery", "/abs/claude", "2.1.346", "0.3.346"],
-      ["--compare-settings-delivery", "--bogus", "/abs/claude", "2.1.346", "0.3.346"],
+      [], ["/abs/claude", "2.1.358"], ["/abs/claude", "2.1.358", "0.3.358", "extra"], ["relative/claude", "2.1.358", "0.3.358"],
+      ["/abs/claude", "2.1", "0.3.358"], ["/abs/claude", "2.1.358", "v0.3.358"], ["/abs/claude", "2.1.358", "0.3.358-rc.1"],
+      ["--bogus", "/abs/claude", "2.1.358", "0.3.358"], ["--compare-settings-delivery=1", "/abs/claude", "2.1.358", "0.3.358"],
+      ["--compare-settings-delivery", "--compare-settings-delivery", "/abs/claude", "2.1.358", "0.3.358"],
+      ["--compare-settings-delivery", "--bogus", "/abs/claude", "2.1.358", "0.3.358"],
     ];
     for (const args of bad) assert.equal(parseProbeArgs(args), undefined, args.join(" "));
   });

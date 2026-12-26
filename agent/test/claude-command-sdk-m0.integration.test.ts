@@ -520,8 +520,8 @@ describe("M0 real-CLI proof: Bash routes to the guarded sentinel (issue #2471)",
     result("1-cli", { sdkInit: lead.initVersion });
     // A bump of either pin invalidates this proof: re-run M0 for the new SDK before changing the pins.
     const sdkPkg = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "..", "node_modules", "@anthropic-ai", "claude-agent-sdk", "package.json"), "utf8")) as { version: string };
-    assert.equal(sdkPkg.version, "0.3.346", "installed SDK package version changed: re-run M0 for the new SDK");
-    assert.equal(lead.initVersion, "2.1.346", "bundled CLI version changed: re-run M0 for the new SDK");
+    assert.equal(sdkPkg.version, "0.3.358", "installed SDK package version changed: re-run M0 for the new SDK");
+    assert.equal(lead.initVersion, "2.1.358", "bundled CLI version changed: re-run M0 for the new SDK");
     for (const r of [lead, inherit, explicit]) {
       assert.ok(Array.isArray(r.initPlugins), `${r.name}: init plugin metadata is present`);
       assert.ok(!r.initPlugins.some((p: { name?: string; source?: string }) =>
@@ -671,7 +671,11 @@ describe("M0 real-CLI proof: Bash routes to the guarded sentinel (issue #2471)",
     const followUps = r.observed.filter((o) => o.step >= 1);
     assert.ok(followUps.length >= 1, `no follow-up request was observed${diag(r)}`);
     assert.match(followUps[0]!.lastResult, /interrupted before a result was received/, `first follow-up carried a non-interruption result${diag(r)}`);
-    for (const f of followUps.slice(1)) assert.match(f.lastResult, /doesn't want to take this action/, `a later follow-up carried a non-rejection result${diag(r)}`);
+    for (const f of followUps.slice(1)) {
+      // SDK 0.3.353+ labels this as an unavailable callback.
+      assert.match(f.lastResult, /PreToolUse hook could not check this call\. The tool call was not executed/,
+        `a later follow-up lacked the hook-unavailable refusal${diag(r)}`);
+    }
     for (const f of followUps) assert.ok(!f.lastResult.includes("SENTINEL-OK"), `a follow-up carried a real handler result${diag(r)}`);
   });
 
