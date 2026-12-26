@@ -209,7 +209,16 @@ test("Claude phase characterization: canonical ids and omitted-effort defaults m
   }
   for (const [id, effort] of Object.entries(CLAUDE_OMITTED_EFFORT)) {
     const alias = Object.entries(CLAUDE_CANONICAL_MODELS).find(([, v]) => v === id)?.[0];
-    assert.ok(alias, `omitted-effort entry ${id} belongs to a characterized model`);
-    assert.equal(observed[alias!]?.omittedEffort, effort, `${id}: omitted-effort entry equals the observed applied effort`);
+    if (alias) {
+      assert.equal(observed[alias]?.omittedEffort, effort, `${id}: omitted-effort entry equals the observed applied effort`);
+      continue;
+    }
+    const pinned = await characterize(id, undefined, seed.session);
+    const applied = (pinned.settings as { applied?: { model?: unknown; effort?: unknown } } | undefined)?.applied;
+    assert.equal(pinned.failure, undefined);
+    assert.equal(pinned.arrivalsWhileWithheld, 0, `${id}: no provider request while the prompt is withheld`);
+    assert.deepEqual(applied && { model: applied.model, effort: applied.effort }, { model: id, effort });
+    assert.equal(pinned.wireModel, id);
+    assert.equal(pinned.wireEffort, effort);
   }
 });

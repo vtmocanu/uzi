@@ -4,7 +4,7 @@
 // reading proves billed money.
 //
 // Provenance. Every rate below was transcribed from Anthropic's official pricing page, fetched
-// during the run that introduced this package (see AnthropicPriceSourceURL and
+// at the dates recorded for this table (see AnthropicPriceSourceURL and
 // AnthropicPriceFetchedAt), never from memory. A model id is priced only when a fetched page
 // confirmed it (the models overview, or the fast-mode page for the two ids that page names); the
 // pricing page lists more models than appear here, and those stay unpriced on purpose. Matching
@@ -25,7 +25,7 @@ import (
 
 // AnthropicPriceTableVersion identifies this table. It changes whenever a rate, a model row or a
 // pricing rule changes, so a stored-nothing estimate can say which table produced it.
-const AnthropicPriceTableVersion = "anthropic-standard-2026-11-23"
+const AnthropicPriceTableVersion = "anthropic-standard-2026-12-26"
 
 // AnthropicPriceSourceURL is the official pricing page the rates were transcribed from.
 const AnthropicPriceSourceURL = "https://platform.claude.com/docs/en/about-claude/pricing"
@@ -36,8 +36,8 @@ const AnthropicPriceSourceURL = "https://platform.claude.com/docs/en/about-claud
 // (https://platform.claude.com/docs/en/build-with-claude/fast-mode) for claude-opus-5 and
 // claude-opus-4-8, and the per-model overview pages
 // (https://platform.claude.com/docs/en/models/<model>/overview) for fable-5-2, fable-5-1 and
-// haiku-4-5. The 2026-11-23 check (#4625) found every pre-existing row unchanged.
-const AnthropicPriceFetchedAt = "2026-11-23"
+// haiku-4-5. The 2026-12-26 check added Opus and Sonnet 5.6 and found the existing rates unchanged.
+const AnthropicPriceFetchedAt = "2026-12-26"
 
 // Standard-pricing markers a usage record must carry (or omit) to be priced from this table.
 const (
@@ -62,9 +62,11 @@ type rates struct {
 //
 //	Claude Fable 5.2    8   / 10     / 16   / 0.20 / 40
 //	Claude Fable 5.1   10   / 12.50  / 20   / 0.25 / 50
+//	Claude Opus 5.6     4   /  5     /  8   / 0.20 / 20
 //	Claude Opus 5.5     4   /  5     /  8   / 0.20 / 20
 //	Claude Opus 5       5   /  6.25  / 10   / 0.50 / 25
 //	Claude Opus 4.8     5   /  6.25  / 10   / 0.50 / 25
+//	Claude Sonnet 5.6   2   /  2.50  /  4   / 0.10 / 10
 //	Claude Sonnet 5.5   2   /  2.50  /  4   / 0.10 / 10
 //	Claude Haiku 5.5    0.10 / 0.125 / 0.20 / 0.01 / 0.50  (prompts up to 100,000 tokens)
 //	Claude Haiku 4.5    1   /  1.25  /  2   / 0.10 /  5
@@ -80,9 +82,11 @@ type rates struct {
 var table = map[string]rates{
 	"claude-fable-5-2":          {input: 8000, cacheRead: 200, cacheWrite5m: 10000, cacheWrite1h: 16000, output: 40000},
 	"claude-fable-5-1":          {input: 10000, cacheRead: 250, cacheWrite5m: 12500, cacheWrite1h: 20000, output: 50000},
+	"claude-opus-5-6":           {input: 4000, cacheRead: 200, cacheWrite5m: 5000, cacheWrite1h: 8000, output: 20000},
 	"claude-opus-5-5":           {input: 4000, cacheRead: 200, cacheWrite5m: 5000, cacheWrite1h: 8000, output: 20000},
 	"claude-opus-5":             {input: 5000, cacheRead: 500, cacheWrite5m: 6250, cacheWrite1h: 10000, output: 25000},
 	"claude-opus-4-8":           {input: 5000, cacheRead: 500, cacheWrite5m: 6250, cacheWrite1h: 10000, output: 25000},
+	"claude-sonnet-5-6":         {input: 2000, cacheRead: 100, cacheWrite5m: 2500, cacheWrite1h: 4000, output: 10000},
 	"claude-sonnet-5-5":         {input: 2000, cacheRead: 100, cacheWrite5m: 2500, cacheWrite1h: 4000, output: 10000},
 	"claude-haiku-5-5":          {input: 100, cacheRead: 10, cacheWrite5m: 125, cacheWrite1h: 200, output: 500, basePromptLimit: 100_000},
 	"claude-haiku-4-5-20251001": {input: 1000, cacheRead: 100, cacheWrite5m: 1250, cacheWrite1h: 2000, output: 5000, predatesInferenceGeo: true},

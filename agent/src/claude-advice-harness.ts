@@ -244,7 +244,7 @@ export class ClaudeAdviceHarness implements AdviceHarness {
       // Issue #1563: deliver the prompt as written. The CLI otherwise expands `@path`
       // mentions and dispatches a leading slash command before any PreToolUse hook runs.
       verbatimPrompts: true,
-      settings: claudeSdkSettings(),
+      settings: claudeSdkSettings({}, true),
       settingsDelivery: "argv",
       systemPrompt: request.systemPrompt,
       ...(request.label === "eval_grade" ? { tools: [] } : {}),

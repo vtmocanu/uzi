@@ -11,7 +11,7 @@ import type { ArmSuccess, RunArmDeps } from "./claude-settings-delivery-compare.
 const SETTINGS_JSON = JSON.stringify({ enabledPlugins: { "cc-plugin-verbs@builtin": false } });
 const ARGV_ARGS = ["--output-format", "stream-json", "--settings", SETTINGS_JSON, "--await-initialize"];
 const INIT_ARGS = ["--output-format", "stream-json", "--initialize-fields=settings,hooks", "--await-initialize"];
-const CLI = "2.1.346";
+const CLI = "2.1.358";
 const VERBS = "cc-plugin-verbs@builtin";
 
 describe("classifySettingsTransport", () => {

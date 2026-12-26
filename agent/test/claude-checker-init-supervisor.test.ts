@@ -17,7 +17,7 @@ import { countsFor, fullLines } from "./fixtures/checker-init-supervisor/sequenc
 
 const AGENT_DIR = path.resolve(import.meta.dirname, "..");
 const FIXTURE = path.join(import.meta.dirname, "fixtures", "checker-init-supervisor", "driver.ts");
-const VERSIONS = { cliVersion: "2.1.346", sdkVersion: "0.3.346" };
+const VERSIONS = { cliVersion: "2.1.358", sdkVersion: "0.3.358" };
 const MODES: RunMode[] = ["original", "compare"];
 let unique = 0;
 
@@ -53,16 +53,21 @@ it("waits for ESRCH if a dying group briefly reports EPERM", async (t) => {
 });
 
 describe("the expected sequence", () => {
-  it("is the matrix in order, schemas none, plan, code, grade by controls production, plugin-authoring, verbs", () => {
-    assert.deepEqual([...SCHEMA_NAMES], ["none", "plan", "code", "grade"]);
-    assert.deepEqual([...CONTROLS], ["production", "plugin-authoring", "verbs"]);
-    assert.deepEqual(REMOVED_BUILTIN, { production: undefined, "plugin-authoring": "cc-plugin-plugin-authoring@builtin", verbs: "cc-plugin-verbs@builtin" });
-    // The complete ordered matrix, written out independently of how MATRIX is built.
-    assert.deepEqual(MATRIX, ["none", "plan", "code", "grade"].flatMap((schema) =>
-      [{ schema, control: "production" }, { schema, control: "plugin-authoring" }, { schema, control: "verbs" }]));
-    assert.equal(MATRIX.length, 12);
-    assert.deepEqual(expectedSequence("original", VERSIONS).at(-1), { probe: "ok", legs: 12, cliVersion: VERSIONS.cliVersion, sdkPackageVersion: VERSIONS.sdkVersion });
-    assert.deepEqual(expectedSequence("compare", VERSIONS).at(-1), { probe: "compare-ok", arms: 24, pairs: 12, cliVersion: VERSIONS.cliVersion, sdkPackageVersion: VERSIONS.sdkVersion });
+  it("covers every checker schema with production settings and each single-plugin control in order", () => {
+    const schemas = ["none", "plan", "code", "grade"];
+    const controls = ["production", "plugin-authoring", "verbs", "flag-gate", "flag"];
+    assert.deepEqual([...SCHEMA_NAMES], schemas);
+    assert.deepEqual([...CONTROLS], controls);
+    assert.deepEqual(REMOVED_BUILTIN, {
+      production: undefined,
+      "plugin-authoring": "cc-plugin-plugin-authoring@builtin",
+      verbs: "cc-plugin-verbs@builtin",
+      "flag-gate": "cc-plugin-flag-gate@builtin",
+      flag: "cc-plugin-flag@builtin",
+    });
+    assert.deepEqual(MATRIX, schemas.flatMap((schema) => controls.map((control) => ({ schema, control }))));
+    assert.deepEqual(expectedSequence("original", VERSIONS).at(-1), { probe: "ok", legs: 20, cliVersion: VERSIONS.cliVersion, sdkPackageVersion: VERSIONS.sdkVersion });
+    assert.deepEqual(expectedSequence("compare", VERSIONS).at(-1), { probe: "compare-ok", arms: 40, pairs: 20, cliVersion: VERSIONS.cliVersion, sdkPackageVersion: VERSIONS.sdkVersion });
   });
 
   it("derives every count from the matrix: legs plus a terminal, or two arms and a pair per cell plus a terminal", () => {
@@ -78,17 +83,17 @@ describe("the expected sequence", () => {
 
 describe("parseProbeArgs", () => {
   it("accepts the original and the compare form", () => {
-    assert.deepEqual(parseProbeArgs(["/abs/claude", "2.1.346", "0.3.346"]), { mode: "original", cli: "/abs/claude", cliVersion: "2.1.346", sdkVersion: "0.3.346" });
-    assert.equal(parseProbeArgs(["--compare-settings-delivery", "/abs/claude", "2.1.346", "0.3.346"])?.mode, "compare");
+    assert.deepEqual(parseProbeArgs(["/abs/claude", "2.1.358", "0.3.358"]), { mode: "original", cli: "/abs/claude", cliVersion: "2.1.358", sdkVersion: "0.3.358" });
+    assert.equal(parseProbeArgs(["--compare-settings-delivery", "/abs/claude", "2.1.358", "0.3.358"])?.mode, "compare");
   });
 
   it("refuses everything else", () => {
     const bad: string[][] = [
-      [], ["/abs/claude", "2.1.346"], ["/abs/claude", "2.1.346", "0.3.346", "extra"], ["relative/claude", "2.1.346", "0.3.346"],
-      ["/abs/claude", "2.1", "0.3.346"], ["/abs/claude", "2.1.346", "v0.3.346"], ["/abs/claude", "2.1.346", "0.3.346-rc.1"],
-      ["--bogus", "/abs/claude", "2.1.346", "0.3.346"], ["--compare-settings-delivery=1", "/abs/claude", "2.1.346", "0.3.346"],
-      ["--compare-settings-delivery", "--compare-settings-delivery", "/abs/claude", "2.1.346", "0.3.346"],
-      ["--compare-settings-delivery", "--bogus", "/abs/claude", "2.1.346", "0.3.346"],
+      [], ["/abs/claude", "2.1.358"], ["/abs/claude", "2.1.358", "0.3.358", "extra"], ["relative/claude", "2.1.358", "0.3.358"],
+      ["/abs/claude", "2.1", "0.3.358"], ["/abs/claude", "2.1.358", "v0.3.358"], ["/abs/claude", "2.1.358", "0.3.358-rc.1"],
+      ["--bogus", "/abs/claude", "2.1.358", "0.3.358"], ["--compare-settings-delivery=1", "/abs/claude", "2.1.358", "0.3.358"],
+      ["--compare-settings-delivery", "--compare-settings-delivery", "/abs/claude", "2.1.358", "0.3.358"],
+      ["--compare-settings-delivery", "--bogus", "/abs/claude", "2.1.358", "0.3.358"],
     ];
     for (const args of bad) assert.equal(parseProbeArgs(args), undefined, args.join(" "));
   });

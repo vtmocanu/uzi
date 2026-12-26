@@ -13,7 +13,7 @@ import { nullLogger } from "./helpers.js";
 const surface = { tools: ["Read", "Grep", "Glob"], mcpServers: [], plugins: [], skills: [] };
 const common = { cwd: "/checkout", log: nullLogger(), secretPaths: ["/worker-secret"], gate: { passed: false } };
 
-it("every isolated lane disables the SDK builtin plugin-authoring and verbs plugins", () => {
+it("every isolated checker, research and lane-job builder disables the unexpected SDK builtins", () => {
   const options: SdkOptions[] = [
     ...["plan", "code"].map(stage => buildClaudeCrossCheckOptions({ ...common, homeDir: "/home", oauthToken: "fixture-token", brief: stage })),
     // The vendor plan check, code check and single-mode grade each build with their own schema.
@@ -28,9 +28,14 @@ it("every isolated lane disables the SDK builtin plugin-authoring and verbs plug
   ];
   assert.equal(options.length, 8, "checker x5, research, job without and with product skills");
   for (const o of options) {
-    assert.equal((o.settings as { enabledPlugins: Record<string, boolean> }).enabledPlugins["cc-plugin-plugin-authoring@builtin"], false);
-    // CLI 2.1.337 (SDK 0.3.337) loads cc-plugin-verbs by default; left on, every isolated init is refused.
-    assert.equal((o.settings as { enabledPlugins: Record<string, boolean> }).enabledPlugins["cc-plugin-verbs@builtin"], false);
+    assert.deepEqual((o.settings as { enabledPlugins: Record<string, boolean> }).enabledPlugins, {
+      "agents-md@builtin": false,
+      "cc-plugin-plugin-authoring@builtin": false,
+      "cc-plugin-verbs@builtin": false,
+      "cc-plugin-flag-gate@builtin": false,
+      "cc-plugin-flag@builtin": false,
+      "cc-plugin-privacy@builtin": false,
+    });
     assert.equal(o.settingsDelivery, "argv", "#5231: every isolated builder pins settings delivery to argv");
     assert.deepEqual(o.settingSources, []);
   }
@@ -67,4 +72,24 @@ it("the recorded CLI 2.1.337 init frames: refused with the verbs builtin loaded,
   assert.equal(checkIsolatedInit(fixtures.after, surface), undefined);
   // The verbs builtin brings no skill or agent of its own: without it the frame is the accepted surface.
   assert.equal(checkIsolatedInit({ ...fixtures.before, plugins: [] }, surface), undefined);
+});
+
+// Offline CLI 2.1.358 capture of the production checker, with and without the two new denials.
+it("the recorded CLI 2.1.358 init accepts the checker setup after both flag builtins are disabled", () => {
+  const fixtures = JSON.parse(fs.readFileSync(new URL("./fixtures/claude-checker-init-2.1.358.json", import.meta.url), "utf8")) as {
+    before: { claude_code_version: string; plugins: Array<{ name: string; path: string; source: string }> };
+    after: { claude_code_version: string; plugins: unknown[] };
+  };
+  assert.equal(fixtures.before.claude_code_version, "2.1.358");
+  assert.equal(fixtures.after.claude_code_version, "2.1.358");
+  assert.deepEqual(fixtures.before.plugins, [
+    { name: "cc-plugin-flag-gate", path: "builtin", source: "cc-plugin-flag-gate@builtin" },
+    { name: "cc-plugin-flag", path: "builtin", source: "cc-plugin-flag@builtin" },
+  ]);
+  assert.equal(checkIsolatedInit(fixtures.before, surface), "a plugin is loaded");
+  for (const plugin of fixtures.before.plugins) {
+    assert.equal(checkIsolatedInit({ ...fixtures.after, plugins: [plugin] }, surface), "a plugin is loaded");
+  }
+  assert.deepEqual(fixtures.after.plugins, []);
+  assert.equal(checkIsolatedInit(fixtures.after, surface), undefined);
 });
