@@ -4,7 +4,7 @@
 // evaluated once per process (it is the same module the preload loads), so this import neither
 // re-runs nor clobbers a view a test later installs explicitly.
 import { resetResidueQuarantineAfterEach } from "./setup/hermetic-proc.js";
-import { afterEach, beforeEach } from "node:test";
+import { afterEach, beforeEach, type TestContext } from "node:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,6 +14,7 @@ import { makeFixture, type Fixture } from "./fixture-repo.js";
 import { makeClaim, nullLogger, testGitCacheOptions } from "./helpers.js";
 import { WorkerClient } from "../src/client.js";
 import { GitCache, type GitCacheOptions } from "../src/git.js";
+import { MessageBatcher } from "../src/batcher.js";
 import { defaultGitleaksShim } from "./gitleaks-shim.js";
 import {
   type Executor,
@@ -574,4 +575,127 @@ export function secretRecordingLogger(): {
     child: () => self,
   };
   return { logger: self, added, removed };
+}
+
+// Issue #5275: drive a status message's network send by hand so a test can prove a runner flush JOINS it.
+// The batch timer's setTimeout is captured while scheduleFlush arms it, so the timer callback is fired at the
+// flush's entry (the status is still buffered) and its POST is the one the join must wait for, with no sleeps.
+function captureBatchTimers(t: TestContext): { batchers: Set<MessageBatcher>; fire: () => void } {
+  const captured: (() => void)[] = [];
+  const batchers = new Set<MessageBatcher>();
+  const original = (MessageBatcher.prototype as any).scheduleFlush as () => void;
+  t.mock.method(MessageBatcher.prototype as any, "scheduleFlush", function (this: unknown) {
+    const orig = globalThis.setTimeout;
+    globalThis.setTimeout = ((cb: () => void) => {
+      captured.push(cb);
+      return { unref() {} };
+    }) as unknown as typeof setTimeout;
+    batchers.add(this as unknown as MessageBatcher);
+    try { return original.call(this); } finally { globalThis.setTimeout = orig; }
+  });
+  return { batchers, fire: () => { for (const cb of captured.splice(0)) cb(); } };
+}
+
+export interface StatusSendHold {
+  /** Ordered markers: status-start, status-settled:ack|rejected, state-call. */
+  readonly order: string[];
+  /** Why the held POST was released: "joined" (a flushJoined waiter registered), "state-call", "watchdog" or "cleanup". */
+  readonly reason: "joined" | "state-call" | "watchdog" | "cleanup" | undefined;
+  /** True when the carrying POST started synchronously inside the fired batch-timer callback. */
+  readonly startedInTimer: boolean;
+  readonly statusSeq: number | undefined;
+  /** Whether the status seq was still buffered in a batcher when the state call began. */
+  readonly bufferedAtStateCall: boolean;
+  /** Call at entry of the state-call mock: records it and releases the held POST. */
+  stateCall(): void;
+  /** Call from the test's finally: releases the held POST and stops the watchdog and poll (idempotent). */
+  cleanup(): void;
+}
+
+/**
+ * Hold the first POST carrying a status message matching `match` open until either the runner's flush has
+ * JOINED it (a flushJoined waiter is registered for its seq) or the state call starts, whichever is first.
+ * The flush wrapper fires the captured batch timers when the flush starts with that status still buffered,
+ * so the timer owns the send. `failOnce` makes the held POST reject once released instead of delivering.
+ */
+export function holdStatusSend(t: TestContext, client: WorkerClient, opts: { match: RegExp; failOnce?: boolean }): StatusSendHold {
+  const carries = (m: { kind?: string; payload?: unknown }): boolean =>
+    m.kind === "status" && opts.match.test(String((m.payload as { text?: unknown } | undefined)?.text));
+  const timers = captureBatchTimers(t);
+  const state = {
+    order: [] as string[],
+    reason: undefined as StatusSendHold["reason"],
+    startedInTimer: false,
+    statusSeq: undefined as number | undefined,
+    bufferedAtStateCall: false,
+  };
+  let released = false;
+  let firing = false;
+  let fired = false;
+  let seen = false;
+  let poll: NodeJS.Immediate | undefined;
+  let open!: () => void;
+  const gate = new Promise<void>((resolve) => { open = resolve; });
+  const release = (reason: NonNullable<StatusSendHold["reason"]>): void => {
+    if (released) return;
+    released = true;
+    state.reason = reason;
+    clearTimeout(watchdog);
+    if (poll) clearImmediate(poll);
+    open();
+  };
+  const watchdog = setTimeout(() => release("watchdog"), 10_000);
+  watchdog.unref();
+  t.after(() => release("cleanup"));
+
+  const post = client.postMessages.bind(client);
+  t.mock.method(client, "postMessages", async (...args: Parameters<typeof post>) => {
+    const msg = args[1].find(carries);
+    if (msg === undefined || seen) return post(...args);
+    seen = true;
+    state.statusSeq = msg.seq;
+    if (firing) state.startedInTimer = true;
+    state.order.push("status-start");
+    await gate;
+    if (opts.failOnce) {
+      state.order.push("status-settled:rejected");
+      throw new Error("network down");
+    }
+    const result = await post(...args);
+    state.order.push("status-settled:ack");
+    return result;
+  });
+
+  const flush = (MessageBatcher.prototype as any).flush as (...a: unknown[]) => Promise<void>;
+  t.mock.method(MessageBatcher.prototype as any, "flush", async function (this: any, ...args: unknown[]) {
+    const holds = !fired && (this.buffer as { msg: { kind?: string; payload?: unknown } }[]).some((b) => carries(b.msg));
+    if (!holds) return flush.apply(this, args);
+    fired = true;
+    firing = true;
+    try { timers.fire(); } finally { firing = false; }
+    try {
+      return await flush.apply(this, args);
+    } finally {
+      // The flush has returned; a joining caller registers its waiter before the next macrotask.
+      const arm = (): void => {
+        poll = setImmediate(() => {
+          if (released) return;
+          const waiters = this.ackWaiters as Set<{ seq: number }>;
+          if ([...waiters].some((w) => w.seq === state.statusSeq)) release("joined");
+          else arm();
+        });
+      };
+      arm();
+    }
+  });
+
+  return Object.assign(state, {
+    stateCall(): void {
+      state.order.push("state-call");
+      state.bufferedAtStateCall = [...timers.batchers].some((b) =>
+        (b as unknown as { buffer: { msg: { seq: number } }[] }).buffer.some((x) => x.msg.seq === state.statusSeq));
+      release("state-call");
+    },
+    cleanup(): void { release("cleanup"); },
+  });
 }

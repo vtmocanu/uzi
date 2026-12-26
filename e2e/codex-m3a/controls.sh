@@ -47,10 +47,10 @@ note() { printf '  [note] %s\n' "$*"; }
 
 # Drop to the untrusted runner uid via the SAME setpriv argv the production launcher uses
 # (runner-uid.ts setprivRunnerArgs): reuid/regid runner, init-groups, clear inheritable +
-# ambient caps (the bounding-set clear is a documented best-effort no-op without SETPCAP).
+# ambient caps (no --bounding-set: without SETPCAP a newer setpriv exits on it).
 as_runner() {
   "$SETPRIV" --reuid runner --regid runner --init-groups \
-    --bounding-set -all --inh-caps -all --ambient-caps -all -- "$@"
+    --inh-caps -all --ambient-caps -all -- "$@"
 }
 
 # The kind=command root identity: the same setpriv flags as as_runner, targeting uid
@@ -59,7 +59,7 @@ as_runner() {
 # group-writable $DATA (as production's /data/runner is).
 as_command() {
   "$SETPRIV" --reuid "$CMD_UID" --regid "$CMD_UID" --init-groups \
-    --bounding-set -all --inh-caps -all --ambient-caps -all -- "$@"
+    --inh-caps -all --ambient-caps -all -- "$@"
 }
 
 # ---- launch-cli lifecycle helpers -------------------------------------------------------

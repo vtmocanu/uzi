@@ -409,6 +409,12 @@ describe("worker template Dockerfiles keep guardrail layers", () => {
       assert.match(text, /apk add[^\n]*\bdocker-cli\b/, `${name}/Dockerfile must apk add docker-cli`);
       assert.match(text, /apk add[^\n]*\bacl\b/, `${name}/Dockerfile must apk add acl (#4486)`);
       assert.ok(text.includes("test -x /usr/bin/getfacl"), `${name}/Dockerfile must assert /usr/bin/getfacl is executable (#4486)`);
+      // uuidgen (#5272): the changelog fragment guide names fragments with it; busybox has no applet.
+      assert.match(text, /apk add[^\n]*\buuidgen\b/, `${name}/Dockerfile must apk add uuidgen (#5272)`);
+      assert.ok(
+        text.includes("uuidgen --random | grep -E -q"),
+        `${name}/Dockerfile must assert uuidgen prints a lowercase v4 UUID at build time (#5272)`,
+      );
       // Alpine ships git-http-backend only in the git-daemon subpackage; the native
       // smart-HTTP recovery-restore and forge-fake tests need it on the worker.
       assert.match(text, /apk add[^\n]*\bgit-daemon\b/, `${name}/Dockerfile must apk add git-daemon (git-http-backend)`);

@@ -10,7 +10,7 @@ import type { PhaseSwitchHoldOutcome } from "../src/protocol.js";
 import { PHASE_SWITCH_HOLD_REASON } from "../src/protocol.js";
 import { providerKeyForms } from "../src/redact.js";
 import { nullLogger } from "./helpers.js";
-import { api, client, fakeGitlab, gitlabClaim, installHarness, runnerWith, worktreeDirFor } from "./runner-harness.js";
+import { api, client, fakeGitlab, gitlabClaim, holdStatusSend, installHarness, runnerWith, worktreeDirFor, type StatusSendHold } from "./runner-harness.js";
 
 installHarness();
 
@@ -48,6 +48,8 @@ interface HoldOptions {
   noDeadline?: boolean;
   /** Extra claim fields (for example a provider-bound `secrets`). */
   claimOver?: Record<string, unknown>;
+  /** Issue #5275: a held status send; its stateCall() runs at entry of every hold request. */
+  statusHold?: StatusSendHold;
 }
 
 const IMPLEMENT_HELD = {
@@ -82,6 +84,7 @@ async function runHold(opts: HoldOptions) {
     runId: string, args: { head?: string; claimGeneration: number; phase: "plan" | "implement" },
   ) => {
     order.push("post");
+    opts.statusHold?.stateCall();
     posts.push({
       phase: args.phase, generation: args.claimGeneration, ...(args.head !== undefined ? { head: args.head } : {}),
       sawStatus: api.messages(runId).some((m) => PAUSED_TEXT.test(String((m.payload as { text?: unknown } | undefined)?.text ?? ""))),
@@ -131,6 +134,26 @@ describe("phase-switch hold (issue #3252 m4)", () => {
     assert.ok(!r.states.includes("completed"), "nothing was published");
     assert.equal(r.cloneKept, true, "the clone is preserved");
   });
+
+  // Issue #5275: the Paused line rides the batch timer's send; the hold request must wait for that send (its
+  // acknowledgment, or its first failure) instead of racing it.
+  for (const failOnce of [false, true]) {
+    it(`the Paused status send is joined before the hold request (${failOnce ? "send fails" : "acknowledged"}) (#5275)`, async (t) => {
+      const statusHold = holdStatusSend(t, client, { match: PAUSED_TEXT, failOnce });
+      let r: Awaited<ReturnType<typeof runHold>>;
+      try {
+        r = await runHold({ iid: 52750 + Number(failOnce), post: [held], statusHold });
+      } finally {
+        statusHold.cleanup();
+      }
+      assert.equal(statusHold.startedInTimer, true, "the status send was started by the fired batch-timer callback");
+      assert.equal(r.posts.length, 1, "the hold request was still dispatched");
+      const settled = statusHold.order.indexOf(failOnce ? "status-settled:rejected" : "status-settled:ack");
+      assert.ok(settled >= 0 && settled < statusHold.order.indexOf("state-call"), `the status send settled before the hold request: ${statusHold.order}`);
+      assert.equal(statusHold.reason, "joined", `the flush joined the send (not released by the hold request or watchdog): ${statusHold.order}`);
+      if (failOnce) assert.equal(statusHold.bufferedAtStateCall, true, "the failed status stays buffered for the existing retry");
+    });
+  }
 
   it("an implement hold refused as plan_not_approved is re-posted once for the plan phase", async () => {
     const r = await runHold({ iid: 32522, post: [{ outcome: "refused", status: "awaiting_approval", holdReason: null, reason: "plan_not_approved" }, held] });

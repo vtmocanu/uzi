@@ -99,6 +99,15 @@ const RUN_SCRATCH_GUIDANCE = [
   "a detached checkout or any other nested worktree: review from an export instead.",
   "File tools deny paths outside the worktree; shell screening differs,",
   "so keep shell artifacts here too. An outside-path denial points back to this dir.",
+  "For a command whose children create temp files in the default temp dir (a bare",
+  "`mktemp`), run it from the checkout root in this fail-closed form, retries and base",
+  "comparisons included; the absolute template keeps the path valid if the command",
+  "changes directory, and the existing scratch lifecycle covers cleanup:",
+  "`d=$(mktemp -d \"$PWD/.uzi/scratch/tmp.XXXXXX\") || exit 1`",
+  "`TMPDIR=\"$d\" <command>`",
+  "The `TMPDIR` prefix applies only to the command it precedes. For a chain, run the",
+  "allocation and export `TMPDIR` in the same shell invocation as the existing chain,",
+  "preserving its shell and error-handling options.",
   "On Claude, Read may open the spill file the SDK names for this run's own oversized output.",
   "Scratch is available to this run only while the identical runner clone is retained",
   "through a park/resume. Fresh reseed and cross-worker recovery start empty. Retirement",
@@ -2861,6 +2870,16 @@ export interface SelfImprovePlanPromptInput {
    *  line and standing-rules block use the uzi-specific wording. Absent ⇒ generic
    *  (a repo-agnostic directive for an arbitrary target repository). */
   selfImproveDogfood?: boolean;
+  /** Issue #5268: the run-start environment facts, rendered by buildEnvironmentFactsBlock right after the
+   *  dependencies note, as buildPlanPrompt does. The Codex lead passes it; the Claude lead does not. Absent,
+   *  or a block-less facts object ⇒ nothing is added. */
+  environmentFacts?: EnvFacts;
+  /** Issue #5268: the run's snapshotted MR review comments, rendered by buildReviewCommentsContext right
+   *  after the recommendations fence and before the in-flight block. The Codex lead passes it; the Claude
+   *  lead does not. Absent, null, or a version-2 snapshot with no comments and no positive withheld counts ⇒
+   *  nothing is added; a legacy snapshot or positive withheld counts add buildReviewCommentsContext's fixed
+   *  notes. */
+  reviewComments?: ReviewCommentsSnapshot | null;
 }
 
 /** Lead-side statement of the justified-unlisted-improvement rule (#5255). Keep in parity with
@@ -2878,6 +2897,29 @@ export const SELF_IMPROVE_UNLISTED_DIRECTIVE = "Prefer a listed recommendation; 
 export function buildSelfImprovePlanPrompt(
   input: SelfImprovePlanPromptInput,
 ): string {
+  return selfImprovePlanCore(
+    input,
+    delegatesLine(input.subagentNames, input.subagentCanWrite),
+  );
+}
+
+/**
+ * Issue #5268: the same self-improvement plan prompt for the Codex lead. Codex's buildRunRequest
+ * (codex-executor.ts) appends the subagent roster line itself, so this variant omits it; everything else is the
+ * Claude prompt, plus the Codex-only `environmentFacts` and `reviewComments` blocks when supplied.
+ */
+export function buildCodexSelfImprovePlanPrompt(
+  input: Omit<SelfImprovePlanPromptInput, "subagentNames" | "subagentCanWrite">,
+): string {
+  return selfImprovePlanCore(input, undefined);
+}
+
+// The shared body of the two builders above. `roster` is the whole subagent roster line, or undefined when the
+// caller appends its own; the input type omits the roster fields so this body can only reach them through it.
+function selfImprovePlanCore(
+  input: Omit<SelfImprovePlanPromptInput, "subagentNames" | "subagentCanWrite">,
+  roster: string | undefined,
+): string {
   // Per-prompt random fence tag: the recommendations are worker-forgeable, so the
   // delimiter the attacker would need to close carries an unpredictable nonce —
   // defeating the </recommendations> breakout class (all whitespace/case variants),
@@ -2889,6 +2931,11 @@ export function buildSelfImprovePlanPrompt(
   // recommendations fence). Empty/absent injects nothing. Same helper as buildPlanPrompt.
   const memoryBlock = buildMemoryContext(input.memory ?? []);
   const runEnvBlock = buildRunEnvBlock(input.runEnv);
+  // Issue #5268: the Codex lead's MR review comments and run-start environment facts, each its own
+  // block ("" ⇒ nothing added, the Claude lead's prompt is unchanged). The review comments carry
+  // their own nonce fence and frame; the facts are uzi's own text, like buildPlanPrompt's.
+  const reviewBlock = buildReviewCommentsContext(input.reviewComments);
+  const envFactsBlock = buildEnvironmentFactsBlock(input.environmentFacts);
   const priorNote = priorWorkNote(input.priorWork, input.interruptedSnapshot);
   const baseNote = baseCommitNote(input.baseCommit, input.defaultBranchCommit);
   // PRD #1416 M1: name the published floor P beside the base-commit/branch facts, OUTSIDE
@@ -3004,14 +3051,15 @@ export function buildSelfImprovePlanPrompt(
     openTag,
     input.recommendations,
     closeTag,
+    ...(reviewBlock ? ["", reviewBlock] : []),
     ...(inflightBlock ? ["", inflightBlock] : []),
     ...(openMRsBlock ? ["", openMRsBlock] : []),
     ...(memoryBlock ? ["", memoryBlock] : []),
     ...(runEnvBlock ? ["", runEnvBlock] : []),
-    "",
-    delegatesLine(input.subagentNames, input.subagentCanWrite),
+    ...(roster !== undefined ? ["", roster] : []),
     "",
     depsProvisionPlanNote(),
+    ...(envFactsBlock ? ["", envFactsBlock] : []),
     // PRD #501 REC B: on an autopilot run only, add the no-human-in-the-loop note.
     // A self_improve run is always auto-approved, so this normally renders; a caller
     // that leaves autoApprove absent/false stays byte-identical to before.
@@ -3112,6 +3160,10 @@ export interface CIFixPlanPromptInput {
    *  tells the lead there is no human and to decide open questions on best judgment.
    *  Absent/false ⇒ byte-identical to before. */
   autoApprove?: boolean;
+  /** Issue #5276: the run-start environment facts, rendered by buildEnvironmentFactsBlock right after the
+   *  dependencies note, as buildPlanPrompt does. The Codex lead passes it; the Claude lead does not. Absent,
+   *  or a block-less facts object ⇒ nothing is added. */
+  environmentFacts?: EnvFacts;
 }
 
 // CI job logs are the most attacker-influenceable text uzi ever feeds an agent:
@@ -3150,6 +3202,30 @@ const CI_EMPTY_LOG_TAIL_NOTE =
  * an issue run.
  */
 export function buildCIFixPlanPrompt(input: CIFixPlanPromptInput): string {
+  return ciFixPlanCore(
+    input,
+    delegatesLine(input.subagentNames, input.subagentCanWrite),
+  );
+}
+
+/**
+ * Issue #5276: the same CI-fix plan prompt for the Codex lead. Codex's buildRunRequest (codex-executor.ts)
+ * appends the subagent roster line itself, so this variant omits it; everything else is the Claude prompt
+ * (both verdict markers, the diagnosis instructions, the nonce-fenced job logs), plus the Codex-only
+ * `environmentFacts` block when supplied.
+ */
+export function buildCodexCIFixPlanPrompt(
+  input: Omit<CIFixPlanPromptInput, "subagentNames" | "subagentCanWrite">,
+): string {
+  return ciFixPlanCore(input, undefined);
+}
+
+// The shared body of the two builders above. `roster` is the whole subagent roster line, or undefined when the
+// caller appends its own; the input type omits the roster fields so this body can only reach them through it.
+function ciFixPlanCore(
+  input: Omit<CIFixPlanPromptInput, "subagentNames" | "subagentCanWrite">,
+  roster: string | undefined,
+): string {
   // Per-prompt random fence tag: the attacker cannot predict it, so a job trace
   // cannot forge a closing delimiter to break out (covers all </job_log> variants).
   const nonce = fenceNonce();
@@ -3195,12 +3271,16 @@ export function buildCIFixPlanPrompt(input: CIFixPlanPromptInput): string {
   if (memoryBlock) lines.push(memoryBlock, "");
   const runEnvBlock = buildRunEnvBlock(input.runEnv);
   if (runEnvBlock) lines.push(runEnvBlock, "");
+  // Issue #5276: the Codex lead's run-start environment facts ("" ⇒ nothing added, the Claude lead's prompt is
+  // unchanged); uzi's own text, placed right after the dependencies note like buildPlanPrompt's.
+  const envFactsBlock = buildEnvironmentFactsBlock(input.environmentFacts);
   lines.push(
-    delegatesLine(input.subagentNames, input.subagentCanWrite),
+    ...(roster !== undefined ? [roster] : []),
     "Diagnose the failure. You may re-run the failing commands locally (tests,",
     "linters) to reproduce it; you cannot touch the forge or network.",
     "",
     depsProvisionPlanNote(),
+    ...(envFactsBlock ? ["", envFactsBlock] : []),
   );
   // PRD #501 REC B: on an autopilot run only, add the no-human-in-the-loop note so
   // the lead resolves open decisions up front instead of parking on `ask_user`.

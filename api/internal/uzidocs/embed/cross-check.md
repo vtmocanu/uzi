@@ -318,6 +318,17 @@ applies. A placement that affects one of those four, a placement that breaks an
 explicit requirement, and the plan's own artifacts (logs it redirects, exports,
 mutation copies) outside `.uzi/scratch/` stay errors.
 
+Plan checkers also grade optional future-diagnostic advice (#5282): a finding
+confined to explicitly optional advice about a diagnostic for a future run is
+at most a warning and cannot by itself justify REVISE or BLOCK. If the plan
+relies on that diagnostic to meet a requirement, treats it as verification, or
+claims it was performed, the existing rules apply, and findings about
+security, data integrity, credentials, isolation, or explicit owner and
+repository constraints keep their existing grading. The round cap and the human
+fallback are unchanged: a plan the checker never approves still reaches the
+human gate or its existing fallback. This is an instruction; fewer revision
+rounds are not measured.
+
 This is a prompt contract: dispositions remain inside the exact candidate
 digest as untrusted plan content, not authorization. It adds no fields, parser,
 transport, history or authority. See [Code criteria guidance](#criteria-guidance)
@@ -461,16 +472,21 @@ or its qualifying unlisted improvement, instead (#5168).
 - **Unchanged.** This rule leaves the plan brief for every other lead kind
   (issue, prompt, CI fix, MR rework), and for a claim without the field,
   byte-for-byte unchanged; tests pin it by sha256 for both tool families
-  (re-baselined for #5203 and #5238). The field is
+  (re-baselined for #5203, #5238 and #5282). The field is
   stripped from the candidate JSON the model reads. The code-stage checker
   brief, the dormant semantic coverage reviewer, verdict parsing, the round cap,
   the human gate and the lead's prompts are unchanged by this rule, except
   that #5255 added one unlisted-improvement paragraph, stating the same rule,
-  to the self-improvement lead's plan prompt on both harnesses; every other
-  lead prompt is byte-identical. (#5203 later
+  to the self-improvement lead's plan prompt on both harnesses, and #5268 then
+  moved the Codex self-improvement lead onto the shared self-improvement plan
+  prompt that the Claude lead uses (the same directive, standing rules and
+  fenced recommendations; the Claude prompt bytes did not change, and Codex
+  appends its own subagent roster line); every other lead prompt is
+  byte-identical. (#5203 later
   added one smallest-remedy line to every plan brief and to the lead's automatic
-  plan revision prompt, and #5238 one decline-addressed line to every plan
-  brief; see
+  plan revision prompt, #5238 one decline-addressed line to every plan
+  brief, and #5282 one optional-diagnostic grading line to every plan brief;
+  see
   [Automatic plan revision contract](#automatic-plan-revision-contract).)
 - **Mixed versions.** A claim whose lead is not a self-improvement run, and any
   code claim, never carries the field, so this rule never changes those prompts
@@ -497,19 +513,18 @@ or its qualifying unlisted improvement, instead (#5168).
   constraints stated only by an unchosen candidate, the candidate-list rule
   keeps only safety, security and data-integrity constraints binding on code the
   plan touches; for another kind, such as a compatibility requirement, the rule
-  does not make violating it a defect. The Codex self-improvement lead
-  receives only the #5255 unlisted-improvement paragraph, not the rest of the
-  Claude lead's self-improvement directive. If the provider rejects resuming
+  does not make violating it a defect. If the provider rejects resuming
   a Codex plan thread and the lead falls back to a fresh session, that session
   carries neither the recommendations nor any plan-prompt instruction,
-  including this paragraph.
+  including the #5255 unlisted-improvement paragraph.
 
 Like the rest of this section this is a prompt contract: the rule instructs the
 checker, and no parser enforces it or rewrites verdicts. Tests pin the brief
 text; they do not show how a live model applies it. See the
 [dated ADR amendment](../adr/2149-cross-check.md#amendment-2026-12-17--5168-self-improvement-candidate-lists-in-the-plan-checker-brief)
 and, for the justified unlisted improvement, its
-[#5255 amendment](../adr/2149-cross-check.md#amendment-2026-12-23--5255-a-justified-unlisted-improvement-in-self-improvement-plans).
+[#5255 amendment](../adr/2149-cross-check.md#amendment-2026-12-23--5255-a-justified-unlisted-improvement-in-self-improvement-plans),
+whose #5268 follow-up covers the Codex lead's plan prompt.
 
 ### Issue comments
 

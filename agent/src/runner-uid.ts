@@ -39,8 +39,8 @@ const SETPRIV = "/bin/setpriv";
 // #51 split previously needed one. The numbers are the image-baked uids; see the
 // worker/runner/runner-cmd accounts in agent/templates/base/Dockerfile (`addgroup`/
 // `adduser` for worker 10001, runner 10002, runner-cmd 10003). These consts are
-// additive; the existing `runner` (provider) identity and its argv are preserved
-// byte-for-byte below.
+// additive; the existing `runner` (provider) identity and its argv are
+// unchanged by #1171.
 
 /** uid 10002 — `runner`, the EXISTING cap-less identity. Provider roots (the app-server
  *  processes that hold the selected Codex credential) and every pre-#1171 untrusted
@@ -109,8 +109,8 @@ export function runnerTmpdir(env: NodeJS.ProcessEnv = process.env): string | und
  *
  * The reuid/regid TOKEN is the image account NAME for RUNNER_UID and the numeric uid
  * otherwise. setpriv treats a name and its numeric uid identically, but emitting the
- * `runner` name for RUNNER_UID keeps the argv the established #51 Claude/launcher paths
- * produce BYTE-FOR-BYTE identical to the pre-#1171 literal (a drift guard pins it).
+ * `runner` name for RUNNER_UID keeps the established #51 Claude/launcher argv stable: a
+ * drift guard compares it with a pinned literal.
  * COMMAND_UID is emitted numerically (setpriv resolves a name or its numeric uid the
  * same way). Its `runner-cmd` account now EXISTS in the images — group gid 10003 plus a
  * `runner-cmd` passwd entry that is a supplementary member of group `runner` — so
@@ -122,17 +122,14 @@ export function setprivArgsForUid(uid: number): string[] {
     "--reuid", identity,
     "--regid", identity,
     "--init-groups",
-    // NOTE (audit M4): `--bounding-set -all` is effectively a NO-OP here — the worker
-    // lacks CAP_SETPCAP, so it cannot shrink the child's bounding set (it stays 0xc0).
-    // The containment does NOT rely on it: it rests on the `--inh-caps -all` +
-    // `--ambient-caps -all` clears (which zero the runner's Eff/Prm/Amb — verified: a
-    // plain reuid leaks CAP_SETUID and the runner can climb to uid 0), `no-new-privileges`
-    // (blocks any fcap/suid raise on execve), and the image shipping NO file-capability /
-    // setuid binary (getcap-confirmed). It is kept for intent/defense-in-depth. If a
-    // future base-image bump changes util-linux `setpriv` to ABORT on an
-    // un-droppable bounding cap (rather than best-effort), this flag would break the spawn
-    // functionally — make a base bump a conscious setpriv re-check.
-    "--bounding-set", "-all",
+    // No `--bounding-set` here: the worker lacks CAP_SETPCAP, so it cannot shrink the child's
+    // bounding set (it stays 0xc0). setpriv 2.42.3 / libcap-ng 0.8.5 ignored that failure;
+    // setpriv 2.42.4-r3 / libcap-ng 0.9.6 (Alpine 3.25) exits instead, which broke every spawn.
+    // The containment never relied on it: it rests on the `--inh-caps -all` +
+    // `--ambient-caps -all` clears (which zero the runner's Eff/Prm/Amb; a plain reuid leaks
+    // CAP_SETUID and the runner can climb to uid 0), `no-new-privileges` (blocks any fcap/suid
+    // raise on execve), and the image shipping NO file-capability / setuid binary
+    // (getcap-confirmed). The entrypoint, which does hold CAP_SETPCAP, trims the set to 0xc0.
     "--inh-caps", "-all",
     "--ambient-caps", "-all",
     "--",
@@ -142,8 +139,7 @@ export function setprivArgsForUid(uid: number): string[] {
 /**
  * The setpriv argv prefix that reuids to `runner` and drops all caps. Preserved as a
  * named export (the #51 boundary tests and the M3a launcher import it); reimplemented
- * as a thin call to {@link setprivArgsForUid} so its output stays byte-for-byte what it
- * produced before while the flag discipline has a single owner.
+ * as a thin call to {@link setprivArgsForUid} so the flag discipline has a single owner.
  */
 export function setprivRunnerArgs(): string[] {
   return setprivArgsForUid(RUNNER_UID);

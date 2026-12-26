@@ -853,7 +853,7 @@ describe("installJsDeps: the sandbox is UNCHANGED (runner uid + the caller's scr
       // Pinned INDEPENDENTLY of setprivRunnerArgs(): the deepEqual above compares against
       // that function's own output, so it would follow a regression inside it rather than
       // catch one. Every flag of the uid/cap drop is named here.
-      for (const flag of ["--reuid", "--regid", "--init-groups", "--bounding-set", "--inh-caps", "--ambient-caps"]) {
+      for (const flag of ["--reuid", "--regid", "--init-groups", "--inh-caps", "--ambient-caps"]) {
         assert.ok(calls[0]!.args.includes(flag), `${flag} must survive into the install spawn`);
       }
     } finally {

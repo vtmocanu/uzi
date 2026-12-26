@@ -1659,6 +1659,20 @@ fixture_owner_decision() {
     case "$mode" in
       archive-lost) echo '{"archives":[]}' > "$SEQ_DIR/fixture-archives" ;;
       archive-changed) jq '.archives[0].checksum="changed"' "$SEQ_DIR/fixture-archives" > "$SEQ_DIR/fixture-next"; mv "$SEQ_DIR/fixture-next" "$SEQ_DIR/fixture-archives" ;;
+      redundant-expiry|expired-other|discarded-archive|available-size-changed|available-id-changed|redundant-metadata-changed|redundant-size-changed|lost-with-unrelated-redundant)
+        # A sibling generation's archive changes between the helper's two archive reads,
+        # as the worker's published-redundant expiry did in E2E #287.
+        jq --arg mode "$mode" '.archives[0] |= (
+            if $mode=="redundant-expiry" then . + {state:"expired",reason:"published_redundant"}
+            elif $mode=="expired-other" then . + {state:"expired",reason:"retention"}
+            elif $mode=="discarded-archive" then . + {state:"discarded",reason:"published_redundant"}
+            elif $mode=="available-size-changed" then .byte_size=124
+            elif $mode=="available-id-changed" then .id="moved-archive"
+            elif $mode=="redundant-metadata-changed" then . + {state:"expired",reason:"published_redundant",checksum:"changed"}
+            elif $mode=="redundant-size-changed" then . + {state:"expired",reason:"published_redundant",byte_size:124}
+            else . + {id:"unrelated-archive",state:"expired",reason:"published_redundant"} end)' \
+          "$SEQ_DIR/fixture-archives" > "$SEQ_DIR/fixture-next"
+        mv "$SEQ_DIR/fixture-next" "$SEQ_DIR/fixture-archives" ;;
     esac
     [ "$mode" != ack-false ] || { echo '{"discarded":false}'; return; }
     echo '{"discarded":true}'
@@ -1697,7 +1711,11 @@ custody_case "fixture decision refuses malformed hold id" fail 'invalid fixture 
 custody_case "fixture decision rejects failed owner RPC" fail 'disposition failed' fixture_owner_decision rpc-failed
 custody_case "fixture decision requires positive owner ACK" fail 'not acknowledged' fixture_owner_decision ack-false
 custody_case "fixture decision rechecks exact discarded row" fail 'no exact discarded row' fixture_owner_decision post-state
-for mode in archive-lost archive-changed; do
+custody_case "fixture decision tolerates a sibling archive expired as published-redundant" pass 'exact fixture generation resolved' fixture_owner_decision redundant-expiry
+custody_case "fixture decision evidence names a changed archive id" fail '"id":"moved-archive"' fixture_owner_decision available-id-changed
+custody_case "fixture decision evidence names the failing before row" fail '"failed_count":1' fixture_owner_decision archive-changed
+for mode in archive-lost archive-changed expired-other discarded-archive available-size-changed available-id-changed \
+  redundant-metadata-changed redundant-size-changed lost-with-unrelated-redundant; do
   custody_case "fixture decision detects $mode evidence" fail 'changed an available archive' fixture_owner_decision "$mode"
 done
 

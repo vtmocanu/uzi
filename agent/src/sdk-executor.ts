@@ -3025,7 +3025,8 @@ export class SdkExecutor implements Executor {
           // planning turn (a live turn, or its own ask_user park). Handle it IN PLACE via
           // runThroughSwitch: "released" → reclaim re-plans on the new token (surface switchReleased
           // and end), "gave_up" → restart the planning turn on the OLD token (re-run drivePlanningTurn,
-          // like the pause_failed turn restart).
+          // like the pause_failed turn restart), "applied" → the same restart on the NEW token. Exception
+          // (#5291): a guarded lane whose turn-end join failed raises its failure instead of restarting.
           // Issue #2083: the memo block is in planPrompt only on the plain issue/prompt/rework
           // path (the ci_fix and self_improve builders take none). Announced here, where the
           // prompt is actually sent, not when the runner fetched it.
@@ -3652,7 +3653,8 @@ export class SdkExecutor implements Executor {
       let laneUnsettledStop = false;
       const stopAtWall = async (reason = REASON_WALL): Promise<boolean> => {
         if (!ctx.completionInterlock || !(completionAttempted || history.priorAttempt)) return false;
-        // Only a WALL stop takes the uncaptured route; a completion-budget hold keeps today's behaviour.
+        // Only a WALL stop takes the uncaptured route; a completion-budget hold keeps today's behaviour
+        // (since #5267 an unsettled lane no longer reaches that hold in the implement loop).
         const settlement = reason === REASON_WALL ? laneSettlement(state) : {};
         if (settlement.laneUnsettled) laneUnsettledStop = true;
         if (await this.routeSummaryHold(ctx, reason, true, { allowDegradedCapture: true, ...settlement }))
@@ -4483,7 +4485,8 @@ export class SdkExecutor implements Executor {
           //     just below (state.tripReason = undefined; continue): the aborted turn restarts on the
           //     next iteration and the run keeps executing on the OLD token (the server already cleared
           //     the switch stamp and the runner cleared the preserve flags), so a later NORMAL
-          //     completion cleans up. NEVER re-throw to the outer catch on a running give-up.
+          //     completion cleans up. NEVER re-throw to the outer catch on a running give-up, except on a
+          //     lane whose turn-end join failed, which raises the lane failure (#5267).
           //   - no hook wired (stub/test executor) → re-throw, byte-identical to the pre-fix behaviour
           //     (the runner's outer catch is then the safety net).
           if (err instanceof CredentialSwitchSignal) {
@@ -4500,6 +4503,9 @@ export class SdkExecutor implements Executor {
               this.clearTrip(state);
               this.markSwitchSignalSpent(ctx);
               throwIfDiskStop(ctx);
+              // Issue #5267: a give-up/applied switch on a lane whose turn-end join failed restarts no
+              // turn (the lane refuses every command); raise the lane failure instead.
+              stopIfLaneUnsettled();
               completionRework = reworkForTurn;
               prepareInPlaceRestart();
               continue;
@@ -4512,6 +4518,8 @@ export class SdkExecutor implements Executor {
               total: frozenMilestones?.length,
             };
             if (await handlePauseNow(at)) break;
+            // Issue #5267: a declined non-wall pause restarts no turn on a lane whose join failed.
+            stopIfLaneUnsettled();
             completionRework = reworkForTurn;
             prepareInPlaceRestart();
             continue;
@@ -5467,7 +5475,9 @@ export class SdkExecutor implements Executor {
    * does not immediately re-throw the next SDK turn — the same re-arm the pause_failed continue does)
    * and RE-RUNS `run`: a re-presented gate/question/follow-up wait, or a restarted planning turn, on
    * the OLD token. The server already cleared the switch stamp and the runner cleared the flight's
-   * preserve flags, so a later NORMAL completion cleans up as usual.
+   * preserve flags, so a later NORMAL completion cleans up as usual. Exception (#5291): on the
+   * `plan_turn` site, a give-up or applied switch over a guarded lane whose turn-end join failed
+   * raises that lane failure instead of re-running (a sticky cancel wins over it).
    *
    * With no attemptCredentialSwitch hook wired (stub/test executor) it re-throws the signal, so it
    * reaches the runner's outer catch byte-identically to the pre-fix behaviour.
@@ -5496,6 +5506,13 @@ export class SdkExecutor implements Executor {
           // PRD #1809 D4: a `disk` stop that landed during the switch attempt lost its trip to the
           // switch's; it parks now instead of re-running the wait.
           throwIfDiskStop(ctx);
+          // Issue #5291: a switch tripped a planning turn whose guarded-lane join then failed. The switch kept its
+          // first-wins carrier, so clearTrip above does not raise the lane failure. Restart no turn on a lane that
+          // refuses every command (the planning twin of the implement loop's stopIfLaneUnsettled, #5267).
+          if (options.site === "plan_turn" && state.laneSettlementFailure) {
+            if (ctx.cancelRequested?.()) throw new Error(REASON_CANCELLED);
+            throw state.laneSettlementFailure;
+          }
           if (options.reopenPlanSummary) this.reopenPlanSummary(ctx);
           const guardedRun = (): Promise<T> => {
             this.throwIfTerminal(ctx);
@@ -6847,7 +6864,8 @@ export class SdkExecutor implements Executor {
    * Issue #2471: stop the current turn with `error` as the error it throws (the guarded command
    * lane's typed carrier). It overrides only an earlier wall or idle trip; any other earlier
    * trip (a pause, a credential switch, a cancel) keeps first-wins, so the owner's park proceeds
-   * as today, and the stop then surfaces at the next turn-start capture (memory has ended).
+   * as today, and the stop then surfaces at the next turn-start capture (memory has ended); for a lane failure, at the
+   * next turn-end join or the implement-loop catch.
    * A carrier already set is never replaced.
    */
   private tripCarrier(state: RunDrive, error: Error): void {

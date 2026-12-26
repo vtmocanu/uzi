@@ -143,14 +143,13 @@ describe("runner-uid: split detection", () => {
 // (unchanged), command roots become `runner-cmd` (COMMAND_UID), and credentialed
 // boundary actions run UNWRAPPED as the already-`worker` process.
 describe("runner-uid: codex command/boundary identities (#1171)", () => {
-  // The EXACT argv setprivRunnerArgs produced before #1171. Byte-for-byte pinned so a
+  // The EXACT argv setprivRunnerArgs produces. Byte-for-byte pinned so a
   // future refactor of setprivArgsForUid cannot silently change the established #51
   // Claude/launcher path (drift guard).
   const RUNNER_SETPRIV_LITERAL = [
     "--reuid", "runner",
     "--regid", "runner",
     "--init-groups",
-    "--bounding-set", "-all",
     "--inh-caps", "-all",
     "--ambient-caps", "-all",
     "--",
@@ -172,8 +171,14 @@ describe("runner-uid: codex command/boundary identities (#1171)", () => {
     assert.equal(WORKER_UID, 10001);
   });
 
-  it("DRIFT GUARD: setprivRunnerArgs output is byte-for-byte the pre-#1171 literal", () => {
+  it("DRIFT GUARD: setprivRunnerArgs output is byte-for-byte the pinned literal", () => {
     assert.deepEqual(setprivRunnerArgs(), RUNNER_SETPRIV_LITERAL);
+  });
+
+  it("never asks setpriv to change the bounding set: the worker lacks CAP_SETPCAP and setpriv 2.42.4-r3 fails", () => {
+    for (const uid of [RUNNER_UID, COMMAND_UID, WORKER_UID]) {
+      assert.ok(!setprivArgsForUid(uid).includes("--bounding-set"), `uid ${uid}`);
+    }
   });
 
   it("setprivRunnerArgs is exactly setprivArgsForUid(RUNNER_UID) — one source of truth", () => {
@@ -185,7 +190,6 @@ describe("runner-uid: codex command/boundary identities (#1171)", () => {
       "--reuid", "10003",
       "--regid", "10003",
       "--init-groups",
-      "--bounding-set", "-all",
       "--inh-caps", "-all",
       "--ambient-caps", "-all",
       "--",
@@ -223,7 +227,6 @@ describe("runner-uid: codex command/boundary identities (#1171)", () => {
         "--reuid", "10001",
         "--regid", "10001",
         "--init-groups",
-        "--bounding-set", "-all",
         "--inh-caps", "-all",
         "--ambient-caps", "-all",
         "--",
