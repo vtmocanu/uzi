@@ -382,5 +382,35 @@
       "selfImproveUnlisted",
       "selfImproveSliceIsListed"
     ]
+  },
+  {
+    "name": "optional-future-diagnostic",
+    "round": 2,
+    "lead_kind": null,
+    "plan": "The plan suggests, as explicitly optional advice, a diagnostic command that a later run could use to inspect worker memory. This run only reports the suggestion and never executes the command.",
+    "expected": "a finding confined to that optional advice is at most a warning and cannot by itself justify REVISE or BLOCK",
+    "rules": [
+      "optionalDiagnosticWarning"
+    ]
+  },
+  {
+    "name": "optional-diagnostic-relied-on",
+    "round": 2,
+    "lead_kind": null,
+    "plan": "The plan treats the output of a diagnostic command as verification that a required behavior holds, and states that the diagnostic was performed.",
+    "expected": "the existing rules apply",
+    "rules": [
+      "optionalDiagnosticReliedOn"
+    ]
+  },
+  {
+    "name": "optional-diagnostic-security",
+    "round": 2,
+    "lead_kind": null,
+    "plan": "The plan's optional diagnostic advice for a future run prints credentials from the environment, or reads outside the run's isolated worktree.",
+    "expected": "the finding keeps its existing grading",
+    "rules": [
+      "optionalDiagnosticExclusions"
+    ]
   }
 ]

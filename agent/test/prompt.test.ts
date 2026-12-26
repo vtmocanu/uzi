@@ -45,6 +45,7 @@ import {
   LEAD_GATE_SEQUENCING_APPEND,
   LEAD_FAST_CHECK_APPEND,
   WORKER_RUNTIME_APPEND,
+  SUBAGENT_SAFETY_APPEND,
 } from "../src/prompt.js";
 import type { CIFixPlanPromptInput } from "../src/prompt.js";
 import type { EnvFacts } from "../src/env-probe.js";
@@ -3550,5 +3551,49 @@ describe("memory-guard intervention backoff (lead and subagent prompts)", () => 
     }
     // Routing only: the subagent rule is not part of the lead append.
     assert.ok(!flatten(buildLeadSystemPrompt("LEAD BODY", { kind: "issue", harness: "claude" }).append).includes(SUBAGENT_PHRASES[0]!));
+  });
+});
+
+// Issue #5283: one fail-closed TMPDIR recipe for commands whose children use the default
+// temp dir, carried by RUN_SCRATCH_GUIDANCE to the lead and every subagent on both harnesses.
+describe("scratch TMPDIR recipe (#5283)", () => {
+  const flat = (s: string): string => s.replace(/\s+/g, " ");
+  const RECIPE_LINES = [
+    "`d=$(mktemp -d \"$PWD/.uzi/scratch/tmp.XXXXXX\") || exit 1`",
+    "`TMPDIR=\"$d\" <command>`",
+  ];
+  const CHAIN_SENTENCE =
+    "The `TMPDIR` prefix applies only to the command it precedes. For a chain, run the allocation and export `TMPDIR` in the same shell invocation as the existing chain, preserving its shell and error-handling options.";
+  const UNCHANGED_LINES = [
+    "Use `mktemp .uzi/scratch/gate-log.XXXXXX` for gate logs. This runtime does not permit",
+    "`snap=$(mktemp -d .uzi/scratch/snap.XXXXXX) && git archive \"$sha\" | tar -x -C \"$snap\"`.",
+  ];
+  const UNCHANGED_PHRASES = [
+    "`snap=.uzi/scratch/snap-<slot>`",
+    "`rm -rf \"$snap\" && mkdir -p \"$snap\" && git archive \"$sha\" | tar -x -C \"$snap\"`;",
+  ];
+  const check = (text: string): void => {
+    const lines = text.split("\n");
+    for (const line of [...RECIPE_LINES, ...UNCHANGED_LINES]) {
+      assert.ok(lines.includes(line), `missing whole line ${JSON.stringify(line)}`);
+    }
+    for (const phrase of UNCHANGED_PHRASES) assert.ok(text.includes(phrase), `missing ${JSON.stringify(phrase)}`);
+    assert.ok(flat(text).includes(CHAIN_SENTENCE), "missing the chain sentence");
+    assert.ok(!lines.some((l) => l.startsWith("`TMPDIR`")), "no line may begin with `TMPDIR`");
+  };
+  const cases = [
+    ["builtin lead, claude", undefined, { harness: "claude" }],
+    ["customized lead, claude", "custom lead prompt", { harness: "claude" }],
+    ["builtin lead, seeded", undefined, { harness: "claude", seeded: true }],
+    ["builtin lead, codex", undefined, { harness: "codex" }],
+    ["customized lead, codex", "custom lead prompt", { harness: "codex" }],
+  ] as const;
+  for (const [label, body, opts] of cases) {
+    it(`${label}: the composed system prompt carries the recipe`, () => {
+      check(buildLeadSystemPrompt(body, opts).append);
+    });
+  }
+  it("SUBAGENT_SAFETY_APPEND (both harnesses' subagents) carries the recipe", () => {
+    check(SUBAGENT_SAFETY_APPEND);
   });
 });

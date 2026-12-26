@@ -1428,7 +1428,11 @@ remove_fixture_ephemeral_worker() {
 
 # End-of-fixture owner choice, ONLY for an explicit run/generation whose phase
 # already proved preservation. Captured holds wait for the worker's exact archive
-# FINAL; only capture-less holds use owner discard. Available archives are preserved.
+# FINAL; only capture-less holds use owner discard. The receipt path requires every
+# available archive to stay available and unchanged. The owner disposition requires each
+# one to keep its listed id/checksum/byte_size and either stay available or have been
+# expired by the worker's published-redundant claim (#2625, ExpireRedundantCapture), which
+# can land concurrently with the discard; that path proves listed metadata, not bytes.
 resolve_fixture_source_hold() {
   local run="$1" generation="$2" view hold id state before after reply
   local timeout="${3:-120}" restored_at="${4:-}" start=$SECONDS snapshot attention
@@ -1574,10 +1578,27 @@ resolve_fixture_source_hold() {
     || fail "fixture owner disposition has no exact discarded row: run=$run hold=$id"
   after="$(apiget_before "$deadline" "/api/runs/$run/archives")" \
     || fail "fixture archive listing failed or exceeded the ${timeout}s deadline (discard was acknowledged): run=$run hold=$id"
-  printf '%s' "$after" | jq -e --argjson before "$before" \
-    '[.archives[]|select(.state=="available")|{id,checksum,byte_size}] as $after | all($before[]; . as $archive | any($after[]; .==$archive))' >/dev/null \
-    || fail "fixture owner disposition changed an available archive: run=$run hold=$id"
-  pass "fixture owner decision recorded: run=$run generation=$generation hold=$id; archives preserved"
+  if ! printf '%s' "$after" | jq -e --argjson before "$before" \
+    '[.archives[]] as $after | all($before[]; . as $archive | any($after[];
+       .id==$archive.id and .checksum==$archive.checksum and .byte_size==$archive.byte_size
+       and ((.state=="available" and {id,checksum,byte_size}==$archive)
+            or (.state=="expired" and .reason=="published_redundant"))))' >/dev/null; then
+    # Identifies which rows changed and how (the first 20 failing before rows, plus after rows that
+    # share their id or match no before id); says nothing about read ordering.
+    printf 'fixture owner disposition archive evidence: %s\n' \
+      "$(printf '%s' "$after" | jq -c --argjson before "$before" \
+        '[.archives[]] as $after | ($before|map(.id)) as $ids
+         | [$before[] | . as $archive | select(any($after[];
+             .id==$archive.id and .checksum==$archive.checksum and .byte_size==$archive.byte_size
+             and ((.state=="available" and {id,checksum,byte_size}==$archive)
+                  or (.state=="expired" and .reason=="published_redundant"))) | not)] as $failed
+         | {before_count:($before|length), failed_count:($failed|length), failed:$failed[:20],
+            after:[$after[] | select(.id as $i | any($failed[:20][]; .id==$i) or (any($ids[]; .==$i) | not))
+                   | {id,state,reason,checksum,byte_size}][:20]}' 2>/dev/null \
+        || echo unavailable)"
+    fail "fixture owner disposition changed an available archive: run=$run hold=$id"
+  fi
+  pass "fixture owner decision recorded: run=$run generation=$generation hold=$id; available archives unchanged or expired as published-redundant"
 }
 
 # Validate immutable held FINAL provenance; expiry and ref deletion do not revoke it.

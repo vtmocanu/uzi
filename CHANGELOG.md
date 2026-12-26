@@ -69,6 +69,18 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Worker images ship `uuidgen` for changelog fragment names ([#5272](https://github.com/vtmocanu/uzi/pull/5272), [#5273](https://github.com/vtmocanu/uzi/pull/5273)).**
   The base and jvm worker images install util-linux uuidgen and check it at build time, and the fragment guide adds a Node fallback.
 
+- **A degraded iteration-limit park and a phase-switch hold now wait for their status message before reporting, when its send is already in flight ([#5275](https://github.com/vtmocanu/uzi/pull/5275), [#5277](https://github.com/vtmocanu/uzi/pull/5277)).**
+  When an eligible in-flight batch-timer send carries the status, the report waits once, until that send acknowledges it, fails or ends, or the existing deadline expires (a send that already failed earlier is not waited on); after an aborted iteration park nothing is reported, while a timed-out phase-switch status flush still lets the hold request go out.
+
+- **A degraded wall park now waits for its pending-time-limit warning before reporting the park ([#5263](https://github.com/vtmocanu/uzi/pull/5263), [#5266](https://github.com/vtmocanu/uzi/pull/5266)).**
+  When the batch timer is already sending the warning, the park report waits until that send acknowledges the warning, fails, or ends; a failed send does not delay it further.
+
+- **A Codex self-improvement run now plans from the same self-improvement directive as a Claude one ([#5268](https://github.com/vtmocanu/uzi/pull/5268), [#5274](https://github.com/vtmocanu/uzi/pull/5274)).**
+  The Codex lead used to get the generic issue plan prompt plus only the unlisted-improvement paragraph; it now gets the pick-one directive, the standing rules and the fenced recommendations. Two limits remain: the code-stage checker can still raise declined candidates, and a plan revision that falls back to a fresh session after a provider-rejected resume still carries no plan-prompt instruction.
+
+- **A Claude run no longer starts another turn on a guarded command lane that could not be settled after a declined pause or a given-up credential switch ([#5267](https://github.com/vtmocanu/uzi/pull/5267), [#5290](https://github.com/vtmocanu/uzi/pull/5290)).**
+  The implement loop now stops with the lane failure instead of restarting the interrupted turn, as it already did for a refused wall park.
+
 ### Changed
 
 - **Routine dependency updates ([#5245](https://github.com/vtmocanu/uzi/pull/5245)).**
@@ -109,6 +121,15 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **Self-improvement plans may propose one justified unlisted improvement ([#5255](https://github.com/vtmocanu/uzi/pull/5255), [#5260](https://github.com/vtmocanu/uzi/pull/5260)).**
   When no listed candidate can be completed and verified in one merge request, the lead records an obstacle for each and the plan checker judges the proposed improvement on its own merits under its normal rules.
+
+- **Run scratch guidance gives one fail-closed TMPDIR recipe for commands whose children use the default temp dir ([#5283](https://github.com/vtmocanu/uzi/pull/5283), [#5287](https://github.com/vtmocanu/uzi/pull/5287)).**
+  Leads and subagents on both harnesses now allocate an absolute `.uzi/scratch/tmp.*` directory and stop if allocation fails, instead of re-deriving a form each run.
+
+- **Plan cross-checkers are instructed to grade optional advice about a future diagnostic as at most a warning ([#5282](https://github.com/vtmocanu/uzi/pull/5282), [#5288](https://github.com/vtmocanu/uzi/pull/5288)).**
+  Checkers are instructed to grade a finding confined to explicitly optional advice about a diagnostic for a future run as at most a warning that cannot by itself justify REVISE or BLOCK, unless the plan relies on it to meet a requirement, treats it as verification or claims it was performed; security, data-integrity, credential, isolation and explicit owner or repository constraint findings keep their grading. The prompt is a request, and fewer revision rounds are not measured.
+
+- **CI-repair plans describe an optional no-fix diagnostic in prose ([#5281](https://github.com/vtmocanu/uzi/pull/5281), [#5286](https://github.com/vtmocanu/uzi/pull/5286)).**
+  The ci-repair prompt now asks the lead to say in prose what to observe and what each outcome would mean, and to give a runnable diagnostic command only when the evidence supports one.
 
 ### Security
 

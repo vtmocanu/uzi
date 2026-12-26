@@ -318,6 +318,17 @@ applies. A placement that affects one of those four, a placement that breaks an
 explicit requirement, and the plan's own artifacts (logs it redirects, exports,
 mutation copies) outside `.uzi/scratch/` stay errors.
 
+Plan checkers also grade optional future-diagnostic advice (#5282): a finding
+confined to explicitly optional advice about a diagnostic for a future run is
+at most a warning and cannot by itself justify REVISE or BLOCK. If the plan
+relies on that diagnostic to meet a requirement, treats it as verification, or
+claims it was performed, the existing rules apply, and findings about
+security, data integrity, credentials, isolation, or explicit owner and
+repository constraints keep their existing grading. The round cap and the human
+fallback are unchanged: a plan the checker never approves still reaches the
+human gate or its existing fallback. This is an instruction; fewer revision
+rounds are not measured.
+
 This is a prompt contract: dispositions remain inside the exact candidate
 digest as untrusted plan content, not authorization. It adds no fields, parser,
 transport, history or authority. See [Code criteria guidance](#criteria-guidance)
@@ -461,7 +472,7 @@ or its qualifying unlisted improvement, instead (#5168).
 - **Unchanged.** This rule leaves the plan brief for every other lead kind
   (issue, prompt, CI fix, MR rework), and for a claim without the field,
   byte-for-byte unchanged; tests pin it by sha256 for both tool families
-  (re-baselined for #5203 and #5238). The field is
+  (re-baselined for #5203, #5238 and #5282). The field is
   stripped from the candidate JSON the model reads. The code-stage checker
   brief, the dormant semantic coverage reviewer, verdict parsing, the round cap,
   the human gate and the lead's prompts are unchanged by this rule, except
@@ -473,8 +484,9 @@ or its qualifying unlisted improvement, instead (#5168).
   appends its own subagent roster line); every other lead prompt is
   byte-identical. (#5203 later
   added one smallest-remedy line to every plan brief and to the lead's automatic
-  plan revision prompt, and #5238 one decline-addressed line to every plan
-  brief; see
+  plan revision prompt, #5238 one decline-addressed line to every plan
+  brief, and #5282 one optional-diagnostic grading line to every plan brief;
+  see
   [Automatic plan revision contract](#automatic-plan-revision-contract).)
 - **Mixed versions.** A claim whose lead is not a self-improvement run, and any
   code claim, never carries the field, so this rule never changes those prompts
