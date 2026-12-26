@@ -824,6 +824,21 @@ export interface RunContext {
    * legacy behaviour (the caller treats the absent seam as "no park").
    */
   parkForWall?(at: { completedCount: number; total?: number; laneUnsettled?: boolean }): Promise<WallParkOutcome>;
+  /**
+   * Called before a wall park to prove the run's server row is `running` at this claim generation (a wall
+   * park on a non-running row answers "undeliverable", which strands the run). Resolves true only when the
+   * row is proven `running`; every other outcome throws a typed stop and never resolves: ServerWallParkedError
+   * (a server wall park), StaleClaimError (another claim generation), RetainedRecoveryCancelled (a cancelled
+   * row), RunningAckTerminalError (a completed/failed row), the input-receipt error unchanged, the cancel /
+   * pause-now stops that take precedence, and ApprovedRunningUnconfirmedStop (held, gone, or still unknown
+   * after a bounded retry; a retained-recovery stop). A failed confirmation therefore never authorizes the
+   * caller to complete the run. A latched unjournaled terminal refusal rejects with TerminalReportUnresolvedError
+   * (the runner retains the clone and custody and sends no park or terminal report); the runner's parkForWall
+   * also refuses capture admission with the same error while that latch is set, after the same cancel /
+   * claim-fence / shutdown / pause-now / stale-claim precedence as the seam. Absent => not proven: the
+   * caller must not park.
+   */
+  confirmRunningForWallPark?(): Promise<true>;
   /** Iteration exhaustion sink: every outcome stops the flight, including refusals and unknown ACKs. */
   parkForIteration?(at: { iterationCount: number; maxIterations: number }): Promise<IterationParkOutcome>;
   /**

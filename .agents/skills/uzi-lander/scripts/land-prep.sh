@@ -9,7 +9,7 @@
 #
 # Usage: land-prep.sh OWNER/REPO PR [--worktree DIR] [--skip-rebase] [--gate auto|none|api,web,agent,controller]
 #                     [--merge|--rebase] [--no-push] [--no-rework-check] [--allow-changelog-removals]
-#                     [--allow-workflow-edit] [--repo-root DIR]
+#                     [--allow-workflow-edit] [--require-qodo] [--repo-root DIR]
 #   --merge          merge origin/<base> into the branch instead of rebasing it: one merge
 #                    commit, no history rewrite, and a plain (fast-forward) push instead of
 #                    --force-with-lease. The default when the branch (local or remote) already
@@ -45,6 +45,8 @@
 #                    base carries (a deliberate reword); without it that stops with exit 9.
 #   --allow-workflow-edit  push a .github/workflows change onto a uzi-owned branch anyway
 #                    (exit 10 otherwise). Only when no uzi push to it can follow.
+#   --require-qodo   a high-stakes PR: after a successful push, ask Qodo to review the new head
+#                    once (qodo-trigger.sh; prints its QODO_TRIGGER= line, never changes the exit).
 #   --repo-root DIR  the checkout whose .git the worktree is added to (default: cwd's root).
 #
 # Guards, in order: no active mr_rework on the MR or ci_fix on its branch (worker pushes
@@ -108,7 +110,7 @@
 #      after the CHANGELOG guard (exit 9), also after a pre-push base-move rebase
 set -uo pipefail
 
-REPO=""; PR=""; WT=""; WT_EXPLICIT=0; SKIP_REBASE=0; GATE="none"; PUSH=1; ROOT=""; REWORK_CHECK=1; FRESH=0; ALLOW_CL_RM=0; ALLOW_WF=0; MODE_REQ=auto
+REPO=""; PR=""; WT=""; WT_EXPLICIT=0; SKIP_REBASE=0; GATE="none"; PUSH=1; ROOT=""; REWORK_CHECK=1; FRESH=0; ALLOW_CL_RM=0; ALLOW_WF=0; MODE_REQ=auto; REQUIRE_QODO=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --worktree) WT="${2:?}"; WT_EXPLICIT=1; shift 2;;
@@ -121,6 +123,7 @@ while [ $# -gt 0 ]; do
     --no-rework-check) REWORK_CHECK=0; shift;;
     --allow-changelog-removals) ALLOW_CL_RM=1; shift;;
     --allow-workflow-edit) ALLOW_WF=1; shift;;
+    --require-qodo) REQUIRE_QODO=1; shift;;
     --repo-root) ROOT="${2:?}"; shift 2;;
     -h|--help) awk 'NR > 1 && /^set -uo pipefail/ { exit } NR > 1' "$0"; exit 2;;
     -*) echo "unknown flag: $1" >&2; exit 2;;
@@ -765,6 +768,11 @@ if "${push_cmd[@]}"; then
   rm -f "$LEASE_FILE" "$BASE_FILE" "$MODE_FILE"
   log "pushed ${NEW_HEAD:0:8} (lease ${LEASE:0:8}); a re-review follows — run watch-pr.sh"
   echo "RESULT=pushed NEW_HEAD=$NEW_HEAD OLD_HEAD=$HEAD0 WORKTREE=$WT"
+  # Qodo does not re-review pushes (references/qodo.md): ask once on the new head. A failure
+  # here never fails the push; watch-pr.sh --require-qodo still holds the merge.
+  if [ "$REQUIRE_QODO" = 1 ]; then
+    "$HERE/qodo-trigger.sh" "$REPO" "$PR" --expect-head "$NEW_HEAD" || true
+  fi
   exit 0
 fi
 echo "RESULT=push_failed"

@@ -3059,7 +3059,8 @@ type ClaimCheckpointEvidence = Readonly<{ tip?: string; attestedSource?: string;
  *  first kept its clone, session and custody. One fixed code per retention exit, never response text. */
 type TerminalRetentionSite =
   | "dispatch_entry" | "dispatch_generic" | "generic_failure" | "generic_failure_send" | "permanent_failure"
-  | "teardown" | "custody_settle" | "hold_dispatch" | "park_send" | "recovery_cancel" | "inventory_prepare";
+  | "teardown" | "custody_settle" | "hold_dispatch" | "park_send" | "recovery_cancel" | "inventory_prepare"
+  | "wall_confirm" | "wall_capture_admission";
 
 /** Issue #5162: a write-ahead terminal call that neither installed nor sent: a competing outcome deferred while an
  *  unjournaled terminal of the same run and generation is outstanding or refused (`outstanding`), or while a selected
@@ -3390,7 +3391,8 @@ interface RunFlight {
   holdOrWallParkConfirmed: boolean;
   /** Process-local hold proof; unresolved retains artifacts without claiming a park. */
   completionHoldOutcome: "none" | "unresolved" | "confirmed" | "refused";
-  /** Wall report outcome could not be proven; finalize may run only after an exact-generation probe. */
+  /** The wall park ended unresolved (a lost ACK, a non-running refusal or an unproven probe): the capture drained the
+   *  executor's epoch, so the walled result keeps custody and never reaches finalize. */
   uncertainWallPark: boolean;
   /** Latched before sink admission; every entered iteration sink retains custody. */
   iterationParkState: "none" | "entered" | "confirmed" | "retained";
@@ -3811,7 +3813,7 @@ function publicationOnlyExecutor(claim: Pick<ClaimResponse, "publication_resume"
  * credential-switch release) each already reported their own non-terminal state and finalize
  * nothing. Both the finalize-pending write and phasePublish use this predicate: a non-terminal
  * result never writes a finalize record or finalizes. An owner pause, confirmed hold/park, or
- * unresolved wall park without same-generation running proof bypasses the Codex finalize boundary.
+ * unresolved (undeliverable) wall park bypasses the Codex finalize boundary.
  * A credential-switch release still passes through it and takes phasePublish's early return.
  */
 export function isFinalizeBoundResult(
@@ -8371,9 +8373,9 @@ export class RunRunner {
       // PRD #1171 m4: the finalize sink. phasePreflightHandoff already ran the
       // security-boundary reap (its killAgentTree?.() — no-op for Codex); this wrapper adds the
       // Codex-ONLY finalize withBoundary so that, for a Codex run, the WHOLE phasePublish
-      // (push/base-align/MR, or the not_code/report-only/undeliverable-park/switch-release early
+      // (push/base-align/MR, or the not_code/report-only/switch-release early
       // returns) runs under the held permit (an owner pause, any completionHeld result,
-      // confirmed wall park, or unresolved wall park without same-generation running proof bypasses it).
+      // confirmed wall park, or unresolved (undeliverable) wall park bypasses it).
       // Its per-sink reconcile and quiesce/reap close admission and tear down the
       // provider root before any PAT git op. For Claude/stub this is a plain call (the legacy
       // reap already happened at the untouched security boundary). A CodexBoundaryError before
@@ -8397,8 +8399,9 @@ export class RunRunner {
         // Call it OUTSIDE the Codex finalize boundary: that boundary's per-sink
         // credential reconcile (refreshCodex/releaseCodex) is refused by the server once the run is
         // `paused` (not an actively-claimed status), which would fail a durably parked run. An
-        // unresolved wall park bypasses it unless the ownership probe proves this generation is
-        // still running. A credential-switch release goes through the boundary.
+        // unresolved wall park always bypasses it, whatever the ownership probe saw: the park's
+        // capture already drained the executor's epoch, and only a refusal proven running at this
+        // generation continues the executor (so never reaches here with a walled result). A credential-switch release goes through the boundary.
         // The finally's terminal safety.dispose still tears the Codex registry down. For Claude/stub the boundary wrapper
         // is a plain call, so this path is unchanged for them.
         await this.phasePublish(claim, flight, undefined, undefined);
@@ -12497,8 +12500,8 @@ export class RunRunner {
       // push, no MR, no terminal report). Reap + close the batcher and return; the finally preserves
       // clone + HOME when capture/delivery requires retention, including a live hold refusal;
       // terminal refusals keep their existing cleanup rules. Issue #1784: a Codex run whose park
-      // the server confirmed (`paused`) reaches here via the finalize-boundary bypass in executeClaim;
-      // an undeliverable park still arrives inside the boundary. Keyed on the executor's result so no
+      // the server confirmed (`paused`) reaches here via the finalize-boundary bypass in executeClaim,
+      // and so does an undeliverable park (uncertainWallPark). Keyed on the executor's result so no
       // non-wall path can reach this branch.
       if (result.walled) {
         this.retainUnsettledWallStopLane(flight, executor, result, runLog);
@@ -20627,6 +20630,16 @@ export class RunRunner {
           return undefined;
         }
       },
+      // The Codex executor calls this before a wall park: a wall park on a non-running row is
+      // "undeliverable". Resolves true only on proof; every other outcome is a thrown typed stop (see
+      // confirmRunningForWallPark). Deliberately no abort signal: a wall PauseNowSignal aborts the shared
+      // lifecycle signal for good, which would fail the report chain and the receipt wait at once.
+      confirmRunningForWallPark: () => this.confirmRunningForWallPark(
+        flight,
+        enqueueRunningReport,
+        reportState,
+        runLog,
+      ),
       // PRD #1064 M1 (Decision 1): push the observed milestone progress to the server the
       // MOMENT the scan loop sees a `report_progress` signal — a `running` report carrying
       // the milestone fields and NO `iteration_count`, exactly the shape the checkpoint
@@ -20980,7 +20993,10 @@ export class RunRunner {
           throw new EvalTrialError("wall_exceeded");
         }
         const episode = this.isCodexCapture(claim, flight) ? this.newCaptureEpisode(flight) : undefined;
-        const outcome = await this.runGatedSink(flight, () => this.enterWallPark(flight, claim, runLog, { episode, laneUnsettled }));
+        const outcome = await this.runGatedSink(flight, () => {
+          this.admitWallCapture(flight);
+          return this.enterWallPark(flight, claim, runLog, { episode, laneUnsettled });
+        });
         if (outcome === "refused" && !(flight.wallParkRefresh?.completionAttempts && flight.wallParkRefresh.completionAttempts > 0)) steering.rearmLifecycle();
         return outcome;
       },
@@ -27149,8 +27165,13 @@ export class RunRunner {
     reportState: (body: StateRequest) => Promise<StateAck>,
     runLog: Logger,
     signal?: AbortSignal,
+    label = "credential recovery park",
+    // Opt-in for the wall seam only: a paused + budget_exhausted ack or probe at this generation is a
+    // server wall park, not "held"/"unknown". The credential-park callers keep their classification.
+    classifyWallPark = false,
   ): Promise<
-    | { kind: "confirmed" | "unknown" | "stop" | "gone" | "terminal" | "held" | "wall_parked" }
+    | { kind: "confirmed" | "unknown" | "stop" | "gone" | "held" | "wall_parked" }
+    | { kind: "terminal"; status: string }
     | { kind: "receipt_failed"; error: unknown }
   > {
     let ack: StateAck | undefined;
@@ -27160,15 +27181,19 @@ export class RunRunner {
       if (e instanceof StaleClaimError) return { kind: "stop" };
       if (e instanceof ServerWallParkedError) return { kind: "wall_parked" };
       if (isInputReceiptError(e)) return { kind: "receipt_failed", error: e };
-      runLog.warn("credential recovery park: could not confirm the running state; probing ownership", {
+      // The wall seam fails closed on a latched terminal refusal: an ownership probe reading running must not
+      // override it. Credential-park callers (classifyWallPark false) keep the transport fallback.
+      if (classifyWallPark && e instanceof TerminalReportUnresolvedError) throw e;
+      runLog.warn(`${label}: could not confirm the running state; probing ownership`, {
         run_id: flight.runId,
         error: errMessage(e),
       });
     }
     if (ack?.status === "running") return { kind: "confirmed" };
-    if (ack?.status && TERMINAL_RUN_STATUSES.has(ack.status)) return { kind: "terminal" };
+    if (ack?.status && TERMINAL_RUN_STATUSES.has(ack.status)) return { kind: "terminal", status: ack.status };
     // The server answered our running report with another live status (paused, held,
     // awaiting_approval, ...): it is not resolvable to running, so never park over it.
+    if (classifyWallPark && ack?.status === "paused" && ack.holdReason === "budget_exhausted") return { kind: "wall_parked" };
     if (ack?.status) return { kind: "held" };
     let own: RunOwnershipResponse;
     try {
@@ -27181,13 +27206,172 @@ export class RunRunner {
       return { kind: "stop" };
     }
     if (own.status === "cancelled" && own.claim_generation === flight.claimGeneration && own.claim_released !== true) this.observeCancellation(flight);
-    if (TERMINAL_RUN_STATUSES.has(own.status)) return { kind: "terminal" };
+    if (TERMINAL_RUN_STATUSES.has(own.status)) return { kind: "terminal", status: own.status };
     if (own.status === "running" && own.claim_generation === flight.claimGeneration) {
       return { kind: "confirmed" };
+    }
+    if (classifyWallPark && own.claim_generation === flight.claimGeneration && own.status === "paused" && own.hold_reason === "budget_exhausted") {
+      return { kind: "wall_parked" };
     }
     // Running with no generation on the probe, or a live non-running status our report may still
     // resolve: not proven either way. Retry.
     return { kind: "unknown" };
+  }
+
+  /**
+   * The Codex executor's pre-wall-park seam (`ctx.confirmRunningForWallPark`). Resolves true ONLY when this
+   * flight is proven to own a `running` row; every other outcome throws a typed stop, so a failed confirmation
+   * can never authorize the executor to complete the run as if the wall were not pending:
+   *   - cancel, claim fences and pause-now / stale-claim lifecycle reasons keep precedence (retainedTerminalGuard
+   *     and the lifecycle signal, as approvedRunningStop orders them);
+   *   - a server wall park -> ServerWallParkedError; another claim generation or stale ack -> StaleClaimError;
+   *   - a cancelled row -> RetainedRecoveryCancelled; a completed/failed row -> RunningAckTerminalError;
+   *   - an input-receipt failure is rethrown as is;
+   *   - a latched unjournaled terminal refusal (flight.terminalUnresolved), seen before or after the confirmation
+   *     -> TerminalReportUnresolvedError (retained at "wall_confirm", never wrapped or marked as approved-running);
+   *   - on the loop arm, a latch landing while a report is in flight whose answer is not `running` (held, gone,
+   *     terminal, wall_parked, stale claim, still unknown) exits through that outcome's own closed stop and is retained
+   *     later, at dispatch_entry; on the pending-latch arm it is retained at "wall_confirm" with
+   *     TerminalReportUnresolvedError;
+   *   - held, gone (ownership 404) and a still-unknown probe after 3 attempts -> ApprovedRunningUnconfirmedStop
+   *     (the retained-recovery stop: clone, HOME and custody kept, no failed report).
+   * Deliberately no abort signal on the reports: a wall PauseNowSignal aborts the shared lifecycle signal for
+   * good, which would fail the report chain and the receipt wait at once.
+   */
+  private async confirmRunningForWallPark(
+    flight: RunFlight,
+    enqueueRunningReport: <T>(task: () => Promise<T>) => Promise<T>,
+    reportState: (body: StateRequest) => Promise<StateAck>,
+    runLog: Logger,
+  ): Promise<true> {
+    const { runId, steering } = flight;
+    const marked = <T extends Error>(stop: T): T => { APPROVED_RUNNING_ERRORS.add(stop); return stop; };
+    // Same precedence as approvedRunningStop, but thrown: local controls first, then the lifecycle reasons.
+    // `receipt`: an input-receipt give-up being rethrown as is. Steering aborts the terminal lifecycle with that very
+    // error before it rejects the waiters, so that one abort must not read as a terminal stop; cancel, a claim fence,
+    // shutdown and any other terminal abort keep their precedence.
+    const localPrecedence = (receipt?: unknown): void => {
+      try {
+        this.retainedTerminalGuard(flight, receipt);
+      } catch (stop) { throw marked(stop as Error); }
+      const lifecycle = steering.lifecycleSignal();
+      // A wall pause input aborts the lifecycle with its own PauseNowSignal: that is the trip this park handles,
+      // so under the pending wall mode it must not preempt the classification below.
+      const wallTrip = steering.getPauseMode() === "wall" && lifecycle.reason instanceof PauseNowSignal;
+      if (lifecycle.aborted && !wallTrip && (lifecycle.reason instanceof PauseNowSignal || lifecycle.reason instanceof StaleClaimError))
+        throw marked(lifecycle.reason as Error);
+    };
+    const retain = (kind: string, cause?: unknown): ApprovedRunningUnconfirmedStop => {
+      localPrecedence();
+      runLog.warn("wall park: running not confirmed; retaining before any completion", { run_id: runId, kind });
+      return marked(new ApprovedRunningUnconfirmedStop("wall_park", { cause: cause ?? new Error(`wall park running confirmation: ${kind}`) }));
+    };
+    // A latched terminal refusal: cancel / claim fence / shutdown keep precedence, then retain and fail closed.
+    // `receipt`: a receipt give-up that also aborted the terminal lifecycle, so that one abort does not mask the retention.
+    const unresolved = (receipt?: unknown): TerminalReportUnresolvedError => {
+      localPrecedence(receipt);
+      this.retainUnresolvedTerminal(flight, "wall_confirm");
+      return new TerminalReportUnresolvedError(flight.terminalUnresolved?.refusal);
+    };
+
+    // A pending approved-running latch: the confirmation is the flagged running report. The latch is armed only for
+    // non-Codex cross-checked gates, so this branch does not run in production today. A deferral (a credential
+    // switch pending) is a deliberate fail-closed departure from reportIteration, which serves the switch in place:
+    // here the caller would otherwise complete or park over an unproven row.
+    if (flight.implementationAdmission?.pending === true) {
+      let admitted: "confirmed" | "deferred";
+      try {
+        admitted = await enqueueRunningReport(() => this.confirmApprovedRunning(flight, "loop"));
+      } catch (error) {
+        // An input-receipt give-up is rethrown as is, as on the non-latch arm. Steering aborts its lifecycle BEFORE it
+        // rejects the waiters, so the give-up usually arrives wrapped in ReceiptWaitInterrupted: unwrap it.
+        const interruption = error instanceof Error && error.name === "ReceiptWaitInterrupted"
+          ? (error as { interruption?: unknown }).interruption : undefined;
+        // Cancel, a claim fence and shutdown keep precedence over the give-up, as on the non-latch arm; localPrecedence(given)
+        // ignores that one terminal abort (the give-up's own).
+        if (isInputReceiptError(interruption) || isInputReceiptError(error)) {
+          const given = isInputReceiptError(interruption) ? interruption : error;
+          localPrecedence(given);
+          throw given;
+        }
+        // confirmApprovedRunning maps report errors into a marked stop, so key on the latch itself.
+        if (flight.terminalUnresolved !== undefined || error instanceof TerminalReportUnresolvedError) throw unresolved();
+        // Typed stops and marked stops pass through; any other untyped failure (a ReceiptWaitInterrupted carrying a
+        // pause or another interruption) gets the seam's precedence, then the retention stop.
+        if (isInputReceiptError(error) || (typeof error === "object" && error !== null && APPROVED_RUNNING_ERRORS.has(error)) ||
+            error instanceof StaleClaimError || error instanceof ServerWallParkedError || error instanceof RetainedRecoveryStop ||
+            error instanceof PauseNowSignal) throw error;
+        throw retain("receipt_wait", error);
+      }
+      if (flight.terminalUnresolved !== undefined) throw unresolved();
+      if (admitted === "confirmed") return true;
+      throw retain("deferred");
+    }
+
+    // An input-receipt give-up that landed while an await was in flight (the running report, the ownership probe or the
+    // retry wait): steering aborts the terminal lifecycle with that error. Read it at every post-await boundary so it is
+    // rethrown as is, never masked as RetainedRecoveryStop and never admitted as a confirmed running row. Cancel, claim
+    // fencing, shutdown and a latched terminal refusal keep precedence.
+    const receiptAbort = (): unknown => {
+      const t = steering.terminalLifecycleSignal();
+      return t.aborted && isInputReceiptError(t.reason) ? t.reason : undefined;
+    };
+    const throwReceiptAbort = (given: unknown): never => {
+      localPrecedence(given);
+      if (flight.terminalUnresolved !== undefined) throw unresolved(given);
+      throw given;
+    };
+
+    const attempts = 3;
+    for (let attempt = 1; ; attempt++) {
+      let confirm: Awaited<ReturnType<typeof this.confirmRunningForCredentialPark>>;
+      try {
+        confirm = await this.confirmRunningForCredentialPark(
+          flight,
+          body => enqueueRunningReport(() => reportState(body)),
+          runLog,
+          undefined,
+          "wall park",
+          true,
+        );
+      } catch (e) {
+        if (e instanceof TerminalReportUnresolvedError) throw unresolved();
+        throw e;
+      }
+      // Only the unproven outcomes read the receipt abort: an authoritative stale claim, server wall park or terminal row keeps
+      // its typed stop.
+      const given = confirm.kind === "confirmed" || confirm.kind === "unknown" ? receiptAbort() : undefined;
+      if (given !== undefined) throwReceiptAbort(given);
+      if (confirm.kind === "confirmed") {
+        if (flight.terminalUnresolved !== undefined) throw unresolved();
+        return true;
+      }
+      // The spent receipt abort must not preempt an authoritative typed stop either (stale claim, server wall park, terminal).
+      localPrecedence(confirm.kind === "receipt_failed" ? confirm.error : receiptAbort());
+      switch (confirm.kind) {
+        case "wall_parked": throw marked(new ServerWallParkedError());
+        case "stop": throw marked(new StaleClaimError());
+        case "receipt_failed": throw confirm.error;
+        case "terminal":
+          // A cancelled row was observed at its source (the report choke point, or the ownership probe's
+          // observeCancellation in confirmRunningForCredentialPark), so an owner cancel already threw
+          // RetainedRecoveryCancelled via localPrecedence. What reaches here is effectively a plan_expiry cancel (the
+          // server's own expiry terminal, which is not an owner cancel and stays unobserved as one): retain.
+          if (confirm.status === "cancelled") throw retain("cancelled");
+          throw marked(new RunningAckTerminalError(confirm.status, "wall park running confirmation"));
+        case "unknown":
+          if (attempt < attempts) {
+            await this.waitRecoveryRetry(flight, true);
+            const waited = receiptAbort();
+            if (waited !== undefined) throwReceiptAbort(waited);
+            localPrecedence();
+            continue;
+          }
+          throw retain("unknown");
+        default:
+          throw retain(confirm.kind);
+      }
+    }
   }
 
   private registerEvidenceExecutor(flight: RunFlight): void {
@@ -30602,9 +30786,11 @@ export class RunRunner {
       }
       // A 409/running can belong to a newer claim on this same worker. Continue the executor
       // only when the probe proves this flight's generation; every other unresolved answer
-      // remains nonterminal and bypasses finalize unless that same proof was obtained.
+      // (a lost ACK included, even with the probe seeing this generation running) remains
+      // nonterminal and bypasses finalize: the capture already drained the executor's epoch,
+      // and only a refusal that proved running lets the executor continue on it.
       if (!refusedRunning || !provedRunning) {
-        flight.uncertainWallPark = !provedRunning;
+        flight.uncertainWallPark = true;
         runLog.warn("wall park outcome uncertain; retaining local work", { run_id: flight.runId });
         return "undeliverable";
       }
@@ -32129,10 +32315,37 @@ export class RunRunner {
     return blocked ? "unknown" : "retained_local";
   }
 
-  private retainedTerminalGuard(flight: RunFlight): void {
+  /**
+   * Wall-capture admission for the `parkForWall` closure. Runs inside the sink gate (runGatedSink), after any queue
+   * wait, so a cached running confirmation (the Codex executor's wallRunningProven) cannot override a newer
+   * unjournaled terminal refusal. Covers every wall capture: enterWallPark's only external caller is that closure.
+   * Accepted boundary: a latch set after admission (during quiesce or capture) can still let the capture run; the
+   * report-level assertTerminalOpen before reportWallPark still stops the send.
+   */
+  private admitWallCapture(flight: RunFlight): void {
+    if (flight.terminalUnresolved === undefined) return;
+    // Shutdown, claim fence and cancel throw their own stops first, then an owner pause-now or a stale claim
+    // (thrown as is), mirroring confirmRunningForWallPark's localPrecedence. The wall's own trip (pause mode
+    // "wall" with a PauseNowSignal reason) is the park being admitted, so it does not preempt.
+    this.retainedTerminalGuard(flight);
+    const lifecycle = flight.steering.lifecycleSignal();
+    const wallTrip = flight.steering.getPauseMode() === "wall" && lifecycle.reason instanceof PauseNowSignal;
+    if (lifecycle.aborted && !wallTrip && (lifecycle.reason instanceof PauseNowSignal || lifecycle.reason instanceof StaleClaimError))
+      throw lifecycle.reason as Error;
+    this.retainUnresolvedTerminal(flight, "wall_capture_admission");
+    throw new TerminalReportUnresolvedError(flight.terminalUnresolved.refusal);
+  }
+
+  /**
+   * `spentReason`: one terminal abort reason the caller is itself handling (an input-receipt give-up it rethrows as
+   * is); an abort with exactly that reason does not read as a terminal stop. Shutdown, a claim fence, cancel and any
+   * other terminal abort still throw.
+   */
+  private retainedTerminalGuard(flight: RunFlight, spentReason?: unknown): void {
     if (flight.active?.shuttingDown || this.shuttingDownGlobal || flight.steering.claimFence() !== undefined) throw new RetainedRecoveryStop();
     if (flight.steering.isCancelled()) throw new RetainedRecoveryCancelled();
-    if (flight.steering.terminalLifecycleSignal().aborted) throw new RetainedRecoveryStop();
+    const t = flight.steering.terminalLifecycleSignal();
+    if (t.aborted && (spentReason === undefined || t.reason !== spentReason)) throw new RetainedRecoveryStop();
   }
 
   private retainedLifecycleSignals(flight: RunFlight): AbortSignal[] {

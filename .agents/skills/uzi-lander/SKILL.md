@@ -774,7 +774,7 @@ unattributed process. Tell dependent peers which obligation remains.
   `scripts/ack-comments.sh` acknowledges read comments.
 - `scripts/watch-pr.sh` readiness (CI + CR/Greptile on head + rework + rate-limit/skip exits);
   `scripts/pr-findings.sh` findings from both bots; `scripts/cr-rate-limit.sh` reset +
-  wait; `scripts/review-quota.sh` who else consumes reviews; `scripts/wait-mrrework.sh`
+  wait; `scripts/review-quota.sh` who else consumes reviews; `scripts/qodo-trigger.sh` asks Qodo once per head; `scripts/wait-mrrework.sh`
   defer to uzi's rework.
 - `scripts/land-prep.sh` rebase or merge / renumber / optional gate / lease push (`scripts/changelog-union.sh`
   unions a legacy CHANGELOG-only conflict or refuses; ordinary PRs use independent UUID fragments); `scripts/merge.sh` the
