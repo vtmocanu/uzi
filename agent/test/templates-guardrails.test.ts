@@ -183,6 +183,22 @@ function scanShellCommands(run: string): ShellScan {
   return { commands, unsupportedOperator, executableSubstitutionHasAddgroup };
 }
 
+// The first RUN's labelled assertions, in order, and the unlabelled base-revision root-ownership
+// predicate (byte-copied) the behaviour check compares against.
+const FAIL_DEF = 'fail() { echo "worker image assertion failed: $*" >&2; exit 1; };';
+// Each labelled group, pinned exactly: the assertion body is byte-identical to the unlabelled
+// base-revision chain except the root-ownership one, which captures the record so it can print it.
+const ASSERTION_GROUPS: ReadonlyArray<readonly [label: string, group: string]> = [
+  ["setpriv lacks --reuid", '{ /bin/setpriv --help 2>&1 | grep -q -- --reuid || fail "setpriv lacks --reuid"; }'],
+  ["stat/timeout helpers missing", '{ test -x /bin/stat && test -x /usr/bin/timeout || fail "stat/timeout helpers missing"; }'],
+  ["builder root ownership", "{ root_stat=$(/usr/bin/timeout -s KILL 2 /bin/stat -c '%u|%g|%a|%F|%n' -- /) || :; printf '%s\\n' \"$root_stat\" | grep -q '^0|0|[0-7]*|directory|/$' || fail \"builder root ownership: stat of / in the build step printed '$root_stat', want 0|0|<mode>|directory|/ (see e2e/codex-private-ca/README.md 'Build failure triage')\"; }"],
+  ["getfacl missing or unexpected", "{ test -x /usr/bin/getfacl && /usr/bin/getfacl --version | grep -q '^getfacl ' || fail \"getfacl missing or unexpected\"; }"],
+  ["setfacl missing", '{ test -x /usr/bin/setfacl || fail "setfacl missing"; }'],
+  ["git-http-backend missing", '{ test -x "$(git --exec-path)/git-http-backend" || fail "git-http-backend missing"; }'],
+  ["uuidgen output not a lowercase v4 UUID", "{ uuidgen --random | grep -E -q '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' || fail \"uuidgen output not a lowercase v4 UUID\"; }"],
+];
+const ORIGINAL_ROOT_PREDICATE = "/usr/bin/timeout -s KILL 2 /bin/stat -c '%u|%g|%a|%F|%n' -- / | grep -q '^0|0|[0-7]*|directory|/$'";
+
 function dockerfileLogicalRuns(text: string): string[] {
   const runs: string[] = [];
   let fragments: string[] | undefined;
@@ -330,6 +346,66 @@ describe("worker template Dockerfiles keep guardrail layers", () => {
   });
 
   for (const { name, text } of dockerfiles) {
+    it(`${name}: the first RUN names each failed assertion and keeps the root-ownership acceptance rule`, () => {
+      // Each post-install assertion of the first RUN sits in its own `{ ... || fail "<label>"; }` group,
+      // so a failed build prints one `worker image assertion failed: <label>` line instead of a bare
+      // exit 1 from an anonymous `grep -q` (recommendation: name the tripped assertion).
+      const firstRun = dockerfileLogicalRuns(text).find((run) => run.includes("until apk add --no-cache git "));
+      assert.ok(firstRun, `${name}/Dockerfile must keep the package-install RUN`);
+      assert.ok(firstRun.startsWith(FAIL_DEF), `${name}/Dockerfile's first RUN must define fail() before the apk loop`);
+      const afterLoop = firstRun.slice(firstRun.indexOf("; done") + "; done".length).trim();
+      assert.ok(afterLoop.startsWith("&& { "), `${name}/Dockerfile's first assertion must be a labelled group`);
+      const groups = afterLoop.slice("&& ".length).split(/\s+&&\s+(?=\{ )/);
+      assert.deepEqual(groups, ASSERTION_GROUPS.map(([, group]) => group),
+        `${name}/Dockerfile: each assertion keeps its exact body inside its own labelled group`);
+      // Compatibility control (not red/green evidence: the unlabelled base RUN also parses).
+      const syntax = spawnSync("/bin/sh", ["-n", "-c", firstRun], { encoding: "utf8" });
+      assert.equal(syntax.status, 0, `${name}/Dockerfile's first RUN must parse under /bin/sh: ${syntax.stderr}`);
+
+      // Candidate behaviour: run fail() plus the root-ownership group with stub helpers. The extraction
+      // rewrites the absolute /usr/bin/timeout and /bin/stat paths to quoted "$STUB_DIR/..." stubs in a
+      // temp dir (passed through the environment, so a TMPDIR containing spaces still works).
+      const rootGroup = groups[ASSERTION_GROUPS.findIndex(([label]) => label === "builder root ownership")]!;
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uzi-root-label-"));
+      try {
+        fs.writeFileSync(path.join(dir, "timeout"), '#!/bin/sh\nshift 3\nexec "$@"\n', { mode: 0o755 });
+        fs.writeFileSync(path.join(dir, "stat"), '#!/bin/sh\n[ -n "$STUB_OUT" ] && printf \'%s\\n\' "$STUB_OUT"\nexit "$STUB_RC"\n', { mode: 0o755 });
+        const stubbed = (script: string): string =>
+          script.replaceAll("/usr/bin/timeout", '"$STUB_DIR/timeout"').replaceAll("/bin/stat", '"$STUB_DIR/stat"');
+        const run = (script: string, out: string, rc: number) => spawnSync("/bin/sh", ["-c", stubbed(script)], {
+          encoding: "utf8", env: { PATH: process.env.PATH ?? "/usr/bin:/bin", STUB_DIR: dir, STUB_OUT: out, STUB_RC: String(rc) },
+        });
+        const candidate = `${FAIL_DEF} ${rootGroup}`;
+        const mismatch = run(candidate, "0|10001|2755|directory|/", 0);
+        assert.equal(mismatch.status, 1);
+        assert.ok(mismatch.stderr.includes(
+          "worker image assertion failed: builder root ownership: stat of / in the build step printed '0|10001|2755|directory|/'",
+        ), mismatch.stderr);
+        const empty = run(candidate, "", 1);
+        assert.equal(empty.status, 1);
+        assert.ok(empty.stderr.includes("worker image assertion failed: builder root ownership: stat of / in the build step printed ''"), empty.stderr);
+        // Same stubs through the unlabelled base predicate: identical pass/fail on every input (the
+        // acceptance rule is unchanged), and only the candidate names a failure.
+        const cases: ReadonlyArray<readonly [out: string, rc: number, passes: boolean]> = [
+          ["0|0|755|directory|/", 0, true],
+          ["0|0|755|directory|/", 1, true],
+          ["0|0|755|directory|/", 137, true],
+          ["0|10001|2755|directory|/", 0, false],
+          ["0|0|755|regular file|/", 0, false],
+          ["", 1, false],
+        ];
+        for (const [out, rc, passes] of cases) {
+          const now = run(candidate, out, rc);
+          const before = run(ORIGINAL_ROOT_PREDICATE, out, rc);
+          assert.equal(now.status === 0, passes, `candidate on ${JSON.stringify(out)} rc ${rc}`);
+          assert.equal(before.status === 0, passes, `base predicate on ${JSON.stringify(out)} rc ${rc}`);
+          assert.ok(!before.stderr.includes("worker image assertion failed"));
+        }
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
     it(`${name}: drops to the non-root worker uid via the root-entry setpriv wrapper (PRD #51 A1)`, () => {
       // The image runs as root and the entrypoint setpriv-drops to `worker`; the
       // runtime stage must keep its root identity, and build-only USER switches
