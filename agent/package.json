@@ -33,7 +33,7 @@
     "typescript": "^7.0.0"
   },
   "overrides": {
-    "fast-uri": "^4.0.0",
+    "fast-uri": "^4.2.4",
     "qs": "^6.16.0",
     "hono": "^4.13.26"
   }
