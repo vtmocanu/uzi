@@ -1127,8 +1127,9 @@ describe("the shared root-entry drop wrapper", () => {
       fs.writeFileSync(stubTini, "#!/bin/sh\nenv\n", { mode: 0o755 });
       const script = path.join(dir, "entrypoint.sh");
       // The stub paths reach the script through STUB_ID / STUB_TINI and are referenced
-      // quoted, never spliced into its text: os.tmpdir() may contain a space or a quote,
-      // which an unquoted `ID=<path>` assignment would split (#5310).
+      // quoted, never spliced into its text: os.tmpdir() may contain a space, which would
+      // split an unquoted `ID=<path>` assignment, or a quote, which would leave it an
+      // unterminated quote and a shell syntax error (#5310).
       const patched = entrypoint
         .replace("ID=/usr/bin/id", 'ID="$STUB_ID"')
         .replace("TINI=/sbin/tini", 'TINI="$STUB_TINI"');
