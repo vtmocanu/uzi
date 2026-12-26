@@ -167,7 +167,8 @@ depends on the two binaries and a writable API checkout being present.
   --cap-add FOWNER`. SETUID/SETGID are what `setpriv --reuid/--regid` need
   to drop from root to uid 10003; **SETPCAP is required for `setpriv
   --bounding-set -all` to actually clear the bounding set** (without it,
-  `setpriv` silently leaves the bounding set unchanged (confirmed by
+  the `setpriv` measured here silently left the bounding set unchanged, and newer
+  releases exit with an error instead (the former confirmed by
   inspecting `/proc/self/status` inside the container during development),
   which the supervisor's own pre-fork profile check then correctly refuses
   with `profile:capBnd`, since neither a fully-empty nor an exact

@@ -38,7 +38,8 @@ const FSGROUP = 10001;
 // ---------------------------------------------------------------------------------------------
 // Identities, spawned the production way.
 // ---------------------------------------------------------------------------------------------
-const NOCAPS = ["--bounding-set", "-all", "--inh-caps", "-all", "--ambient-caps", "-all", "--"];
+const ROOT_BOUNDING_DROP = ["--bounding-set", "-all"];
+const NOCAPS = [...ROOT_BOUNDING_DROP, "--inh-caps", "-all", "--ambient-caps", "-all", "--"];
 const identities = {
   /** The entrypoint's final drop, verbatim: worker with its image groups and only SETUID/SETGID. */
   workerSplit: ["--reuid", "worker", "--regid", "worker", "--init-groups",
@@ -46,10 +47,11 @@ const identities = {
     "--ambient-caps", "-all,+setuid,+setgid", "--"],
   /** The single-uid (runAsUser) worker: no groups beyond its own, no capabilities. */
   workerSingle: ["--reuid", String(WORKER_UID), "--regid", String(WORKER_UID), "--clear-groups", ...NOCAPS],
-  /** runner-uid.ts: `setpriv --reuid runner --regid runner --init-groups ...`. */
-  runner: setprivArgsForUid(RUNNER_UID),
+  /** runner-uid.ts: `setpriv --reuid runner --regid runner --init-groups ...`. Production passes no
+   *  bounding-set flag (the worker lacks SETPCAP); this suite spawns from root, so it drops the set itself. */
+  runner: [...ROOT_BOUNDING_DROP, ...setprivArgsForUid(RUNNER_UID)],
   /** runner-uid.ts: the numeric runner-cmd form, also `--init-groups`. */
-  command: setprivArgsForUid(COMMAND_UID),
+  command: [...ROOT_BOUNDING_DROP, ...setprivArgsForUid(COMMAND_UID)],
   /** The dind daemon uid with the pod fsGroup as a supplementary group. */
   dind: ["--reuid", String(DIND_UID), "--regid", String(DIND_UID), "--groups", String(FSGROUP), ...NOCAPS],
   /** Any other uid that writes into the shared tree (daemon-written content). */

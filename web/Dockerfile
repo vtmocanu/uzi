@@ -11,7 +11,7 @@
 # Runs on the BUILD platform: its output (dist/) is static assets, identical for every
 # target, and `npm ci --ignore-scripts` builds no native addons. Only the nginx stage
 # below is per-target, and it has no RUN, so a multi-arch publish needs no QEMU.
-FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:40cd011b55415bc894e45b02fdd5a5dfde056921b7d23a64c74f80497af48797 AS build
+FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS build
 WORKDIR /app/web
 
 COPY web/package.json web/package-lock.json ./
