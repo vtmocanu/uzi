@@ -156,7 +156,7 @@ subPath layout under real uids. Nothing is stubbed: the controller's golden runn
 and every other identity is made with `setpriv` using the argv `agent/src/runner-uid.ts` builds (`setprivArgsForUid`
 for runner 10002 and runner-cmd 10003 with `--init-groups`, the entrypoint's own final drop for the
 split worker, a capless 10001 for the single-uid worker, uid 1000 with supplementary gid 10001 for the
-dind uid, uids 0 and 101000 for daemon-written content). The argv is production's, but it is spawned from root (which holds SETPCAP), so the capability bounding set differs from production; no DAC outcome depends on it. The leaves are:
+dind uid, uids 0 and 101000 for daemon-written content). The runner argv is production's with an explicit `--bounding-set -all` in front: the suite spawns from root (which holds SETPCAP), so it empties a bounding set that production leaves at SETUID/SETGID; no DAC outcome depends on it. The leaves are:
 
 - the image layout marker gate: a missing, empty, wrong or symlinked marker, or a directory in its
   place, makes runner-init refuse before any write (the seed volume is byte-for-byte unchanged);
