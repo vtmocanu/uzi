@@ -109,8 +109,8 @@ export function runnerTmpdir(env: NodeJS.ProcessEnv = process.env): string | und
  *
  * The reuid/regid TOKEN is the image account NAME for RUNNER_UID and the numeric uid
  * otherwise. setpriv treats a name and its numeric uid identically, but emitting the
- * `runner` name for RUNNER_UID keeps the argv the established #51 Claude/launcher paths
- * produce pinned to one literal (a drift guard checks it byte for byte).
+ * `runner` name for RUNNER_UID keeps the established #51 Claude/launcher argv stable: a
+ * drift guard compares it with a pinned literal.
  * COMMAND_UID is emitted numerically (setpriv resolves a name or its numeric uid the
  * same way). Its `runner-cmd` account now EXISTS in the images — group gid 10003 plus a
  * `runner-cmd` passwd entry that is a supplementary member of group `runner` — so

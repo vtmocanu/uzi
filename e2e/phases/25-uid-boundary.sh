@@ -44,7 +44,7 @@ pass "M6 E1: runner is DENIED the worker's /proc/environ (its cmdline IS readabl
 # The two-hop reproduces the exact production drop: the entrypoint's worker drop (ambient
 # setuid/setgid) then runner-uid.ts's setpriv args. BODY stays simple (grep + echo); the
 # outer shell parses.
-PROBE="$("${COMPOSE[@]}" exec -T agent /bin/setpriv --reuid worker --regid worker --init-groups --bounding-set -all,+setuid,+setgid --inh-caps -all,+setuid,+setgid --ambient-caps -all,+setuid,+setgid -- /bin/setpriv --reuid runner --regid runner --init-groups --bounding-set -all --inh-caps -all --ambient-caps -all -- sh -c 'grep -E "^Cap(Inh|Prm|Eff|Amb):" /proc/self/status; echo "MAXFD=$(ls /proc/self/fd | sort -n | tail -1)"; echo "RUID=$(id -u)"; echo "RGROUPS=$(id -G)"' | tr -d '\r' || true)"
+PROBE="$("${COMPOSE[@]}" exec -T agent /bin/setpriv --reuid worker --regid worker --init-groups --bounding-set -all,+setuid,+setgid --inh-caps -all,+setuid,+setgid --ambient-caps -all,+setuid,+setgid -- /bin/setpriv --reuid runner --regid runner --init-groups --inh-caps -all --ambient-caps -all -- sh -c 'grep -E "^Cap(Inh|Prm|Eff|Amb):" /proc/self/status; echo "MAXFD=$(ls /proc/self/fd | sort -n | tail -1)"; echo "RUID=$(id -u)"; echo "RGROUPS=$(id -G)"' | tr -d '\r' || true)"
 for cap in CapInh CapPrm CapEff CapAmb; do
   v="$(printf '%s\n' "$PROBE" | grep "^$cap:" | tr -d '[:space:]')"
   [ "$v" = "$cap:0000000000000000" ] || fail "M6 E2: runner child $cap not fully cleared (ambient cap leak?): got '$v' | probe: $PROBE"
