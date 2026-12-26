@@ -282,13 +282,17 @@ func ReplacePath(description, oldPath, newPath string) (string, int) {
 			k = s + 1
 		}
 	}
+	// kept is in text order and every span has the same length, so ends ascend too; the
+	// oldPath matches below also arrive in text order. One advancing cursor drops the
+	// spans ending before the current match, and the first remaining span (the earliest
+	// start among those reaching the match's end) contains the match iff it starts at or
+	// before it. Linear in the number of spans and matches.
+	c := 0
 	inKept := func(start, end int) bool {
-		for _, r := range kept {
-			if start >= r[0] && end <= r[1] {
-				return true
-			}
+		for c < len(kept) && kept[c][1] < end {
+			c++
 		}
-		return false
+		return c < len(kept) && kept[c][0] <= start
 	}
 	var b strings.Builder
 	changed := 0

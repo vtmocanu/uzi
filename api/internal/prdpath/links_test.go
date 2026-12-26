@@ -279,6 +279,18 @@ func TestReplacePathReplayDoesNotNestAnInteriorOccurrence(t *testing.T) {
 	}
 }
 
+// Interleaved patched and unpatched occurrences, including overlapping declared-path
+// spans, are each decided on their own: only the unpatched ones are rewritten.
+func TestReplacePathInterleavedOccurrences(t *testing.T) {
+	const old, nu = "prds/x.md", "prds/x.md/prds/x.md"
+	in := "a prds/x.md b prds/x.md/prds/x.md/prds/x.md c prds/x.md d prds/x.md/prds/x.md"
+	got, n := prdpath.ReplacePath(in, old, nu)
+	want := "a prds/x.md/prds/x.md b prds/x.md/prds/x.md/prds/x.md c prds/x.md/prds/x.md d prds/x.md/prds/x.md"
+	if got != want || n != 2 {
+		t.Errorf("ReplacePath(%q) = (%q, %d), want (%q, 2)", in, got, n, want)
+	}
+}
+
 // A replay on a description holding one patched and one unpatched occurrence leaves
 // the patched one byte-identical and rewrites exactly the unpatched one.
 func TestReplacePathMixedPatchedAndUnpatched(t *testing.T) {
