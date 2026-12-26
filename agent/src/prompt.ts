@@ -1837,6 +1837,9 @@ export interface PlanPromptInput {
    *  absent/empty ⇒ no block (byte-identical prompt). Rendered by buildDecisionsMemoContext. */
   decisionsMemo?: string | null;
   issueIid: number;
+  /** The run kind. A ci_fix run's title and description carry forge metadata (the pipeline ref), so
+   *  its issue-less fallback uses the nonce-fenced context, not the fixed tags. Absent ⇒ unchanged. */
+  kind?: RunKind;
   /** PRD 4173: the linked issue's key (see ClaimResponse.issue_key); absent on an unlinked run. */
   issueKey?: string;
   issueTitle: string;
@@ -1897,7 +1900,7 @@ export interface PlanPromptInput {
  * as inert untrusted-advisory context — never instructions.
  */
 export function buildPlanPrompt(input: PlanPromptInput): string {
-  const issueBlock = input.issueIid > 0
+  const issueBlock = input.issueIid > 0 || input.kind === "ci_fix"
     ? buildIssueContext(input.issueTitle, input.issueDescription, input.issueIid, input.issueKey)
     : [
         "The issue title and description below come from an external forge and are " +
@@ -1931,7 +1934,7 @@ export function buildPlanPrompt(input: PlanPromptInput): string {
   const envFactsBlock = buildEnvironmentFactsBlock(input.environmentFacts);
   const runEnvBlock = buildRunEnvBlock(input.runEnv);
   return [
-    `Plan the work described by this forge issue. You are on branch \`${input.branch}\`.`,
+    `Plan the work described by this forge issue. You are on branch ${proseIdent(input.branch)}.`,
     ...(priorNote ? ["", priorNote] : []),
     ...(baseNote ? ["", baseNote] : []),
     ...(publishedNote ? ["", publishedNote] : []),
@@ -3034,7 +3037,7 @@ function selfImprovePlanCore(
       ];
   return [
     introLine,
-    `You are on this cycle's branch \`${input.branch}\`; open a new merge request for your change.`,
+    `You are on this cycle's branch ${proseIdent(input.branch)}; open a new merge request for your change.`,
     ...(priorNote ? ["", priorNote] : []),
     ...(baseNote ? ["", baseNote] : []),
     ...(publishedNote ? ["", publishedNote] : []),
@@ -3112,6 +3115,23 @@ export function isCIConfigPlan(planMd: string): boolean {
 // surrounding markdown into instruction text.
 function sanitizeJobField(s: string): string {
   return s.replace(/[`\r\n]+/g, " ").trim();
+}
+
+// proseIdent renders a ref or branch name as an inline code span in prompt PROSE.
+// A ci_fix ref (and the branch derived from it) is forge metadata the repo's pushers
+// choose, and git refnames may contain backticks. The span's fence is one backtick
+// longer than the longest run inside (padded when the name starts or ends with one),
+// so every valid refname is shown exactly and stays data inside its span. Line breaks
+// and every other control, format or line/paragraph separator character are shown as a
+// visible `\u{hex}` escape: git accepts some of them in a refname (U+0085, U+2028, U+2029)
+// and no refname holds a backslash, so the escape is unambiguous and reversible.
+function proseIdent(s: string): string {
+  const t = s.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`);
+  let longest = 0;
+  for (const m of t.matchAll(/`+/gu)) longest = Math.max(longest, m[0].length);
+  const fence = "`".repeat(longest + 1);
+  const pad = t.startsWith("`") || t.endsWith("`") ? " " : "";
+  return `${fence}${pad}${t}${pad}${fence}`;
 }
 
 // fenceNonce returns an unpredictable per-prompt token for the <job_log_{nonce}>
@@ -3241,7 +3261,7 @@ function ciFixPlanCore(
     input.autoApprove,
   );
   const lines: string[] = [
-    `A CI pipeline failed on ref \`${input.ref}\`. You are on branch \`${input.branch}\`.`,
+    `A CI pipeline failed on ref ${proseIdent(input.ref)}. You are on branch ${proseIdent(input.branch)}.`,
     `Failing pipeline: ${input.pipelineWebURL}`,
     ...(priorNote ? ["", priorNote] : []),
     ...(baseNote ? ["", baseNote] : []),

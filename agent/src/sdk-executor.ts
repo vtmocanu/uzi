@@ -2900,6 +2900,7 @@ export class SdkExecutor implements Executor {
           });
         } else {
           planPrompt = buildPlanPrompt({
+            kind: ctx.kind,
             issueIid: ctx.issueIid ?? 0,
             issueKey: ctx.issueKey,
             issueTitle: ctx.issueTitle,

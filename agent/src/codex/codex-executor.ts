@@ -8004,7 +8004,7 @@ export class CodexExecutor implements Executor {
         environmentFacts: facts,
       });
     }
-    const head = ctx.issueIid != null
+    const head = ctx.issueIid != null || ctx.kind === "ci_fix"
       ? [buildIssueContext(ctx.issueTitle, ctx.issueDescription, ctx.issueIid, ctx.issueKey), buildIssueCommentsContext(ctx.issueComments)].filter(Boolean).join("\n\n")
       : `${ctx.issueTitle}\n\n${ctx.issueDescription}`;
     const review = buildReviewCommentsContext(ctx.reviewComments);
@@ -8083,7 +8083,7 @@ export class CodexExecutor implements Executor {
           approved,
           "</approved_plan>",
         ].join("\n")
-      : approved ? approved : ctx.issueIid != null
+      : approved ? approved : ctx.issueIid != null || ctx.kind === "ci_fix"
         ? [buildIssueContext(ctx.issueTitle, ctx.issueDescription, ctx.issueIid, ctx.issueKey), buildIssueCommentsContext(ctx.issueComments)].filter(Boolean).join("\n\n")
         : `${ctx.issueTitle}\n\n${ctx.issueDescription}`;
     // PRD #1416 M1: prepend the published-floor paragraph whether or not a plan is approved.
