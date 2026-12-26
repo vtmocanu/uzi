@@ -235,3 +235,107 @@ func TestReplacePathTreatsOldPathAsALiteral(t *testing.T) {
 		t.Errorf("the literal-looking neighbour was rewritten; got %q", got)
 	}
 }
+
+// #5270: the PRD-link patch pass replays ReplacePath when its settle fails after a
+// successful write. A declared path ending with `/` + the linked path must not nest
+// on that replay.
+func TestReplacePathReplayDoesNotNestADeclaredPathEndingWithTheLinkedPath(t *testing.T) {
+	const old, nu = "prds/x.md", "prds/done/prds/x.md"
+	once, n1 := prdpath.ReplacePath("Implements prds/x.md.", old, nu)
+	if want := "Implements prds/done/prds/x.md."; once != want || n1 != 1 {
+		t.Fatalf("first pass = (%q, %d), want (%q, 1)", once, n1, want)
+	}
+	twice, n2 := prdpath.ReplacePath(once, old, nu)
+	if twice != once || n2 != 0 {
+		t.Errorf("replay = (%q, %d), want (%q, 0) — the patched path was nested", twice, n2, once)
+	}
+}
+
+// #5270 residual: a declared path that also STARTS with the linked path
+// (prds/x.md/prds/x.md) must not nest its leading occurrence on a replay.
+func TestReplacePathReplayDoesNotNestADeclaredPathStartingWithTheLinkedPath(t *testing.T) {
+	const old, nu = "prds/x.md", "prds/x.md/prds/x.md"
+	once, n1 := prdpath.ReplacePath("Implements prds/x.md.", old, nu)
+	if want := "Implements prds/x.md/prds/x.md."; once != want || n1 != 1 {
+		t.Fatalf("first pass = (%q, %d), want (%q, 1)", once, n1, want)
+	}
+	twice, n2 := prdpath.ReplacePath(once, old, nu)
+	if twice != once || n2 != 0 {
+		t.Errorf("replay = (%q, %d), want (%q, 0) — the patched path was nested", twice, n2, once)
+	}
+}
+
+// A declared path holding the linked path strictly inside it (neither its start nor its
+// tail) is not nested by a replay either.
+func TestReplacePathReplayDoesNotNestAnInteriorOccurrence(t *testing.T) {
+	const old, nu = "prds/x.md", "prds/a/prds/x.md/x.md"
+	once, n1 := prdpath.ReplacePath("Implements prds/x.md.", old, nu)
+	if want := "Implements prds/a/prds/x.md/x.md."; once != want || n1 != 1 {
+		t.Fatalf("first pass = (%q, %d), want (%q, 1)", once, n1, want)
+	}
+	twice, n2 := prdpath.ReplacePath(once, old, nu)
+	if twice != once || n2 != 0 {
+		t.Errorf("replay = (%q, %d), want (%q, 0) — the patched path was nested", twice, n2, once)
+	}
+}
+
+// Interleaved patched and unpatched occurrences, including overlapping declared-path
+// spans, are each decided on their own: only the unpatched ones are rewritten.
+func TestReplacePathInterleavedOccurrences(t *testing.T) {
+	const old, nu = "prds/x.md", "prds/x.md/prds/x.md"
+	in := "a prds/x.md b prds/x.md/prds/x.md/prds/x.md c prds/x.md d prds/x.md/prds/x.md"
+	got, n := prdpath.ReplacePath(in, old, nu)
+	want := "a prds/x.md/prds/x.md b prds/x.md/prds/x.md/prds/x.md c prds/x.md/prds/x.md d prds/x.md/prds/x.md"
+	if got != want || n != 2 {
+		t.Errorf("ReplacePath(%q) = (%q, %d), want (%q, 2)", in, got, n, want)
+	}
+}
+
+// A replay on a description holding one patched and one unpatched occurrence leaves
+// the patched one byte-identical and rewrites exactly the unpatched one.
+func TestReplacePathMixedPatchedAndUnpatched(t *testing.T) {
+	const old, nu = "prds/x.md", "prds/done/prds/x.md"
+	in := "Done: prds/done/prds/x.md. Still: prds/x.md."
+	got, n := prdpath.ReplacePath(in, old, nu)
+	if want := "Done: prds/done/prds/x.md. Still: prds/done/prds/x.md."; got != want {
+		t.Errorf("ReplacePath(%q) = %q, want %q", in, got, want)
+	}
+	if n != 1 {
+		t.Errorf("changed = %d, want exactly 1", n)
+	}
+}
+
+// A GitHub blob URL with a fragment keeps today's boundary behaviour, for both an
+// ordinary and a tail-containing declared path, and a replay on it is a no-op.
+func TestReplacePathGitHubBlobURLWithFragment(t *testing.T) {
+	const (
+		old    = "prds/x.md"
+		prefix = "https://github.com/o/r/blob/main/"
+		in     = "See " + prefix + old + "#goals for scope."
+	)
+	for _, nu := range []string{"prds/done/x.md", "prds/done/prds/x.md"} {
+		t.Run(nu, func(t *testing.T) {
+			want := "See " + prefix + nu + "#goals for scope."
+			got, n := prdpath.ReplacePath(in, old, nu)
+			if got != want || n != 1 {
+				t.Fatalf("ReplacePath = (%q, %d), want (%q, 1)", got, n, want)
+			}
+			again, n2 := prdpath.ReplacePath(got, old, nu)
+			if again != got || n2 != 0 {
+				t.Errorf("replay = (%q, %d), want (%q, 0)", again, n2, got)
+			}
+		})
+	}
+}
+
+// Control: the skip needs an ALIGNED newPath occurrence, not merely matching suffix
+// bytes. Here the newPath bytes are glued to a preceding path byte, so they are not
+// a newPath occurrence, and the inner `/prds/x.md` is an independent aligned match.
+func TestReplacePathSkipRequiresAnAlignedNewPath(t *testing.T) {
+	const old, nu = "prds/x.md", "prds/done/prds/x.md"
+	in := "xprds/done/prds/x.md"
+	got, n := prdpath.ReplacePath(in, old, nu)
+	if want := "xprds/done/prds/done/prds/x.md"; got != want || n != 1 {
+		t.Errorf("ReplacePath(%q) = (%q, %d), want (%q, 1)", in, got, n, want)
+	}
+}

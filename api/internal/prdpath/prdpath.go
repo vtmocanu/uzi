@@ -252,10 +252,47 @@ func Links(description string) []string {
 //
 // EVERY occurrence, not just the first. A description linking the same PRD twice
 // (once bare, once as a blob URL) would otherwise be left half-broken.
+//
+// ONE EXCEPTION: an occurrence that lies inside a full, path-aligned occurrence of
+// newPath is left alone. A newPath that contains oldPath at `/` boundaries (linked
+// `prds/x.md`, declared `prds/done/prds/x.md`, `prds/x.md/prds/x.md` or
+// `prds/a/prds/x.md/x.md`) still contains it after the rewrite, and the PRD-link patch
+// pass replays this call when its settle fails after a successful write (#5270).
+// Without the exception each replay nested the path once more
+// (`prds/done/prds/done/prds/x.md`). Every independent oldPath occurrence is still
+// rewritten.
 func ReplacePath(description, oldPath, newPath string) (string, int) {
 	// Nothing to do, and a span already equal to newPath is not a change.
 	if oldPath == "" || oldPath == newPath {
 		return description, 0
+	}
+	// The spans of the description that already hold an aligned newPath. Only a newPath
+	// longer than oldPath can contain it, so the scan is skipped otherwise.
+	var kept [][2]int
+	if len(newPath) > len(oldPath) && strings.Contains(newPath, oldPath) {
+		for k := 0; k < len(description); {
+			j := strings.Index(description[k:], newPath)
+			if j < 0 {
+				break
+			}
+			s := k + j
+			if boundaryAligned(description, s, s+len(newPath)) {
+				kept = append(kept, [2]int{s, s + len(newPath)})
+			}
+			k = s + 1
+		}
+	}
+	// kept is in text order and every span has the same length, so ends ascend too; the
+	// oldPath matches below also arrive in text order. One advancing cursor drops the
+	// spans ending before the current match, and the first remaining span (the earliest
+	// start among those reaching the match's end) contains the match iff it starts at or
+	// before it. Linear in the number of spans and matches.
+	c := 0
+	inKept := func(start, end int) bool {
+		for c < len(kept) && kept[c][1] < end {
+			c++
+		}
+		return c < len(kept) && kept[c][0] <= start
 	}
 	var b strings.Builder
 	changed := 0
@@ -269,8 +306,13 @@ func ReplacePath(description, oldPath, newPath string) (string, int) {
 		end := start + len(oldPath)
 		b.WriteString(description[i:start])
 		if boundaryAligned(description, start, end) {
-			b.WriteString(newPath)
-			changed++
+			if inKept(start, end) {
+				// Already part of an aligned newPath: keep it byte-identical.
+				b.WriteString(oldPath)
+			} else {
+				b.WriteString(newPath)
+				changed++
+			}
 			i = end
 			continue
 		}
