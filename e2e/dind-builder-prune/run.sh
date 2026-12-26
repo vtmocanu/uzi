@@ -11,8 +11,8 @@ set -euo pipefail
 
 # The daemon image pins match deploy/chart/values.yaml; the alpine fixture pin matches
 # e2e/dind-recycle/run.sh (the chart does not carry an alpine pin).
-readonly ROOTFUL_IMAGE='docker:29-dind@sha256:5efed980cba3fc126cf54e21a5a6ff8849d05b6e0623d6e7612f48e9cd6cd17e'
-readonly ROOTLESS_IMAGE='docker:29-dind-rootless@sha256:e17fa54c2ffd511d8407c746eec77f7814e6f74fe20caf822dad1870599984c0'
+readonly ROOTFUL_IMAGE='docker:29-dind@sha256:2e5afaf0dca61bfd7da2939d4d446772b9fdcd2f9da0d18a4613d4a454dfb30c'
+readonly ROOTLESS_IMAGE='docker:29-dind-rootless@sha256:e56c5ebc87cf108b571f65b11955793eeeda593c7ef40565e368a222c28f9ad9'
 readonly FIXTURE_IMAGE='alpine:3.24@sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6'
 readonly OWNER_LABEL='dbp-test.owner'
 readonly CLIENT_BIN='/usr/bin/docker'
