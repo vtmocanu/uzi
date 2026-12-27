@@ -64,7 +64,9 @@ type publishTransport struct {
 	proto  int
 	// entered is when the latest request reached the router (UnixNano), after its headers were
 	// read and so no earlier than the server began reading it: a lower bound for the handler's start.
-	entered       atomic.Int64
+	entered atomic.Int64
+	// enteredAt is the same moment as a time.Time, so an elapsed bound keeps its monotonic reading.
+	enteredAt     atomic.Pointer[time.Time]
 	handshakeDone atomic.Bool
 }
 
@@ -120,7 +122,9 @@ func publishTransportServerFor(t *testing.T, http2 bool, base time.Duration, h *
 	r := chi.NewRouter()
 	r.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-			pt.entered.Store(time.Now().UnixNano())
+			now := time.Now()
+			pt.entered.Store(now.UnixNano())
+			pt.enteredAt.Store(&now)
 			next.ServeHTTP(w, req.WithContext(mw.ContextWithWorker(req.Context(), store.Worker{ID: uuid.New(), UserID: uuid.New()})))
 		})
 	})
@@ -365,10 +369,15 @@ func TestWorkerRunPublishStalledUploadTimesOut(t *testing.T) {
 	eachProto(t, func(t *testing.T, http2 bool) {
 		base := scalePublishBudgets(t, 100) // upload budget 600 ms
 		stub := &publishStub{}
-		// Serve on a 10x base (1.5 s; TLS handshake 1 s) so a slow cold TLS setup ends before the
-		// handshake limit (#5315). The server's own read timeout stays past twice the upload budget,
-		// so only the handler's upload deadline can answer within the elapsed bound below.
-		pt := publishTransportServerWithTLSDelay(t, http2, 10*base, stub, 200*time.Millisecond)
+		var pt *publishTransport
+		if http2 {
+			// Serve on a 10x base (1.5 s; TLS handshake 1 s) so a slow cold TLS setup ends before the
+			// handshake limit (#5315). The server's own read timeout stays past twice the upload
+			// budget, so only the handler's upload deadline can answer within the elapsed bound below.
+			pt = publishTransportServerWithTLSDelay(t, http2, 10*base, stub, 200*time.Millisecond)
+		} else {
+			pt = publishTransportServer(t, http2, base, stub)
+		}
 		pr, pw := io.Pipe()
 		stall := publishUploadBudget * 3 // captured before the goroutine: the cleanup restores the var
 		t.Cleanup(func() { _ = pw.Close() })
@@ -388,12 +397,16 @@ func TestWorkerRunPublishStalledUploadTimesOut(t *testing.T) {
 			t.Fatalf("no 408 over HTTP/2 after %v (TLS ready=%t, router entered=%t): %v",
 				time.Since(start), pt.handshakeDone.Load(), pt.entered.Load() != 0, err)
 		}
-		// Timed from router entry, so connection setup does not count against the upload budget.
-		entered := pt.entered.Load()
-		if entered == 0 {
-			t.Fatal("the stalled upload never reached the router")
+		from := start
+		if http2 {
+			// Timed from router entry, so TLS setup does not count against the upload budget.
+			entered := pt.enteredAt.Load()
+			if entered == nil {
+				t.Fatal("the stalled upload never reached the router")
+			}
+			from = *entered
 		}
-		if elapsed := time.Since(time.Unix(0, entered)); elapsed > publishUploadBudget*2 {
+		if elapsed := time.Since(from); elapsed > publishUploadBudget*2 {
 			t.Fatalf("a stalled upload held the request open for %v (budget %v)", elapsed, publishUploadBudget)
 		}
 		if n := stub.calls.Load(); n != 0 {
