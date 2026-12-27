@@ -81,6 +81,18 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **A Claude run no longer starts another turn on a guarded command lane that could not be settled after a declined pause or a given-up credential switch ([#5267](https://github.com/vtmocanu/uzi/pull/5267), [#5290](https://github.com/vtmocanu/uzi/pull/5290)).**
   The implement loop now stops with the lane failure instead of restarting the interrupted turn, as it already did for a refused wall park.
 
+- **A Claude run no longer restarts its planning turn on a guarded command lane that could not be settled after a given-up or applied credential switch ([#5291](https://github.com/vtmocanu/uzi/pull/5291), [#5292](https://github.com/vtmocanu/uzi/pull/5292)).**
+  The planning turn now stops with the lane failure instead of dispatching another provider turn, as the implement loop already does since #5267.
+
+- **A Codex CI fix now plans from the CI-fix prompt and honours an approved `not_code` verdict ([#5276](https://github.com/vtmocanu/uzi/pull/5276), [#5280](https://github.com/vtmocanu/uzi/pull/5280)).**
+  The Codex lead now sees the failed jobs' fenced logs and is asked to mark a CI-config plan `VERDICT: ci_config` and a non-code failure `VERDICT: not_code`; a ci_config plan parks at the plan gate, an approved not_code plan completes with no push or merge request, and the push guard is unchanged.
+
+- **PRD-link replay no longer nests a moved path that contains the linked path ([#5270](https://github.com/vtmocanu/uzi/pull/5270), [#5271](https://github.com/vtmocanu/uzi/pull/5271)).**
+  After a failed settle, the replay leaves a moved link such as prds/done/prds/x.md unchanged instead of rewriting it to prds/done/prds/done/prds/x.md, wherever the linked path sits inside the moved path.
+
+- **Workers start agent commands on the new Node 26 Alpine image ([#5296](https://github.com/vtmocanu/uzi/pull/5296), [#5306](https://github.com/vtmocanu/uzi/pull/5306)).**
+  The image's newer `setpriv` exits when asked to drop a capability set the worker cannot change, so the worker no longer asks; the runner's effective, permitted and ambient capabilities stay empty as before.
+
 ### Changed
 
 - **Routine dependency updates ([#5245](https://github.com/vtmocanu/uzi/pull/5245)).**
@@ -131,6 +143,15 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **CI-repair plans describe an optional no-fix diagnostic in prose ([#5281](https://github.com/vtmocanu/uzi/pull/5281), [#5286](https://github.com/vtmocanu/uzi/pull/5286)).**
   The ci-repair prompt now asks the lead to say in prose what to observe and what each outcome would mean, and to give a runnable diagnostic command only when the evidence supports one.
 
+- **Docker sidecar images for workers are refreshed to the latest Docker 29 builds ([#5294](https://github.com/vtmocanu/uzi/pull/5294), [#5295](https://github.com/vtmocanu/uzi/pull/5295), [#5305](https://github.com/vtmocanu/uzi/pull/5305)).**
+  The chart and the compose file pin the new `docker:29-dind` and `docker:29-dind-rootless` digests.
+
+- **Claude workers now use Opus 5.6 and Sonnet 5.6 through their model aliases ([#5308](https://github.com/vtmocanu/uzi/pull/5308)).**
+  Claude Agent SDK 0.3.358 adds the new alias targets, and uzi includes their standard prices in usage estimates. Opus 5.6 requires 30-day data retention unless your organization qualifies to use it with zero data retention. The Claude API returns HTTP 400 if the workspace's retention settings do not meet that requirement.
+
+- **A failed worker image build now names the assertion that tripped ([#5279](https://github.com/vtmocanu/uzi/pull/5279)).**
+  Each post-install check in the base and jvm templates' first build step prints a `worker image assertion failed: <label>` line, and the root-ownership check also prints the record it observed for `/`; what each check accepts is unchanged.
+
 ### Security
 
 - **The API, controller and worker now use Go 1.27.5 ([#5106](https://github.com/vtmocanu/uzi/pull/5106), [#5213](https://github.com/vtmocanu/uzi/pull/5213)).**
@@ -138,6 +159,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **Worker hono raised to a patched release, and Renovate can open security fixes for npm overrides ([#5221](https://github.com/vtmocanu/uzi/pull/5221), [#5256](https://github.com/vtmocanu/uzi/pull/5256)).**
   Security updates now bump the override range instead of failing as lockfile-only updates.
+
+- **Planning prompts keep CI ref and branch names, and a CI fix run's fallback context, as plain data (0a460d4cc).**
+  Ref and branch names are shown exactly inside code spans that their own backticks cannot close, and a CI fix run without a pipeline snapshot fences its title and description as untrusted input, on both harnesses.
 
 ## [0.87.1] - 2026-12-18
 
