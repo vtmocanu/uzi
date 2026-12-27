@@ -336,18 +336,23 @@ const SELF_IMPROVE_L2 = "is not a Requirement gap or a defect and is not itemise
 // sha256 of the ordinary plan developerInstructions (shared plan brief, newline, budget note), computed on the
 // base commit before issue #5168 and never recomputed from this tree; #5203's removal test below recovers it.
 const PRE_5203_CODEX_PLAN_DEVELOPER_INSTRUCTIONS = "7362beec6a5a17ef66ae48a65aa44d95cfa88ae2af8dff36534c84602da1bcae";
-// The same instructions after #5203 and before #5238; #5238's removal test below recovers it once the #5282 line
-// is also removed.
+// The same instructions after #5203 and before #5238; #5238's removal test below recovers it once the #5282 and
+// #5313 lines are also removed.
 const PRE_5238_CODEX_PLAN_DEVELOPER_INSTRUCTIONS = "23c46a11c1681f6582385a2d0f87b2cd65b38e975bf6f49792146d5a2fadbd6c";
-// The same instructions after #5238 and before #5282; #5282's removal test below recovers it.
+// The same instructions after #5238 and before #5282; #5282's removal test below recovers it once the
+// #5313 line is also removed.
 const PRE_5282_CODEX_PLAN_DEVELOPER_INSTRUCTIONS = "d45a6cffa29e174b98af81043b9a258bfbad9f0783405bed470303828ab2ceb9";
-// The same instructions after #5282, re-baselined from the candidate: it guards against drift only. That it
-// differs from PRE_5282 by exactly the optional-diagnostic line is proved by the removal test below.
-const GOLDEN_CODEX_PLAN_DEVELOPER_INSTRUCTIONS = "a3555b2181fd2fc905a8ce2e1e18380e7c37df9ece7b8930925d41658e2d97a9";
+// The same instructions after #5282 and before #5313; #5313's removal test below recovers it.
+const PRE_5313_CODEX_PLAN_DEVELOPER_INSTRUCTIONS = "a3555b2181fd2fc905a8ce2e1e18380e7c37df9ece7b8930925d41658e2d97a9";
+// The same instructions after #5313, re-baselined from the candidate: it guards against drift only. That it
+// differs from PRE_5313 by exactly the command-detail line is proved by the removal test below.
+const GOLDEN_CODEX_PLAN_DEVELOPER_INSTRUCTIONS = "dc77dea6471bf190d8ff15107849f4066956e029b1ad0e8d74d188fbbfd68382";
 // The approved #5203 checker line, typed independently of the source.
 const SMALLEST_REMEDY_CHECKER = "In any round, when the current plan makes an unsupported guarantee, name in that item's rationale the smallest remedy the evidence supports, and recommend narrowing the claim when the narrowed claim still satisfies the governing requirements. This changes no severity or verdict rule: an unsupported guarantee is graded under this brief's existing severity and verdict rules, and narrowing never waives a mandatory requirement. Do not infer in which round or revision a defect was introduced.";
 // The approved #5282 checker line, typed independently of the source.
 const OPTIONAL_DIAGNOSTIC_CHECKER = "An issue confined to explicitly optional advice about a diagnostic for a future run is at most a warning and cannot by itself justify REVISE or BLOCK. If the plan relies on that diagnostic to meet a requirement, treats it as verification, or claims it was performed, apply the existing rules. Findings about security, data integrity, credentials, isolation, or explicit owner and repository constraints retain their existing grading.";
+// The approved #5313 checker line, typed independently of the source.
+const COMMAND_DETAIL_CHECKER = "Missing command-level detail is at most a warning when the plan identifies the required check, the code under test, and the outcome that distinguishes red from green. Apply existing grading when the plan can credit an unrelated failure, test the wrong code, skip a required check, or violate an applicable constraint. Do not require a runnable shell recipe when the plan already specifies a sound check.";
 // The approved #5238 checker line, typed independently of the source.
 const DECLINE_ADDRESSED_CHECKER = "Before repeating a finding that a supplied disposition declines, name in that item's rationale the evidence or scope ruling the decline cites and explain why it does not resolve the finding; accept the decline when its inspectable evidence resolves the finding. Unchanged evidence can still support REVISE for a demonstrated defect under this brief's existing rules, BLOCK stays BLOCK, and a decline never turns an unresolved defect against a mandatory requirement into approve; all other severity and verdict rules are unchanged.";
 
@@ -399,14 +404,15 @@ it("an ordinary plan claim without lead_kind sends the unchanged instructions", 
 });
 
 // Issue #5203: the real Codex developer instructions carry the smallest-remedy line exactly once; removing it
-// together with the #5238 decline-addressed and #5282 optional-diagnostic lines recovers the pre-#5203 bytes, and every round of ordinary and self-improvement claims keeps it beside the
-// unchanged defect and coverage rules.
-it("ordinary plan instructions differ from the pre-#5203 base by exactly the smallest-remedy, #5238 and #5282 lines", async () => {
+// together with the #5238 decline-addressed, #5282 optional-diagnostic and #5313 command-detail lines recovers the
+// pre-#5203 bytes, and every round of ordinary and self-improvement claims keeps it beside the unchanged defect and coverage rules.
+it("ordinary plan instructions differ from the pre-#5203 base by exactly the smallest-remedy, #5238, #5282 and #5313 lines", async () => {
  const text = await planDeveloperInstructions(planClaimWith({}));
  assert.equal(text.split(SMALLEST_REMEDY_CHECKER).length, 2, "remedy line exactly once");
  assert.equal(text.split(OPTIONAL_DIAGNOSTIC_CHECKER).length, 2, "optional-diagnostic line exactly once");
+ assert.equal(text.split(COMMAND_DETAIL_CHECKER).length, 2, "command-detail line exactly once");
  assert.equal(sha256(text.replace(SMALLEST_REMEDY_CHECKER + "\n", "").replace(DECLINE_ADDRESSED_CHECKER + "\n", "")
-  .replace(OPTIONAL_DIAGNOSTIC_CHECKER + "\n", "")),
+  .replace(OPTIONAL_DIAGNOSTIC_CHECKER + "\n", "").replace(COMMAND_DETAIL_CHECKER + "\n", "")),
   PRE_5203_CODEX_PLAN_DEVELOPER_INSTRUCTIONS);
  assert.equal(sha256(text), GOLDEN_CODEX_PLAN_DEVELOPER_INSTRUCTIONS);
 });
@@ -425,12 +431,13 @@ it("rounds 1-5 send the smallest-remedy line once with the defect and coverage r
 });
 
 // Issue #5238: the real Codex developer instructions carry the decline-addressed line exactly once in every round
-// of ordinary and self-improvement claims; removing it and the #5282 line recovers the pre-#5238 bytes.
-it("ordinary plan instructions differ from the pre-#5238 base by exactly the decline-addressed and #5282 lines", async () => {
+// of ordinary and self-improvement claims; removing it and the #5282 and #5313 lines recovers the pre-#5238 bytes.
+it("ordinary plan instructions differ from the pre-#5238 base by exactly the decline-addressed, #5282 and #5313 lines", async () => {
  const text = await planDeveloperInstructions(planClaimWith({}));
  assert.equal(text.split(DECLINE_ADDRESSED_CHECKER).length, 2, "decline-addressed line exactly once");
  assert.equal(text.split(OPTIONAL_DIAGNOSTIC_CHECKER).length, 2, "optional-diagnostic line exactly once");
- assert.equal(sha256(text.replace(DECLINE_ADDRESSED_CHECKER + "\n", "").replace(OPTIONAL_DIAGNOSTIC_CHECKER + "\n", "")),
+ assert.equal(text.split(COMMAND_DETAIL_CHECKER).length, 2, "command-detail line exactly once");
+ assert.equal(sha256(text.replace(DECLINE_ADDRESSED_CHECKER + "\n", "").replace(OPTIONAL_DIAGNOSTIC_CHECKER + "\n", "").replace(COMMAND_DETAIL_CHECKER + "\n", "")),
   PRE_5238_CODEX_PLAN_DEVELOPER_INSTRUCTIONS);
  assert.equal(sha256(text), GOLDEN_CODEX_PLAN_DEVELOPER_INSTRUCTIONS);
 });
@@ -451,12 +458,13 @@ it("rounds 1-5 send the decline-addressed line once and keep REVISE, BLOCK and t
 });
 
 // Issue #5282: the real Codex developer instructions carry the optional future-diagnostic line exactly once, directly
-// after the coverage rule, in every round of ordinary and self-improvement claims; removing it recovers the
-// pre-#5282 bytes.
-it("ordinary plan instructions differ from the pre-#5282 base by exactly the optional-diagnostic line", async () => {
+// after the coverage rule, in every round of ordinary and self-improvement claims; removing it and the
+// #5313 line recovers the pre-#5282 bytes.
+it("ordinary plan instructions differ from the pre-#5282 base by exactly the optional-diagnostic and #5313 lines", async () => {
  const text = await planDeveloperInstructions(planClaimWith({}));
  assert.equal(text.split(OPTIONAL_DIAGNOSTIC_CHECKER).length, 2, "optional-diagnostic line exactly once");
- assert.equal(sha256(text.replace(OPTIONAL_DIAGNOSTIC_CHECKER + "\n", "")), PRE_5282_CODEX_PLAN_DEVELOPER_INSTRUCTIONS);
+ assert.equal(text.split(COMMAND_DETAIL_CHECKER).length, 2, "command-detail line exactly once");
+ assert.equal(sha256(text.replace(OPTIONAL_DIAGNOSTIC_CHECKER + "\n", "").replace(COMMAND_DETAIL_CHECKER + "\n", "")), PRE_5282_CODEX_PLAN_DEVELOPER_INSTRUCTIONS);
  assert.equal(sha256(text), GOLDEN_CODEX_PLAN_DEVELOPER_INSTRUCTIONS);
 });
 
@@ -468,6 +476,31 @@ it("rounds 1-5 send the optional-diagnostic line once after the coverage rule an
    assert.equal(text.split(OPTIONAL_DIAGNOSTIC_CHECKER).length, 2, `${label}: optional-diagnostic line exactly once`);
    assert.ok(text.includes("Coverage alone NEVER justifies REVISE or BLOCK.\n" + OPTIONAL_DIAGNOSTIC_CHECKER + "\n"), `${label}: directly after the coverage rule`);
    assert.ok(text.includes("or support that mismatches the claimed property or failure model, as a defect: error, REVISE."), `${label}: defect rule`);
+   assert.ok(text.includes("A supported decline cannot waive a mandatory defect requirement."), `${label}: decline rule`);
+  }
+ }
+});
+
+// Issue #5313: the real Codex developer instructions carry the command-detail line exactly once, directly after the
+// optional-diagnostic line, in every round of ordinary and self-improvement claims; removing it recovers the
+// pre-#5313 bytes.
+it("ordinary plan instructions differ from the pre-#5313 base by exactly the command-detail line", async () => {
+ const text = await planDeveloperInstructions(planClaimWith({}));
+ assert.equal(text.split(COMMAND_DETAIL_CHECKER).length, 2, "command-detail line exactly once");
+ assert.equal(sha256(text.replace(COMMAND_DETAIL_CHECKER + "\n", "")), PRE_5313_CODEX_PLAN_DEVELOPER_INSTRUCTIONS);
+ assert.equal(sha256(text), GOLDEN_CODEX_PLAN_DEVELOPER_INSTRUCTIONS);
+});
+
+it("rounds 1-5 send the command-detail line once before the item cap and keep the defect, coverage and decline rules (#5313)", async () => {
+ for (const lead_kind of [undefined, "self_improve"] as const) {
+  for (let round = 1; round <= 5; round++) {
+   const text = await planDeveloperInstructions(planClaimWith({ round, ...(lead_kind ? { lead_kind } : {}) }));
+   const label = `round ${round} ${lead_kind ?? "ordinary"}`;
+   assert.equal(text.split(COMMAND_DETAIL_CHECKER).length, 2, `${label}: command-detail line exactly once`);
+   assert.ok(text.includes(OPTIONAL_DIAGNOSTIC_CHECKER + "\n" + COMMAND_DETAIL_CHECKER + "\nWithin the 20-item cap, place defects first;"), `${label}: between the optional-diagnostic line and the item cap`);
+   assert.ok(text.includes("Flag regression tests that cannot fail on the unfixed code"), `${label}: regression-test rule`);
+   assert.ok(text.includes("or support that mismatches the claimed property or failure model, as a defect: error, REVISE."), `${label}: defect rule`);
+   assert.ok(text.includes("Coverage alone NEVER justifies REVISE or BLOCK."), `${label}: coverage rule`);
    assert.ok(text.includes("A supported decline cannot waive a mandatory defect requirement."), `${label}: decline rule`);
   }
  }
@@ -486,6 +519,7 @@ it("a code claim's instructions are unchanged even when a lead_kind is present",
  const { brief } = await codeRequests(c);
  assert.ok(!brief.includes(SELF_IMPROVE_L1));
  assert.ok(!brief.includes(OPTIONAL_DIAGNOSTIC_CHECKER), "the code brief carries no #5282 optional-diagnostic line");
+ assert.ok(!brief.includes(COMMAND_DETAIL_CHECKER), "the code brief carries no #5313 command-detail line");
  assert.equal(sha256(brief), GOLDEN_CODEX_CODE_BRIEF);
 });
 

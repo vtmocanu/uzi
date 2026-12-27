@@ -325,13 +325,13 @@ describe("ClaudeCrossCheck.run", () => {
   // Issue #5168: the self-improvement candidate-list rule is selected only by the server's typed lead_kind on a
   // plan claim. The literals are typed independently of the source. The golden was first the base commit's
   // crossCheckBrief("Read, Grep and Glob"); #5203 re-baselined it from the candidate after inserting exactly one
-  // smallest-remedy line, #5238 again after inserting exactly one decline-addressed line, and #5282 again after
-  // inserting exactly one optional-diagnostic line (each proved by a removal test in
+  // smallest-remedy line, #5238 again after inserting exactly one decline-addressed line, #5282 again after
+  // inserting exactly one optional-diagnostic line, and #5313 again after inserting exactly one command-detail line (each proved by a removal test in
   // plan-cross-check-guidance.test.ts), so it guards drift only.
   describe("self-improvement candidate-list rule", () => {
     const L1 = "Self-improvement candidate list: the server set this claim's lead kind to self-improvement";
     const L2 = "is not a Requirement gap or a defect and is not itemised";
-    const GOLDEN_CLAUDE_PLAN_BRIEF = "fb06d83806b648f5ab552ec9e94dcb54cde811d08c25844a22c8ad1c2599d47a";
+    const GOLDEN_CLAUDE_PLAN_BRIEF = "fd3c4b753011e75022d8f09226daf6441d4a43b239e6399018221f24273c5061";
     const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
     const withoutRule = (text: string) => text.split("\n").filter((line) => !line.startsWith("Self-improvement candidate list:")).join("\n");
 
@@ -441,6 +441,18 @@ describe("ClaudeCrossCheck.run", () => {
         const label = lead_kind ?? "ordinary";
         assert.equal(text.split(OPTIONAL_DIAGNOSTIC).length, 2, `${label}: optional-diagnostic line exactly once`);
         assert.ok(text.includes("Coverage alone NEVER justifies REVISE or BLOCK.\n" + OPTIONAL_DIAGNOSTIC + "\n"), `${label}: directly after the coverage rule`);
+      }
+    });
+
+    // Issue #5313: the command-detail line reaches the real Claude system append directly after the
+    // optional-diagnostic line, for ordinary and self-improvement claims. Typed independently of the source.
+    it("ordinary and self-improvement plan claims send the command-detail line once, before the item cap (#5313)", async () => {
+      const COMMAND_DETAIL = "Missing command-level detail is at most a warning when the plan identifies the required check, the code under test, and the outcome that distinguishes red from green. Apply existing grading when the plan can credit an unrelated failure, test the wrong code, skip a required check, or violate an applicable constraint. Do not require a runnable shell recipe when the plan already specifies a sound check.";
+      for (const lead_kind of [undefined, "self_improve"] as const) {
+        const text = await appendOf(claudeClaim({}, lead_kind ? { lead_kind } : {}));
+        const label = lead_kind ?? "ordinary";
+        assert.equal(text.split(COMMAND_DETAIL).length, 2, `${label}: command-detail line exactly once`);
+        assert.ok(text.includes("explicit owner and repository constraints retain their existing grading.\n" + COMMAND_DETAIL + "\nWithin the 20-item cap, place defects first;"), `${label}: between the optional-diagnostic line and the item cap`);
       }
     });
 

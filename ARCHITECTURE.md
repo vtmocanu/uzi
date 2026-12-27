@@ -1054,6 +1054,11 @@ warning and cannot by itself justify REVISE or BLOCK, unless the plan relies
 on it to meet a requirement, treats it as verification or claims it was
 performed; security, data-integrity, credential, isolation and explicit owner
 or repository constraint findings keep their grading (#5282).
+Missing command-level detail is at most a warning when the plan identifies the
+required check, the code under test and the outcome that distinguishes red from
+green, and no runnable shell recipe is required for a sound check; existing
+grading applies when the plan can credit an unrelated failure, test the wrong
+code, skip a required check or violate an applicable constraint (#5313).
 Defects take priority within the 20-item cap; spare slots hold coverage, with
 overflow summarized literally as `N coverage notes omitted`. Coverage and its
 count do not displace defects.
