@@ -1119,7 +1119,9 @@ describe("the shared root-entry drop wrapper", () => {
     // the suite — including a root CI container, where the root branch would chown /nix and
     // /data; `tini` so the exec lands on an env dump instead of PID 1). Everything between
     // — the uid read, the numeric validation, the unset, the pin — is the shipped code.
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uzi-entrypoint-120-"));
+    // The folder name itself carries a space and a single quote, so every run exercises
+    // #5310 whatever TMPDIR is.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "uzi entrypoint '120-"));
     try {
       const stubId = path.join(dir, "id");
       const stubTini = path.join(dir, "tini");
