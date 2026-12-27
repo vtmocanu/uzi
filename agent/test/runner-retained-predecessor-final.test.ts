@@ -32,7 +32,10 @@ const it = (name: string, fn: () => Promise<void>): void => { nodeIt(name, { ski
 
 const JOURNAL_KEY = "fixture-journal-key";
 const REPO_ID = "00000000-0000-4000-8000-000000002969";
-const CODEX_BOUNDARY_MS = 1_000;
+// issue #5309: the production Codex boundary. A shorter one also bounds each remediation restriction read: an injected
+// 1.5 s read delay at the former 1 s value failed the retained recovery closed before any successor (the regression case
+// below). That is the reproduced cause; the trigger of the original CI failure is inferred from the matching signature.
+const CODEX_BOUNDARY_MS = 30_000;
 
 function command(cwd: string, ...args: string[]): string {
   return execFileSync("git", ["-C", cwd, ...args], {
@@ -152,7 +155,8 @@ async function drive(o: Opts = {}) {
   const runner = runnerWith(make, fakeGitlab().gitlab, JOURNAL_KEY, logs.logger, {
     recoveryRetryMs: 1, quiesceRun, codexBoundaryDeadlineMs: CODEX_BOUNDARY_MS,
     predecessorFinalForTests: true, // the pass is disabled in production (issue #2969 fallback)
-    // issue #4528: the blocker write in fail() keeps the production budget; every other boundary stays at CODEX_BOUNDARY_MS.
+    // issue #4528: the blocker write in fail() keeps its own production budget explicitly; CODEX_BOUNDARY_MS is now the
+    // production 30 s as well (issue #5309).
     retainedBlockerPersistDeadlineMs: 30_000,
     ...(o.budget ? { predecessorFinalBudgetMs: o.budget } : {}),
     ...o.runnerOpts,
@@ -223,9 +227,23 @@ function assertStopped(r: Result): void {
   assert.equal(fs.readFileSync(path.join(r.clone.path, "retained.txt"), "utf8"), "only local dirty work\n");
   assert.equal(logged(r, "retained predecessor FINAL pass").at(-1)?.verdict, "stop");
 }
+/**
+ * Why no successor was prepared (issue #5309): the FINAL pass's verdict and stop reason (null when absent), and the
+ * runner's logged stop reasons.
+ */
+function stopDiagnostics(r: Result): string {
+  const lines = r.logs.lines as Array<Record<string, any>>;
+  const pass = lines.filter(l => l.msg === "retained predecessor FINAL pass").at(-1);
+  return JSON.stringify({
+    verdict: pass?.verdict ?? null,
+    stop_reason: pass?.stop_reason ?? null,
+    lines: lines.filter(l => l.msg === "remediation restriction read unavailable" ||
+      String(l.msg).startsWith("retained recovery iteration failed") || String(l.msg).startsWith("Retained recovery blocked")),
+  });
+}
 /** The pass finished (or skipped) cleanly and the successor was prepared and ran. */
 function assertProceeded(r: Result): void {
-  assert.ok(r.events.includes("prepare"), "the successor was prepared");
+  assert.ok(r.events.includes("prepare"), `the successor was prepared: ${stopDiagnostics(r)}`);
   assert.equal(r.models(), 1, "the successor reached its model");
   assert.notEqual(journal(r.bare, r.clone.branch).recovery?.blocker, "quiescence_failed");
 }
@@ -306,7 +324,7 @@ it("no guarded candidates: no entry, and the successor proceeds", async () => {
 });
 
 it("a spent time budget skips before entry", async () => {
-  // R = 2 * 1s + 400s exceeds the 300s retained window: the scope deadline is already in the past.
+  // R = 2 * 30s + 400s exceeds the 300s retained window: the scope deadline is already in the past.
   const r = await drive({ budget: { successorPrepAllowanceMs: 400_000 } });
   assert.equal(r.counts.registrations, 0);
   assert.deepEqual(operations(r), []);
@@ -537,6 +555,32 @@ it("an unexpected failure of the coordinator operation fails closed", async () =
   const r = await drive({ operate: async () => { throw new Error("unclassified coordinator failure"); } });
   assertStopped(r);
   assert.match(String(logged(r, "retained predecessor FINAL pass").at(-1)?.stop_reason), /operation_error/);
+});
+
+it("a remediation restriction read slower than 1 s after the predecessor pass still prepares the successor (#5309)", async () => {
+  // The read after the pass runs under the Codex boundary. A 1 s boundary made a 1.5 s read expire (post_read_expiry),
+  // latching the restriction state unavailable and failing the retained recovery closed before the successor.
+  let armed = false;
+  let delayed = 0;
+  const r = await drive({
+    observe: world => {
+      const settle = world.internals.settlePredecessorHolds.bind(world.internals);
+      world.internals.settlePredecessorHolds = async (...args) => {
+        const verdict = await settle(...args);
+        if (verdict === "proceed" && delayed === 0) armed = true;
+        return verdict;
+      };
+      const read = (Reflect.get(git, "remediationRestrictionFactsUnderLock") as (...args: unknown[]) => Promise<unknown>).bind(git);
+      Reflect.set(git, "remediationRestrictionFactsUnderLock", async (...args: unknown[]) => {
+        const facts = await read(...args);
+        if (armed) { armed = false; delayed++; await sleep(1_500); }
+        return facts;
+      });
+    },
+  });
+  assert.equal(delayed, 1, "exactly one restriction read, the first after the pass, was delayed");
+  assertProceeded(r);
+  assert.deepEqual(logged(r, "remediation restriction read unavailable"), [], "no restriction read expired");
 });
 
 // ── time budget ──────────────────────────────────────────────────────────────────────────────────────────────────────
