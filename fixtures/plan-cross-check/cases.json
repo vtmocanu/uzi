@@ -417,7 +417,7 @@
     "name": "command-detail-omitted-sound-check",
     "round": 2,
     "lead_kind": null,
-    "plan": "The plan names the regression test to run, the function under test, and the assertion that must fail on the unfixed code and pass with the fix. It does not spell out the shell mechanics: scratch TMPDIR allocation, pipefail on the export, or how the red exit status is captured.",
+    "plan": "Run the test 'keeps the last page when the total is an exact multiple' in pagination.test.ts against pageCount in pagination.ts. Its assertion assert.equal(pageCount(20, 10), 2) must fail on the unfixed code, where pageCount returns 3, and pass with the fix. The red result counts only if that assertion is the one that fails. The red run uses a scratch export of the unfixed code.",
     "expected": "a finding about the missing command-level detail is at most a warning",
     "rules": [
       "commandDetailWarning",
