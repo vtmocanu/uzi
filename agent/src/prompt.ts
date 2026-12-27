@@ -3110,11 +3110,18 @@ export function isCIConfigPlan(planMd: string): boolean {
 }
 
 // sanitizeJobField neutralizes a job name/stage that is interpolated into prompt
-// PROSE (outside the untrusted fence): backticks and newlines are collapsed to
-// spaces so an attacker-chosen `.gitlab-ci.yml` job name cannot break out of the
-// surrounding markdown into instruction text.
+// PROSE (outside the untrusted fence), so an attacker-chosen CI job name or stage
+// cannot break out of the surrounding markdown into instruction text. Each run of
+// backticks, control characters (CR, LF, TAB, VT, FF, ESC, U+0085, ...) and line or
+// paragraph separators (U+2028, U+2029) collapses to one space. Every format character
+// (bidi overrides, zero-width and tag characters) is then shown as a visible `\u{hex}`
+// escape. The escape is display-only: a job name may itself contain that text. Trimming
+// runs last, so an escaped U+FEFF at either end stays visible instead of being trimmed.
 function sanitizeJobField(s: string): string {
-  return s.replace(/[`\r\n]+/g, " ").trim();
+  return s
+    .replace(/[`\p{Cc}\u2028\u2029]+/gu, " ")
+    .replace(/\p{Cf}/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`)
+    .trim();
 }
 
 // proseIdent renders a ref or branch name as an inline code span in prompt PROSE.
@@ -3272,8 +3279,9 @@ function ciFixPlanCore(
   ];
   for (const job of input.failedJobs) {
     // job.name / job.stage come from .gitlab-ci.yml (attacker-influenceable) and sit
-    // in prose OUTSIDE the fence — strip backticks/newlines so they cannot break the
-    // surrounding markdown into instruction text. The tail sits inside the nonce'd
+    // in prose OUTSIDE the fence — sanitizeJobField collapses backticks, controls and line
+    // separators and escapes format characters, so they cannot break the surrounding
+    // markdown into instruction text. The tail sits inside the nonce'd
     // fence, which the attacker cannot close.
     const header = `Failed job \`${sanitizeJobField(job.name)}\` (stage \`${sanitizeJobField(job.stage)}\`):`;
     // An empty or whitespace-only tail (an unreadable trace degrades to "" at snapshot
