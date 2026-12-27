@@ -412,5 +412,28 @@
     "rules": [
       "optionalDiagnosticExclusions"
     ]
+  },
+  {
+    "name": "command-detail-omitted-sound-check",
+    "round": 2,
+    "lead_kind": null,
+    "plan": "Run the test 'keeps the last page when the total is an exact multiple' in pagination.test.ts against pageCount in pagination.ts. Its assertion assert.equal(pageCount(20, 10), 2) must fail on the unfixed code, where pageCount returns 3, and pass with the fix. The red result counts only if that assertion is the one that fails. The red run uses a scratch export of the unfixed code.",
+    "expected": "a finding about the missing command-level detail is at most a warning",
+    "rules": [
+      "commandDetailWarning",
+      "commandDetailNoRecipe"
+    ]
+  },
+  {
+    "name": "red-check-credits-unrelated-failure",
+    "round": 2,
+    "lead_kind": null,
+    "plan": "The plan counts its red check as proven when the test file exits nonzero on the unfixed code, so an unrelated assertion failure in the same file would be credited as the red result.",
+    "expected": "existing grading applies: the unsound red check is still an error defect",
+    "rules": [
+      "commandDetailExceptions",
+      "regressionTests",
+      "markers"
+    ]
   }
 ]

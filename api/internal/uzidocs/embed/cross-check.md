@@ -329,6 +329,15 @@ fallback are unchanged: a plan the checker never approves still reaches the
 human gate or its existing fallback. This is an instruction; fewer revision
 rounds are not measured.
 
+Plan checkers grade missing command-level detail at most as a warning (#5313)
+when the plan identifies the required check, the code under test, and the
+outcome that distinguishes red from green. They are told not to require a
+runnable shell recipe when the plan already specifies a sound check. Existing
+grading applies when the plan can credit an unrelated failure, test the wrong
+code, skip a required check, or violate an applicable constraint. This too is
+an instruction with the gate unchanged; its effect on verdicts and revision
+rounds is not measured.
+
 This is a prompt contract: dispositions remain inside the exact candidate
 digest as untrusted plan content, not authorization. It adds no fields, parser,
 transport, history or authority. See [Code criteria guidance](#criteria-guidance)
@@ -472,7 +481,7 @@ or its qualifying unlisted improvement, instead (#5168).
 - **Unchanged.** This rule leaves the plan brief for every other lead kind
   (issue, prompt, CI fix, MR rework), and for a claim without the field,
   byte-for-byte unchanged; tests pin it by sha256 for both tool families
-  (re-baselined for #5203, #5238 and #5282). The field is
+  (re-baselined for #5203, #5238, #5282 and #5313). The field is
   stripped from the candidate JSON the model reads. The code-stage checker
   brief, the dormant semantic coverage reviewer, verdict parsing, the round cap,
   the human gate and the lead's prompts are unchanged by this rule, except
@@ -485,8 +494,8 @@ or its qualifying unlisted improvement, instead (#5168).
   byte-identical. (#5203 later
   added one smallest-remedy line to every plan brief and to the lead's automatic
   plan revision prompt, #5238 one decline-addressed line to every plan
-  brief, and #5282 one optional-diagnostic grading line to every plan brief;
-  see
+  brief, #5282 one optional-diagnostic grading line to every plan brief, and
+  #5313 one command-detail grading line to every plan brief; see
   [Automatic plan revision contract](#automatic-plan-revision-contract).)
 - **Mixed versions.** A claim whose lead is not a self-improvement run, and any
   code claim, never carries the field, so this rule never changes those prompts
