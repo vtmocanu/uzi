@@ -224,6 +224,43 @@ describe("happy paths", () => {
     assert.equal(phase(s.bare), "removing", "removing is kept even though the rename-back succeeded");
     assert.equal(journal(s.bare, s.branch), journalBefore);
   });
+  for (const delay of [false, true]) {
+    it("split completion keeps residue on " + (delay ? "a pending disposal promise followed by refusal" : "helper refusal"), async (t) => {
+      exdev(t);
+      const c = mk({ split: true });
+      const s = await seed(c, 4269);
+      const head = await c.worktreeHead(s.clonePath);
+      assert.ok(head);
+      let launched!: (clone: string) => void;
+      const started = new Promise<string>(resolve => { launched = resolve; });
+      let joined!: () => void;
+      const child = new Promise<void>(resolve => { joined = resolve; });
+      const dispose = c as unknown as { disposeSplitCompletionClone(clone: string): Promise<void> };
+      t.mock.method(dispose, "disposeSplitCompletionClone", async (clone: string) => {
+        launched(clone);
+        if (delay) await child;
+        throw new Error("completion helper refused");
+      });
+      const retirement = c.retireRunnerClone(s.bare, s.clonePath, s.branch, s.owner,
+        { discard: true, attemptId: ATTEMPT, dispositionClass: "completion", completionSource: { expectedHead: head, canDelete: () => true } });
+      const rejected = assert.rejects(retirement, /completion helper refused/);
+      const moved = await Promise.race([started, rejected.then(() => assert.fail("helper not reached"))]);
+      const assertKept = () => {
+        assert.equal(fs.readFileSync(path.join(moved, "owner.txt"), "utf8"), "owner bytes\n");
+        assert.equal(fs.existsSync(s.clonePath), false, "no rename-back");
+        assert.equal(phase(s.bare), "removing");
+      };
+      try {
+        if (delay) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          assertKept();
+        }
+      } finally { joined(); }
+      await rejected;
+      assertKept();
+    });
+  }
+
 });
 
 describe("failures before the move fail closed", () => {

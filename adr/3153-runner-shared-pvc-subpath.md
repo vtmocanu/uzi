@@ -421,10 +421,9 @@ record: neither the journal nor the ledger gained a field.
   `malformed_binding` and keeps the parent.
 - **Cap.** At most 64 binding keys per bare, counting every entry under the
   prefix whether valid or not. At the cap a new retire writes no binding: its
-  parent is unbound and gets today's in-process removal attempt on both
-  postures. On a uid-split pod that worker removal usually fails on runner-owned
-  content and leaves the parent (and possibly partial residue) behind unbound, as
-  before this change. The retire logs `retire scratch binding cap reached` and
+  parent is unbound and uses the removal route for that disposition and UID
+  posture. On a uid-split pod the non-completion worker removal usually fails
+  on runner-owned content and leaves the parent behind unbound. The retire logs `retire scratch binding cap reached` and
   reports it `unbound`.
   A read that finds more than 64 is `unknown`, never a truncated list, and keeps
   everything. The cap also bounds the added records against the epoch metadata
@@ -435,7 +434,7 @@ record: neither the journal nor the ledger gained a field.
     interrupted `removing` and any pre-existing `settled` binding kept by a keep
     reason. The cap fills at 64 such keys in one bare.
   - After 64 kept split retires on one bare, a further retire writes no binding
-    and takes the pre-binding unbound in-process removal path on the split pod.
+    and takes the unbound removal route for its disposition on the split pod.
     That attempt can succeed; when it fails (typical on a uid-split pod), the
     parent and possibly partial residue is retained unbound and never reclaimed by
     the epoch. Retention can grow with each further retirement in that bare whose
@@ -455,7 +454,7 @@ code already exercises in-process on a single-uid pod:
 | `owner_terminal` | yes | yes | The run's own terminal disposition, which today's code already carries out in-process. On a split pod its binding stays `intent` with the parent on disk (`bound_intent`). |
 | `verified_successor` | yes | yes | A server-acknowledged covering FINAL, which today's code already carries out in-process. On a split pod its binding stays `intent` with the parent on disk (`bound_intent`). |
 | `owner_terminal_covered` | yes | never | `preserveRecoveryClone` was lifted by the stopped-source covered verdict, or the retiring flight was parked (limit, pause or recovery park: a parked run is not terminal, so its scratch must not become reclaimable). The covered verdict's proof (`worktreeCleanHardened`) can still miss ignored paths and runner-unreadable directories that Git silently omits (#4141 fixed only the stderr case; #4137 stays open). On a split pod its binding stays `intent` with the parent on disk and reads `bound_intent` (it never settles). |
-| `completion` | yes | never | Completion keeps the outer bare lock and raw-removes in-process; its binding writes `removing` before that removal and never settles. The binding is unset after a successful in-process removal; a failed or partial removal leaves `removing`, which reads `interrupted_removal`. |
+| `completion` | yes | never | Completion keeps the outer bare lock through disposal. Its binding writes `removing` before disposal and never settles. The binding is unset after successful disposal; a failed or partial removal leaves `removing`, which reads `interrupted_removal`. |
 | `other` (foreign-orphan) | yes | never | No owner-terminal or acknowledged-FINAL authority backs it. On a split pod its binding stays `intent` with the parent on disk and reads `bound_intent` (it never settles). In production a foreign-orphan retire carries no `attemptId`, so it is in practice unbound (today's behaviour). |
 | attempt-less retire | no | never | The owner's cross-check against the attempt-ledger entry (attemptId, runId, clonePath) cannot be satisfied without an attemptId; the parent stays unbound and kept. |
 
@@ -517,7 +516,7 @@ discard paths. Two cap consequences follow:
 
 - Each `intent` binding holds one of the 64 per-bare binding slots (see Cap). After
   64 kept split retires on one bare, a further retire writes no binding and takes
-  the pre-binding unbound in-process removal path on the split pod.
+  the unbound removal route for its disposition on the split pod.
 - The epoch fills at most 64 work slots per pass, sorted by uuid. A present parent
   whose nomination over the evidence already read is a keep (every present binding
   phase under C-prime) is reported kept without taking a slot, so kept present
@@ -561,13 +560,13 @@ e2e tests drive the helpers directly; removing it is a deferred simplification.
   `retireRunnerCloneImpl`); it leaves the parent on disk at `intent` and never
   writes `settled`, whatever the class (`owner_terminal`, `verified_successor`,
   `owner_terminal_covered`, `other`), and no path reclaims it
-  (`bound_intent`). Only completion keeps its in-process removal (`removing`
+  (`bound_intent`). Only completion disposes under its live exclusion (`removing`
   written first, unset after success). **Accepted residual:** this is a behaviour
   change for every non-completion class on a split pod. Previously the worker's in-process
   `rm` attempted them (and usually failed on runner-owned content); now it never
   tries, so retention only grows, never shrinks. Foreign-orphan retires carry no
   `attemptId` in production, so they are in practice unbound and unchanged.
-  Unbound parents keep today's path-based removal. Single-uid **disposal** is
+  Unbound non-completion parents keep path-based removal. Single-uid **disposal** is
   unchanged: the walker and the writer share the uid, so the binding goes
   straight to `removing` and the existing in-process `rm` runs, then the binding
   is unset after the runner root is synced. What does change on a single-uid
@@ -731,10 +730,22 @@ parent is unbound and kept.
 | Writer | Participation |
 |---|---|
 | EXDEV retire in `retireRunnerClone` (owner terminal, verified successor, completion, foreign-orphan) | Writes `intent`, then `removing` (completion, and every bound class on a single-uid pod); unsets after a confirmed removal. Never writes `settled`. On a split pod every bound non-completion class stays at `intent` (`bound_intent`) with the parent kept; no in-process removal. |
-| Completion disposal | Writes `removing` before its raw `rm`; never settles; unsets only after a successful full disposal. |
+| Completion disposal | Writes `removing` before disposal; never settles; unsets only after a successful full disposal. |
 | Single-uid in-process removal | Writes `removing` before the `rm`; unsets after the runner root is synced; failure keeps `removing`. |
 | Verified-epoch phase | Unsets in the gone-parent recovery route. Its `removing` write belongs to the retained disposal route, which has no production producer. |
 | Attempt-ledger compaction | Reads bindings to keep named entries, and reads every other bare's config once without that bare's lock. |
+
+### Split-UID completion disposal (#5304)
+
+Completion alone uses a bounded pinned walk as runner after the durable
+`removing` write. Adding only owner-write to runner-owned directories already
+readable and searchable by runner permits unlinking without expanding capture
+visibility. The helper can unlink entries through the runner's existing directory
+access, including group-writable command output. It skips directories the runner
+cannot list or search and never repairs another UID's mode. The walk refuses
+mount crossings, including bind mounts, and has a five-minute cooperative budget.
+The worker joins the helper before removing empty directories. Failure keeps
+residue. The epoch route and other retirement classes keep their existing rules.
 
 ### D1 outcome (design review before the removal route)
 

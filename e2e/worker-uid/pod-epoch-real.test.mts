@@ -872,6 +872,10 @@ async function checkCompletionDisposal(completion: "scratch" | "holding" | "hidd
       const hidden = path.join(runnerRoot, result.parents[0], "clone", "private", "hidden");
       assert.equal(fs.statSync(hidden).mode & 0o777, 0o070);
       assert.equal(fs.readFileSync(path.join(hidden, "sentinel"), "utf8"), "keep this content");
+      const command = path.join(runnerRoot, result.parents[0], "clone", "command-private");
+      assert.equal(fs.statSync(command).uid, CMD_ID);
+      assert.equal(fs.statSync(command).mode & 0o777, 0o700);
+      assert.equal(fs.readFileSync(path.join(command, "sentinel"), "utf8"), "keep command content");
     } else {
       assert.equal(result.error, undefined, "completion must dispose of populated directories in all three modes");
       assert.deepEqual(result.parents, []);

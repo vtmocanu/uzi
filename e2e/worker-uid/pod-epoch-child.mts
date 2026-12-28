@@ -6,7 +6,7 @@ import path from "node:path";
 import { createRequire } from "node:module";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
-import { setprivArgsForUid, runnerCommand, RUNNER_UID } from "../../agent/src/runner-uid.js";
+import { setprivArgsForUid, commandRootCommand, runnerCommand, RUNNER_UID, COMMAND_UID } from "../../agent/src/runner-uid.js";
 import { restoreEpochRuntimeTmpdir } from "../../agent/src/pod-epoch-lock.js";
 
 const require = createRequire(import.meta.url);
@@ -302,6 +302,22 @@ async function retireProductionSteps(req: RetireProduction, at: (step: string) =
     `;
     const w = runnerCommand(process.execPath, ["-e", script, clone.path, req.completion]);
     execFileSync(w.command, w.args, { env });
+    const commandOutput = `
+      const fs = require("node:fs");
+      if (process.getuid() !== ${COMMAND_UID}) throw new Error("wrong command uid");
+      process.chdir(process.argv[1]);
+      process.umask(0o002);
+      fs.mkdirSync("command-shared", { mode: 0o2775 });
+      fs.writeFileSync("command-shared/payload", "group-writable output");
+      fs.writeFileSync("command-file", "command-owned file");
+      if (process.argv[2] === "hidden") {
+        fs.mkdirSync("command-private", { mode: 0o700 });
+        fs.writeFileSync("command-private/sentinel", "keep command content");
+        fs.chmodSync("command-private", 0o700);
+      }
+    `;
+    const command = commandRootCommand(process.execPath, ["-e", commandOutput, clone.path, req.completion]);
+    execFileSync(command.command, command.args, { env });
   }
   const rename = fs.promises.rename;
   (fs.promises as { rename: typeof fs.promises.rename }).rename = (async (from: fs.PathLike, to: fs.PathLike) => {

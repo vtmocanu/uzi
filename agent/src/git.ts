@@ -37,7 +37,7 @@ import { syncDirectory } from "./authority-lock.js";
 import { isIssuedManagedBareGroupTrust, type ManagedBareGroupTrust } from "./runner-group-trust.js";
 import { RUNNER_UID, WORKER_UID, killRunnerGroupOnly, killRunnerGroup, runnerCommand, runnerPath, runnerTmpdir, uidSplitActive } from "./runner-uid.js";
 import { unmarkedSpawnEnv, workerSpawnEnv } from "./worker-spawn-mark.js";
-import { PINNED_SUBTREE_SCRIPT, SCRATCH_DELETE_LIMITS, TREE_NAME_RE, censusScratchRoot, rmRunnerTeardownTree } from "./rmtree.js";
+import { PINNED_SUBTREE_SCRIPT, SCRATCH_DELETE_LIMITS, TREE_NAME_RE, censusScratchRoot, emptyCompletionCloneFd, rmRunnerTeardownTree } from "./rmtree.js";
 import { absorbBareConfigValue, canonicalRunnerAlias, classifyScratchSettlement, isNeverRemovedScratchName, newPathSink, parseScratchCensus, postCensusOf, protectedLeaves, readProtectedStores, type ProtectedPathsRead, type Settlement } from "./pod-epoch-scratch.js";
 import {
   ENDED, activeRetention, classifyRunDataDirRecords, isRunUuid, judgeAuthoritySlot, judgeRetainedEvidence, judgeRunRefListing, unknownRetention, type MaintenanceInspection, type RunRetention,
@@ -23409,6 +23409,42 @@ export class GitCache {
     return this.retireRunnerCloneImpl(barePath, clonePath, branch, ownerRunId, opts);
   }
 
+  private async disposeSplitCompletionClone(
+    clone: string, scratch: string | undefined, expected: { dev: bigint; ino: bigint } | undefined, open: () => void,
+  ): Promise<void> {
+    if (!expected || process.platform !== "linux") throw new Error("completion clone pin unavailable");
+    const parentPath = path.dirname(clone);
+    const fdPath = (fd: number) => `/proc/self/fd/${fd}`;
+    const mountId = async (fd: number) => /^mnt_id:[ \t]*(\d+)$/m.exec(await fs.readFile(`/proc/self/fdinfo/${fd}`, "utf8"))?.[1];
+    const parent = await fs.open(parentPath, RETIRE_PIN_FLAGS);
+    try {
+      const pst = await parent.stat({ bigint: true });
+      if (pst.uid !== BigInt(process.getuid!()) || (pst.mode & 0o777n) !== 0o700n) {
+        throw new Error("completion clone parent is not worker-private");
+      }
+      const pinnedName = path.join(fdPath(parent.fd), path.basename(clone));
+      const pin = await fs.open(pinnedName, RETIRE_PIN_FLAGS);
+      try {
+        const st = await pin.stat({ bigint: true });
+        const mount = await mountId(parent.fd);
+        if (st.dev !== expected.dev || st.ino !== expected.ino || !mount || await mountId(pin.fd) !== mount) {
+          throw new Error("completion clone identity or mount changed");
+        }
+        await emptyCompletionCloneFd(pin.fd, `${st.dev}:${st.ino}`, open);
+        const current = await fs.lstat(pinnedName, { bigint: true });
+        if (current.dev !== st.dev || current.ino !== st.ino) throw new Error("completion clone identity changed");
+        open();
+        await fs.rmdir(pinnedName);
+        if (scratch) {
+          const present = await fs.lstat(scratch, { bigint: true });
+          if (present.dev !== pst.dev || present.ino !== pst.ino) throw new Error("completion scratch identity changed");
+          open();
+          await fs.rmdir(scratch);
+        }
+      } finally { await pin.close(); }
+    } finally { await parent.close(); }
+  }
+
   private async retireRunnerCloneImpl(
     barePath: string,
     clonePath: string,
@@ -23500,7 +23536,7 @@ export class GitCache {
       if (pending?.runId !== ownerRunId || pending.clonePath !== clonePath) {
         throw new CapturePathMismatchError(pending?.clonePath ?? "", clonePath, branch, ownerRunId);
       }
-      if (opts.attemptId !== undefined && opts.dispositionClass !== undefined) {
+      if ((opts.attemptId !== undefined && opts.dispositionClass !== undefined) || (split && opts.completionSource)) {
         try {
           early.pin = await fs.open(clonePath, RETIRE_PIN_FLAGS);
           const st = await early.pin.stat({ bigint: true });
@@ -24029,6 +24065,7 @@ export class GitCache {
     // Completion keeps the existing outer bare lock through disposal.
     const { holding, scratch } = result;
     let protectedNow = false;
+    let splitDisposalStarted = false;
     if (opts.completionSource) {
       const open = (): void => {
         checkProcessProof();
@@ -24044,9 +24081,16 @@ export class GitCache {
         // issue #4263: a bound parent is marked `removing` durably before the first byte of it is deleted. Any failure from
         // here on (a partial delete, a failed rename-back) leaves `removing` in place; completion never settles.
         if (rb.bound) await this.advanceRetireBindingUnderLock(barePath, rb.bound, "removing");
-        if (holding && opts.discard) await fs.rm(holding, { recursive: true, force: true });
-        open();
-        if (scratch) await fs.rm(scratch, { recursive: true, force: true });
+        if (split) {
+          const target = scratch ? path.join(scratch, "clone") : holding;
+          if (!target) throw new Error("completion clone target missing");
+          splitDisposalStarted = true;
+          await this.disposeSplitCompletionClone(target, scratch, early.id, open);
+        } else {
+          if (holding && opts.discard) await fs.rm(holding, { recursive: true, force: true });
+          open();
+          if (scratch) await fs.rm(scratch, { recursive: true, force: true });
+        }
         open();
         if (rb.bound) await this.confirmRetireParentGone(rb.bound);
         // Full disposal succeeded in this held lock. Retry only a metadata write, once;
@@ -24100,7 +24144,8 @@ export class GitCache {
         // One rollback attempt, still under adoption exclusion. Partial deletion or a failed
         // proof/rename retains the journal and remaining residue; no new crash discovery.
         const movedTo = scratch ? path.join(scratch, "clone") : holding;
-        if (movedTo) {
+        // A split helper refusal keeps the moved tree and its binding in place.
+        if (movedTo && !splitDisposalStarted) {
           try {
             const pending = (await this.readJournalFor(barePath, branch, { runId: ownerRunId, clonePath,
               ...(opts.attemptId === undefined ? {} : { attemptId: opts.attemptId }) }))?.journal;
