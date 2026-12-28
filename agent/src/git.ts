@@ -23549,7 +23549,7 @@ export class GitCache {
           else if (completionRequiresPin) throw new Error("completion clone pin is not a directory");
         } catch (error) {
           if (completionRequiresPin && (early.pin || (error as NodeJS.ErrnoException).code !== "ENOENT")) throw error;
-          // Other retires can proceed unbound. Completion may still observe a genuinely absent source.
+          // Other retires can proceed unbound. Split completion rejects ENOENT at the later HEAD or pin check.
         }
       }
       // issue #3404 M2: only a certified completion retirement (checked against its expectedFence below)

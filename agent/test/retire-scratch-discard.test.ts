@@ -12,6 +12,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
+import { parseSync } from "oxc-parser";
 import type { PodEpochReclaimScope } from "../templates/pod-epoch-init.cjs";
 import { GitCache, type JoinedEpochChild, type RetireScratchDiscardInput } from "../src/git.js";
 import { PINNED_SUBTREE_SCRIPT, restoreTreeWritability } from "../src/rmtree.js";
@@ -68,6 +69,29 @@ async function tree(): Promise<{ dir: string; home: string; outside: string }> {
   await fsp.writeFile(path.join(home, "sub", "deeper", "c.txt"), "c");
   return { dir, home, outside };
 }
+
+it("mutation pin: chmod is confined to the non-strict walk and completion-fd owner write", () => {
+  const lines = PINNED_SUBTREE_SCRIPT.split("\n").filter(line => !line.trim().startsWith("//"));
+  const sites = lines.flatMap((line, i) => (/chmod|chown/i.test(line) ? [i] : []));
+  assert.equal(sites.length, 2, "exactly two chmod/chown sites in the helper script");
+  assert.match(PINNED_SUBTREE_SCRIPT, /^const completion = mode === "completion-fd";$/m);
+
+  const ownerWrite = "if ((st.mode & 0o200) === 0) fs.fchmodSync(fd, (st.mode & 0o7777) | 0o200);";
+  const parsed = parseSync("pinned-subtree.js", PINNED_SUBTREE_SCRIPT);
+  assert.deepEqual(parsed.errors, []);
+  const openOwned = parsed.program.body.find(node => node.type === "FunctionDeclaration" && node.id?.name === "openOwned");
+  assert.ok(openOwned?.type === "FunctionDeclaration" && openOwned.body);
+  const guard = openOwned.body.body.find(node => node.type === "IfStatement" &&
+    node.test.type === "Identifier" && node.test.name === "completion");
+  assert.ok(guard?.type === "IfStatement" && guard.consequent.type === "BlockStatement", "openOwned must guard completion");
+  const completionBlock = PINNED_SUBTREE_SCRIPT.slice(guard.consequent.start, guard.consequent.end);
+  assert.ok(completionBlock.split("\n").some(line => line.trim() === ownerWrite),
+    "the exact owner-write chmod must be inside openOwned's completion block");
+  const legacySite = sites.find(i => lines[i]!.trim() !== ownerWrite);
+  assert.ok(legacySite !== undefined);
+  assert.ok(lines[legacySite]!.includes("!strict") || lines[legacySite - 1]?.includes("!strict"),
+    "the legacy chmod must be guarded by !strict");
+});
 
 describe("PINNED_SUBTREE_SCRIPT empty-fd mode", { skip: !fs.existsSync("/proc/self/fd") }, () => {
   it("empties a nested tree through fd 3, keeps the directory itself, and prints the receipt", async () => {
@@ -172,13 +196,6 @@ describe("PINNED_SUBTREE_SCRIPT empty-fd mode", { skip: !fs.existsSync("/proc/se
     assert.equal(run.stdout, "");
     assert.equal(fs.statSync(locked).mode & 0o7777, 0o500);
     assert.ok(exists(path.join(locked, "inside.txt")));
-  });
-
-  it("mutation pin: the only chmod in the helper script is the non-strict one, guarded by !strict on its own or the previous line", () => {
-    const lines = PINNED_SUBTREE_SCRIPT.split("\n").filter(line => !line.trim().startsWith("//"));
-    const sites = lines.flatMap((line, i) => (/chmod|chown/i.test(line) ? [i] : []));
-    assert.equal(sites.length, 1, "exactly one chmod/chown site in the whole script, strict walk included");
-    for (const i of sites) assert.ok(lines[i]!.includes("!strict") || lines[i - 1]?.includes("!strict"), `unguarded: ${lines[i]}`);
   });
 
   it("every malformed empty-fd shape exits 6 and touches nothing", async () => {
