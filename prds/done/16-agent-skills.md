@@ -8,7 +8,7 @@
 
 ## Problem
 
-plan.md line 44: "we should be able to define skills global skills and also each user should be able to define skill for his aagent, and he should be able to associate/allocate global or user skills to each agent (pod/vm)". Today an agent's entire knowledge is its template prompt plus whatever it reads in the clone. There is no way to give agents reusable, curated domain knowledge — playbooks like "how CI/CD works at example" — without bloating every template's system prompt with content only some runs need. Skills are the SDK-native answer: named markdown playbooks whose name+description sit cheaply in context and whose body loads only when relevant (progressive disclosure).
+[initial-plan.md](initial-plan.md) line 40: "we should be able to define skills global skills and also each user should be able to define skill for his agent, and he should be able to associate/allocate global or user skills to each agent (pod/vm)". Today an agent's entire knowledge is its template prompt plus whatever it reads in the clone. There is no way to give agents reusable, curated domain knowledge — playbooks like "how CI/CD works at example" — without bloating every template's system prompt with content only some runs need. Skills are the SDK-native answer: named markdown playbooks whose name+description sit cheaply in context and whose body loads only when relevant (progressive disclosure).
 
 ## Solution Overview
 
