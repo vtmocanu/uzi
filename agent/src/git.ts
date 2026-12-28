@@ -37,7 +37,7 @@ import { syncDirectory } from "./authority-lock.js";
 import { isIssuedManagedBareGroupTrust, type ManagedBareGroupTrust } from "./runner-group-trust.js";
 import { RUNNER_UID, WORKER_UID, killRunnerGroupOnly, killRunnerGroup, runnerCommand, runnerPath, runnerTmpdir, uidSplitActive } from "./runner-uid.js";
 import { unmarkedSpawnEnv, workerSpawnEnv } from "./worker-spawn-mark.js";
-import { PINNED_SUBTREE_SCRIPT, SCRATCH_DELETE_LIMITS, TREE_NAME_RE, censusScratchRoot, rmRunnerTeardownTree } from "./rmtree.js";
+import { PINNED_SUBTREE_SCRIPT, SCRATCH_DELETE_LIMITS, TREE_NAME_RE, censusScratchRoot, emptyCompletionCloneFd, rmRunnerTeardownTree } from "./rmtree.js";
 import { absorbBareConfigValue, canonicalRunnerAlias, classifyScratchSettlement, isNeverRemovedScratchName, newPathSink, parseScratchCensus, postCensusOf, protectedLeaves, readProtectedStores, type ProtectedPathsRead, type Settlement } from "./pod-epoch-scratch.js";
 import {
   ENDED, activeRetention, classifyRunDataDirRecords, isRunUuid, judgeAuthoritySlot, judgeRetainedEvidence, judgeRunRefListing, unknownRetention, type MaintenanceInspection, type RunRetention,
@@ -23409,6 +23409,46 @@ export class GitCache {
     return this.retireRunnerCloneImpl(barePath, clonePath, branch, ownerRunId, opts);
   }
 
+  private isPrivateCompletionParent(st: BigIntStats): boolean {
+    return st.isDirectory() && st.uid === BigInt(process.getuid!()) && (st.mode & 0o777n) === 0o700n;
+  }
+
+  private async disposeSplitCompletionClone(
+    clone: string, scratch: string | undefined, expected: { dev: bigint; ino: bigint } | undefined, open: () => void, onSpawn: () => void,
+  ): Promise<void> {
+    if (!expected || process.platform !== "linux") throw new Error("completion clone pin unavailable");
+    const parentPath = path.dirname(clone);
+    const fdPath = (fd: number) => `/proc/self/fd/${fd}`;
+    const mountId = async (fd: number) => /^mnt_id:[ \t]*(\d+)$/m.exec(await fs.readFile(`/proc/self/fdinfo/${fd}`, "utf8"))?.[1];
+    const parent = await fs.open(parentPath, RETIRE_PIN_FLAGS);
+    try {
+      const pst = await parent.stat({ bigint: true });
+      if (!this.isPrivateCompletionParent(pst)) {
+        throw new Error("completion clone parent is not worker-private");
+      }
+      const pinnedName = path.join(fdPath(parent.fd), path.basename(clone));
+      const pin = await fs.open(pinnedName, RETIRE_PIN_FLAGS);
+      try {
+        const st = await pin.stat({ bigint: true });
+        const mount = await mountId(parent.fd);
+        if (st.dev !== expected.dev || st.ino !== expected.ino || !mount || await mountId(pin.fd) !== mount) {
+          throw new Error("completion clone identity or mount changed");
+        }
+        await emptyCompletionCloneFd(pin.fd, `${st.dev}:${st.ino}`, () => { open(); onSpawn(); });
+        const current = await fs.lstat(pinnedName, { bigint: true });
+        if (current.dev !== st.dev || current.ino !== st.ino) throw new Error("completion clone identity changed");
+        open();
+        await fs.rmdir(pinnedName);
+        if (scratch) {
+          const present = await fs.lstat(scratch, { bigint: true });
+          if (present.dev !== pst.dev || present.ino !== pst.ino) throw new Error("completion scratch identity changed");
+          open();
+          await fs.rmdir(scratch);
+        }
+      } finally { await pin.close(); }
+    } finally { await parent.close(); }
+  }
+
   private async retireRunnerCloneImpl(
     barePath: string,
     clonePath: string,
@@ -23479,6 +23519,7 @@ export class GitCache {
         opts.dispositionClass, scratchParent, early.id);
     };
     const split = this.retentionDeleteSeam?.split ?? uidSplitActive();
+    const completionRequiresPin = split && opts.completionSource !== undefined;
     const retire = async (): Promise<{ holding?: string; scratch?: string; renamed: boolean; disposition: RunnerCloneRetireResult }> => {
       // 1. Pre-rename pair validation. Require the EXACT (ownerRunId, clonePath) pair
       //    to STILL be journaled before moving anything. A missing/malformed journal, or
@@ -23500,12 +23541,16 @@ export class GitCache {
       if (pending?.runId !== ownerRunId || pending.clonePath !== clonePath) {
         throw new CapturePathMismatchError(pending?.clonePath ?? "", clonePath, branch, ownerRunId);
       }
-      if (opts.attemptId !== undefined && opts.dispositionClass !== undefined) {
+      if ((opts.attemptId !== undefined && opts.dispositionClass !== undefined) || completionRequiresPin) {
         try {
           early.pin = await fs.open(clonePath, RETIRE_PIN_FLAGS);
           const st = await early.pin.stat({ bigint: true });
           if (st.isDirectory()) early.id = { dev: st.dev, ino: st.ino };
-        } catch { /* no pin: the parent stays unbound and the retire proceeds as before bindings existed */ }
+          else if (completionRequiresPin) throw new Error("completion clone pin is not a directory");
+        } catch (error) {
+          if (completionRequiresPin && (early.pin || (error as NodeJS.ErrnoException).code !== "ENOENT")) throw error;
+          // Other retires can proceed unbound. Split completion rejects ENOENT at the later HEAD or pin check.
+        }
       }
       // issue #3404 M2: only a certified completion retirement (checked against its expectedFence below)
       // may clear a fenced journal; any other retirement (orphan reclaim included) refuses before effects.
@@ -23573,6 +23618,8 @@ export class GitCache {
         checkProcessProof();
         if (await this.worktreeHead(clonePath) !== opts.completionSource.expectedHead ||
             !opts.completionSource.canDelete()) throw new Error("completion source attribution changed");
+        // A clone seen again after the initial open returned ENOENT is not the pinned source.
+        if (completionRequiresPin && !early.id) throw new Error("completion clone pin unavailable");
         // issue #3404 M2: the held-lock journal must carry exactly the certified fence, before ANY
         // destructive effect below. Missing, different or unexpected-absent all refuse (retained).
         const want = opts.completionSource.expectedFence;
@@ -23614,7 +23661,10 @@ export class GitCache {
       );
       checkProcessProof();
       stage = "holding_parent";
-      await fs.mkdir(path.dirname(holdingDest), { recursive: true, mode: 0o700 });
+      await fs.mkdir(path.dirname(holdingDest), { recursive: true, mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+        // Split completion checks the existing entry with lstat before choosing a destination.
+        if (!completionRequiresPin || error.code !== "EEXIST") throw error;
+      });
       // 4. Atomic move + ENOENT disambiguation, with an EXDEV fallback (issue #1354).
       let renamed = true;
       let holding: string | undefined;
@@ -23654,9 +23704,22 @@ export class GitCache {
         attemptId: opts.attemptId, runId: ownerRunId, clonePath, state: "retired",
       });
       try {
+        // Keep stat failures outside the rename's ENOENT/EXDEV recovery.
+        const holdingRootStat = completionRequiresPin ? await fs.lstat(this.runnerHoldingRoot, { bigint: true }) : undefined;
         this.checkRecoveryInterruption();
         try {
           checkProcessProof();
+          if (holdingRootStat) {
+            if (residueQuarantine() !== undefined) throw new CloneRetainedByQuarantineError();
+            if (!opts.completionSource!.canDelete()) throw new Error("completion cleanup exclusion changed");
+            if (!this.isPrivateCompletionParent(holdingRootStat)) {
+              this.log.warn("retireRunnerClone: completion holding root is not worker-private", {
+                root: this.runnerHoldingRoot, mode: (holdingRootStat.mode & 0o777n).toString(8),
+              });
+              if (!opts.discard) throw new Error("completion disposal was not established");
+              throw Object.assign(new Error("use private retire scratch"), { code: "EXDEV" });
+            }
+          }
           await fs.rename(clonePath, holdingDest);
           movedTo = holdingDest;
         } catch (err) {
@@ -24029,6 +24092,7 @@ export class GitCache {
     // Completion keeps the existing outer bare lock through disposal.
     const { holding, scratch } = result;
     let protectedNow = false;
+    let splitDisposalStarted = false;
     if (opts.completionSource) {
       const open = (): void => {
         checkProcessProof();
@@ -24044,9 +24108,15 @@ export class GitCache {
         // issue #4263: a bound parent is marked `removing` durably before the first byte of it is deleted. Any failure from
         // here on (a partial delete, a failed rename-back) leaves `removing` in place; completion never settles.
         if (rb.bound) await this.advanceRetireBindingUnderLock(barePath, rb.bound, "removing");
-        if (holding && opts.discard) await fs.rm(holding, { recursive: true, force: true });
-        open();
-        if (scratch) await fs.rm(scratch, { recursive: true, force: true });
+        if (split) {
+          const target = scratch ? path.join(scratch, "clone") : holding;
+          if (!target) throw new Error("completion clone target missing");
+          await this.disposeSplitCompletionClone(target, scratch, early.id, open, () => { splitDisposalStarted = true; });
+        } else {
+          if (holding && opts.discard) await fs.rm(holding, { recursive: true, force: true });
+          open();
+          if (scratch) await fs.rm(scratch, { recursive: true, force: true });
+        }
         open();
         if (rb.bound) await this.confirmRetireParentGone(rb.bound);
         // Full disposal succeeded in this held lock. Retry only a metadata write, once;
@@ -24100,7 +24170,13 @@ export class GitCache {
         // One rollback attempt, still under adoption exclusion. Partial deletion or a failed
         // proof/rename retains the journal and remaining residue; no new crash discovery.
         const movedTo = scratch ? path.join(scratch, "clone") : holding;
-        if (movedTo) {
+        // A split clone may only be put back before the helper had a chance to change it.
+        if (movedTo && splitDisposalStarted) {
+          const retained = await fs.lstat(movedTo).then(() => true, (e: NodeJS.ErrnoException) => e.code !== "ENOENT");
+          if (retained) this.log.warn("retireRunnerClone: completion disposal retained residue", {
+            clone: clonePath, retained_at: movedTo, error: gitErrorMessage(error),
+          });
+        } else if (movedTo) {
           try {
             const pending = (await this.readJournalFor(barePath, branch, { runId: ownerRunId, clonePath,
               ...(opts.attemptId === undefined ? {} : { attemptId: opts.attemptId }) }))?.journal;
@@ -24110,9 +24186,14 @@ export class GitCache {
               if (err.code === "ENOENT") return true;
               throw err;
             });
-            const stat = await fs.lstat(movedTo);
-            if (!canonicalAbsent || !stat.isDirectory() || stat.isSymbolicLink() ||
-                await this.worktreeHead(movedTo) !== opts.completionSource.expectedHead)
+            if (split) {
+              const parent = await fs.lstat(path.dirname(movedTo), { bigint: true });
+              if (!this.isPrivateCompletionParent(parent)) throw new Error("completion rollback parent is not worker-private");
+            }
+            const stat = await fs.lstat(movedTo, { bigint: true });
+            if (!canonicalAbsent || !stat.isDirectory() || (split
+              ? stat.dev !== early.id?.dev || stat.ino !== early.id?.ino
+              : await this.worktreeHead(movedTo) !== opts.completionSource.expectedHead))
               throw new Error("completion rollback source cannot be verified");
             await fs.rename(movedTo, clonePath);
             if (scratch) await this.removeBestEffort(scratch, "completion-rollback-scratch", "emptyDir");

@@ -224,6 +224,138 @@ describe("happy paths", () => {
     assert.equal(phase(s.bare), "removing", "removing is kept even though the rename-back succeeded");
     assert.equal(journal(s.bare, s.branch), journalBefore);
   });
+  for (const code of ["EMFILE", "ENOENT"] as const) {
+    it("split completion refuses an unpinned canonical clone after " + code, async (t) => {
+      exdev(t);
+      const c = mk({ split: true });
+      const s = await seed(c, 4278);
+      const head = await c.worktreeHead(s.clonePath);
+      assert.ok(head);
+      const journalBefore = journal(s.bare, s.branch);
+      const beforeDestroy = t.mock.fn(async () => {});
+      const open = fsp.open.bind(fsp);
+      t.mock.method(fsp, "open", async (...args: Parameters<typeof fsp.open>) => {
+        if (args[0] === s.clonePath) throw Object.assign(new Error("early clone pin failed"), { code });
+        return open(...args);
+      });
+      await assert.rejects(c.retireRunnerClone(s.bare, s.clonePath, s.branch, s.owner, {
+        discard: true, attemptId: ATTEMPT, dispositionClass: "completion",
+        completionSource: { expectedHead: head, canDelete: () => true, beforeDestroy },
+      }), code === "EMFILE" ? { code } : /completion clone pin unavailable/);
+      assert.equal(beforeDestroy.mock.callCount(), 0, "no retiring entry");
+      assert.deepEqual(bindings(s.bare), []);
+      assert.deepEqual(parents(), []);
+      assert.equal(journal(s.bare, s.branch), journalBefore);
+      assert.equal(fs.readFileSync(path.join(s.clonePath, "owner.txt"), "utf8"), "owner bytes\n");
+    });
+  }
+
+  for (const kind of ["wide", "nondirectory"] as const) {
+    it("split completion routes a " + kind + " holding root straight to private scratch", async (t) => {
+      const logs: Logs = { warn: [], info: [], warnFields: [] };
+      const c = mk({ split: true, logs });
+      const s = await seed(c, 4280);
+      const head = await c.worktreeHead(s.clonePath);
+      assert.ok(head);
+      if (kind === "wide") fs.mkdirSync(holdingRoot(), { mode: 0o755 });
+      else fs.writeFileSync(holdingRoot(), "leave this entry alone");
+      fs.chmodSync(holdingRoot(), 0o755);
+      const destinations: string[] = [];
+      const rename = fsp.rename.bind(fsp);
+      t.mock.method(fsp, "rename", async (...args: Parameters<typeof fsp.rename>) => {
+        if (args[0] === s.clonePath) destinations.push(String(args[1]));
+        return rename(...args);
+      });
+      const dispose = c as unknown as { disposeSplitCompletionClone(clone: string, scratch?: string): Promise<void> };
+      t.mock.method(dispose, "disposeSplitCompletionClone", async (clone: string, scratch?: string) => {
+        assert.ok(scratch);
+        assert.match(path.basename(scratch), /^\.retire-/);
+        assert.equal(path.dirname(scratch), runnerRoot());
+        assert.equal(fs.statSync(scratch).mode & 0o777, 0o700);
+        assert.deepEqual(destinations, [clone], "the only move was into scratch");
+        assert.equal(path.dirname(clone), scratch);
+        assert.equal(phase(s.bare), "removing");
+        await fsp.rm(scratch, { recursive: true });
+      });
+      await c.retireRunnerClone(s.bare, s.clonePath, s.branch, s.owner, {
+        discard: true, attemptId: ATTEMPT, dispositionClass: "completion",
+        completionSource: { expectedHead: head, canDelete: () => true },
+      });
+      assert.equal(fs.statSync(holdingRoot()).mode & 0o777, 0o755);
+      if (kind === "wide") assert.deepEqual(fs.readdirSync(holdingRoot()), []);
+      else assert.equal(fs.readFileSync(holdingRoot(), "utf8"), "leave this entry alone");
+      assert.deepEqual(bindings(s.bare), []);
+      assert.deepEqual(logs.warnFields?.filter(({ fields }) => fields.root === holdingRoot()).map(({ fields }) => fields.mode), ["755"]);
+    });
+  }
+
+  it("split completion restores the pinned clone when pre-spawn custody closes", async (t) => {
+    exdev(t);
+    let allowed = true;
+    const c = mk({ split: true, step: step => { if (step === "removing-written") allowed = false; } });
+    const s = await seed(c, 4279);
+    const head = await c.worktreeHead(s.clonePath);
+    assert.ok(head);
+    const verifyHead = c.worktreeHead.bind(c);
+    t.mock.method(c, "worktreeHead", (target: string) => target === s.clonePath ? verifyHead(target) : Promise.resolve(null));
+    const dispose = c as unknown as {
+      disposeSplitCompletionClone(clone: string, scratch: string, id: unknown, open: () => void, onSpawn: () => void): Promise<void>;
+    };
+    t.mock.method(dispose, "disposeSplitCompletionClone", async (_clone: string, _scratch: string, _id: unknown, open: () => void) => {
+      open();
+      assert.fail("custody must close before spawn");
+    });
+    const journalBefore = journal(s.bare, s.branch);
+    await assert.rejects(c.retireRunnerClone(s.bare, s.clonePath, s.branch, s.owner,
+      { discard: true, attemptId: ATTEMPT, dispositionClass: "completion", completionSource: { expectedHead: head, canDelete: () => allowed } }),
+    /completion disposal protection changed/);
+    assert.equal(fs.readFileSync(path.join(s.clonePath, "owner.txt"), "utf8"), "owner bytes\n");
+    assert.deepEqual(parents(), []);
+    assert.equal(phase(s.bare), "removing");
+    assert.equal(journal(s.bare, s.branch), journalBefore);
+  });
+
+  for (const delay of [false, true]) {
+    it("split completion keeps residue on " + (delay ? "a pending disposal promise followed by refusal" : "helper refusal"), async (t) => {
+      exdev(t);
+      const c = mk({ split: true });
+      const s = await seed(c, 4269);
+      const head = await c.worktreeHead(s.clonePath);
+      assert.ok(head);
+      let launched!: (clone: string) => void;
+      const started = new Promise<string>(resolve => { launched = resolve; });
+      let joined!: () => void;
+      const child = new Promise<void>(resolve => { joined = resolve; });
+      const dispose = c as unknown as {
+        disposeSplitCompletionClone(clone: string, scratch: string, id: unknown, open: () => void, onSpawn: () => void): Promise<void>;
+      };
+      t.mock.method(dispose, "disposeSplitCompletionClone", async (clone: string, _scratch: string, _id: unknown, open: () => void, onSpawn: () => void) => {
+        open();
+        onSpawn();
+        launched(clone);
+        if (delay) await child;
+        throw new Error("completion helper refused");
+      });
+      const retirement = c.retireRunnerClone(s.bare, s.clonePath, s.branch, s.owner,
+        { discard: true, attemptId: ATTEMPT, dispositionClass: "completion", completionSource: { expectedHead: head, canDelete: () => true } });
+      const rejected = assert.rejects(retirement, /completion helper refused/);
+      const moved = await Promise.race([started, rejected.then(() => assert.fail("helper not reached"))]);
+      const assertKept = () => {
+        assert.equal(fs.readFileSync(path.join(moved, "owner.txt"), "utf8"), "owner bytes\n");
+        assert.equal(fs.existsSync(s.clonePath), false, "no rename-back");
+        assert.equal(phase(s.bare), "removing");
+      };
+      try {
+        if (delay) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          assertKept();
+        }
+      } finally { joined(); }
+      await rejected;
+      assertKept();
+    });
+  }
+
 });
 
 describe("failures before the move fail closed", () => {

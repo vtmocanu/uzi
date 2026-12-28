@@ -853,6 +853,43 @@ test("pod epoch real retire scratch: the production retire writer keeps the scra
   }
 });
 
+async function checkCompletionDisposal(completion: "scratch" | "holding" | "hidden") {
+  const f = fixture();
+  let base: string | undefined;
+  let primary: unknown;
+  try {
+    base = fs.mkdtempSync("/data/retire-completion-");
+    own(base, WORKER_ID, WORKER_ID, 0o755);
+    const runnerRoot = path.join(base, "runner");
+    fs.mkdirSync(runnerRoot);
+    own(runnerRoot, WORKER_ID, RUNNER_ID, 0o3775);
+    const owner = await retireOwner(f);
+    const result = await owner.ask({ op: "retire-production", dataDir: base, completion }, 120000);
+    if (completion === "hidden") {
+      assert.ok(result.error, "unreadable content requires a disposal refusal");
+      assert.equal(result.parents.length, 1);
+      assert.match(result.bindings, /"phase":"removing"/);
+      const hidden = path.join(runnerRoot, result.parents[0], "clone", "private", "hidden");
+      assert.equal(fs.statSync(hidden).mode & 0o777, 0o070);
+      assert.equal(fs.readFileSync(path.join(hidden, "sentinel"), "utf8"), "keep this content");
+      const command = path.join(runnerRoot, result.parents[0], "clone", "command-private");
+      assert.equal(fs.statSync(command).uid, CMD_ID);
+      assert.equal(fs.statSync(command).mode & 0o777, 0o700);
+      assert.equal(fs.readFileSync(path.join(command, "sentinel"), "utf8"), "keep command content");
+    } else {
+      assert.equal(result.error, undefined, "completion must dispose of populated directories in all three modes");
+      assert.deepEqual(result.parents, []);
+      assert.equal(result.bindings, "");
+    }
+    assert.equal(result.canonicalGone, true);
+    assert.deepEqual(result.holding, []);
+  } catch (e) { primary = e; throw e; } finally { await closeAfter(f, primary, () => base && dropTree({ base } as RetireTree)); }
+}
+
+test("split UID completion disposal: scratch", { timeout: 200000 }, () => checkCompletionDisposal("scratch"));
+test("split UID completion disposal: holding", { timeout: 200000 }, () => checkCompletionDisposal("holding"));
+test("split UID completion disposal: hidden", { timeout: 200000 }, () => checkCompletionDisposal("hidden"));
+
 test("pod epoch real retire scratch: directories the runner cannot list or modify survive byte-identical as residue with no chmod", { timeout: 150000 }, async () => {
   const f = fixture(); let t: RetireTree | undefined;
   let primary: unknown;
