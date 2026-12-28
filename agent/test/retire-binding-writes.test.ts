@@ -224,6 +224,32 @@ describe("happy paths", () => {
     assert.equal(phase(s.bare), "removing", "removing is kept even though the rename-back succeeded");
     assert.equal(journal(s.bare, s.branch), journalBefore);
   });
+  for (const code of ["EMFILE", "ENOENT"] as const) {
+    it("split completion refuses an unpinned canonical clone after " + code, async (t) => {
+      exdev(t);
+      const c = mk({ split: true });
+      const s = await seed(c, 4278);
+      const head = await c.worktreeHead(s.clonePath);
+      assert.ok(head);
+      const journalBefore = journal(s.bare, s.branch);
+      const beforeDestroy = t.mock.fn(async () => {});
+      const open = fsp.open.bind(fsp);
+      t.mock.method(fsp, "open", async (...args: Parameters<typeof fsp.open>) => {
+        if (args[0] === s.clonePath) throw Object.assign(new Error("early clone pin failed"), { code });
+        return open(...args);
+      });
+      await assert.rejects(c.retireRunnerClone(s.bare, s.clonePath, s.branch, s.owner, {
+        discard: true, attemptId: ATTEMPT, dispositionClass: "completion",
+        completionSource: { expectedHead: head, canDelete: () => true, beforeDestroy },
+      }), code === "EMFILE" ? { code } : /completion clone pin unavailable/);
+      assert.equal(beforeDestroy.mock.callCount(), 0, "no retiring entry");
+      assert.deepEqual(bindings(s.bare), []);
+      assert.deepEqual(parents(), []);
+      assert.equal(journal(s.bare, s.branch), journalBefore);
+      assert.equal(fs.readFileSync(path.join(s.clonePath, "owner.txt"), "utf8"), "owner bytes\n");
+    });
+  }
+
   it("split completion restores the pinned clone when pre-spawn custody closes", async (t) => {
     exdev(t);
     let allowed = true;

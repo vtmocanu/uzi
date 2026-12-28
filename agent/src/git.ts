@@ -23515,6 +23515,7 @@ export class GitCache {
         opts.dispositionClass, scratchParent, early.id);
     };
     const split = this.retentionDeleteSeam?.split ?? uidSplitActive();
+    const completionRequiresPin = split && opts.completionSource !== undefined;
     const retire = async (): Promise<{ holding?: string; scratch?: string; renamed: boolean; disposition: RunnerCloneRetireResult }> => {
       // 1. Pre-rename pair validation. Require the EXACT (ownerRunId, clonePath) pair
       //    to STILL be journaled before moving anything. A missing/malformed journal, or
@@ -23536,12 +23537,16 @@ export class GitCache {
       if (pending?.runId !== ownerRunId || pending.clonePath !== clonePath) {
         throw new CapturePathMismatchError(pending?.clonePath ?? "", clonePath, branch, ownerRunId);
       }
-      if ((opts.attemptId !== undefined && opts.dispositionClass !== undefined) || (split && opts.completionSource)) {
+      if ((opts.attemptId !== undefined && opts.dispositionClass !== undefined) || completionRequiresPin) {
         try {
           early.pin = await fs.open(clonePath, RETIRE_PIN_FLAGS);
           const st = await early.pin.stat({ bigint: true });
           if (st.isDirectory()) early.id = { dev: st.dev, ino: st.ino };
-        } catch { /* no pin: the parent stays unbound and the retire proceeds as before bindings existed */ }
+          else if (completionRequiresPin) throw new Error("completion clone pin is not a directory");
+        } catch (error) {
+          if (completionRequiresPin && (early.pin || (error as NodeJS.ErrnoException).code !== "ENOENT")) throw error;
+          // Other retires can proceed unbound. Completion may still observe a genuinely absent source.
+        }
       }
       // issue #3404 M2: only a certified completion retirement (checked against its expectedFence below)
       // may clear a fenced journal; any other retirement (orphan reclaim included) refuses before effects.
@@ -23609,6 +23614,8 @@ export class GitCache {
         checkProcessProof();
         if (await this.worktreeHead(clonePath) !== opts.completionSource.expectedHead ||
             !opts.completionSource.canDelete()) throw new Error("completion source attribution changed");
+        // A clone seen again after the initial open returned ENOENT is not the pinned source.
+        if (completionRequiresPin && !early.id) throw new Error("completion clone pin unavailable");
         // issue #3404 M2: the held-lock journal must carry exactly the certified fence, before ANY
         // destructive effect below. Missing, different or unexpected-absent all refuse (retained).
         const want = opts.completionSource.expectedFence;
