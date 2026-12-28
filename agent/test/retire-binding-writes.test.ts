@@ -250,6 +250,45 @@ describe("happy paths", () => {
     });
   }
 
+  for (const kind of ["wide", "nondirectory"] as const) {
+    it("split completion routes a " + kind + " holding root straight to private scratch", async (t) => {
+      const logs: Logs = { warn: [], info: [], warnFields: [] };
+      const c = mk({ split: true, logs });
+      const s = await seed(c, 4280);
+      const head = await c.worktreeHead(s.clonePath);
+      assert.ok(head);
+      if (kind === "wide") fs.mkdirSync(holdingRoot(), { mode: 0o755 });
+      else fs.writeFileSync(holdingRoot(), "leave this entry alone");
+      fs.chmodSync(holdingRoot(), 0o755);
+      const destinations: string[] = [];
+      const rename = fsp.rename.bind(fsp);
+      t.mock.method(fsp, "rename", async (...args: Parameters<typeof fsp.rename>) => {
+        if (args[0] === s.clonePath) destinations.push(String(args[1]));
+        return rename(...args);
+      });
+      const dispose = c as unknown as { disposeSplitCompletionClone(clone: string, scratch?: string): Promise<void> };
+      t.mock.method(dispose, "disposeSplitCompletionClone", async (clone: string, scratch?: string) => {
+        assert.ok(scratch);
+        assert.match(path.basename(scratch), /^\.retire-/);
+        assert.equal(path.dirname(scratch), runnerRoot());
+        assert.equal(fs.statSync(scratch).mode & 0o777, 0o700);
+        assert.deepEqual(destinations, [clone], "the only move was into scratch");
+        assert.equal(path.dirname(clone), scratch);
+        assert.equal(phase(s.bare), "removing");
+        await fsp.rm(scratch, { recursive: true });
+      });
+      await c.retireRunnerClone(s.bare, s.clonePath, s.branch, s.owner, {
+        discard: true, attemptId: ATTEMPT, dispositionClass: "completion",
+        completionSource: { expectedHead: head, canDelete: () => true },
+      });
+      assert.equal(fs.statSync(holdingRoot()).mode & 0o777, 0o755);
+      if (kind === "wide") assert.deepEqual(fs.readdirSync(holdingRoot()), []);
+      else assert.equal(fs.readFileSync(holdingRoot(), "utf8"), "leave this entry alone");
+      assert.deepEqual(bindings(s.bare), []);
+      assert.deepEqual(logs.warnFields?.filter(({ fields }) => fields.root === holdingRoot()).map(({ fields }) => fields.mode), ["755"]);
+    });
+  }
+
   it("split completion restores the pinned clone when pre-spawn custody closes", async (t) => {
     exdev(t);
     let allowed = true;

@@ -23409,6 +23409,10 @@ export class GitCache {
     return this.retireRunnerCloneImpl(barePath, clonePath, branch, ownerRunId, opts);
   }
 
+  private isPrivateCompletionParent(st: BigIntStats): boolean {
+    return st.isDirectory() && st.uid === BigInt(process.getuid!()) && (st.mode & 0o777n) === 0o700n;
+  }
+
   private async disposeSplitCompletionClone(
     clone: string, scratch: string | undefined, expected: { dev: bigint; ino: bigint } | undefined, open: () => void, onSpawn: () => void,
   ): Promise<void> {
@@ -23419,7 +23423,7 @@ export class GitCache {
     const parent = await fs.open(parentPath, RETIRE_PIN_FLAGS);
     try {
       const pst = await parent.stat({ bigint: true });
-      if (pst.uid !== BigInt(process.getuid!()) || (pst.mode & 0o777n) !== 0o700n) {
+      if (!this.isPrivateCompletionParent(pst)) {
         throw new Error("completion clone parent is not worker-private");
       }
       const pinnedName = path.join(fdPath(parent.fd), path.basename(clone));
@@ -23657,7 +23661,10 @@ export class GitCache {
       );
       checkProcessProof();
       stage = "holding_parent";
-      await fs.mkdir(path.dirname(holdingDest), { recursive: true, mode: 0o700 });
+      await fs.mkdir(path.dirname(holdingDest), { recursive: true, mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+        // Split completion checks the existing entry with lstat before choosing a destination.
+        if (!completionRequiresPin || error.code !== "EEXIST") throw error;
+      });
       // 4. Atomic move + ENOENT disambiguation, with an EXDEV fallback (issue #1354).
       let renamed = true;
       let holding: string | undefined;
@@ -23697,9 +23704,22 @@ export class GitCache {
         attemptId: opts.attemptId, runId: ownerRunId, clonePath, state: "retired",
       });
       try {
+        // Keep stat failures outside the rename's ENOENT/EXDEV recovery.
+        const holdingRootStat = completionRequiresPin ? await fs.lstat(this.runnerHoldingRoot, { bigint: true }) : undefined;
         this.checkRecoveryInterruption();
         try {
           checkProcessProof();
+          if (holdingRootStat) {
+            if (residueQuarantine() !== undefined) throw new CloneRetainedByQuarantineError();
+            if (!opts.completionSource!.canDelete()) throw new Error("completion cleanup exclusion changed");
+            if (!this.isPrivateCompletionParent(holdingRootStat)) {
+              this.log.warn("retireRunnerClone: completion holding root is not worker-private", {
+                root: this.runnerHoldingRoot, mode: (holdingRootStat.mode & 0o777n).toString(8),
+              });
+              if (!opts.discard) throw new Error("completion disposal was not established");
+              throw Object.assign(new Error("use private retire scratch"), { code: "EXDEV" });
+            }
+          }
           await fs.rename(clonePath, holdingDest);
           movedTo = holdingDest;
         } catch (err) {
@@ -24168,8 +24188,7 @@ export class GitCache {
             });
             if (split) {
               const parent = await fs.lstat(path.dirname(movedTo), { bigint: true });
-              if (!parent.isDirectory() || parent.uid !== BigInt(process.getuid!()) || (parent.mode & 0o777n) !== 0o700n)
-                throw new Error("completion rollback parent is not worker-private");
+              if (!this.isPrivateCompletionParent(parent)) throw new Error("completion rollback parent is not worker-private");
             }
             const stat = await fs.lstat(movedTo, { bigint: true });
             if (!canonicalAbsent || !stat.isDirectory() || (split

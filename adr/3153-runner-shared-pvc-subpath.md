@@ -746,7 +746,9 @@ cannot list or search and never repairs another UID's mode. The walk refuses
 mount crossings, including bind mounts, and has a five-minute cooperative budget.
 The worker checks custody immediately before spawn and after the joined helper,
 then removes empty directories. The walk itself does not poll custody. A refusal
-before spawn can restore the intact clone; a later failure keeps residue. The epoch route and other retirement classes keep their existing rules.
+before spawn can restore the intact clone; a later failure keeps residue. A nonprivate
+holding root takes the existing private scratch route. The epoch route and other
+retirement classes keep their existing rules.
 
 ### D1 outcome (design review before the removal route)
 
