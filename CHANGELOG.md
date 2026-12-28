@@ -93,6 +93,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Workers start agent commands on the new Node 26 Alpine image ([#5296](https://github.com/vtmocanu/uzi/pull/5296), [#5306](https://github.com/vtmocanu/uzi/pull/5306)).**
   The image's newer `setpriv` exits when asked to drop a capability set the worker cannot change, so the worker no longer asks; the runner's effective, permitted and ambient capabilities stay empty as before.
 
+- **CI fix planning prompts show a failed job's name and stage as one plain line ([#5316](https://github.com/vtmocanu/uzi/pull/5316)).**
+  Line separators and control characters in a job name or stage collapse to spaces, and invisible format characters such as bidi overrides are shown as visible escapes, on both harnesses.
+
 ### Changed
 
 - **Routine dependency updates ([#5245](https://github.com/vtmocanu/uzi/pull/5245)).**
@@ -151,6 +154,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **A failed worker image build now names the assertion that tripped ([#5279](https://github.com/vtmocanu/uzi/pull/5279)).**
   Each post-install check in the base and jvm templates' first build step prints a `worker image assertion failed: <label>` line, and the root-ownership check also prints the record it observed for `/`; what each check accepts is unchanged.
+
+- **Plan cross-checkers are instructed to grade missing command-level detail in a sound check as at most a warning ([#5313](https://github.com/vtmocanu/uzi/pull/5313), [#5314](https://github.com/vtmocanu/uzi/pull/5314)).**
+  The cap applies when the plan identifies the required check, the code under test and the outcome that distinguishes red from green, and checkers are told not to require a runnable shell recipe for a sound check; existing grading applies when the plan can credit an unrelated failure, test the wrong code, skip a required check or violate an applicable constraint. The prompt is a request, and its effect on verdicts and revision rounds is not measured.
 
 ### Security
 
