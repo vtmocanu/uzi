@@ -103,6 +103,7 @@ func newForgejoChecksDriver(t *testing.T, jobs, statuses []map[string]any) Forge
 
 // TestGitLabListChecksStates serves every state the mapper handles both as a
 // pipeline job and as a commit status, since each is converted at its own call site.
+// The table is the mapper's vocabulary, not a complete list of GitLab's states.
 func TestGitLabListChecksStates(t *testing.T) {
 	rows := []checkStateRow{
 		{"created", "queued", ""},
@@ -161,9 +162,11 @@ func TestForgejoListChecksStates(t *testing.T) {
 		{"error", "completed", "failure"},
 		{"warning", "completed", "action_required"},
 		{"skipped", "completed", "skipped"},
+		// Not a Forgejo state: an unrecognised word is passed through.
+		{"invented_state", "completed", "invented_state"},
 	}
-	// Each status is created at the moment the previous one was updated, so reading
-	// the wrong timestamp yields a time that belongs to a neighbouring row.
+	// Each status after the first is created at the moment the previous one was
+	// updated, so reading the wrong timestamp yields a neighbouring row's time.
 	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 	updatedAt := func(i int) time.Time { return base.Add(time.Duration(i+1) * time.Hour) }
 
