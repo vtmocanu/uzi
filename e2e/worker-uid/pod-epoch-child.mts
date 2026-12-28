@@ -242,13 +242,15 @@ async function retireEval(req: { cache: string; bare: string; uuid: string; runn
 // (the entrypoint posture, so the new scratch parent inherits setgid) seeds a runner clone from a local origin and runs
 // retireRunnerClone down its EXDEV scratch branch. Only the cross-device rename into the holding root is simulated
 // (a test-only fs.promises.rename wrapper). Reports what the production code left behind, as the worker uid.
-async function retireProduction(req: { dataDir: string }) {
+type RetireProduction = { dataDir: string; completion?: "scratch" | "holding" | "hidden" };
+
+async function retireProduction(req: RetireProduction) {
   // The failing step rides in the error so CI names it, not only the innermost message.
   let step = "setup";
   try { return await retireProductionSteps(req, name => { step = name; }); }
   catch (error) { throw new Error(`retire-production failed at ${step}: ${String(error)}`, { cause: error }); }
 }
-async function retireProductionSteps(req: { dataDir: string }, at: (step: string) => void) {
+async function retireProductionSteps(req: RetireProduction, at: (step: string) => void) {
   process.env.UZI_UID_SPLIT = "1";
   // The worker posture main.ts pairs with the uid split (agent/src/main.ts: `if (uidSplitActive()) process.umask(0o002)`):
   // worker-made runner-clone parents stay group-runner-writable, so the runner-uid clone can create its work tree there.
@@ -280,16 +282,49 @@ async function retireProductionSteps(req: { dataDir: string }, at: (step: string
   at("retireRunnerClone");
   const runnerRoot = path.join(req.dataDir, "runner");
   const holdingRoot = path.join(req.dataDir, "runner-quarantine");
+  const head = await git.worktreeHead(clone.path);
+  if (!head) throw new Error("fixture clone has no HEAD");
+  if (req.completion) {
+    const script = `
+      const fs = require("node:fs"), path = require("node:path");
+      const [clone, kind] = process.argv.slice(1);
+      process.chdir(clone);
+      for (const [dir, mode] of [["private", 0o700], ["shared", 0o755], ["readonly", 0o555]]) {
+        fs.mkdirSync(dir);
+        fs.writeFileSync(path.join(dir, "payload"), dir);
+        fs.chmodSync(dir, mode);
+      }
+      if (kind === "hidden") {
+        fs.mkdirSync("private/hidden");
+        fs.writeFileSync("private/hidden/sentinel", "keep this content");
+        fs.chmodSync("private/hidden", 0o070);
+      }
+    `;
+    const w = runnerCommand(process.execPath, ["-e", script, clone.path, req.completion]);
+    execFileSync(w.command, w.args, { env });
+  }
   const rename = fs.promises.rename;
   (fs.promises as { rename: typeof fs.promises.rename }).rename = (async (from: fs.PathLike, to: fs.PathLike) => {
-    if (String(to).startsWith(holdingRoot)) throw Object.assign(new Error("cross device"), { code: "EXDEV" });
+    if (req.completion !== "holding" && String(to).startsWith(holdingRoot)) throw Object.assign(new Error("cross device"), { code: "EXDEV" });
     return rename(from, to);
   }) as typeof fs.promises.rename;
+  let error: string | undefined;
   try {
-    await git.retireRunnerClone(bare, clone.path, branch, runId, { discard: true, attemptId, dispositionClass: "owner_terminal" });
+    await git.retireRunnerClone(bare, clone.path, branch, runId, {
+      discard: true, attemptId, dispositionClass: req.completion ? "completion" : "owner_terminal",
+      ...(req.completion ? { completionSource: { expectedHead: head, canDelete: () => true } } : {}),
+    });
+  } catch (cause) {
+    if (!req.completion) throw cause;
+    error = String(cause);
   } finally { (fs.promises as { rename: typeof fs.promises.rename }).rename = rename; }
   at("readback");
   const parents = fs.readdirSync(runnerRoot).filter(n => n.startsWith(".retire-"));
+  if (req.completion) {
+    const binds = spawnSync("git", ["-C", bare, "config", "--local", "--get-regexp", "^uzi-retire-scratch\\."], { encoding: "utf8", env });
+    if (binds.error || (binds.status !== 0 && binds.status !== 1)) throw new Error("could not read retire bindings");
+    return { error, parents, holding: fs.readdirSync(holdingRoot), bindings: binds.stdout.trim(), canonicalGone: !fs.existsSync(clone.path) };
+  }
   if (parents.length !== 1) throw new Error("expected exactly one retire scratch parent, saw " + JSON.stringify(parents));
   const parentPath = path.join(runnerRoot, parents[0]!);
   const pst = fs.lstatSync(parentPath);
