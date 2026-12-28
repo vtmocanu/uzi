@@ -31,7 +31,7 @@ We should be able to define/edit agents from UI, see our existing agent-team set
 Agents sit with code, but we have some agent templates that will sit in DB, and we can edit them via UI.
 
 In the UI i want to see when an issue is in progress (team is working on it) - which agents are live, which are idle, which will be spawned next.
-Also i want to see the messages, what they currently doing and correct them if needed.
+Also i want to see the messages, what they are currently doing and correct them if needed.
 
 agents should use worktrees so they can work on same codebase in parallel
 
@@ -89,4 +89,4 @@ scan for command not found and report them somewhere so we can see what tools we
 ## later - later
 
 - leaderboard :) tokens/model used
-- how can we work on codebases for which we dont have access - transfer repo from laptop to agent? - see also if this can help: <https://github.com/openclaw/crabbox>
+- how can we work on codebases for which we don't have access - transfer repo from laptop to agent? - see also if this can help: <https://github.com/openclaw/crabbox>
