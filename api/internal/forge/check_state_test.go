@@ -32,7 +32,7 @@ func serveJSON(v any) http.HandlerFunc {
 
 // listChecksByName calls ListChecks, requires exactly want checks and indexes them.
 // The count is asserted on the slice, because the index would hide a duplicate.
-func listChecksByName(t *testing.T, d Forge, want int) map[string]Check {
+func listChecksByName(t *testing.T, d CodeHost, want int) map[string]Check {
 	t.Helper()
 	checks, err := d.ListChecks(context.Background(), 7, checkStateSHA)
 	if err != nil {
@@ -72,7 +72,7 @@ func assertCheckSource(t *testing.T, got map[string]Check, name, want string) {
 
 // newGitLabChecksDriver serves one pipeline with the given jobs, plus the given
 // commit statuses.
-func newGitLabChecksDriver(t *testing.T, jobs, statuses []map[string]any) Forge {
+func newGitLabChecksDriver(t *testing.T, jobs, statuses []map[string]any) CodeHost {
 	t.Helper()
 	m := newMockGitLab(t, map[string]http.HandlerFunc{
 		"/api/v4/projects/7/pipelines": serveJSON([]map[string]any{
@@ -86,7 +86,7 @@ func newGitLabChecksDriver(t *testing.T, jobs, statuses []map[string]any) Forge 
 
 // newForgejoChecksDriver serves one Actions run with the given jobs, plus the given
 // commit statuses.
-func newForgejoChecksDriver(t *testing.T, jobs, statuses []map[string]any) Forge {
+func newForgejoChecksDriver(t *testing.T, jobs, statuses []map[string]any) CodeHost {
 	t.Helper()
 	m := newMockForgejo(t, map[string]http.HandlerFunc{
 		"/repos/acme/widgets/actions/runs": serveJSON(map[string]any{
