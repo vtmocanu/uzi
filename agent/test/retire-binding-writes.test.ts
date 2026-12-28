@@ -224,6 +224,32 @@ describe("happy paths", () => {
     assert.equal(phase(s.bare), "removing", "removing is kept even though the rename-back succeeded");
     assert.equal(journal(s.bare, s.branch), journalBefore);
   });
+  it("split completion restores the pinned clone when pre-spawn custody closes", async (t) => {
+    exdev(t);
+    let allowed = true;
+    const c = mk({ split: true, step: step => { if (step === "removing-written") allowed = false; } });
+    const s = await seed(c, 4279);
+    const head = await c.worktreeHead(s.clonePath);
+    assert.ok(head);
+    const verifyHead = c.worktreeHead.bind(c);
+    t.mock.method(c, "worktreeHead", (target: string) => target === s.clonePath ? verifyHead(target) : Promise.resolve(null));
+    const dispose = c as unknown as {
+      disposeSplitCompletionClone(clone: string, scratch: string, id: unknown, open: () => void, onSpawn: () => void): Promise<void>;
+    };
+    t.mock.method(dispose, "disposeSplitCompletionClone", async (_clone: string, _scratch: string, _id: unknown, open: () => void) => {
+      open();
+      assert.fail("custody must close before spawn");
+    });
+    const journalBefore = journal(s.bare, s.branch);
+    await assert.rejects(c.retireRunnerClone(s.bare, s.clonePath, s.branch, s.owner,
+      { discard: true, attemptId: ATTEMPT, dispositionClass: "completion", completionSource: { expectedHead: head, canDelete: () => allowed } }),
+    /completion disposal protection changed/);
+    assert.equal(fs.readFileSync(path.join(s.clonePath, "owner.txt"), "utf8"), "owner bytes\n");
+    assert.deepEqual(parents(), []);
+    assert.equal(phase(s.bare), "removing");
+    assert.equal(journal(s.bare, s.branch), journalBefore);
+  });
+
   for (const delay of [false, true]) {
     it("split completion keeps residue on " + (delay ? "a pending disposal promise followed by refusal" : "helper refusal"), async (t) => {
       exdev(t);
@@ -235,8 +261,12 @@ describe("happy paths", () => {
       const started = new Promise<string>(resolve => { launched = resolve; });
       let joined!: () => void;
       const child = new Promise<void>(resolve => { joined = resolve; });
-      const dispose = c as unknown as { disposeSplitCompletionClone(clone: string): Promise<void> };
-      t.mock.method(dispose, "disposeSplitCompletionClone", async (clone: string) => {
+      const dispose = c as unknown as {
+        disposeSplitCompletionClone(clone: string, scratch: string, id: unknown, open: () => void, onSpawn: () => void): Promise<void>;
+      };
+      t.mock.method(dispose, "disposeSplitCompletionClone", async (clone: string, _scratch: string, _id: unknown, open: () => void, onSpawn: () => void) => {
+        open();
+        onSpawn();
         launched(clone);
         if (delay) await child;
         throw new Error("completion helper refused");

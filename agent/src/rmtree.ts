@@ -350,25 +350,26 @@ if (process.platform !== "linux" || !fs.existsSync(FD)) process.exit(5);
  * is handed on. Exported only so a test can drive `drain` over a real directory.
  */
 export const STREAM_PRELUDE = `
-function readSome(dirFd, limit, skip, spend) {
-  const dir = fs.opendirSync(FD + dirFd);
+function readSome(dirFd, limit, skip, spend, raw = false) {
+  const dir = fs.opendirSync(FD + dirFd, raw ? { encoding: "buffer" } : undefined);
   const out = [];
   try {
     let e;
     while (out.length < limit && (e = dir.readSync()) !== null) {
       if (!spend()) break;
-      if (!skip.has(e.name)) out.push({ name: e.name, isDir: e.isDirectory() });
+      const name = raw ? e.name.toString("latin1") : e.name;
+      if (!skip.has(name)) out.push({ name, isDir: e.isDirectory() });
     }
   } finally {
     dir.closeSync();
   }
   return out;
 }
-function drain(dirFd, limit, spend, skip, each, onFirst) {
+function drain(dirFd, limit, spend, skip, each, onFirst, raw = false) {
   let first = true;
   for (;;) {
     let dir;
-    try { dir = fs.opendirSync(FD + dirFd); } catch { return; }
+    try { dir = fs.opendirSync(FD + dirFd, raw ? { encoding: "buffer" } : undefined); } catch { return; }
     let removed = 0;
     let stop = false;
     try {
@@ -380,7 +381,8 @@ function drain(dirFd, limit, spend, skip, each, onFirst) {
           try { e = dir.readSync(); } catch { stop = true; break; }
           if (e === null) { ended = true; break; }
           if (!spend()) { stop = true; break; }
-          if (!skip.has(e.name)) batch.push({ name: e.name, isDir: e.isDirectory() });
+          const name = raw ? e.name.toString("latin1") : e.name;
+          if (!skip.has(name)) batch.push({ name, isDir: e.isDirectory() });
         }
         if (first) { first = false; if (onFirst) onFirst(); }
         // A batch already read is processed even when reading it spent the budget: its
@@ -582,7 +584,8 @@ const BATCH = 256;
 const gone = (err) => err.code === "ENOENT";
 // Remove one entry of the directory pinned at dirFd; true when its name is gone.
 function removeEntry(dirFd, e, depth) {
-  const p = at(dirFd, e.name);
+  // Completion reads raw names and uses Latin-1 only as a reversible Set key.
+  const p = completion ? Buffer.from(at(dirFd, e.name), "latin1") : at(dirFd, e.name);
   if (!e.isDir) {
     try { fs.unlinkSync(p); return true; } catch (err) { return gone(err); }
   }
@@ -650,7 +653,7 @@ function emptyDir(dirFd, isLeaf, depth) {
       else stuck.add(e.name);
     }
     return removed;
-  }, isLeaf ? () => pause("listed") : undefined);
+  }, isLeaf ? () => pause("listed") : undefined, completion);
 }
 emptyDir(leafFd, true, 0);
 if (fdMode) {
@@ -662,7 +665,7 @@ if (fdMode) {
   let left = 1;
   try {
     const st = fs.fstatSync(3, { bigint: true });
-    if (st.dev + ":" + st.ino === expect) left = readSome(3, 1, new Set(), () => true).length;
+    if (st.dev + ":" + st.ino === expect) left = readSome(3, 1, new Set(), () => true, completion).length;
   } catch {}
   if (left !== 0) process.exit(4);
   fs.writeSync(1, "UZI-SCRATCH-EMPTIED " + expect + "\\n");
@@ -1876,8 +1879,9 @@ export async function runAgentHelper(
    *  kill signals the helper through it instead of `child.kill`, for a helper running as a uid the worker cannot signal (the runner-uid
    *  split: EPERM). A false return leaves the helper running; it is still joined (fail-closed).
    *  `uidSplit`: test seam only, forwarded to {@link helperUidKillerFor}.
-   *  `extraFd`: inherited as fd 3. */
-  opts: { joinOnTimeout?: boolean; killAsHelperUid?: (pid: number) => boolean; uidSplit?: boolean; extraFd?: number } = {},
+   *  `extraFd`: inherited as fd 3.
+   *  beforeSpawn runs after the budget checks and immediately before spawn. */
+  opts: { joinOnTimeout?: boolean; killAsHelperUid?: (pid: number) => boolean; uidSplit?: boolean; extraFd?: number; beforeSpawn?: () => void } = {},
 ): Promise<{ code: number; stdout: string }> {
   const budget = MaintenanceBudget.current();
   const join = opts.joinOnTimeout === true;
@@ -1888,6 +1892,7 @@ export async function runAgentHelper(
   const duration = remaining ? Math.floor(remaining()) : timeout;
   if (remaining && duration <= 0) throw new Error("maintenance helper operation expired");
   return await new Promise((resolve, reject) => {
+    opts.beforeSpawn?.();
     let child: ChildProcess;
     try {
       child = spawn(wrapped.command, wrapped.args, {
@@ -1991,10 +1996,9 @@ export async function emptyCompletionCloneFd(fd: number, identity: string, befor
   if (!uidSplitActive()) throw new Error("completion clone helper requires the UID split");
   const { maxEntries, maxDepth, budgetMs, killSlackMs } = SCRATCH_DELETE_LIMITS;
   const wrap = runnerCommand;
-  beforeSpawn();
   const result = await runAgentHelper(wrap, PINNED_SUBTREE_SCRIPT,
     ["fd:3", "-", String(maxEntries), String(budgetMs), "completion-fd", identity, "", "pinned", "-", "1", String(maxDepth)],
-    budgetMs + killSlackMs, "", { extraFd: fd, joinOnTimeout: true, killAsHelperUid: helperUidKillerFor(wrap) });
+    budgetMs + killSlackMs, "", { extraFd: fd, beforeSpawn, joinOnTimeout: true, killAsHelperUid: helperUidKillerFor(wrap) });
   if (result.code !== 0 || result.stdout !== `UZI-SCRATCH-EMPTIED ${identity}\n`) {
     throw new Error(`completion clone retained as residue (helper exit ${result.code})`);
   }

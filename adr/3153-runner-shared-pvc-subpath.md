@@ -744,8 +744,9 @@ visibility. The helper can unlink entries through the runner's existing director
 access, including group-writable command output. It skips directories the runner
 cannot list or search and never repairs another UID's mode. The walk refuses
 mount crossings, including bind mounts, and has a five-minute cooperative budget.
-The worker joins the helper before removing empty directories. Failure keeps
-residue. The epoch route and other retirement classes keep their existing rules.
+The worker checks custody immediately before spawn and after the joined helper,
+then removes empty directories. The walk itself does not poll custody. A refusal
+before spawn can restore the intact clone; a later failure keeps residue. The epoch route and other retirement classes keep their existing rules.
 
 ### D1 outcome (design review before the removal route)
 

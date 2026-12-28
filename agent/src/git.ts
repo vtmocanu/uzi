@@ -23410,7 +23410,7 @@ export class GitCache {
   }
 
   private async disposeSplitCompletionClone(
-    clone: string, scratch: string | undefined, expected: { dev: bigint; ino: bigint } | undefined, open: () => void,
+    clone: string, scratch: string | undefined, expected: { dev: bigint; ino: bigint } | undefined, open: () => void, onSpawn: () => void,
   ): Promise<void> {
     if (!expected || process.platform !== "linux") throw new Error("completion clone pin unavailable");
     const parentPath = path.dirname(clone);
@@ -23430,7 +23430,7 @@ export class GitCache {
         if (st.dev !== expected.dev || st.ino !== expected.ino || !mount || await mountId(pin.fd) !== mount) {
           throw new Error("completion clone identity or mount changed");
         }
-        await emptyCompletionCloneFd(pin.fd, `${st.dev}:${st.ino}`, open);
+        await emptyCompletionCloneFd(pin.fd, `${st.dev}:${st.ino}`, () => { open(); onSpawn(); });
         const current = await fs.lstat(pinnedName, { bigint: true });
         if (current.dev !== st.dev || current.ino !== st.ino) throw new Error("completion clone identity changed");
         open();
@@ -24084,8 +24084,7 @@ export class GitCache {
         if (split) {
           const target = scratch ? path.join(scratch, "clone") : holding;
           if (!target) throw new Error("completion clone target missing");
-          splitDisposalStarted = true;
-          await this.disposeSplitCompletionClone(target, scratch, early.id, open);
+          await this.disposeSplitCompletionClone(target, scratch, early.id, open, () => { splitDisposalStarted = true; });
         } else {
           if (holding && opts.discard) await fs.rm(holding, { recursive: true, force: true });
           open();
@@ -24144,8 +24143,13 @@ export class GitCache {
         // One rollback attempt, still under adoption exclusion. Partial deletion or a failed
         // proof/rename retains the journal and remaining residue; no new crash discovery.
         const movedTo = scratch ? path.join(scratch, "clone") : holding;
-        // A split helper refusal keeps the moved tree and its binding in place.
-        if (movedTo && !splitDisposalStarted) {
+        // A split clone may only be put back before the helper had a chance to change it.
+        if (movedTo && splitDisposalStarted) {
+          const retained = await fs.lstat(movedTo).then(() => true, (e: NodeJS.ErrnoException) => e.code !== "ENOENT");
+          if (retained) this.log.warn("retireRunnerClone: completion disposal retained residue", {
+            clone: clonePath, retained_at: movedTo, error: gitErrorMessage(error),
+          });
+        } else if (movedTo) {
           try {
             const pending = (await this.readJournalFor(barePath, branch, { runId: ownerRunId, clonePath,
               ...(opts.attemptId === undefined ? {} : { attemptId: opts.attemptId }) }))?.journal;
@@ -24155,9 +24159,15 @@ export class GitCache {
               if (err.code === "ENOENT") return true;
               throw err;
             });
-            const stat = await fs.lstat(movedTo);
-            if (!canonicalAbsent || !stat.isDirectory() || stat.isSymbolicLink() ||
-                await this.worktreeHead(movedTo) !== opts.completionSource.expectedHead)
+            if (split) {
+              const parent = await fs.lstat(path.dirname(movedTo), { bigint: true });
+              if (!parent.isDirectory() || parent.uid !== BigInt(process.getuid!()) || (parent.mode & 0o777n) !== 0o700n)
+                throw new Error("completion rollback parent is not worker-private");
+            }
+            const stat = await fs.lstat(movedTo, { bigint: true });
+            if (!canonicalAbsent || !stat.isDirectory() || (split
+              ? stat.dev !== early.id?.dev || stat.ino !== early.id?.ino
+              : await this.worktreeHead(movedTo) !== opts.completionSource.expectedHead))
               throw new Error("completion rollback source cannot be verified");
             await fs.rename(movedTo, clonePath);
             if (scratch) await this.removeBestEffort(scratch, "completion-rollback-scratch", "emptyDir");

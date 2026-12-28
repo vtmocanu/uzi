@@ -294,6 +294,11 @@ async function retireProductionSteps(req: RetireProduction, at: (step: string) =
         fs.writeFileSync(path.join(dir, "payload"), dir);
         fs.chmodSync(dir, mode);
       }
+      if (kind === "scratch") {
+        fs.writeFileSync(Buffer.from([0xff]), "non-UTF-8 file");
+        fs.mkdirSync(Buffer.from([0xfe]), { mode: 0o700 });
+        fs.writeFileSync(Buffer.from([0xfe, 0x2f, 0xff]), "non-UTF-8 directory payload");
+      }
       if (kind === "hidden") {
         fs.mkdirSync("private/hidden");
         fs.writeFileSync("private/hidden/sentinel", "keep this content");
