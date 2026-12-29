@@ -96,6 +96,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **CI fix planning prompts show a failed job's name and stage as one plain line ([#5316](https://github.com/vtmocanu/uzi/pull/5316)).**
   Line separators and control characters in a job name or stage collapse to spaces, and invisible format characters such as bidi overrides are shown as visible escapes, on both harnesses.
 
+- **Finished runs release more disk space on split-UID workers ([#5304](https://github.com/vtmocanu/uzi/pull/5304), [#5320](https://github.com/vtmocanu/uzi/pull/5320)).**
+  Completion cleanup can remove runner-owned directories with private or read-only modes while retaining content the runner cannot read.
+
 ### Changed
 
 - **Routine dependency updates ([#5245](https://github.com/vtmocanu/uzi/pull/5245)).**
