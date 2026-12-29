@@ -59,9 +59,11 @@ const PIPELINE_TONES: Record<string, PipelineTone> = {
   failed: "failed",
   created: "running",
   waiting_for_resource: "running",
+  waiting_for_callback: "running",
   preparing: "running",
   scheduled: "running",
   manual: "attention",
+  canceling: "running",
   canceled: "neutral",
   // Forgejo Actions run status (also covers GitHub's shared strings — see audit above)
   failure: "failed", // R5: must map to failed, or a red build renders benign

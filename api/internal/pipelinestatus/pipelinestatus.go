@@ -94,9 +94,11 @@ var tones = map[string]string{
 	"failed":               "failed",
 	"created":              "running",
 	"waiting_for_resource": "running",
+	"waiting_for_callback": "running",
 	"preparing":            "running",
 	"scheduled":            "running",
 	"manual":               "attention",
+	"canceling":            "running",
 	"canceled":             "neutral",
 	// Forgejo Actions run status (also covers GitHub's shared strings)
 	"failure":   "failed",
