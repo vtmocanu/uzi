@@ -112,6 +112,8 @@ func TestGitLabListChecksStates(t *testing.T) {
 		{"waiting_for_resource", "queued", ""},
 		{"scheduled", "queued", ""},
 		{"running", "in_progress", ""},
+		{"waiting_for_callback", "in_progress", ""},
+		{"canceling", "in_progress", ""},
 		{"success", "completed", "success"},
 		{"failed", "completed", "failure"},
 		{"canceled", "completed", "cancelled"},

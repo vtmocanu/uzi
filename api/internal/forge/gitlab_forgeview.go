@@ -324,7 +324,7 @@ func gitlabStatusToCheck(raw string) (status, conclusion string) {
 	switch raw {
 	case "created", "pending", "preparing", "waiting_for_resource", "scheduled":
 		return "queued", ""
-	case "running":
+	case "running", "waiting_for_callback", "canceling":
 		return "in_progress", ""
 	case "success":
 		return "completed", "success"
