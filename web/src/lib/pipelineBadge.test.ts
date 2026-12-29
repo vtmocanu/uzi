@@ -14,6 +14,15 @@ describe("pipelineTone", () => {
     expect(pipelineTone("skipped")).toBe("neutral");
   });
 
+  // #5330: unfinished GitLab states, not to be confused with the terminal `canceled`.
+  it.each([
+    ["waiting_for_callback", "waiting for callback"],
+    ["canceling", "canceling"],
+  ])("shows GitLab %s as running", (status, label) => {
+    expect(pipelineTone(status)).toBe("running");
+    expect(pipelineBadge(status)).toEqual({ label, tone: "info", pulse: true });
+  });
+
   it("maps an unknown status to neutral instead of crashing", () => {
     expect(pipelineTone("some_future_status")).toBe("neutral");
     expect(pipelineTone("")).toBe("neutral");

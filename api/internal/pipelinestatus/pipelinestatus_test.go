@@ -47,15 +47,18 @@ func TestIsSuccess(t *testing.T) {
 // TestMirrorsWebPipelineBadge against pipelineBadge.ts.
 func TestTone(t *testing.T) {
 	cases := map[string]string{
-		"success":         "passed",
-		"failed":          "failed",
-		"failure":         "failed",
-		"running":         "running",
-		"in_progress":     "running",
-		"manual":          "attention",
-		"action_required": "attention",
-		"canceled":        "neutral",
-		"cancelled":       "neutral",
+		"success":     "passed",
+		"failed":      "failed",
+		"failure":     "failed",
+		"running":     "running",
+		"in_progress": "running",
+		// GitLab unfinished job states (#5330)
+		"waiting_for_callback": "running",
+		"canceling":            "running",
+		"manual":               "attention",
+		"action_required":      "attention",
+		"canceled":             "neutral",
+		"cancelled":            "neutral",
 		// unknown / never-seen statuses fall back to neutral, never a crash and
 		// never a false green or red.
 		"":                    "neutral",
