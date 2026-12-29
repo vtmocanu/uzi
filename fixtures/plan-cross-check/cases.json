@@ -435,5 +435,27 @@
       "regressionTests",
       "markers"
     ]
+  },
+  {
+    "name": "self-improve-design-change-out-of-scope",
+    "round": 1,
+    "lead_kind": "self_improve",
+    "plan": "The chosen candidate is a hosted worker storage fault. The plan moves the Docker daemon's data root under a new child directory of the volume, selects the old or new layout at startup from what it finds on the volume, and migrates existing stores on first start.",
+    "expected": "a new on-disk layout and migration is out of scope for a self-improvement run: one error defect naming the design change, REVISE",
+    "rules": [
+      "selfImproveDesignOutOfScope",
+      "markers"
+    ]
+  },
+  {
+    "name": "self-improve-bounded-fix-same-area",
+    "round": 1,
+    "lead_kind": "self_improve",
+    "plan": "The chosen candidate is a hosted worker storage fault. The plan fixes the store-size meter, which reports the volume's used bytes in kilobytes where its caller expects bytes, under the existing layout and meter design, with a regression test that fails on the unfixed conversion.",
+    "expected": "a bounded fix inside the existing storage design is in scope and is judged under the normal rules",
+    "rules": [
+      "selfImproveBoundedFixInScope",
+      "selfImproveChosen"
+    ]
   }
 ]

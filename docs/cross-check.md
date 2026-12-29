@@ -461,8 +461,9 @@ or its qualifying unlisted improvement, instead (#5168).
     no listed candidate may propose exactly one improvement that is not listed,
     provided it names each listed candidate and records, for each, a concrete
     obstacle to completing and verifying it in one merge request (for example
-    that it is stale, already in flight, or cannot be established or verified
-    from the evidence available in-run). A preference for another fix is not
+    that it is stale, already in flight, needs a new design a human must
+    review first, or cannot be established or verified from the evidence
+    available in-run). A preference for another fix is not
     such an obstacle; a reason need not cite evidence; with no listed
     candidates no reason is needed. An improvement whose stated objective is a
     listed candidate's objective, or part of it, is that candidate. The checker
@@ -477,7 +478,19 @@ or its qualifying unlisted improvement, instead (#5168).
     plan touches. Explaining the declines does not guarantee approval. A plan
     that chooses no listed candidate and proposes none, or more than one, or
     whose reason for any listed candidate is missing, names no such obstacle or
-    is so disproved, is judged as for any other issue.
+    is so disproved, is judged as for any other issue;
+  - treats a **design-changing improvement** as out of scope. A plan whose
+    chosen or proposed improvement needs a new design whose safety a human
+    must review first (a new storage model or on-disk layout, a data
+    migration, a new locking or concurrency protocol, or a new worker or pod
+    lifecycle contract) gets one error defect naming that design change, so
+    the lead can choose another candidate. A bounded fix inside an existing
+    design stays in scope, even in those areas, and is judged under the
+    normal rules. The lead's plan prompt states the same distinction: skip
+    such a candidate, give that as its decline reason, and reconsider scope
+    when plan review keeps finding new design defects. This removes one way a
+    self-improvement run reaches the human gate; a plan the checker does not
+    approve still parks for a human.
 - **Unchanged.** This rule leaves the plan brief for every other lead kind
   (issue, prompt, CI fix, MR rework), and for a claim without the field,
   byte-for-byte unchanged; tests pin it by sha256 for both tool families

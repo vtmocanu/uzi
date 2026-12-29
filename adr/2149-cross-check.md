@@ -1060,3 +1060,21 @@ The cap needs all three identifications. A plan whose red check an unrelated fai
 **Mixed versions.** The change is agent-only. A worker image without it keeps the previous brief until the fleet rolls, so the instruction is absent there, not refused.
 
 **Evidence.** `agent/test/plan-cross-check-guidance.test.ts`, `agent/test/codex-cross-check.test.ts`, `agent/test/claude-cross-check.test.ts` and `agent/test/plan-cross-check-lead-kind.test.ts` pin the line for both checker families, with two new fixture cases in `fixtures/plan-cross-check/cases.json` (`command-detail-omitted-sound-check`, `red-check-credits-unrelated-failure`). The cases pin the wording supplied to each checker, and their expected severities describe the policy. They do not measure live verdicts or convergence, which would need a live replay.
+
+## Amendment 2026-12-29 — self-improvement runs skip changes that need a reviewed design
+
+**Context.** On 2026-12-29 a scheduled self-improvement run on a worker carrying the #5313 line chose a hosted-worker storage fault and planned a new on-disk layout for the Docker daemon's data root, selected at startup from what the launcher finds on the volume. Every one of the five plan cross-check rounds raised new error-grade design findings (concurrent launchers on one claim, interrupted rollback, access boundaries), the lead redesigned four times, and the run parked for a human once revisions were exhausted. None of the findings were proof mechanics, so #5313 did not apply. The owner cancelled the run: a change whose safety rests on a new design needs human design review, which an unattended run cannot supply. This is one incident, not a measured rate.
+
+**Decision.** Self-improvement leads and their plan checkers apply one scope test.
+
+- **Lead** (`selfImprovePlanCore` in `agent/src/prompt.ts`, both harnesses, both directive variants): after the pick-one paragraph, do not pick a change whose safety needs a new design a human must review first (a new storage model or on-disk layout, a data migration, a new locking or concurrency protocol, or a new worker or pod lifecycle contract); skip such a candidate and give that as its reason; a bounded fix inside an existing design is fine, even in those areas; when plan review keeps finding new design defects, reconsider whether the change is one of these and, if it is, switch candidates.
+- **Decline obstacle** (`SELF_IMPROVE_UNLISTED_DIRECTIVE` and `SELF_IMPROVE_CANDIDATE_RULE`, kept in parity): "needs a new design a human must review first" joins the examples of a concrete obstacle.
+- **Checker** (`SELF_IMPROVE_CANDIDATE_RULE`, self-improvement plan claims only): such a plan is out of scope; the checker reports one error defect naming the proposed design change, REVISE, so the lead can choose another candidate. A bounded fix inside an existing design stays in scope and is judged under the normal rules.
+
+**Limit.** This removes one way a self-improvement run reaches the human gate. The human fallback gate is unchanged: a plan the checker does not approve after the round cap still parks for a human, including one where lead and checker disagree on whether a change is design-changing.
+
+**Unchanged.** Every other lead kind's prompts and the ordinary plan brief (its sha256 pins hold), the code-stage briefs, verdict parsing, the round cap and exact-candidate approval.
+
+**Mixed versions.** Agent-only. A worker image without this change keeps the previous lead prompt and checker rule until the fleet rolls.
+
+**Evidence.** `agent/test/plan-cross-check-guidance.test.ts` pins the checker wording with two fixture cases in `fixtures/plan-cross-check/cases.json` (`self-improve-design-change-out-of-scope`, `self-improve-bounded-fix-same-area`); `agent/test/self-improve.test.ts` pins the lead wording on both harnesses; the self-improvement prompt goldens and `plan-cross-check-lead-kind.test.ts` are re-baselined. These are policy fixtures: they pin the text each side receives and do not measure live model behaviour.

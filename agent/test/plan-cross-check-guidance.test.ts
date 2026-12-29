@@ -71,6 +71,8 @@ const rules = {
   selfImproveNotDisproved: /check that each recorded reason names such an obstacle and is not directly disproved by issue_body, by the sources the plan cites, or by repository evidence you have already inspected while reviewing the plan/,
   selfImprovePreferenceNotObstacle: /a preference for another fix is not such an obstacle/,
   selfImproveReasonNeedNotCite: /a reason need not cite evidence[\s\S]*without searching further to test a decline/,
+  selfImproveDesignOutOfScope: /Design scope: a plan whose chosen or proposed improvement needs a new design whose safety a human must review first \(a new storage model or on-disk layout, a data migration, a new locking or concurrency protocol, or a new worker or pod lifecycle contract\) is out of scope for a self-improvement run: report one error defect that names the proposed design change, REVISE/,
+  selfImproveBoundedFixInScope: /A bounded fix inside an existing design is in scope, even in those areas, and is judged under the normal rules/,
   // Issue #5282: optional future-run diagnostic advice, each clause pinned to the one that decides its case.
   optionalDiagnosticWarning: /An issue confined to explicitly optional advice about a diagnostic for a future run is at most a warning and cannot by itself justify REVISE or BLOCK\./,
   optionalDiagnosticReliedOn: /If the plan relies on that diagnostic to meet a requirement, treats it as verification, or claims it was performed, apply the existing rules\./,
@@ -80,7 +82,7 @@ const rules = {
   commandDetailExceptions: /Apply existing grading when the plan can credit an unrelated failure, test the wrong code, skip a required check, or violate an applicable constraint\./,
   commandDetailNoRecipe: /Do not require a runnable shell recipe when the plan already specifies a sound check\./,
 } satisfies Record<string, RegExp>;
-const selfImproveRules = ["selfImproveChosen", "selfImproveUnchosen", "selfImproveTouched", "selfImproveFallback", "selfImproveUnlisted", "selfImproveUnlistedFallback", "selfImproveDeclinedNotReopened", "selfImproveNoGuarantee", "selfImproveSliceIsListed", "selfImproveNotDisproved", "selfImprovePreferenceNotObstacle", "selfImproveReasonNeedNotCite"] as const satisfies readonly (keyof typeof rules)[];
+const selfImproveRules = ["selfImproveChosen", "selfImproveUnchosen", "selfImproveTouched", "selfImproveFallback", "selfImproveUnlisted", "selfImproveUnlistedFallback", "selfImproveDeclinedNotReopened", "selfImproveNoGuarantee", "selfImproveSliceIsListed", "selfImproveNotDisproved", "selfImprovePreferenceNotObstacle", "selfImproveReasonNeedNotCite", "selfImproveDesignOutOfScope", "selfImproveBoundedFixInScope"] as const satisfies readonly (keyof typeof rules)[];
 // sha256 of crossCheckBrief(tools) with no lead kind, computed on the base commit before issue #5168 and
 // never recomputed from this tree. #5203, #5238, #5282 and #5313 each insert exactly one line, so this is now the base the
 // pre-#5203 removal test below recovers once all four inserted lines are removed.
@@ -146,6 +148,7 @@ test("guidance fixture loader has the exact nonempty case set", () => {
     "self-improve-justified-unlisted", "self-improve-unlisted-uncited-reason", "self-improve-unlisted-no-reason", "self-improve-unlisted-preference-reason", "self-improve-unlisted-disproved-reason", "self-improve-slice-of-declined",
     "optional-future-diagnostic", "optional-diagnostic-relied-on", "optional-diagnostic-security",
     "command-detail-omitted-sound-check", "red-check-credits-unrelated-failure",
+    "self-improve-design-change-out-of-scope", "self-improve-bounded-fix-same-area",
   ].sort());
   for (const c of fixtures) {
     assert.ok(c.plan.trim() && c.expected.trim() && c.rules.length);
