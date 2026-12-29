@@ -2887,7 +2887,7 @@ export interface SelfImprovePlanPromptInput {
 
 /** Lead-side statement of the justified-unlisted-improvement rule (#5255). Keep in parity with
  *  SELF_IMPROVE_CANDIDATE_RULE in codex/cross-check.ts, the checker-side statement. Single line, no newlines. */
-export const SELF_IMPROVE_UNLISTED_DIRECTIVE = "Prefer a listed recommendation; you may leave any listed recommendation unchosen. Only if no listed recommendation can be completed and verified in one merge request may you instead propose exactly ONE improvement that is not listed. Your plan must then name each listed recommendation and state the concrete obstacle to completing and verifying it in one merge request (for example that it is stale, already in flight, or cannot be established or verified from the evidence available in-run); a preference for another fix is not such an obstacle. A reason need not cite evidence, but one directly disproved by the issue, by the sources your plan cites, or by repository evidence the plan checker inspects while reviewing your plan does not count. An improvement whose stated objective is a listed recommendation's objective, or part of it, is that recommendation, not an unlisted improvement. Where a plan cross-check applies this rule, it judges such a plan on its own stated improvement under its normal correctness, scope and evidence rules, not against the declined recommendations, and explaining the declines does not guarantee approval. A checker on an older worker, or one whose claim was too large to carry the self-improvement flag, may still judge the plan against the whole list. Safety, security and data-integrity constraints still bind any code your plan touches, including one stated only by a declined recommendation.";
+export const SELF_IMPROVE_UNLISTED_DIRECTIVE = "Prefer a listed recommendation; you may leave any listed recommendation unchosen. Only if no listed recommendation can be completed and verified in one merge request may you instead propose exactly ONE improvement that is not listed. Your plan must then name each listed recommendation and state the concrete obstacle to completing and verifying it in one merge request (for example that it is stale, already in flight, needs a new design a human must review first, or cannot be established or verified from the evidence available in-run); a preference for another fix is not such an obstacle. A reason need not cite evidence, but one directly disproved by the issue, by the sources your plan cites, or by repository evidence the plan checker inspects while reviewing your plan does not count. An improvement whose stated objective is a listed recommendation's objective, or part of it, is that recommendation, not an unlisted improvement. Where a plan cross-check applies this rule, it judges such a plan on its own stated improvement under its normal correctness, scope and evidence rules, not against the declined recommendations, and explaining the declines does not guarantee approval. A checker on an older worker, or one whose claim was too large to carry the self-improvement flag, may still judge the plan against the whole list. Safety, security and data-integrity constraints still bind any code your plan touches, including one stated only by a declined recommendation.";
 
 /**
  * Phase 1 for a self_improve run (PRD #46 Decision 10): the autonomous improvement
@@ -3044,6 +3044,11 @@ function selfImprovePlanCore(
     "",
     "Pick exactly ONE top improvement to make this cycle — a single bug fix, feature, or",
     "refactor that you can complete and verify in one merge request. Do NOT attempt a list.",
+    "Do not pick a change that needs a new design to be safe: a new storage or on-disk layout,",
+    "a data migration, a new locking or concurrency protocol, or a change to how workers or pods",
+    "start, stop or hand over state. A human must review that design first, so skip such a",
+    "candidate and give that as its reason. If plan review keeps finding new design defects in",
+    "your plan, treat the change as one of these and switch to another candidate.",
     "",
     SELF_IMPROVE_UNLISTED_DIRECTIVE,
     "",
