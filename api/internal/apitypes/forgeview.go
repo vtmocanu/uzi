@@ -55,7 +55,8 @@ type CheckDTO struct {
 
 // PullReviewDTO is one per-reviewer review on a PR (PRD #1255 D6): the reviewer login,
 // the review's RAW forge state (approved/changes_requested/commented/dismissed/… —
-// passed through verbatim, forge-specific vocabulary), and when it was submitted. Named
+// forge-specific vocabulary, passed through except that a review Forgejo flags as
+// dismissed reads DISMISSED), and when it was submitted. Named
 // PullReviewDTO (not ReviewDTO — that is the run-judge review in review.go). Author and
 // State are untrusted forge text.
 type PullReviewDTO struct {

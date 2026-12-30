@@ -56,7 +56,7 @@ func TestForgejoListMergeRequestRefs(t *testing.T) {
 
 // TestForgejoGetMergeRequestSummary pins the per-iid enrichment: GetPullRequest fills
 // Head.Sha, additions/deletions, Conflicts=!Mergeable and State, and the D6 fold runs
-// over reviews read via the raw GET helper (the gitea SDK has no ListPullRequestReviews).
+// over reviews read via the raw GET helper.
 func TestForgejoGetMergeRequestSummary(t *testing.T) {
 	m := newMockForgejo(t, map[string]http.HandlerFunc{
 		"/repos/acme/widgets/pulls/5": func(w http.ResponseWriter, _ *http.Request) {
@@ -141,6 +141,90 @@ func TestForgejoGetMergeRequestSummaryApproved(t *testing.T) {
 	}
 	if mr7.ReviewDecision != ReviewRequired {
 		t.Errorf("PR 7 has only a requested reviewer ⇒ review_required, got %q", mr7.ReviewDecision)
+	}
+}
+
+// forgejoReviewsDriver serves PR 5 (authored by octo) in the given lifecycle state
+// with exactly these reviews.
+func forgejoReviewsDriver(t *testing.T, prState string, reviews []map[string]any) Forge {
+	t.Helper()
+	m := newMockForgejo(t, map[string]http.HandlerFunc{
+		"/repos/acme/widgets/pulls/5": func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"number": 5, "title": "t", "state": prState, "mergeable": true,
+				"user": map[string]any{"login": "octo"},
+				"head": map[string]any{"ref": "f", "sha": "d0d0"}, "base": map[string]any{"ref": "main"}})
+		},
+		"/repos/acme/widgets/pulls/5/reviews": func(w http.ResponseWriter, _ *http.Request) {
+			_ = json.NewEncoder(w).Encode(reviews)
+		},
+	})
+	return newForgejoDriver(t, m, "forgejo-token-value-123456")
+}
+
+// TestForgejoReviewDecisionIgnoresDismissed is the regression test for dismissed
+// reviews. Forgejo keeps state at APPROVED / REQUEST_CHANGES and sets only the
+// separate dismissed flag, so a driver that drops the flag still counts the review.
+func TestForgejoReviewDecisionIgnoresDismissed(t *testing.T) {
+	review := func(login, state, day string, dismissed bool) map[string]any {
+		return map[string]any{"user": map[string]any{"login": login}, "state": state,
+			"dismissed": dismissed, "submitted_at": "2024-01-" + day + "T00:00:00Z"}
+	}
+	cases := []struct {
+		name    string
+		reviews []map[string]any
+		want    ReviewDecision
+	}{
+		{"dismissed change request alone", []map[string]any{
+			review("carol", "REQUEST_CHANGES", "01", true),
+		}, ReviewNone},
+		{"dismissed approval alone", []map[string]any{
+			review("carol", "APPROVED", "01", true),
+		}, ReviewNone},
+		{"dismissed change request beside a live approval", []map[string]any{
+			review("carol", "REQUEST_CHANGES", "01", true),
+			review("dave", "APPROVED", "02", false),
+		}, ReviewApproved},
+		{"dismissed approval beside a requested review", []map[string]any{
+			review("carol", "APPROVED", "01", true),
+			review("dave", "REQUEST_REVIEW", "02", false),
+		}, ReviewRequired},
+		// The dismissed review must be dropped before the newest-per-reviewer pick,
+		// or it would hide the older live one.
+		{"live change request under the same reviewer's newer dismissed approval", []map[string]any{
+			review("carol", "REQUEST_CHANGES", "01", false),
+			review("carol", "APPROVED", "02", true),
+		}, ReviewChangesRequested},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := forgejoReviewsDriver(t, "open", tc.reviews).GetMergeRequestSummary(context.Background(), 7, 5)
+			if err != nil {
+				t.Fatalf("GetMergeRequestSummary: %v", err)
+			}
+			if got.ReviewDecision != tc.want {
+				t.Errorf("ReviewDecision = %q, want %q", got.ReviewDecision, tc.want)
+			}
+		})
+	}
+}
+
+// TestForgejoReviewDismissedOnlyTrueCounts is a compatibility control: any dismissed
+// value other than true leaves the review live and never fails the summary, whose
+// lifecycle state other callers depend on.
+func TestForgejoReviewDismissedOnlyTrueCounts(t *testing.T) {
+	for name, dismissed := range map[string]any{"false": false, "null": nil, "wrong type": "yes"} {
+		t.Run(name, func(t *testing.T) {
+			d := forgejoReviewsDriver(t, "closed", []map[string]any{
+				{"user": map[string]any{"login": "carol"}, "state": "REQUEST_CHANGES", "dismissed": dismissed, "submitted_at": "2024-01-01T00:00:00Z"},
+			})
+			got, err := d.GetMergeRequestSummary(context.Background(), 7, 5)
+			if err != nil {
+				t.Fatalf("GetMergeRequestSummary: %v", err)
+			}
+			if got.State != MRStateClosed || got.ReviewDecision != ReviewChangesRequested {
+				t.Errorf("State = %q, ReviewDecision = %q; want %q, %q", got.State, got.ReviewDecision, MRStateClosed, ReviewChangesRequested)
+			}
+		})
 	}
 }
 
@@ -245,7 +329,8 @@ func TestForgejoListWorkflowRuns(t *testing.T) {
 // forgejoReview: a normal review carries author + raw state verbatim + submitted_at;
 // a review whose `user` is null (or absent) must NOT panic and yields an empty
 // author; and the state is passed through verbatim (REQUEST_CHANGES stays raw, not
-// folded to the neutral CHANGES_REQUESTED the decision fold would produce).
+// folded to the neutral CHANGES_REQUESTED the decision fold would produce), except that
+// a review flagged dismissed reads DISMISSED.
 func TestForgejoListMergeRequestReviews(t *testing.T) {
 	m := newMockForgejo(t, map[string]http.HandlerFunc{
 		"/repos/acme/widgets/pulls/5/reviews": func(w http.ResponseWriter, _ *http.Request) {
@@ -253,6 +338,7 @@ func TestForgejoListMergeRequestReviews(t *testing.T) {
 				{"user": map[string]any{"login": "carol"}, "state": "APPROVED", "submitted_at": "2024-01-01T00:00:00Z"},
 				{"user": nil, "state": "REQUEST_CHANGES", "submitted_at": "2024-01-02T00:00:00Z"},
 				{"state": "COMMENT", "submitted_at": "2024-01-03T00:00:00Z"},
+				{"user": map[string]any{"login": "erin"}, "state": "APPROVED", "dismissed": true, "submitted_at": "2024-01-04T00:00:00Z"},
 			})
 		},
 	})
@@ -262,8 +348,8 @@ func TestForgejoListMergeRequestReviews(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListMergeRequestReviews: %v", err)
 	}
-	if len(reviews) != 3 {
-		t.Fatalf("expected 3 reviews, got %d: %+v", len(reviews), reviews)
+	if len(reviews) != 4 {
+		t.Fatalf("expected 4 reviews, got %d: %+v", len(reviews), reviews)
 	}
 	if reviews[0].Author != "carol" || reviews[0].State != "APPROVED" {
 		t.Errorf("review 0 author/state wrong: %+v", reviews[0])
@@ -286,6 +372,9 @@ func TestForgejoListMergeRequestReviews(t *testing.T) {
 	}
 	if reviews[2].State != "COMMENT" {
 		t.Errorf("review 2 state must be verbatim COMMENT, got %q", reviews[2].State)
+	}
+	if reviews[3].Author != "erin" || reviews[3].State != "DISMISSED" {
+		t.Errorf("review 3 is dismissed ⇒ state DISMISSED, got %+v", reviews[3])
 	}
 }
 
