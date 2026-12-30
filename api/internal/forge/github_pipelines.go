@@ -542,15 +542,7 @@ func (g *github) JobLogTail(ctx context.Context, projectID, jobID int64, maxByte
 		// bytes. It already goes through redact.error, so the PAT cannot leak.
 		return "", g.redact.error(fmt.Errorf("github: job %d log exceeds the %d-byte ceiling", jobID, maxTraceBytes))
 	}
-	if maxBytes > 0 && len(data) > maxBytes {
-		data = data[len(data)-maxBytes:]
-		// The byte cut may land mid-rune; drop leading UTF-8 continuation bytes so the
-		// returned tail stays valid UTF-8 ("at most maxBytes" tolerates dropping a few).
-		for len(data) > 0 && data[0]&0xC0 == 0x80 {
-			data = data[1:]
-		}
-	}
-	return g.redact.string(string(data)), nil
+	return g.redact.logTail(data, maxBytes), nil
 }
 
 // ProjectCIConfigPath returns the empty string: GitHub Actions has no

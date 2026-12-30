@@ -71,3 +71,20 @@ func (r redactor) errorStatus(err error, status int) error {
 	class := classifyError(err, status)
 	return &classifiedError{message: r.string(err.Error()), class: class}
 }
+
+// logTail returns the last maxBytes of a job log with every known secret replaced.
+// It redacts the whole body before cutting: the redactor matches whole secrets, so
+// cutting first could split a secret and return its remainder unscrubbed. maxBytes
+// <= 0 returns the whole redacted log. The cut may land mid-rune; leading UTF-8
+// continuation bytes are dropped so the tail stays valid UTF-8 ("at most maxBytes"
+// tolerates dropping a few).
+func (r redactor) logTail(data []byte, maxBytes int) string {
+	s := r.string(string(data))
+	if maxBytes > 0 && len(s) > maxBytes {
+		s = s[len(s)-maxBytes:]
+		for len(s) > 0 && s[0]&0xC0 == 0x80 {
+			s = s[1:]
+		}
+	}
+	return s
+}

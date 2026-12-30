@@ -58,3 +58,39 @@ func TestRedactorDoesNotExposeOriginalViaUnwrap(t *testing.T) {
 		t.Fatal("Unwrap exposed the original error carrying the PAT")
 	}
 }
+
+// straddleToken is a synthetic, token-shaped fixture with no provider prefix; it has
+// never been a credential.
+const straddleToken = "straddle-secret-0123456789abcdef" //gitleaks:allow synthetic fixture for the redact-before-cut regression, never a real credential
+
+// straddleLog returns a job log that prints straddleToken and a maxBytes whose cut,
+// applied to the raw log, would land three bytes into the token.
+func straddleLog() (log string, maxBytes int) {
+	const suffix = " <- printed by a hostile step\nFATAL: done\n"
+	log = strings.Repeat("noise\n", 50) + "TOKEN=" + straddleToken + suffix
+	return log, len(straddleToken) - 3 + len(suffix)
+}
+
+// assertNoStraddleFragment fails when any part of straddleToken longer than its
+// cut-away head survives in a log tail.
+func assertNoStraddleFragment(t *testing.T, tail string, maxBytes int) {
+	t.Helper()
+	if len(tail) > maxBytes {
+		t.Fatalf("log tail is %d bytes, over maxBytes %d", len(tail), maxBytes)
+	}
+	if strings.Contains(tail, straddleToken[3:]) || strings.Contains(tail, straddleToken[len(straddleToken)-12:]) {
+		t.Fatalf("log tail kept part of the token across the cut: %q", tail)
+	}
+	if !strings.HasSuffix(tail, "FATAL: done\n") {
+		t.Fatalf("log tail lost the end of the log: %q", tail)
+	}
+}
+
+func TestRedactorLogTailRedactsBeforeCutting(t *testing.T) {
+	log, maxBytes := straddleLog()
+	got := newRedactor(straddleToken).logTail([]byte(log), maxBytes)
+	assertNoStraddleFragment(t, got, maxBytes)
+	if whole := newRedactor(straddleToken).logTail([]byte(log), 0); strings.Contains(whole, straddleToken) || !strings.HasPrefix(whole, "noise\n") {
+		t.Fatalf("maxBytes <= 0 must return the whole log, redacted: %q", whole)
+	}
+}
