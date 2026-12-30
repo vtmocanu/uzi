@@ -99,7 +99,16 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **Finished runs release more disk space on split-UID workers ([#5304](https://github.com/vtmocanu/uzi/pull/5304), [#5320](https://github.com/vtmocanu/uzi/pull/5320)).**
   Completion cleanup can remove runner-owned directories with private or read-only modes while retaining content the runner cannot read.
 
+- **GitLab pipelines waiting for a callback or canceling now show as running ([#5330](https://github.com/vtmocanu/uzi/pull/5330), [#5331](https://github.com/vtmocanu/uzi/pull/5331)).**
+  The web pipeline badge and the TUI's CI views showed these unfinished pipelines and jobs as neutral.
+
+- **GitLab checks stay pending while a job waits for a callback or is canceling ([#5322](https://github.com/vtmocanu/uzi/pull/5322), [#5323](https://github.com/vtmocanu/uzi/pull/5323)).**
+  `uzi pr checks --watch` no longer stops early on these unfinished states, and a merge request's merge state counts them as pending checks.
+
 ### Changed
+
+- **Routine dependency updates ([#5325](https://github.com/vtmocanu/uzi/pull/5325)).**
+  Dependency manifest and image bumps that carry no entry of their own.
 
 - **Routine dependency updates ([#5245](https://github.com/vtmocanu/uzi/pull/5245)).**
   Dependency manifest and image bumps that carry no entry of their own.
@@ -160,6 +169,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **Plan cross-checkers are instructed to grade missing command-level detail in a sound check as at most a warning ([#5313](https://github.com/vtmocanu/uzi/pull/5313), [#5314](https://github.com/vtmocanu/uzi/pull/5314)).**
   The cap applies when the plan identifies the required check, the code under test and the outcome that distinguishes red from green, and checkers are told not to require a runnable shell recipe for a sound check; existing grading applies when the plan can credit an unrelated failure, test the wrong code, skip a required check or violate an applicable constraint. The prompt is a request, and its effect on verdicts and revision rounds is not measured.
+
+- **Self-improvement runs skip changes that need a reviewed design ([#5328](https://github.com/vtmocanu/uzi/pull/5328)).**
+  The lead declines a candidate that needs a new storage layout, data migration, locking protocol or worker lifecycle contract, and the plan checker flags such a plan so the lead picks another; this removes one reason these runs stop at the human plan gate.
 
 ### Security
 
