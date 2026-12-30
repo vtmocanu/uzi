@@ -9,9 +9,10 @@ Moved from the `uzi-watcher` skill (2026-09-17); this is the canonical home. Pat
 `gh api …/branches/main/protection` call 404s while rules are still enforced; read the live
 rules with `gh api repos/OWNER/REPO/rules/branches/main`): 1 approving non-author review
 (`require_last_push_approval`, `dismiss_stale_reviews_on_push`) + up-to-date branch
-(`strict`) + required status checks + no force-push/deletion. The admin role bypasses the
-whole ruleset (`bypass_mode: always`). If a push or merge is refused, read the refusal and
-stop rather than forcing.
+(`strict`) + required status checks. The admin role bypasses that whole ruleset
+(`bypass_mode: always`). A second ruleset, `protect-main-integrity`, refuses force-pushes to
+`main` and its deletion for everyone, admins included. If a push or merge is refused, read
+the refusal and stop rather than forcing.
 
 - **Convention: squash** for every PR (the commit carries the PR title and `(#PR)`, which is
   what the release CHANGELOG cites). Add `--delete-branch`. `merge.sh --method merge` exists
