@@ -184,6 +184,11 @@ func (f *forgejo) mergeRequestSummary(ctx context.Context, slug repoSlug, pr *gi
 // review states map onto the fold's vocabulary: REQUEST_CHANGES → CHANGES_REQUESTED,
 // APPROVED → APPROVED, REQUEST_REVIEW → a pending requested reviewer (counted, not a
 // decision), and COMMENT/PENDING/UNKNOWN or a dismissed review → no decision.
+//
+// Each reviewer's latest decision-bearing review is picked BEFORE dismissals are
+// applied: Forgejo can supersede an older decision without setting its dismissed flag
+// (submitting a pending review clears only the older reviews' official flag), so an
+// older live-looking decision must not resurface when the newer one is dismissed.
 func (f *forgejo) reviewDecision(ctx context.Context, slug repoSlug, pr *gitea.PullRequest) (ReviewDecision, error) {
 	body, err := f.rawGetLimited(ctx, fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews", slug.owner, slug.repo, pr.Index), forgejoReviewsBodyLimit)
 	if err != nil {
@@ -197,14 +202,19 @@ func (f *forgejo) reviewDecision(ctx context.Context, slug repoSlug, pr *gitea.P
 	if pr.Poster != nil {
 		author = pr.Poster.UserName
 	}
+	latest := forgejoLatestDecisionIndex(parsed)
 	reviews := make([]reviewInput, 0, len(parsed))
 	requested := 0
-	for _, r := range parsed {
+	for i, r := range parsed {
 		login := ""
 		if r.User != nil {
 			login = r.User.Login
 		}
-		switch strings.ToUpper(strings.TrimSpace(r.effectiveState())) {
+		state := strings.ToUpper(strings.TrimSpace(r.effectiveState()))
+		if forgejoIsDecision(r.State) && latest[strings.TrimSpace(login)] != i {
+			state = "SUPERSEDED" // an older decision by this reviewer: no decision
+		}
+		switch state {
 		case "REQUEST_REVIEW":
 			requested++
 		case "REQUEST_CHANGES":
@@ -217,6 +227,30 @@ func (f *forgejo) reviewDecision(ctx context.Context, slug repoSlug, pr *gitea.P
 		}
 	}
 	return foldReviewDecision(reviews, requested, author), nil
+}
+
+// forgejoIsDecision reports whether a raw Forgejo review state carries a decision.
+func forgejoIsDecision(state string) bool {
+	s := strings.ToUpper(strings.TrimSpace(state))
+	return s == "APPROVED" || s == "REQUEST_CHANGES"
+}
+
+// forgejoLatestDecisionIndex maps each reviewer login to the index of their newest
+// decision-bearing review by raw state, dismissed or not. Ties resolve to the later
+// review in the slice, matching foldReviewDecision.
+func forgejoLatestDecisionIndex(parsed []forgejoReview) map[string]int {
+	latest := make(map[string]int, len(parsed))
+	for i, r := range parsed {
+		if r.User == nil || !forgejoIsDecision(r.State) {
+			continue
+		}
+		login := strings.TrimSpace(r.User.Login)
+		if prev, ok := latest[login]; ok && r.SubmittedAt.Before(parsed[prev].SubmittedAt) {
+			continue
+		}
+		latest[login] = i
+	}
+	return latest
 }
 
 // ListMergeRequestReviews returns the PR's reviews (oldest-first) as neutral Review

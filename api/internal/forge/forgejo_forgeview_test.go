@@ -188,12 +188,21 @@ func TestForgejoReviewDecisionIgnoresDismissed(t *testing.T) {
 			review("carol", "APPROVED", "01", true),
 			review("dave", "REQUEST_REVIEW", "02", false),
 		}, ReviewRequired},
-		// The dismissed review must be dropped before the newest-per-reviewer pick,
-		// or it would hide the older live one.
-		{"live change request under the same reviewer's newer dismissed approval", []map[string]any{
+		// Forgejo can supersede an older decision without flagging it dismissed, so
+		// the newest decision per reviewer is picked first; a dismissed newest
+		// decision leaves that reviewer with none, and the older one never resurfaces.
+		{"older change request under the same reviewer's newer dismissed approval", []map[string]any{
 			review("carol", "REQUEST_CHANGES", "01", false),
 			review("carol", "APPROVED", "02", true),
-		}, ReviewChangesRequested},
+		}, ReviewNone},
+		{"older approval under the same reviewer's newer dismissed change request", []map[string]any{
+			review("carol", "APPROVED", "01", false),
+			review("carol", "REQUEST_CHANGES", "02", true),
+		}, ReviewNone},
+		{"newer live decision still wins over an older dismissed one", []map[string]any{
+			review("carol", "REQUEST_CHANGES", "01", true),
+			review("carol", "APPROVED", "02", false),
+		}, ReviewApproved},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
