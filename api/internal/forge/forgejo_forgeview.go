@@ -2,8 +2,8 @@ package forge
 
 // forgejo_forgeview.go is the Forgejo driver's forge-view read seam (PRD #1255 D5/M2b):
 // ListMergeRequestRefs, GetMergeRequestSummary, ListChecks, ListWorkflowRuns, and
-// their neutral mappers. The gitea SDK has no pull-review listing, so the summary
-// reads reviews through the driver's raw GET helper and folds them (D6). Where the
+// their neutral mappers. The summary reads reviews through the driver's raw GET
+// helper, not the gitea SDK, and folds them (D6). Where the
 // Actions endpoint is absent for the server version, ListWorkflowRuns returns
 // ErrForgeVersionUnsupported (the honest degrade path). A per-iid 404 returns
 // ErrMergeRequestNotFound directly.
@@ -26,14 +26,32 @@ import (
 // rawGetLimited call sites).
 const forgejoReviewsBodyLimit int64 = 8 << 20 // 8 MiB
 
-// forgejoReview is the subset of a Forgejo pull-review the fold needs. The SDK
-// exposes no ListPullRequestReviews, so the driver reads /pulls/{index}/reviews raw.
+// forgejoReview is the subset of a Forgejo pull-review the fold and the detail list
+// need, decoded from a raw GET on /pulls/{index}/reviews.
+//
+// Dismissed is raw on purpose. Forgejo reports a dismissal (by a person, by a push
+// that dismisses stale approvals, or by the reviewer's own newer decision) only in
+// this field and leaves State at APPROVED or REQUEST_CHANGES. A plain bool would make
+// one wrongly typed value fail the whole read, and with it every caller of
+// GetMergeRequestSummary. Read it through effectiveState.
 type forgejoReview struct {
 	User *struct {
 		Login string `json:"login"`
 	} `json:"user"`
 	State       string    `json:"state"`
 	SubmittedAt time.Time `json:"submitted_at"`
+
+	Dismissed json.RawMessage `json:"dismissed"`
+}
+
+// effectiveState is the review state both readers use: "DISMISSED" when the forge
+// says dismissed=true, else the raw state. Any other value (absent, null, false or
+// wrongly typed) leaves the review live.
+func (r forgejoReview) effectiveState() string {
+	if string(r.Dismissed) == "true" {
+		return "DISMISSED"
+	}
+	return r.State
 }
 
 // ListMergeRequestRefs lists the repo's open pull requests as cheap refs,
@@ -161,11 +179,16 @@ func (f *forgejo) mergeRequestSummary(ctx context.Context, slug repoSlug, pr *gi
 	return s, nil
 }
 
-// reviewDecision reads a PR's reviews (raw GET on /pulls/{index}/reviews, which the
-// gitea SDK does not model) and folds them with the shared D6 function. Forgejo
+// reviewDecision reads a PR's reviews (raw GET on /pulls/{index}/reviews) and folds
+// them with the shared D6 function. Forgejo
 // review states map onto the fold's vocabulary: REQUEST_CHANGES → CHANGES_REQUESTED,
 // APPROVED → APPROVED, REQUEST_REVIEW → a pending requested reviewer (counted, not a
-// decision), and COMMENT/PENDING/UNKNOWN → no decision.
+// decision), and COMMENT/PENDING/UNKNOWN or a dismissed review → no decision.
+//
+// Each reviewer's latest decision-bearing review is picked BEFORE dismissals are
+// applied: Forgejo can supersede an older decision without setting its dismissed flag
+// (submitting a pending review clears only the older reviews' official flag), so an
+// older live-looking decision must not resurface when the newer one is dismissed.
 func (f *forgejo) reviewDecision(ctx context.Context, slug repoSlug, pr *gitea.PullRequest) (ReviewDecision, error) {
 	body, err := f.rawGetLimited(ctx, fmt.Sprintf("/repos/%s/%s/pulls/%d/reviews", slug.owner, slug.repo, pr.Index), forgejoReviewsBodyLimit)
 	if err != nil {
@@ -179,14 +202,19 @@ func (f *forgejo) reviewDecision(ctx context.Context, slug repoSlug, pr *gitea.P
 	if pr.Poster != nil {
 		author = pr.Poster.UserName
 	}
+	latest := forgejoLatestDecisionIndex(parsed)
 	reviews := make([]reviewInput, 0, len(parsed))
 	requested := 0
-	for _, r := range parsed {
+	for i, r := range parsed {
 		login := ""
 		if r.User != nil {
 			login = r.User.Login
 		}
-		switch strings.ToUpper(strings.TrimSpace(r.State)) {
+		state := strings.ToUpper(strings.TrimSpace(r.effectiveState()))
+		if forgejoIsDecision(r.State) && latest[strings.TrimSpace(login)] != i {
+			state = "SUPERSEDED" // an older decision by this reviewer: no decision
+		}
+		switch state {
 		case "REQUEST_REVIEW":
 			requested++
 		case "REQUEST_CHANGES":
@@ -194,17 +222,41 @@ func (f *forgejo) reviewDecision(ctx context.Context, slug repoSlug, pr *gitea.P
 		case "APPROVED":
 			reviews = append(reviews, reviewInput{ReviewerLogin: login, State: "APPROVED", SubmittedAt: r.SubmittedAt})
 		default:
-			// COMMENT / PENDING / UNKNOWN carry no decision; the fold ignores them.
+			// COMMENT / PENDING / UNKNOWN / DISMISSED carry no decision; the fold ignores them.
 			reviews = append(reviews, reviewInput{ReviewerLogin: login, State: "COMMENTED", SubmittedAt: r.SubmittedAt})
 		}
 	}
 	return foldReviewDecision(reviews, requested, author), nil
 }
 
+// forgejoIsDecision reports whether a raw Forgejo review state carries a decision.
+func forgejoIsDecision(state string) bool {
+	s := strings.ToUpper(strings.TrimSpace(state))
+	return s == "APPROVED" || s == "REQUEST_CHANGES"
+}
+
+// forgejoLatestDecisionIndex maps each reviewer login to the index of their newest
+// decision-bearing review by raw state, dismissed or not. Ties resolve to the later
+// review in the slice, matching foldReviewDecision.
+func forgejoLatestDecisionIndex(parsed []forgejoReview) map[string]int {
+	latest := make(map[string]int, len(parsed))
+	for i, r := range parsed {
+		if r.User == nil || !forgejoIsDecision(r.State) {
+			continue
+		}
+		login := strings.TrimSpace(r.User.Login)
+		if prev, ok := latest[login]; ok && r.SubmittedAt.Before(parsed[prev].SubmittedAt) {
+			continue
+		}
+		latest[login] = i
+	}
+	return latest
+}
+
 // ListMergeRequestReviews returns the PR's reviews (oldest-first) as neutral Review
 // records for the detail view (PRD #1255 D6), reading the same /pulls/{index}/reviews
-// raw endpoint reviewDecision folds. State is Forgejo's raw review state, passed
-// through verbatim.
+// raw endpoint reviewDecision folds. State is Forgejo's raw review state, except that
+// a dismissed review reads DISMISSED (see effectiveState).
 func (f *forgejo) ListMergeRequestReviews(ctx context.Context, projectID, mrIID int64) ([]Review, error) {
 	c, err := f.newClient(ctx)
 	if err != nil {
@@ -228,7 +280,7 @@ func (f *forgejo) ListMergeRequestReviews(ctx context.Context, projectID, mrIID 
 		if r.User != nil {
 			login = r.User.Login
 		}
-		out = append(out, Review{Author: login, State: r.State, SubmittedAt: r.SubmittedAt})
+		out = append(out, Review{Author: login, State: r.effectiveState(), SubmittedAt: r.SubmittedAt})
 	}
 	return out, nil
 }

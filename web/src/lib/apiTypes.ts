@@ -6806,7 +6806,8 @@ export interface Check {
 }
 
 // PullReview is one per-reviewer review. state is the RAW forge review state
-// (approved/changes_requested/commented/… — forge-specific vocabulary, verbatim).
+// (approved/changes_requested/commented/dismissed/… — forge-specific vocabulary), except
+// that a review Forgejo flags as dismissed reads DISMISSED.
 export interface PullReview {
   author: string;
   state: string;

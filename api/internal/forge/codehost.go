@@ -383,8 +383,9 @@ const (
 // Review is one per-reviewer review on an open merge/pull request as the forge-view
 // DETAIL route renders it (PRD #1255 D6): the reviewer's login, the review's RAW
 // forge state (GitHub: APPROVED/CHANGES_REQUESTED/COMMENTED/DISMISSED/PENDING;
-// Forgejo: APPROVED/REQUEST_CHANGES/COMMENT/…), and when it was submitted. It is the
-// same review stream the drivers fold into ReviewDecision, returned verbatim so the
+// Forgejo: APPROVED/REQUEST_CHANGES/COMMENT/…, or DISMISSED, which its driver derives
+// from the separate dismissed flag), and when it was submitted. It is the
+// same review stream the drivers fold into ReviewDecision, returned unfolded so the
 // detail view can list each reviewer's latest state; the fold (foldReviewDecision) is
 // the classification, this is the display list. GitLab has no per-reviewer review
 // stream (approvals are a separate Premium concept), so its driver returns none.
@@ -678,9 +679,9 @@ type CodeHost interface {
 	DownloadArtifact(ctx context.Context, projectID, artifactID, maxBytes int64) ([]byte, error)
 	// ListMergeRequestReviews returns an open MR's per-reviewer reviews for the
 	// forge-view detail route (PRD #1255 D6), oldest-first — the same review stream the
-	// driver folds into ReviewDecision, returned verbatim (State is the raw forge value)
-	// so the PR view can render each reviewer's latest state. GitHub reads
-	// PullRequests.ListReviews; Forgejo reads /pulls/{iid}/reviews; GitLab returns an
+	// driver folds into ReviewDecision, returned unfolded (State is the raw forge value,
+	// except that Forgejo's dismissed flag reads DISMISSED) so the PR view can render
+	// each reviewer's latest state. GitHub reads PullRequests.ListReviews; Forgejo reads /pulls/{iid}/reviews; GitLab returns an
 	// empty slice (no per-reviewer review stream on the free tier — its decision is the
 	// BlockingDiscussionsResolved / approvals approximation, not a review list). Every
 	// string field is untrusted forge text; errors are PAT-redacted.
