@@ -453,7 +453,7 @@ func (m tuiModel) reviewGlyph(state string) (string, color.Color) {
 	switch strings.ToLower(strings.TrimSpace(state)) {
 	case "approved":
 		return "✓", m.pal.sage
-	case "changes_requested":
+	case "changes_requested", "request_changes": // the second is Forgejo's raw spelling
 		return "✎", m.pal.amber
 	default: // commented / dismissed / pending / unknown
 		return "·", m.pal.faintC
@@ -466,7 +466,7 @@ func reviewStateWord(state string) string {
 	switch strings.ToLower(strings.TrimSpace(state)) {
 	case "approved":
 		return "approved"
-	case "changes_requested":
+	case "changes_requested", "request_changes": // the second is Forgejo's raw spelling
 		return "changes requested"
 	case "commented":
 		return "commented"

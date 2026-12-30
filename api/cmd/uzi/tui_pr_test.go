@@ -1,6 +1,7 @@
 package main
 
 import (
+	"image/color"
 	"strings"
 	"testing"
 	"time"
@@ -742,6 +743,48 @@ func TestTUIPRQuitAndHelpNotFiltered(t *testing.T) {
 	}
 	if _, cmd := m.handleKey(keyQuit); cmd == nil {
 		t.Error("q from the PR view did not quit")
+	}
+}
+
+// ---- per-reviewer state (D8) ----------------------------------------------
+
+func TestTUIPRReviewStateGlyphAndWord(t *testing.T) {
+	m := tuiTestModel(t, &uzicli.FakeClient{}, "")
+	for _, tc := range []struct {
+		state string
+		glyph string
+		ink   color.Color
+		word  string
+	}{
+		{"approved", "✓", m.pal.sage, "approved"},
+		{"changes_requested", "✎", m.pal.amber, "changes requested"},
+		{"REQUEST_CHANGES", "✎", m.pal.amber, "changes requested"}, // Forgejo's raw spelling (#5333)
+		{"commented", "·", m.pal.faintC, "commented"},
+		{"dismissed", "·", m.pal.faintC, "dismissed"},
+		{"pending", "·", m.pal.faintC, "review requested"},
+		{"Some_Unknown", "·", m.pal.faintC, "Some_Unknown"},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			if glyph, ink := m.reviewGlyph(tc.state); glyph != tc.glyph || ink != tc.ink {
+				t.Errorf("reviewGlyph(%q) = %q %v, want %q %v", tc.state, glyph, ink, tc.glyph, tc.ink)
+			}
+			if word := reviewStateWord(tc.state); word != tc.word {
+				t.Errorf("reviewStateWord(%q) = %q, want %q", tc.state, word, tc.word)
+			}
+		})
+	}
+}
+
+func TestTUIPRReviewLineForgejoRequestChanges(t *testing.T) {
+	m := tuiTestModel(t, &uzicli.FakeClient{}, "")
+	line := m.prReviewLine(apitypes.PullReviewDTO{Author: "carol", State: "REQUEST_CHANGES", SubmittedAt: time.Now().Add(-time.Minute)})
+	for _, want := range []string{paintSeg(m.pal.amber, nil, false, " ✎ "), "changes requested"} {
+		if !strings.Contains(line, want) {
+			t.Errorf("the review line is missing %q: %q", want, line)
+		}
+	}
+	if strings.Contains(line, "REQUEST_CHANGES") {
+		t.Errorf("the review line shows Forgejo's raw state: %q", line)
 	}
 }
 
