@@ -105,6 +105,15 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **GitLab checks stay pending while a job waits for a callback or is canceling ([#5322](https://github.com/vtmocanu/uzi/pull/5322), [#5323](https://github.com/vtmocanu/uzi/pull/5323)).**
   `uzi pr checks --watch` no longer stops early on these unfinished states, and a merge request's merge state counts them as pending checks.
 
+- **The TUI shows Forgejo comments and review requests in words ([#5335](https://github.com/vtmocanu/uzi/pull/5335), [#5336](https://github.com/vtmocanu/uzi/pull/5336)).**
+  In the pull request detail view, a Forgejo reviewer now reads "commented" or "review requested" instead of the raw `COMMENT` or `REQUEST_REVIEW`.
+
+- **Dismissed Forgejo reviews no longer decide a pull request's review state ([#5332](https://github.com/vtmocanu/uzi/pull/5332)).**
+  A dismissed change request or approval used to keep the pull request at "changes requested" or "approved"; it now carries no decision, and the review list shows it as dismissed.
+
+- **The TUI shows Forgejo change requests as "changes requested" ([#5333](https://github.com/vtmocanu/uzi/pull/5333), [#5334](https://github.com/vtmocanu/uzi/pull/5334)).**
+  In the pull request detail view, a Forgejo reviewer who requested changes now gets the amber ✎ and "changes requested" instead of a faint dot and the raw `REQUEST_CHANGES`.
+
 ### Changed
 
 - **Routine dependency updates ([#5325](https://github.com/vtmocanu/uzi/pull/5325)).**
