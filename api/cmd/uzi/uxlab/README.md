@@ -62,6 +62,11 @@ After a code change, run the full build and inspect BOTH `png/<scene>-dark.png` 
 `png/<scene>-light.png`. A timed-out render can leave stale PNGs; freshness checks do
 not replace visual review.
 
+A full build takes minutes, not seconds: rendering 324 frames took 8 min 34 s in one
+sample on a 4-CPU worker, with frame generation (a Go compile) on top. In a Claude run,
+pass an explicit command timeout, for example 20 minutes, because the default is 2 minutes.
+Codex's default command limit is 60 minutes.
+
 For partial operations with the required tools already on PATH:
 
 - `./gen.sh` — generate frames; needs the Go toolchain above.
@@ -97,7 +102,9 @@ derived deterministically from the committed harness, so they are regenerated, n
 - **freeze, fed the ANSI.** `render.sh` runs `freeze -l ansi`. Dark frames use freeze's
   default (light-on-dark) text colour; light frames pass `-t github` purely to get a dark
   DEFAULT foreground, because freeze's default is light and would wash out the board's
-  un-styled text on a light background (a real light terminal draws it near-black).
+  un-styled text on a light background (a real light terminal draws it near-black). There is
+  no drop shadow: frames have no margin, so it only tinted the corners and the dark
+  background, while its blur took most of the render time and memory.
 
 ## What's in `png/`
 
