@@ -21,8 +21,8 @@ mkdir -p "$out"
 
 # Chrome shared by both themes. 14px keeps a 100-col frame readable; the window
 # controls and rounded corners frame it as a terminal rather than a code block.
-# No drop shadow: with margin 0 it only tints the corners and the dark background, while
-# its full-canvas blur dominates render time and memory.
+# No drop shadow: with margin 0 it only tints the corners and the dark background.
+# Removing the drop shadow reduced render time and RSS in five sampled frames.
 common=(-l ansi -p 24 -m 0 --font.size 14 --line-height 1.3 --window -r 8)
 
 DARK_BG="#12121c"

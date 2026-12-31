@@ -102,7 +102,7 @@ try {
       const args = readFileSync(lab + '/freeze-args', 'utf8').trim().split('\n');
       assert.deepEqual(args.filter(arg => arg.endsWith('.ansi')).map(arg => basename(arg)).sort(),
         ['a-dark.ansi', 'b-light.ansi'], 'every generated frame is rendered exactly once');
-      // The shadow is near-invisible at margin 0, and its blur could push a full build past the 60-minute command cap.
+      // The shadow is near-invisible at margin 0, so frames render without it.
       assert.deepEqual(args.filter(arg => arg.startsWith('--shadow')), [], 'no drop shadow');
     }
     if (mode === 'partial') assert.ok(statSync(lab + '/png/a-dark.png').size > 0);

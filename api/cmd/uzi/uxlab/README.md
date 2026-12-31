@@ -104,7 +104,8 @@ derived deterministically from the committed harness, so they are regenerated, n
   DEFAULT foreground, because freeze's default is light and would wash out the board's
   un-styled text on a light background (a real light terminal draws it near-black). There is
   no drop shadow: frames have no margin, so it only tinted the corners and the dark
-  background, while its blur took most of the render time and memory.
+  background. Removing the drop shadow reduced render time and RSS in five sampled frames
+  (8.2-34.1 s and 0.67-1.9 GB each with it, 1.4-2.1 s and 0.16-0.47 GB without).
 
 ## What's in `png/`
 
