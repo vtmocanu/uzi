@@ -760,8 +760,10 @@ func TestTUIPRReviewStateGlyphAndWord(t *testing.T) {
 		{"changes_requested", "✎", m.pal.amber, "changes requested"},
 		{"REQUEST_CHANGES", "✎", m.pal.amber, "changes requested"}, // Forgejo's raw spelling (#5333)
 		{"commented", "·", m.pal.faintC, "commented"},
+		{"COMMENT", "·", m.pal.faintC, "commented"}, // Forgejo's raw spelling (#5335)
 		{"dismissed", "·", m.pal.faintC, "dismissed"},
 		{"pending", "·", m.pal.faintC, "review requested"},
+		{"REQUEST_REVIEW", "·", m.pal.faintC, "review requested"}, // Forgejo's raw spelling (#5335)
 		{"Some_Unknown", "·", m.pal.faintC, "Some_Unknown"},
 	} {
 		t.Run(tc.state, func(t *testing.T) {

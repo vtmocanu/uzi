@@ -468,11 +468,11 @@ func reviewStateWord(state string) string {
 		return "approved"
 	case "changes_requested", "request_changes": // the second is Forgejo's raw spelling
 		return "changes requested"
-	case "commented":
+	case "commented", "comment": // the second is Forgejo's raw spelling
 		return "commented"
 	case "dismissed":
 		return "dismissed"
-	case "pending":
+	case "pending", "request_review": // the second is Forgejo's raw spelling
 		return "review requested"
 	default:
 		return state
