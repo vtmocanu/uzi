@@ -7,6 +7,7 @@ node --input-type=module <<'NODE'
 import assert from 'node:assert/strict';
 import { copyFileSync, chmodSync, mkdirSync, mkdtempSync, writeFileSync, readFileSync, readdirSync, statSync, rmSync, utimesSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { basename } from 'node:path';
 
 const root = process.cwd();
 const source = root + '/api/cmd/uzi/uxlab';
@@ -40,6 +41,7 @@ touch -t 202001010000 "$LAB/frames/"*.ansi
 executable('freeze', `#!/bin/bash
 set -eu
 echo render >> "$LAB/order"
+printf '%s\\n' "$@" >> "$LAB/freeze-args"
 previous=
 frame=
 out=
@@ -86,6 +88,7 @@ try {
     rmSync(lab + '/frames', { recursive: true, force: true });
     rmSync(lab + '/png', { recursive: true, force: true });
     rmSync(lab + '/order', { force: true });
+    rmSync(lab + '/freeze-args', { force: true });
     mkdirSync(lab + '/frames');
     const result = run(mode);
     assert.equal(result.status, status, mode + ': ' + result.stderr.slice(0, 300));
@@ -96,6 +99,11 @@ try {
     if (mode === 'success') {
       assert.match(result.stdout, /verified 2 fresh PNG/);
       assert.ok(statSync(lab + '/png/b-light.png').size > 0);
+      const args = readFileSync(lab + '/freeze-args', 'utf8').trim().split('\n');
+      assert.deepEqual(args.filter(arg => arg.endsWith('.ansi')).map(arg => basename(arg)).sort(),
+        ['a-dark.ansi', 'b-light.ansi'], 'every generated frame is rendered exactly once');
+      // The shadow is near-invisible at margin 0, so frames render without it.
+      assert.deepEqual(args.filter(arg => arg.startsWith('--shadow')), [], 'no drop shadow');
     }
     if (mode === 'partial') assert.ok(statSync(lab + '/png/a-dark.png').size > 0);
     cases++;
