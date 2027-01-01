@@ -212,8 +212,9 @@ func TestProceededProposalFiledLiveDB(t *testing.T) {
 		if len(f.forge.createLabels) != 1 || f.forge.createLabels[0] != "proposal::idea-slug" {
 			t.Fatalf("labels = %v", f.forge.createLabels)
 		}
-		if run.ReportMd.String != "the summary" {
-			t.Fatalf("report_md = %q", run.ReportMd.String)
+		// As for every prompt run: the worker's own report_only and report_md are not stored.
+		if run.ReportMd.Valid || run.ReportOnly {
+			t.Fatalf("report_only=%v report_md=%q", run.ReportOnly, run.ReportMd.String)
 		}
 		if _, _, err := f.svc.SetState(f.env.ctx, f.worker, f.lead, req); err != nil {
 			t.Fatalf("retry: %v", err)
