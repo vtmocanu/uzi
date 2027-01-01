@@ -445,7 +445,9 @@ func (s *Service) planCrossCheckStatus(ctx context.Context, worker store.Worker,
 	if round < 1 || round > config.MaxPlanCrossCheckMaxRevisions+1 || s.txBeginner == nil {
 		return store.CrossCheck{}, 0, ErrCrossCheckRefused
 	}
-	tx, err := s.txBeginner.Begin(ctx)
+	// READ COMMITTED: the proceed grant reads attempt rows after the lead lock and must see one
+	// committed by the lock's previous holder (issue #5338).
+	tx, err := s.beginReadCommitted(ctx)
 	if err != nil {
 		return store.CrossCheck{}, 0, err
 	}
@@ -533,6 +535,13 @@ func (s *Service) planCrossCheckStatus(ctx context.Context, worker store.Worker,
 			result.Candidate = &input.PlanCrossCheckCandidate
 		}
 	}
+	var proceed bool
+	if !noRow && result != nil {
+		proceed, err = grantExhaustedProceed(ctx, q, worker, lead, cc)
+		if err != nil {
+			return store.CrossCheck{}, 0, err
+		}
+	}
 	if result != nil {
 		proof, err = captureLeadReconciliation(ctx, q, worker, leadID, generation)
 		if err != nil {
@@ -544,6 +553,8 @@ func (s *Service) planCrossCheckStatus(ctx context.Context, worker store.Worker,
 	}
 	if result != nil {
 		result.Reconciliation = proof
+		// Set only after the commit: the worker is told only once the grant is durable.
+		result.ProceedOnExhausted = proceed
 	}
 	if eventPayload != nil && s.bcast != nil {
 		s.bcast.PublishMessage(lead.ID, lead.LastSeq, "cross_check", "", "", "", eventPayload, s.now())
@@ -617,9 +628,8 @@ func (s *Service) DecidePlanCrossCheck(ctx context.Context, worker store.Worker,
 }
 
 // appendPlanCrossCheckEvent is used by current-generation poll expiry and verdict
-// transactions holding the lead lock. It tries at most 32 sequence collisions;
-// any query or generation-fence failure aborts the transaction. Queries use ctx.
-// Worker ingestion continues to reject this reserved message kind.
+// transactions holding the lead lock. Worker ingestion continues to reject this
+// reserved message kind.
 func appendPlanCrossCheckEvent(ctx context.Context, q *store.Queries, lead store.Run, cc store.CrossCheck, author string) (int32, []byte, error) {
 	if cc.LeadRunID != lead.ID || cc.LeadClaimGeneration != lead.ClaimGeneration || cc.Verdict == "pending" {
 		return 0, nil, ErrCrossCheckRefused
@@ -633,6 +643,17 @@ func appendPlanCrossCheckEvent(ctx context.Context, q *store.Queries, lead store
 	if err != nil {
 		return 0, nil, err
 	}
+	seq, err := appendLockedLeadMessage(ctx, q, lead, "cross_check", payload)
+	if err != nil {
+		return 0, nil, err
+	}
+	return seq, payload, nil
+}
+
+// appendLockedLeadMessage appends one server-authored message to a claimed or running lead whose row
+// lock the caller's transaction holds, and advances its last_seq. It tries at most 32 sequence
+// collisions; any query or generation-fence failure aborts the transaction. Queries use ctx.
+func appendLockedLeadMessage(ctx context.Context, q *store.Queries, lead store.Run, kind string, payload []byte) (int32, error) {
 	inserted := false
 	var seq int32
 	for attempt := 0; attempt < 32; attempt++ {
@@ -640,18 +661,18 @@ func appendPlanCrossCheckEvent(ctx context.Context, q *store.Queries, lead store
 			LeadRunID: lead.ID, ClaimGeneration: lead.ClaimGeneration,
 		})
 		if nextErr != nil {
-			return 0, nil, nextErr
+			return 0, nextErr
 		}
 		seq = next
 		result, insertErr := q.InsertRunMessage(ctx, store.InsertRunMessageParams{
-			RunID: lead.ID, Seq: seq, Kind: "cross_check", Payload: payload,
+			RunID: lead.ID, Seq: seq, Kind: kind, Payload: payload,
 			ClaimGeneration: pgconv.Int8Ptr(&lead.ClaimGeneration),
 		})
 		if insertErr != nil {
-			return 0, nil, insertErr
+			return 0, insertErr
 		}
 		if !result.GenerationLive {
-			return 0, nil, ErrCrossCheckRefused
+			return 0, ErrCrossCheckRefused
 		}
 		if result.Inserted {
 			inserted = true
@@ -659,18 +680,18 @@ func appendPlanCrossCheckEvent(ctx context.Context, q *store.Queries, lead store
 		}
 	}
 	if !inserted {
-		return 0, nil, ErrCrossCheckRefused
+		return 0, ErrCrossCheckRefused
 	}
 	advanced, err := q.UpdateRunLastSeq(ctx, store.UpdateRunLastSeqParams{
 		ID: lead.ID, Seq: seq, ClaimGeneration: pgconv.Int8Ptr(&lead.ClaimGeneration),
 	})
 	if err != nil {
-		return 0, nil, err
+		return 0, err
 	}
 	if advanced != 1 {
-		return 0, nil, ErrCrossCheckRefused
+		return 0, ErrCrossCheckRefused
 	}
-	return seq, payload, nil
+	return seq, nil
 }
 
 // preparePlanCrossCheckRound runs under the owning lead lock, before and after
