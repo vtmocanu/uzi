@@ -453,7 +453,7 @@ func TestAsanaRemoveReportsFailureOnSecondTwin(t *testing.T) {
 	}
 }
 
-// asanaTagRemoval drives UpdateIssueLabels against a fake that answers the first
+// asanaTagRemoval drives UpdateIssueLabels against a fake that can answer the first
 // removeTag with 429, and records what the driver did around the injected wait.
 type asanaTagRemoval struct {
 	*asanaFix
