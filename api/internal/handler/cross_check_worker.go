@@ -307,6 +307,7 @@ func writeCrossCheckStatus(w http.ResponseWriter, status workersvc.PlanCrossChec
 		}
 	}
 	candidate.leadReconciliationResponse = reconciliationResponse(status.LeadLastSeq, status.Reconciliation)
+	candidate.ProceedOnExhausted = status.ProceedOnExhausted
 	httpx.JSON(w, http.StatusOK, candidate)
 
 }
@@ -435,6 +436,8 @@ type planCrossCheckCandidateResponse struct {
 	ReasonClass            string                            `json:"reason_class"`
 	Findings               json.RawMessage                   `json:"findings"`
 	DeadlineAt             time.Time                         `json:"deadline_at"`
+	// ProceedOnExhausted (issue #5338) is present only when the server granted the proceed answer.
+	ProceedOnExhausted bool `json:"proceed_on_exhausted,omitempty"`
 	leadReconciliationResponse
 }
 

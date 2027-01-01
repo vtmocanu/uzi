@@ -365,7 +365,7 @@ func TestFilterProtocol_KeepsFreshResumeV1(t *testing.T) {
 
 // TestFilterProtocol_KeepsPlanningWallFreshV1 pins issue #5207: planning_wall_fresh_v1 survives
 // registration (ClaimRun's claimant and peer clauses and the fresh resume locked-target step read it
-// off workers.protocol_capabilities), is not a scheduler capability, and orders last in protocolOrder,
+// off workers.protocol_capabilities), is not a scheduler capability, and orders in protocolOrder
 // after provider_model_effort_v1. Removing it from protocolVocabulary makes FilterProtocol drop it, and
 // no worker could ever claim a fresh-context planning resume.
 func TestFilterProtocol_KeepsPlanningWallFreshV1(t *testing.T) {
@@ -381,6 +381,26 @@ func TestFilterProtocol_KeepsPlanningWallFreshV1(t *testing.T) {
 	}
 	if PlanningWallFreshV1 != "planning_wall_fresh_v1" {
 		t.Errorf("PlanningWallFreshV1 = %q, want planning_wall_fresh_v1", PlanningWallFreshV1)
+	}
+}
+
+// TestFilterProtocol_KeepsIssuesModeProceedV1 pins issue #5338: issues_mode_proceed_v1 survives
+// registration (the proceed predicate reads it off workers.protocol_capabilities) and is not a
+// scheduler capability. Removing it from protocolVocabulary makes FilterProtocol drop it, and no run
+// could ever proceed.
+func TestFilterProtocol_KeepsIssuesModeProceedV1(t *testing.T) {
+	want := []string{PlanningWallFreshV1, IssuesModeProceedV1}
+	if got := FilterProtocol([]string{IssuesModeProceedV1, PlanningWallFreshV1}); !reflect.DeepEqual(got, want) {
+		t.Errorf("FilterProtocol = %v, want %v", got, want)
+	}
+	if got := Filter([]string{IssuesModeProceedV1}); len(got) != 0 {
+		t.Errorf("Filter(%q) = %v, want empty (a protocol cap must not be a scheduler cap)", IssuesModeProceedV1, got)
+	}
+	if got := SelfReportable([]string{IssuesModeProceedV1}); len(got) != 0 {
+		t.Errorf("SelfReportable(%q) = %v, want empty", IssuesModeProceedV1, got)
+	}
+	if IssuesModeProceedV1 != "issues_mode_proceed_v1" {
+		t.Errorf("IssuesModeProceedV1 = %q, want issues_mode_proceed_v1", IssuesModeProceedV1)
 	}
 }
 

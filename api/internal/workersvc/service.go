@@ -5618,6 +5618,10 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	// #5157: the run-summary message the failed arm appended inside the fence transaction, to
 	// broadcast once that transaction commits.
 	var promptSummary *appendedPromptSummary
+	// Issue #5338: the activity message of a run that proceeded on an exhausted REVISE, appended
+	// inside the fence transaction and broadcast once it commits.
+	var proceededSeq int32
+	var proceededPayload []byte
 	// providerHeld marks a typed provider park that parkProviderOutage turned into the paused hold (PRD #1733).
 	var semanticRunningContract []byte
 	var semanticRunning bool
@@ -5644,6 +5648,8 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		// nil ⇒ an ordinary heartbeat, unchanged). A present-but-blank body is REJECTED (not
 		// silently dropped to "omitted"), mirroring the awaiting_input qid rejection: a
 		// running report that carries a plan_md key means the worker intends to store a plan.
+		// Issue #5338: set when this report's plan write matched through a granted exhausted REVISE.
+		var proceedWrite bool
 		if req.PlanMd != nil {
 			// Reuse the awaiting_approval NUL-strip conversion (stripNULParam), and
 			// separately trim to reject a blank/whitespace body.
@@ -5712,6 +5718,15 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 				// remains an invalid request. Never acknowledge the plan as stored or
 				// continue to SetRunRunning after either kind of refusal.
 				return store.Run{}, false, fmt.Errorf("%w: autopilot plan_md was not durably stored (run not in a writable autopilot-approved state)", ErrInvalidState)
+			}
+			if txq, ok := q.(*store.Queries); ok && owned.PlanCrossCheckRequired {
+				// The write above matched the latest plan round, which authorizes either as an
+				// approve or as a granted REVISE.
+				latest, err := txq.GetPlanCrossCheck(ctx, runID)
+				if err != nil {
+					return store.Run{}, false, err
+				}
+				proceedWrite = latest.Verdict == "revise"
 			}
 		}
 		// PRD #37: the roster and (for autopilot) the resolved selection ride the
@@ -5788,6 +5803,18 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 				fenceTx = nil
 			}
 			rows, err = 0, nil
+		}
+		if err == nil && proceedWrite {
+			if rows == 0 {
+				// Issue #5338: the plan must not commit without proceeded_at. Roll the plan write
+				// back, so the worker gets applied=false (a 409) and nothing was stored.
+				if fenceTx != nil {
+					_ = fenceTx.Rollback(ctx)
+					fenceTx = nil
+				}
+			} else if txq, ok := q.(*store.Queries); ok {
+				proceededSeq, proceededPayload, err = recordPlanProceeded(ctx, txq, owned)
+			}
 		}
 	case "awaiting_approval":
 		// PRD #122 M1: the CANDIDATE milestone list rides the pre-approval report.
@@ -6436,6 +6463,9 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		fenceTx = nil
 		if promptSummary != nil && s.bcast != nil {
 			s.bcast.PublishMessage(runID, promptSummary.seq, "text", promptSummaryAgent, "", "", promptSummary.payload, s.now())
+		}
+		if proceededPayload != nil && s.bcast != nil {
+			s.bcast.PublishMessage(runID, proceededSeq, "status", "", "", "", proceededPayload, s.now())
 		}
 	}
 	if reconciliationOut != nil {
