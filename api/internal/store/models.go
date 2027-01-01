@@ -442,6 +442,8 @@ type CrossCheck struct {
 	FinalizedAt             pgtype.Timestamptz `json:"finalized_at"`
 	RepoInstructionsCommit  pgtype.Text        `json:"repo_instructions_commit"`
 	Coverage                []byte             `json:"coverage"`
+	ProceedGrantedAt        pgtype.Timestamptz `json:"proceed_granted_at"`
+	ProceededAt             pgtype.Timestamptz `json:"proceeded_at"`
 }
 
 type CrossCheckOwnerSteering struct {

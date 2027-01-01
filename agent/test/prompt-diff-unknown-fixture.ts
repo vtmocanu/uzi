@@ -7,9 +7,9 @@ import { api, fx, git } from "./runner-harness.js";
 import type { FakeForge } from "./runner-harness.js";
 import { PROMPT_PUBLICATION_UNVERIFIED, REASON_ISSUES_PROMPT_DIFF_UNKNOWN } from "../src/runner.js";
 
-// Shared fixtures for the issues-mode prompt run whose diff cannot be computed (#5157): the
-// worker must stop BEFORE any push or merge request and report a typed failure carrying the
-// redacted summary.
+// Shared fixtures for the issues-mode prompt run whose empty diff is not proven (#5157, #5338): the
+// diff cannot be computed or is not empty, so the worker must stop BEFORE any push or merge request
+// and report a typed failure carrying the redacted summary.
 
 /** The fixture forge PAT every promptClaim carries; the run's redactor must scrub it. */
 export const FORGE_PAT = "fixture-forge-pat-000000";
@@ -35,8 +35,14 @@ export function promptClaim(overrides: Partial<ClaimResponse> = {}): ClaimRespon
   });
 }
 
+/** An issues-mode claim. It names the configured default branch, which an issues-mode run's diff
+ *  needs (#5338). */
 export const issuesClaim = (overrides: Partial<ClaimResponse> = {}): ClaimResponse =>
-  promptClaim({ config: { output_mode: "issues" }, ...overrides });
+  promptClaim({
+    repo: { ...promptClaim().repo, default_branch: "main" },
+    config: { output_mode: "issues" },
+    ...overrides,
+  });
 
 /** A StubExecutor (a real commit, so the branch fetches back) that also returns the summary and,
  *  optionally, the structured proposal. */
@@ -55,13 +61,18 @@ export function summaryExecutor(withProposal: boolean, summary: string | null = 
   };
 }
 
-/** Make the diff unknown (changedFiles null); `onCall` runs first, so a test can arm a fault at
- *  exactly the moment the finalize decision is taken. */
+/** Make an issues-mode run's diff unknown (changedFilesFromConfiguredDefault null); `onCall` runs
+ *  first, so a test can arm a fault at exactly the moment the finalize decision is taken. */
 export function unknownDiff(onCall?: () => void): void {
-  git.changedFiles = (async () => {
+  git.changedFilesFromConfiguredDefault = (async () => {
     onCall?.();
     return null;
-  }) as typeof git.changedFiles;
+  }) as typeof git.changedFilesFromConfiguredDefault;
+}
+
+/** Make the tracking-ref diff unknown (changedFiles null), the read every other prompt run uses. */
+export function unknownTrackingDiff(): void {
+  git.changedFiles = (async () => null) as typeof git.changedFiles;
 }
 
 /** Wrap git.pushBranch with a counter; the real push still runs. */
@@ -96,12 +107,16 @@ export function assertNothingPublished(runId: string, pushes: { count: () => num
   assert.equal(forge.all.length, 0, "no forge request of any kind");
 }
 
-/** The failure body carries the typed origin, the fixed reason and the redacted summary, and
- *  never a proposal. */
-export function assertUnverifiedBody(body: StateRequest, expectSummary: boolean): void {
+/** The failure body carries the typed origin, the fixed reason (the unknown-diff one unless
+ *  `reason` says otherwise) and the redacted summary, and never a proposal. */
+export function assertUnverifiedBody(
+  body: StateRequest,
+  expectSummary: boolean,
+  reason: string = REASON_ISSUES_PROMPT_DIFF_UNKNOWN,
+): void {
   assert.equal(body.status, "failed");
   assert.equal(body.fail_origin, PROMPT_PUBLICATION_UNVERIFIED);
-  assert.equal(body.failure_reason, REASON_ISSUES_PROMPT_DIFF_UNKNOWN);
+  assert.equal(body.failure_reason, reason);
   if (expectSummary) assert.equal(body.report_md, REDACTED_SUMMARY);
   else assert.ok(!("report_md" in body), "no report_md when the agent produced no summary");
   assert.ok(!("proposal" in body), "no proposal key on the failure");

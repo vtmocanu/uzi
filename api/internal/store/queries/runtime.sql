@@ -3848,7 +3848,8 @@ WHERE id = @id AND user_id = @user_id AND status = 'awaiting_approval'
 --   * plan_md IS NULL OR plan_md = @plan_md — write-once, but a re-send of the SAME body
 --     matches idempotently (a retry succeeds; a DIFFERENT body on an already-set row is
 --     refused).
--- Required cross-check plans additionally bind the latest opposite-harness approval,
+-- Required cross-check plans additionally bind the latest opposite-harness approval (or, issue
+-- #5338, an opposite-harness exhausted REVISE under a recorded proceed grant),
 -- current claim generation, server digest and every canonical approval-bearing field.
 -- The same guarded statement freezes those fields before SetRunRunning acknowledges it.
 UPDATE runs SET
@@ -3878,7 +3879,15 @@ WHERE runs.id = @id AND runs.worker_id = @worker_id
       WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan'
         AND cc.round = (SELECT max(latest.round) FROM cross_checks latest
                         WHERE latest.lead_run_id = runs.id AND latest.stage = 'plan')
-        AND cc.verdict = 'approve' AND cc.checker_harness <> runs.harness
+        -- Issue #5338: an exhausted REVISE authorizes the write only through a recorded proceed
+        -- grant. Before the first store, no plan may exist and no checkpoint attempt row may exist
+        -- (at any claim generation); a retry of an already-proceeded row needs neither.
+        AND (cc.verdict = 'approve'
+             OR (cc.verdict = 'revise' AND cc.proceed_granted_at IS NOT NULL
+                 AND (cc.proceeded_at IS NOT NULL
+                      OR (runs.plan_md IS NULL
+                          AND NOT EXISTS (SELECT 1 FROM checkpoint_publish_attempts a WHERE a.run_id = runs.id)))))
+        AND cc.checker_harness <> runs.harness
         AND checker.kind = 'cross_check' AND checker.harness = cc.checker_harness
         AND cc.lead_claim_generation = runs.claim_generation
         AND cc.candidate_digest = sqlc.arg('candidate_digest')::bytea
