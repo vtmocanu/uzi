@@ -292,9 +292,6 @@ func TestExhaustedProceedIneligibleLiveDB(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newExhaustedProceedFixture(t, tc.limit)
-			if tc.name == "semantic planning" {
-				f.candidate.Milestones = []byte(`[{"id":"m1","title":"Behavior"}]`)
-			}
 			rounds := tc.rounds
 			if rounds == 0 {
 				rounds = tc.limit + 1
@@ -323,7 +320,8 @@ func TestExhaustedProceedIneligibleLiveDB(t *testing.T) {
 // history, its digest on the row, and the run's semantic_planning enrollment.
 func enrollExhaustedSemantic(t *testing.T, f exhaustedProceedFixture) {
 	t.Helper()
-	_, proposal, captures := semanticFixture()
+	structural, proposal, captures := semanticFixture()
+	f.candidate.Milestones = structural.Milestones
 	candidate, _, err := compileSemanticProposal(f.candidate, semanticJSON(t, proposal), captures)
 	if err != nil {
 		t.Fatal(err)
@@ -340,7 +338,9 @@ func enrollExhaustedSemantic(t *testing.T, f exhaustedProceedFixture) {
 		t.Fatal(err)
 	}
 	candidate.Digest = hex.EncodeToString(digest)
-	f.env.exec(`UPDATE cross_checks SET candidate_digest=decode($2,'hex') WHERE lead_run_id=$1`, f.lead, candidate.Digest)
+	// A prompt run stores no milestones, so the criteria's milestone is set on the row directly.
+	f.env.exec(`UPDATE cross_checks SET candidate_digest=decode($2,'hex'), milestones=$3::jsonb WHERE lead_run_id=$1`,
+		f.lead, candidate.Digest, string(f.candidate.Milestones))
 	f.env.exec(`INSERT INTO semantic_planning(run_id,enrollment) VALUES($1,$2::jsonb)`, f.lead,
 		`{"profile":"semantic","policy":{"version":1,"model":"sonnet","max_reviews":3,"max_invocations":2,"max_tokens":120000,"max_seconds":900}}`)
 	f.env.exec(`INSERT INTO semantic_candidate_history(run_id,revision,candidate) VALUES($1,$2,$3::jsonb)`,
