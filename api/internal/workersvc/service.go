@@ -708,6 +708,9 @@ type Store interface {
 	// push whose outcome the api never learned.
 	RecordCheckpointPublishAttempt(ctx context.Context, arg store.RecordCheckpointPublishAttemptParams) (uuid.UUID, error)
 	RecordLiveCheckpointPublishAttempt(ctx context.Context, arg store.RecordLiveCheckpointPublishAttemptParams) (uuid.UUID, error)
+	// Issue #5338: the checkpoint fence and the proceeded round of a completing run.
+	RunPublicationFenced(ctx context.Context, leadRunID uuid.UUID) (bool, error)
+	GetProceededPlanCrossCheckFindings(ctx context.Context, leadRunID uuid.UUID) ([]byte, error)
 	// PRD #3244: the claim-fenced lead-config row write (run_lead_configs, two statements in one
 	// READ COMMITTED transaction). The GetRun overlay read does not go through this interface.
 	RecordRunLeadConfig(ctx context.Context, arg store.RecordRunLeadConfigParams) (store.RecordRunLeadConfigResult, error)
@@ -5622,6 +5625,8 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 	// inside the fence transaction and broadcast once it commits.
 	var proceededSeq int32
 	var proceededPayload []byte
+	// Issue #5338: set by the completed arm. The zero value files no proposal.
+	var proposalFate completedProposal
 	// providerHeld marks a typed provider park that parkProviderOutage turned into the paused hold (PRD #1733).
 	var semanticRunningContract []byte
 	var semanticRunning bool
@@ -6101,6 +6106,18 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		}
 		// Interlocked completion derives its stamp from the locked row; leave audit
 		// settlement to the committed reread below, including directives racing owned.
+		// Issue #5338: what this report's proposal may become, decided before the completion is
+		// written. A proposal kept private is the one case the server itself marks a prompt run
+		// report_only and stores report_md.
+		var derr error
+		proposalFate, derr = decideCompletedProposal(ctx, q, owned, req)
+		if derr != nil {
+			return owned, false, derr
+		}
+		reportMd := proposalFate.private
+		if !reportMd.Valid {
+			reportMd = clampWireReportMd(owned, req.ReportMd, reportOnly)
+		}
 		completedParams := store.SetRunCompletedParams{
 			CompletionFinalHead:  completedPublicationHead(wkr, req),
 			CompletionGeneration: pgconv.Int8Ptr(req.ClaimGeneration),
@@ -6109,8 +6126,8 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 			PrdDonePath: clampWirePRDDonePath(owned, req.PrdDonePath),
 			// Checker report-only is a server-owned kind invariant. Checker
 			// findings remain in cross_checks; report_md stays issue-gated.
-			ReportOnly:          reportOnly || owned.Kind == "cross_check",
-			ReportMd:            clampWireReportMd(owned, req.ReportMd, reportOnly),
+			ReportOnly:          reportOnly || owned.Kind == "cross_check" || proposalFate.private.Valid,
+			ReportMd:            reportMd,
 			MilestonesCompleted: completedIDs,
 			StopKind:            scopeStopKind,
 			ID:                  runID, WorkerID: pgconv.UUID(wkr.ID),
@@ -6399,8 +6416,8 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 				// queued at its planning-wall marker (the paused shape is refused in SQL).
 				RefusePlanningWallQueued: pgtype.Bool{Bool: true, Valid: true},
 			})
-			// #5157: an issues-mode prompt run whose diff could not be computed stops before
-			// push/MR, so its run summary would otherwise be lost (SetRunFailed writes no
+			// #5157: an issues-mode prompt run whose diff could not be computed, or is not empty
+			// (#5338), stops before push/MR, so its run summary would otherwise be lost (SetRunFailed writes no
 			// report_md). Append the scrubbed summary to the transcript INSIDE the fence
 			// transaction, after the closed through-frontier: a failure returns before the
 			// commit, the deferred rollback undoes the failed transition, and the worker's
@@ -6555,12 +6572,13 @@ func (s *Service) setStateWithTx(ctx context.Context, wkr store.Worker, runID uu
 		// (rows>0), not the lossy notify seam. Best-effort — never fails the report.
 		s.maybeEnqueueJudge(postCtx, run)
 		// PRD #929 M2: file a scheduled issues-mode prompt run's proposal as a forge
-		// issue on this same committed completion. The worker's proposal is untrusted, so
+		// issue on this same committed completion, when the completed arm allowed it
+		// (decideCompletedProposal). The worker's proposal is untrusted, so
 		// it is clamped (kind-gated + control-char-stripped + secret-scrubbed + bounded)
 		// at the call site with the re-read run before filing. Best-effort — like the
 		// judge it must NEVER fail the worker's terminal report (maybeFileProposal
 		// log-and-returns on every failure).
-		s.maybeFileProposal(ctx, run, clampWireProposal(run, req.Proposal))
+		s.maybeFileProposal(ctx, run, proposalFate.payload(run, req.Proposal))
 		// PRD #400 M4a: auto-create a diff-review run for a just-completed --review task,
 		// on the SAME committed transition. Best-effort — never fails the report.
 		s.maybeEnqueueTaskReview(postCtx, run)
@@ -7786,6 +7804,21 @@ func (s *Service) publishAttested(ctx context.Context, wkr store.Worker, runID u
 		}
 		if generation == nil {
 			return PublishResult{}, ErrMissingClaimGeneration
+		}
+	}
+	// Issue #5338: a fenced run publishes no checkpoint, refused here before the forge token is
+	// decrypted and again under the run lock before each push (RecordLiveCheckpointPublishAttempt).
+	if owned.Kind == runkind.Prompt { // only a prompt run can hold a proceed grant
+		fence := s.q
+		if tx != nil {
+			fence = store.New(tx)
+		}
+		fenced, err := fence.RunPublicationFenced(ctx, runID)
+		if err != nil {
+			return PublishResult{}, fmt.Errorf("publish fence: %w", err)
+		}
+		if fenced {
+			return PublishResult{Skipped: "unsupported"}, nil
 		}
 	}
 	// Release admission locks before retention locking or forge I/O. Publish needs

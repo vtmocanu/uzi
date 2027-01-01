@@ -24,6 +24,8 @@ import (
 	"github.com/vtmocanu/uzi/api/internal/forge"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
 	"github.com/vtmocanu/uzi/api/internal/pushbroker"
+	"github.com/vtmocanu/uzi/api/internal/runkind"
+	"github.com/vtmocanu/uzi/api/internal/schedtmpl"
 	"github.com/vtmocanu/uzi/api/internal/secretscrub"
 	"github.com/vtmocanu/uzi/api/internal/store"
 )
@@ -129,6 +131,7 @@ type terminalReader interface {
 	GetTerminalContributionByRunGeneration(context.Context, store.GetTerminalContributionByRunGenerationParams) (store.RunTerminalContribution, error)
 	GetHeldPublicationHold(context.Context, store.GetHeldPublicationHoldParams) (store.RecoveryCustodyHold, error)
 	HasOpenGuardedHoldForWorker(context.Context, store.HasOpenGuardedHoldForWorkerParams) (bool, error)
+	proceededReader
 }
 
 // terminalHooks are the route's broker seams and fault-injection points. The zero value uses the
@@ -449,9 +452,11 @@ func terminalFlightEligible(wkr store.Worker, run store.Run, generation int64) (
 }
 
 // terminalFlightKindRefused is the current_flight scope: the run kinds held publication supports
-// (heldHoldKinds), and never a run bound to an egress profile. Both are unsupported.
+// (heldHoldKinds), never a run bound to an egress profile, and never a running issues-mode prompt
+// run, which publishes nothing (issue #5338). All are unsupported.
 func terminalFlightKindRefused(run store.Run) bool {
-	return !slices.Contains(heldHoldKinds, run.Kind) || run.EgressProfileID.Valid
+	return !slices.Contains(heldHoldKinds, run.Kind) || run.EgressProfileID.Valid ||
+		(run.Kind == runkind.Prompt && run.OutputMode.String == schedtmpl.OutputModeIssues)
 }
 
 // terminalHoldScope is the open_guarded_hold predicate set, the held V2 predicates of heldScope: a
@@ -629,6 +634,15 @@ func (s *Service) publishTerminal(ctx context.Context, wkr store.Worker, runID u
 		if existing.State != terminalContributionPrepared {
 			return s.terminalReconcile(ctx, runID, req.Generation)
 		}
+	}
+	// Issue #5338: nothing was sent for this generation yet, so the exclusion applies here; a create
+	// already sent reconciled above. tx1 repeats it under the run lock.
+	excluded, err := publicationExcluded(ctx, tr, wkr, run)
+	if err != nil {
+		return TerminalPublishResult{}, err
+	}
+	if excluded {
+		return TerminalPublishResult{}, terminalRefuse(apitypes.TerminalReasonExcludedOrigin)
 	}
 	// A retired preservation is final and refused here. A publication in flight and a prior tip that
 	// differs from the preservation's are only snapshots when this generation has no contribution
@@ -1015,6 +1029,17 @@ func (s *Service) terminalBind(ctx context.Context, wkr store.Worker, run store.
 	existing := err == nil
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return b, fmt.Errorf("terminal preservation contribution: %w", err)
+	}
+	// Issue #5338: asked again under the run lock unless this generation's create was already sent;
+	// a refusal rolls the transaction back.
+	if !existing || con.State == terminalContributionPrepared {
+		excluded, xerr := publicationExcluded(ctx, qt, wkr, run)
+		if xerr != nil {
+			return b, xerr
+		}
+		if excluded {
+			return b, terminalRefuse(apitypes.TerminalReasonExcludedOrigin)
+		}
 	}
 	if refusal := terminalPreservationRefusal(pres, existing); refusal != nil {
 		return b, refusal

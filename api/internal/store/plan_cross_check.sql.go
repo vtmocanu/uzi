@@ -155,6 +155,22 @@ func (q *Queries) GetPlanCrossCheckMetadata(ctx context.Context, leadRunID uuid.
 	return i, err
 }
 
+const getProceededPlanCrossCheckFindings = `-- name: GetProceededPlanCrossCheckFindings :one
+SELECT findings FROM cross_checks
+WHERE lead_run_id = $1 AND stage = 'plan' AND proceeded_at IS NOT NULL
+ORDER BY round DESC
+LIMIT 1
+`
+
+// Issue #5338: the findings of the plan round this run proceeded on, whatever its claim generation.
+// No row means the run did not proceed. It reads no checker run, which can be deleted later.
+func (q *Queries) GetProceededPlanCrossCheckFindings(ctx context.Context, leadRunID uuid.UUID) ([]byte, error) {
+	row := q.db.QueryRow(ctx, getProceededPlanCrossCheckFindings, leadRunID)
+	var findings []byte
+	err := row.Scan(&findings)
+	return findings, err
+}
+
 const grantPlanCrossCheckProceed = `-- name: GrantPlanCrossCheckProceed :execrows
 UPDATE cross_checks SET proceed_granted_at = now()
 WHERE id = $1 AND stage = 'plan' AND verdict = 'revise' AND proceed_granted_at IS NULL
@@ -427,6 +443,43 @@ func (q *Queries) MarkPlanCrossCheckProceeded(ctx context.Context, leadRunID uui
 	var i MarkPlanCrossCheckProceededRow
 	err := row.Scan(&i.Round, &i.LeadClaimGeneration, &i.CandidateDigest)
 	return i, err
+}
+
+const runPlanProceeded = `-- name: RunPlanProceeded :one
+SELECT EXISTS (
+    SELECT 1 FROM cross_checks
+    WHERE lead_run_id = $1 AND stage = 'plan' AND proceeded_at IS NOT NULL
+)
+`
+
+// Issue #5338: whether the run proceeded on an exhausted REVISE, at any claim generation.
+func (q *Queries) RunPlanProceeded(ctx context.Context, leadRunID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, runPlanProceeded, leadRunID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const runPublicationFenced = `-- name: RunPublicationFenced :one
+SELECT EXISTS (
+    SELECT 1 FROM cross_checks cc
+    JOIN runs lead ON lead.id = cc.lead_run_id
+    WHERE cc.lead_run_id = $1 AND cc.stage = 'plan'
+      AND (cc.proceeded_at IS NOT NULL
+           OR (cc.proceed_granted_at IS NOT NULL
+               AND cc.lead_claim_generation = lead.claim_generation
+               AND lead.plan_md IS NULL))
+)
+`
+
+// Issue #5338: whether the run's checkpoint must not be published. True once it proceeded, and
+// while it holds a grant at its live claim generation with no plan stored yet (the plan it may
+// proceed on). A grant that ended at the human gate stops fencing when that plan is stored.
+func (q *Queries) RunPublicationFenced(ctx context.Context, leadRunID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, runPublicationFenced, leadRunID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }
 
 const supersedeUnstoredPlanApproval = `-- name: SupersedeUnstoredPlanApproval :one

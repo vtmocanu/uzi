@@ -47,6 +47,15 @@ func (q *Queries) RecordLiveCheckpointPublishAttempt(ctx context.Context, p Reco
 	}); err != nil {
 		return uuid.Nil, err
 	}
+	// Issue #5338: the proceed grant takes this same run lock and refuses while an attempt row
+	// exists, so either this row is seen there or the grant is seen here.
+	fenced, err := locked.RunPublicationFenced(ctx, p.RunID)
+	if err != nil {
+		return uuid.Nil, err
+	}
+	if fenced {
+		return uuid.Nil, errors.New("checkpoint publication is fenced by the plan cross-check")
+	}
 	id := p.AttemptID
 	if id != uuid.Nil {
 		row, err := locked.GetCheckpointPublishAttempt(ctx, id)
