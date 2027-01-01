@@ -200,6 +200,17 @@ func (s *Server) AddTag(workspace, name string) string {
 	return g
 }
 
+// RenameTag changes a tag's name. Its gid and the tasks carrying it stay the same.
+func (s *Server) RenameTag(tag, name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	i := slices.IndexFunc(s.m.tags, func(t tagRec) bool { return t.gid == tag })
+	if i < 0 {
+		s.t.Fatalf("asanatest: no tag %s", tag)
+	}
+	s.m.tags[i].name = name
+}
+
 // Placement puts a task in a section of a project.
 type Placement struct{ Project, Section string }
 

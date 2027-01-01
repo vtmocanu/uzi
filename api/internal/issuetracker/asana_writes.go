@@ -2,6 +2,7 @@ package issuetracker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -15,7 +16,12 @@ type taskWriteChecks struct {
 	requireOpen        bool   // ordinary column move
 	requireNonApproval bool   // close or reopen, including reopen placement
 	reopenSection      string // target section required for the reopen PUT
+	removeTag          asRef  // ordinary tag about to be removed, under the name it was requested by
 }
+
+// errTagNotAttached reports that the tag to remove has already left the task, so
+// no request is needed. It stays in the package: callers match it with errors.Is.
+var errTagNotAttached = errors.New("asana: tag is no longer attached")
 
 // taskWriteGuard checks the live task immediately before each HTTP mutation.
 func (a *asana) taskWriteGuard(ctx context.Context, gid string, checks taskWriteChecks) func() error {
@@ -28,6 +34,9 @@ func (a *asana) taskWriteGuard(ctx context.Context, gid string, checks taskWrite
 	}
 	if checks.reopenSection != "" {
 		fields += ",memberships.section.gid"
+	}
+	if checks.removeTag.GID != "" {
+		fields += ",tags.gid,tags.name"
 	}
 	return func() error {
 		task, err := a.readTask(ctx, gid, fields)
@@ -57,8 +66,32 @@ func (a *asana) taskWriteGuard(ctx context.Context, gid string, checks taskWrite
 				return WithRemedy(ErrStateNotAllowed, "Asana could not confirm the task is still in the target section. Check its section before retrying the reopen.")
 			}
 		}
+		if checks.removeTag.GID != "" {
+			return a.checkTagToRemove(task, checks.removeTag)
+		}
 		return nil
 	}
+}
+
+// checkTagToRemove confirms that the task still carries the selected tag under the
+// requested name. The write addresses the tag by gid, so after a rename it would
+// detach a label nobody asked to remove.
+func (a *asana) checkTagToRemove(task asTask, want asRef) error {
+	if task.Tags == nil {
+		return a.fail("asana: task response missing tags")
+	}
+	for _, tag := range task.Tags {
+		switch {
+		case tag.GID != want.GID:
+			continue
+		case tag.Name == "":
+			return a.fail("asana: task response missing tag name")
+		case tag.Name != want.Name:
+			return a.fail("asana: a tag selected for removal now has a different name; it was not removed")
+		}
+		return nil
+	}
+	return errTagNotAttached
 }
 
 func (a *asana) writeTask(ctx context.Context, method string, path []string, data any, guard func() error) error {

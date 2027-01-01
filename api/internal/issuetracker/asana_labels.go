@@ -2,6 +2,7 @@ package issuetracker
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 
@@ -145,19 +146,24 @@ func (a *asana) UpdateIssueLabels(ctx context.Context, projectID, iid int64, add
 	if err != nil {
 		return err
 	}
-	guard := a.taskWriteGuard(ctx, task.GID, taskWriteChecks{})
-	change := func(op, id string) error {
+	change := func(op, id string, checks taskWriteChecks) error {
+		guard := a.taskWriteGuard(ctx, task.GID, checks)
 		return a.writeTask(ctx, http.MethodPost, []string{"tasks", task.GID, op}, map[string]string{"tag": id}, guard)
 	}
 	for _, tag := range tags {
-		if err := change("addTag", tag.GID); err != nil {
+		if err := change("addTag", tag.GID, taskWriteChecks{}); err != nil {
 			return err
 		}
 		attached[tag.Name] = []string{tag.GID}
 	}
 	for _, name := range remove {
 		for _, id := range attached[name] {
-			if err := change("removeTag", id); err != nil {
+			// The eligibility tag is known by gid alone, whatever its live name.
+			var checks taskWriteChecks
+			if id != a.eligibility.ID {
+				checks.removeTag = asRef{GID: id, Name: name}
+			}
+			if err := change("removeTag", id, checks); err != nil && !errors.Is(err, errTagNotAttached) {
 				return err
 			}
 		}

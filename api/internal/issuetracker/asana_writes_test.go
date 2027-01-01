@@ -453,6 +453,178 @@ func TestAsanaRemoveReportsFailureOnSecondTwin(t *testing.T) {
 	}
 }
 
+// asanaTagRemoval drives UpdateIssueLabels against a fake that answers the first
+// removeTag with 429, and records what the driver did around the injected wait.
+type asanaTagRemoval struct {
+	*asanaFix
+	gid      string
+	iid      int64
+	statuses []int // one per removeTag request
+	waits    int
+}
+
+func newAsanaTagRemoval(t *testing.T, f *asanaFix, tags ...string) *asanaTagRemoval {
+	t.Helper()
+	r := &asanaTagRemoval{asanaFix: f, gid: f.task("card", tags...)}
+	r.iid = asanaList2(t, f, forge.ListIssuesOptions{})[0].Issue.IID
+	return r
+}
+
+// run removes name. during, when set, runs inside the Retry-After wait of the
+// first removeTag; afterFirst, when set, runs once the first removeTag is answered.
+func (r *asanaTagRemoval) run(t *testing.T, name string, during, afterFirst func()) error {
+	t.Helper()
+	base := r.srv.Client().Transport
+	r.drv.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(req.URL.Path, "/removeTag") {
+			return base.RoundTrip(req)
+		}
+		first := len(r.statuses) == 0
+		if first && during != nil {
+			r.srv.Throttle(1, "1")
+		}
+		resp, err := base.RoundTrip(req)
+		if err != nil {
+			return nil, err
+		}
+		r.statuses = append(r.statuses, resp.StatusCode)
+		if first && afterFirst != nil {
+			afterFirst()
+		}
+		return resp, nil
+	})
+	r.drv.sleep = func(context.Context, time.Duration) error {
+		if !slices.Equal(r.statuses, []int{http.StatusTooManyRequests}) {
+			t.Errorf("removeTag answers before the wait = %v, want one 429", r.statuses)
+		}
+		r.waits++
+		during()
+		return nil
+	}
+	return r.drv.UpdateIssueLabels(t.Context(), asanaForgeID, r.iid, nil, []string{name})
+}
+
+func (r *asanaTagRemoval) check(t *testing.T, statuses []int, waits int) {
+	t.Helper()
+	if !slices.Equal(r.statuses, statuses) || r.waits != waits {
+		t.Errorf("removeTag answers = %v after %d waits, want %v after %d", r.statuses, r.waits, statuses, waits)
+	}
+}
+
+// attached reads the task's tags by gid, because two tags may share a name.
+func (r *asanaTagRemoval) attached(t *testing.T) map[string]string {
+	t.Helper()
+	task, err := r.drv.resolveTask(t.Context(), asanaForgeID, r.iid, taskFields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tags := map[string]string{}
+	for _, tag := range task.Tags {
+		tags[tag.GID] = tag.Name
+	}
+	return tags
+}
+
+const tagRenamedText = "a tag selected for removal now has a different name"
+
+func TestAsanaRemoveRechecksTagNameAfterRetryAfter(t *testing.T) {
+	f := newAsanaFix(t)
+	old := f.srv.AddTag(f.srv.WorkspaceGID, "old")
+	r := newAsanaTagRemoval(t, f, old)
+	err := r.run(t, "old", func() { f.srv.RenameTag(old, "renamed") }, nil)
+	if err == nil || !strings.Contains(err.Error(), tagRenamedText) {
+		t.Errorf("removal after a rename: %v, want the name mismatch", err)
+	}
+	r.check(t, []int{http.StatusTooManyRequests}, 1)
+	if got := r.attached(t); got[old] != "renamed" {
+		t.Errorf("tags after the refusal = %v, want %s still attached as renamed", got, old)
+	}
+}
+
+func TestAsanaRemoveRetriesUnchangedTag(t *testing.T) {
+	f := newAsanaFix(t)
+	old := f.srv.AddTag(f.srv.WorkspaceGID, "old")
+	r := newAsanaTagRemoval(t, f, old)
+	if err := r.run(t, "old", func() {}, nil); err != nil {
+		t.Errorf("removal of an unchanged tag: %v", err)
+	}
+	r.check(t, []int{http.StatusTooManyRequests, http.StatusOK}, 1)
+	if _, ok := r.attached(t)[old]; ok {
+		t.Error("the tag is still attached after the retry")
+	}
+}
+
+func TestAsanaRemoveRechecksSecondTwinName(t *testing.T) {
+	f := newAsanaFix(t)
+	first := f.srv.AddTag(f.srv.WorkspaceGID, "twin")
+	second := f.srv.AddTag(f.srv.WorkspaceGID, "twin")
+	r := newAsanaTagRemoval(t, f, first, second)
+	err := r.run(t, "twin", nil, func() { f.srv.RenameTag(second, "renamed") })
+	if err == nil || !strings.Contains(err.Error(), tagRenamedText) {
+		t.Errorf("removal of the renamed twin: %v, want the name mismatch", err)
+	}
+	r.check(t, []int{http.StatusOK}, 0)
+	got := r.attached(t)
+	if _, ok := got[first]; ok || got[second] != "renamed" {
+		t.Errorf("tags after the refusal = %v, want only %s removed", got, first)
+	}
+}
+
+// The eligibility tag is known by gid, so a rename does not stop its removal, and an
+// ordinary tag that carries its new name is left alone.
+func TestAsanaRemoveEligibilityTagRenamedDuringWait(t *testing.T) {
+	f := newAsanaFix(t)
+	other := f.srv.AddTag(f.srv.WorkspaceGID, "renamed")
+	r := newAsanaTagRemoval(t, f, other)
+	if err := r.run(t, "uzi", func() { f.srv.RenameTag(f.tag, "renamed") }, nil); err != nil {
+		t.Errorf("removal of the renamed eligibility tag: %v", err)
+	}
+	r.check(t, []int{http.StatusTooManyRequests, http.StatusOK}, 1)
+	got := r.attached(t)
+	if _, ok := got[f.tag]; ok || got[other] != "renamed" {
+		t.Errorf("tags = %v, want only the eligibility tag %s removed", got, f.tag)
+	}
+}
+
+func TestAsanaRemoveRetryRequiresTagDetails(t *testing.T) {
+	for _, tc := range []struct{ name, tags, want string }{
+		{"no tags", "null", "task response missing tags"},
+		{"no tag name", `[{"gid":"%s"}]`, "task response missing tag name"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAsanaFix(t)
+			old := f.srv.AddTag(f.srv.WorkspaceGID, "old")
+			r := newAsanaTagRemoval(t, f, old)
+			// Only the guard's read after the wait lacks the details; the read that
+			// selected the tag had them.
+			err := r.run(t, "old", func() {
+				f.srv.Override("/tasks/"+r.gid, fmt.Sprintf(`{"data":{"gid":%q,"workspace":{"gid":%q},"memberships":[{"project":{"gid":%q}}],"tags":%s}}`,
+					r.gid, f.srv.WorkspaceGID, f.project, strings.ReplaceAll(tc.tags, "%s", old)))
+			}, nil)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("removal without tag details: %v, want %q", err, tc.want)
+			}
+			r.check(t, []int{http.StatusTooManyRequests}, 1)
+		})
+	}
+}
+
+func TestAsanaRemoveSkipsDetachedTwinAndContinues(t *testing.T) {
+	f := newAsanaFix(t)
+	first := f.srv.AddTag(f.srv.WorkspaceGID, "twin")
+	second := f.srv.AddTag(f.srv.WorkspaceGID, "twin")
+	r := newAsanaTagRemoval(t, f, first, second)
+	if err := r.run(t, "twin", func() { f.srv.RemoveTag(r.gid, first) }, nil); err != nil {
+		t.Errorf("removal with a detached twin: %v", err)
+	}
+	// The 429 was for the first twin and the 200 is for the second: no retry for a
+	// tag that already left.
+	r.check(t, []int{http.StatusTooManyRequests, http.StatusOK}, 1)
+	if _, ok := r.attached(t)[second]; ok {
+		t.Error("the second twin is still attached")
+	}
+}
+
 func TestAsanaWriteRetryAfter(t *testing.T) {
 	for _, tc := range []struct {
 		name, after string
