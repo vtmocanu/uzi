@@ -58,9 +58,9 @@ var neverJudgeFailOrigins = map[string]bool{
 	// Worker-reportable: its judge skip is a spend/accuracy trade-off, not a security boundary.
 	"base_diverged":     true,
 	"forge_unreachable": true,
-	// #5157: an issues-mode prompt run whose diff could not be computed; the worker stopped
-	// before push/MR. A publication-environment failure, not an agent defect. Worker-reportable:
-	// the skip is a spend/accuracy trade-off, not a security boundary.
+	// #5157: an issues-mode prompt run whose diff could not be computed, or (#5338) whose final
+	// files differ from the configured default branch; the worker stopped before push/MR. Not
+	// judged. Worker-reportable: the skip is a spend/accuracy trade-off, not a security boundary.
 	"prompt_publication_unverified": true,
 	// issue #1367: an undispatched handoff terminalized by SweepTaskNeverDispatched was never
 	// claimed (no worker, no agent attempt or trace), so there is nothing to retrospect — it
