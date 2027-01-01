@@ -345,6 +345,13 @@ export interface CandidateTransportReservation {
   cancel(): void;
 }
 
+/** What the batcher itself hands out: a reservation that an applied storage ACK can also release. */
+export interface CandidateStorageReservation extends CandidateTransportReservation {
+  /** For a run that stores its plan and carries on without a gate: only the applied `running`
+   * report with its reconciliation cursor releases. */
+  releaseAppliedStorage(ack: StateAck): boolean;
+}
+
 /** Why a credential-switch hold could not be prepared. */
 export interface CredentialSwitchHoldPreparation {
   prepared: boolean;
@@ -839,7 +846,7 @@ export class MessageBatcher {
    * Preparation owns no service loop. Its deadline bounds requests; one failed
    * ACK ends the attempt and retains the reservation and original replay.
    */
-  reserveCandidateTransport(): CandidateTransportReservation {
+  reserveCandidateTransport(): CandidateStorageReservation {
     if (this.reservation || this.switchHold || this.closed || this.tripped ||
       !Number.isSafeInteger(this.generation) || this.generation <= 0 ||
       !Number.isInteger(this.seq) || this.seq < 0 || this.seq > 0x7fffffff)
@@ -884,6 +891,11 @@ export class MessageBatcher {
         if (!Number.isSafeInteger(cursor) || cursor < 0 || cursor > 0x7fffffff) return false;
         return this.releaseReservation(r, { ...ack.reconciliation,
           leadLastSeq: r.submitted ? cursor : Math.max(cursor, r.tail) });
+      },
+      releaseAppliedStorage: (ack) => {
+        if (!ack?.applied || ack.status !== "running" || ack.staleClaim || !ack.reconciliation) return false;
+        // releaseReservation checks the claim generation, the settled proof and the cursor bounds.
+        return this.releaseReservation(r, ack.reconciliation);
       },
     };
   }

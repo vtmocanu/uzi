@@ -65,7 +65,7 @@ import { chunkedTimeout } from "../chunked-timeout.js";
 import { OwnerRevisionAdmissionTimeout, PlanRevisionRecoveryStoppedError } from "../plan-revision-retry.js";
 import { CI_EVIDENCE_READ, readCIEvidence, ciEvidencePrompt } from "../ci-evidence-tools.js";
 import { PolicyContextRefusal, TrustedExecutionRefusal } from "../trusted-execution-refusal.js";
-import { checkedImplementationContext, nextAutomaticRound, validateCheckedPlanBundle } from "../checked-plan.js";
+import { checkedImplementationContext, nextAutomaticRound, PLAN_CHECK_UNMENTIONED_NOTE, validateCheckedPlanBundle } from "../checked-plan.js";
 import { recordRoot, type RecordedRoot, type StartTimeReader } from "../worker-spawn-mark.js";
 import path from "node:path";
 import { ATTEMPT_ID_RE, cloneKeyOf } from "../attempt-path.js";
@@ -139,7 +139,7 @@ import {
   type TurnStreamEnd,
 } from "../harness.js";
 import { RunTurnReducerImpl } from "../harness-reducer.js";
-import { buildCodexSelfImprovePlanPrompt, buildCodexCIFixPlanPrompt, isNotCodePlan, buildRepoInstructionsContext, interruptedSnapshotNote, interruptedCallsNote, NON_CLOSING_REMINDER, COMPLETION_CONTRACT_GUIDANCE, CURRENT_EXECUTION_STATE_GUIDANCE, depsProvisionPlanNote, depsProvisionImplementNote, buildIssueContext, buildIssueCommentsContext, buildReviewCommentsContext, buildEnvironmentFactsBlock, buildLeadSystemPrompt, delegatesLine, REPO_SUBAGENT_UNTRUSTED_APPEND, REPO_SUBAGENT_PLANNING_APPEND, buildRevisePlanPrompt, buildAutomaticRevisionPrompt, renderPlanApprovalAdvice, milestoneStatusNote, PR_SUMMARY_GUIDANCE, publishedTipNote, dockerScratchResumeNote, renderFollowUpBatch, REVIEWED_RESUME_APPROVAL_GUIDANCE, selectPriorOwnerHistory, renderPriorOwnerHistory } from "../prompt.js";
+import { buildCodexSelfImprovePlanPrompt, buildCodexCIFixPlanPrompt, isNotCodePlan, buildRepoInstructionsContext, interruptedSnapshotNote, interruptedCallsNote, NON_CLOSING_REMINDER, COMPLETION_CONTRACT_GUIDANCE, CURRENT_EXECUTION_STATE_GUIDANCE, depsProvisionPlanNote, depsProvisionImplementNote, buildIssueContext, buildIssueCommentsContext, buildReviewCommentsContext, buildEnvironmentFactsBlock, buildLeadSystemPrompt, delegatesLine, REPO_SUBAGENT_UNTRUSTED_APPEND, REPO_SUBAGENT_PLANNING_APPEND, buildRevisePlanPrompt, buildAutomaticRevisionPrompt, renderPlanApprovalAdvice, milestoneStatusNote, PR_SUMMARY_GUIDANCE, publishedTipNote, dockerScratchResumeNote, renderFollowUpBatch, reviewedResumeGuidance, selectPriorOwnerHistory, renderPriorOwnerHistory } from "../prompt.js";
 import { environmentFactsSummary, ProbeCleanupError, runEnvProbe, type EnvFacts, type EnvProbeSpawner } from "../env-probe.js";
 import { makeProgressObserver } from "../milestone-progress-observer.js";
 import { RUNNER_UID, WORKER_UID, uidSplitActive } from "../runner-uid.js";
@@ -577,8 +577,9 @@ function codexMilestoneNote(
   progress: MilestoneProgress | undefined,
   progressMissedLastTurn: boolean,
   serverCompletedIds?: readonly string[],
+  issuesMode?: boolean,
 ): string {
-  const shared = milestoneStatusNote(milestones, progress, progressMissedLastTurn, serverCompletedIds);
+  const shared = milestoneStatusNote(milestones, progress, progressMissedLastTurn, serverCompletedIds, issuesMode);
   return shared ? `${shared}\n\n${CODEX_MILESTONE_DISPATCH_NOTE}` : "";
 }
 
@@ -4714,6 +4715,8 @@ export class CodexExecutor implements Executor {
       let checkedPlan = false;
       let humanCanonicalPlan = false;
       let checkedFindings: PlanCrossCheckFindings | null | undefined;
+      // The plan being implemented was not approved: the checker's last round still asked for changes.
+      let proceededPlan = false;
       // Issue #1674: the milestone breakdown of the plan version the gate approved (the final
       // planResult.milestones after any revise rounds, mirroring sdk-executor's
       // `frozenMilestones = candidateMilestones`). ctx.frozenMilestones comes from the claim and is
@@ -5144,16 +5147,18 @@ export class CodexExecutor implements Executor {
         if (verdict.kind === "reject") throw new PlanRejectedError(verdict.reason, verdict.sourceGateRevision);
         if (verdict.kind === "cancel") throw new Error(REASON_CANCEL);
         pauseNow.vaultLock.gateOpen = false;
-        if (verdict.approval === "cross_check" || verdict.canonical !== undefined) {
+        const checkedVerdict = verdict.approval === "cross_check" || verdict.approval === "cross_check_exhausted";
+        if (checkedVerdict || verdict.canonical !== undefined) {
           // Exactly the approved server candidate: the bundle is validated whole before either value
           // is adopted, and it supersedes the plan thread's local plan and milestones.
           const canonical = validateCheckedPlanBundle(verdict.canonical, ctx.claimGeneration);
           gatedPlan = canonical.plan;
           approvedMilestones = canonical.milestones;
-          humanCanonicalPlan = verdict.approval !== "cross_check";
-          if (verdict.approval === "cross_check") {
+          humanCanonicalPlan = !checkedVerdict;
+          if (checkedVerdict) {
             checkedPlan = true;
-            checkedFindings = verdict.findings;
+            checkedFindings = verdict.approval === "cross_check" ? verdict.findings : undefined;
+            proceededPlan = verdict.approval === "cross_check_exhausted";
           }
         } else {
           gatedPlan = planMd;
@@ -5330,7 +5335,7 @@ export class CodexExecutor implements Executor {
       // Issue #1514: every completed id seen this run; latestProgress is pruned across checkpoints.
       const seenCompletedIds = new Set<string>();
       const isIssueRun = resolveRunKind(ctx.kind) === "issue";
-      const milestoneNote = (): string => codexMilestoneNote(milestones, latestProgress, progressMissedLastTurn, lastServedScope?.completedIds);
+      const milestoneNote = (): string => codexMilestoneNote(milestones, latestProgress, progressMissedLastTurn, lastServedScope?.completedIds, ctx.issuesMode);
       const interlockedIssue = ctx.completionInterlock && resolveRunKind(ctx.kind) === "issue"
         && !ctx.interactive && !!ctx.recordCompletionAttempt;
       // Issue #1764 (PRD #1190 parity with sdk-executor): honour a seeded/steered pause at the
@@ -5555,10 +5560,11 @@ export class CodexExecutor implements Executor {
         const repeatPlan = !approvedContractSuperseded && ctx.repeatApprovedPlan === true && !checkedPlan && !humanCanonicalPlan
           ? gatedPlan ?? (preApproved ? ctx.approvedPlan : undefined) : undefined;
         const ownerPrompt = (repeatPlan !== undefined
-          ? checkedImplementationContext(repeatPlan, approvedMilestones ?? ctx.frozenMilestones ?? null) : "") +
+          ? checkedImplementationContext(repeatPlan, approvedMilestones ?? ctx.frozenMilestones ?? null, ctx.issuesMode) : "") +
           this.implementPrompt(ctx, gatedPlan, milestoneNote(), environmentFacts,
             checkedPlan || humanCanonicalPlan || approvedContractSuperseded
               ? { milestones: approvedMilestones, findings: checkedFindings, humanApproved: humanCanonicalPlan,
+                proceeded: proceededPlan,
                 scopeSuperseded: approvedContractSuperseded } : undefined);
         const ownerBase = depsNote ? `${ownerPrompt}\n\n${depsNote}` : ownerPrompt;
         // Issues #3149/#3607: earlier owner follow-ups ride the first ordinary implement turn of a
@@ -8039,8 +8045,11 @@ export class CodexExecutor implements Executor {
    *  and the clarification continuation replace this prompt for their turn and do not carry the
    *  block. Empty block ⇒ byte-identical. */
   private implementPrompt(ctx: RunContext, gatedPlan?: string, milestoneNote = "", facts?: EnvFacts,
-    checked?: { milestones: Milestone[] | undefined; findings?: PlanCrossCheckFindings | null; humanApproved?: boolean; scopeSuperseded?: boolean }): string {
+    checked?: { milestones: Milestone[] | undefined; findings?: PlanCrossCheckFindings | null; humanApproved?: boolean; proceeded?: boolean; scopeSuperseded?: boolean }): string {
     const approved = ctx.approvedPlan?.trim();
+    // An issues-mode run may implement a plan no one approved, so its sentences never say one was.
+    const issues = ctx.issuesMode === true;
+    const verdictWord = issues ? "accepted for implementation" : "approved";
     // PRD #2460: a cross-check approved the server's normalized candidate, not the lead's local plan.
     // Until an owner completion decision supersedes it, the contract (plan prose plus the full
     // milestone list) leads each implement attempt and supersedes the planning thread.
@@ -8048,19 +8057,21 @@ export class CodexExecutor implements Executor {
       ? CURRENT_EXECUTION_STATE_GUIDANCE
       : gatedPlan !== undefined && checked !== undefined
       ? [
-          checkedImplementationContext(gatedPlan, checked.milestones ?? []).trimEnd() + renderPlanApprovalAdvice(checked.findings),
+          checkedImplementationContext(gatedPlan, checked.milestones ?? [], issues).trimEnd() +
+            renderPlanApprovalAdvice(checked.findings, undefined, issues),
           "",
+          ...(checked.proceeded ? [PLAN_CHECK_UNMENTIONED_NOTE.trimEnd(), ""] : []),
           checked.humanApproved
-            ? "The human approved the presented server contract above. Implement THAT contract now"
-            : "Your plan was cross-checked and the server contract above was approved. Implement THAT contract now",
+            ? `The human ${issues ? "accepted the presented server contract above for implementation" : "approved the presented server contract above"}. Implement THAT contract now`
+            : `Your plan was cross-checked and the server contract above was ${verdictWord}. Implement THAT contract now`,
           "on the current branch, delegating to your subagents and iterating until the review passes. It is",
           "your authoritative instruction for this run: it supersedes the plan you drafted in this thread and,",
-          "except for in-scope additions the approval advice above permits, the issue text; do not re-plan or resubmit it.",
+          `except for in-scope additions the ${issues ? "" : "approval "}advice above permits, the issue text; do not re-plan or resubmit it.`,
         ].join("\n")
       : gatedPlan !== undefined
       ? [
-          "Your plan was approved at the gate. Implement it now on the current branch, delegating to",
-          "your subagents and iterating until the review passes. The approved plan below, between the",
+          `Your plan was ${verdictWord} at the gate. Implement it now on the current branch, delegating to`,
+          `your subagents and iterating until the review passes. The ${issues ? "accepted" : "approved"} plan below, between the`,
           "<approved_plan> and </approved_plan> tags, is your authoritative instruction for this run and",
           "supersedes the issue text; do not re-plan or resubmit it.",
           "<approved_plan>",
@@ -8074,9 +8085,9 @@ export class CodexExecutor implements Executor {
       ? [
           // Issue #3149: a reviewed-plan resume states the approval. The seeded/no-session terms are
           // defence in depth; the resume-eligibility rule already implies them.
-          REVIEWED_RESUME_APPROVAL_GUIDANCE,
+          reviewedResumeGuidance(issues),
           "",
-          "The approved plan below, between the <approved_plan> and </approved_plan> tags, is your",
+          `The ${issues ? "accepted" : "approved"} plan below, between the <approved_plan> and </approved_plan> tags, is your`,
           "authoritative instruction for this run and supersedes the issue text; do not re-plan or",
           "resubmit it.",
           "<approved_plan>",

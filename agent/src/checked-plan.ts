@@ -55,9 +55,13 @@ export function validateCheckedPlanBundle(
 /** The implement-prompt prefix that repeats the approved server contract on every attempt: an
  *  interrupted first attempt may not have delivered it to the model or updated the old session.
  *  The entire approved milestone list is serialized, including nested values and explicit []. */
-export function checkedImplementationContext(plan: string, milestones: unknown): string {
-  return `The following server contract is explicitly approved for implementation and supersedes the local plan in this session. Follow its prose and full milestone contract.\n\n${plan}\n\n<approved_milestone_contract>\n${JSON.stringify(milestones)}\n</approved_milestone_contract>\n\n`;
+export function checkedImplementationContext(plan: string, milestones: unknown, issuesMode?: boolean): string {
+  return `The following server contract is explicitly ${issuesMode ? "accepted" : "approved"} for implementation and supersedes the local plan in this session. Follow its prose and full milestone contract.\n\n${plan}\n\n<approved_milestone_contract>\n${JSON.stringify(milestones)}\n</approved_milestone_contract>\n\n`;
 }
+
+/** Added to the implement prompt of a plan no one approved (#5338): such a run writes proposals
+ *  that people read, and the plan check is no part of what is proposed. */
+export const PLAN_CHECK_UNMENTIONED_NOTE = "Do not mention or quote the plan check in any proposal you write.\n\n";
 
 /** Validate one automatic revision round: strictly increasing and within the bound. Returns it. */
 export function nextAutomaticRound(round: number, previous: number): number {
