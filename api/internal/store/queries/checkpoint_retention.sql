@@ -516,6 +516,14 @@ SELECT EXISTS (
     WHERE a.run_id = @run_id AND a.tip = @tip::text
 )::bool AS attempted;
 
+-- name: RunHasAnyCheckpointPublishAttempt :one
+-- Issue #5338: whether ANY push of this run is admitted and unfinished or of unknown outcome, at
+-- any claim generation. Read as its own statement after the run row lock, so a row committed by
+-- the lock's previous holder is seen.
+SELECT EXISTS (
+    SELECT 1 FROM checkpoint_publish_attempts a WHERE a.run_id = @run_id
+)::bool AS attempted;
+
 -- name: ListDueCheckpointPublishAttempts :many
 -- The sweeper's attempts arm: due terminal/gone attempts and ready live attempts.
 -- Pending live attempts never occupy the bounded page or acquire live consumption permission.

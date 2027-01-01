@@ -28,6 +28,7 @@ import {
   promptClaim as fixturePromptClaim,
   summaryExecutor,
   unknownDiff,
+  unknownTrackingDiff,
 } from "./prompt-diff-unknown-fixture.js";
 
 installHarness();
@@ -287,8 +288,10 @@ describe("RunRunner — prompt run proposal delivery (PRD #929 M2)", () => {
 });
 
 // #5157: an issues-mode prompt run files its proposal as a forge issue and must never publish a
-// branch or merge request. When the diff cannot be computed (changedFiles null) the worker used to
-// fail open into the push+MR path; it now stops before publication with a typed failure.
+// branch or merge request. When the diff cannot be computed (changedFilesFromConfiguredDefault
+// null; it was changedFiles) the worker used to fail open into the push+MR path; it now stops before
+// publication with a typed failure. The non-empty diff and the real-git proofs (#5338) are in
+// runner-prompt-issues-diff.test.ts.
 describe("RunRunner — issues-mode prompt run with an unknown diff (#5157)", () => {
   for (const withProposal of [true, false]) {
     it(`issues mode, ${withProposal ? "with" : "without"} a proposal, null diff: no push, no ref, no MR, one typed failure`, async () => {
@@ -310,7 +313,7 @@ describe("RunRunner — issues-mode prompt run with an unknown diff (#5157)", ()
   it("a legacy issues-style prompt run (no output_mode) with a null diff keeps today's push and MR", async () => {
     const forge = fakeGitlab();
     const pushes = countPushes();
-    unknownDiff();
+    unknownTrackingDiff();
     const claim = fixturePromptClaim({ config: { max_iterations: 5 } });
     await runner(summaryExecutor(true), forge.gitlab).execute(claim);
 
@@ -323,7 +326,7 @@ describe("RunRunner — issues-mode prompt run with an unknown diff (#5157)", ()
   it("an unscheduled prompt run (no config) with a null diff keeps today's push and MR", async () => {
     const forge = fakeGitlab();
     const pushes = countPushes();
-    unknownDiff();
+    unknownTrackingDiff();
     const claim = fixturePromptClaim();
     await runner(summaryExecutor(false), forge.gitlab).execute(claim);
 
@@ -336,7 +339,7 @@ describe("RunRunner — issues-mode prompt run with an unknown diff (#5157)", ()
   it("output_mode mr with a null diff keeps today's push and MR", async () => {
     const forge = fakeGitlab();
     const pushes = countPushes();
-    unknownDiff();
+    unknownTrackingDiff();
     const claim = fixturePromptClaim({ config: { output_mode: "mr" } });
     await runner(summaryExecutor(true), forge.gitlab).execute(claim);
 
@@ -351,7 +354,7 @@ describe("RunRunner — issues-mode prompt run with an unknown diff (#5157)", ()
   it("issues mode with a CONFIRMED-empty diff stays report-only and forwards the proposal", async () => {
     const forge = fakeGitlab();
     const pushes = countPushes();
-    git.changedFiles = (async () => []) as typeof git.changedFiles;
+    git.changedFilesFromConfiguredDefault = (async () => []) as typeof git.changedFilesFromConfiguredDefault;
     const claim = issuesClaim();
     await runner(summaryExecutor(true), forge.gitlab).execute(claim);
 

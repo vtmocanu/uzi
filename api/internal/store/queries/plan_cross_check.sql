@@ -156,3 +156,21 @@ SELECT worker.protocol_capabilities FROM workers worker JOIN runs lead ON lead.w
 WHERE lead.id = @lead_run_id AND worker.id = @worker_id AND worker.user_id = @user_id
  AND lead.user_id = worker.user_id AND lead.claim_generation = @claim_generation
  AND lead.claim_released_at IS NULL AND lead.status IN ('claimed','running','awaiting_approval');
+
+-- name: GrantPlanCrossCheckProceed :execrows
+-- Issue #5338: record that the server told the worker it may proceed past an exhausted REVISE.
+-- The caller holds the lead's row lock and has checked every grant condition (cross_check_exhausted.go).
+UPDATE cross_checks SET proceed_granted_at = now()
+WHERE id = @id AND stage = 'plan' AND verdict = 'revise' AND proceed_granted_at IS NULL;
+
+-- name: MarkPlanCrossCheckProceeded :one
+-- Issue #5338: stamp proceeded_at on the granted latest REVISE of the live claim, once. The caller
+-- runs it in the transaction that stored the plan under that grant; no row means it was already
+-- stamped (a retried report), so no second activity message is appended.
+UPDATE cross_checks cc SET proceeded_at = now()
+FROM runs lead
+WHERE lead.id = cc.lead_run_id AND lead.id = @lead_run_id AND cc.stage = 'plan'
+  AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = lead.id AND latest.stage = 'plan')
+  AND cc.verdict = 'revise' AND cc.proceed_granted_at IS NOT NULL AND cc.proceeded_at IS NULL
+  AND cc.lead_claim_generation = lead.claim_generation
+RETURNING cc.round, cc.lead_claim_generation, cc.candidate_digest;

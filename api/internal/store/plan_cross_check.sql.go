@@ -32,7 +32,7 @@ func (q *Queries) GetCrossCheckChildProtocol(ctx context.Context, childID uuid.U
 }
 
 const getExactPlanCrossCheck = `-- name: GetExactPlanCrossCheck :one
-SELECT id, lead_run_id, stage, round, lead_claim_generation, plan_md, milestones, required_capabilities, required_tools, size_class, base_commit, planning_diff, candidate_digest, checker_run_id, checker_harness, checker_model, checker_effort, verdict, reason_class, findings, decided_at, deadline_at, created_at, checker_model_source, checker_effort_source, automatic_revision_limit, automatic_rounds_enabled, interrupted_at, wait_credited, head_commit, outcome, code_context, guidance_snapshot, guidance_text, guidance_digest, repo_instructions_enabled, repo_instructions_text, repo_instructions_digest, dispositions, finalized_at, repo_instructions_commit, coverage FROM cross_checks
+SELECT id, lead_run_id, stage, round, lead_claim_generation, plan_md, milestones, required_capabilities, required_tools, size_class, base_commit, planning_diff, candidate_digest, checker_run_id, checker_harness, checker_model, checker_effort, verdict, reason_class, findings, decided_at, deadline_at, created_at, checker_model_source, checker_effort_source, automatic_revision_limit, automatic_rounds_enabled, interrupted_at, wait_credited, head_commit, outcome, code_context, guidance_snapshot, guidance_text, guidance_digest, repo_instructions_enabled, repo_instructions_text, repo_instructions_digest, dispositions, finalized_at, repo_instructions_commit, coverage, proceed_granted_at, proceeded_at FROM cross_checks
 WHERE lead_run_id = $1 AND stage = 'plan' AND round = $2 FOR UPDATE
 `
 
@@ -87,6 +87,8 @@ func (q *Queries) GetExactPlanCrossCheck(ctx context.Context, arg GetExactPlanCr
 		&i.FinalizedAt,
 		&i.RepoInstructionsCommit,
 		&i.Coverage,
+		&i.ProceedGrantedAt,
+		&i.ProceededAt,
 	)
 	return i, err
 }
@@ -151,6 +153,21 @@ func (q *Queries) GetPlanCrossCheckMetadata(ctx context.Context, leadRunID uuid.
 		&i.InterruptedAt,
 	)
 	return i, err
+}
+
+const grantPlanCrossCheckProceed = `-- name: GrantPlanCrossCheckProceed :execrows
+UPDATE cross_checks SET proceed_granted_at = now()
+WHERE id = $1 AND stage = 'plan' AND verdict = 'revise' AND proceed_granted_at IS NULL
+`
+
+// Issue #5338: record that the server told the worker it may proceed past an exhausted REVISE.
+// The caller holds the lead's row lock and has checked every grant condition (cross_check_exhausted.go).
+func (q *Queries) GrantPlanCrossCheckProceed(ctx context.Context, id uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, grantPlanCrossCheckProceed, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const hasLivePlanCrossCheck = `-- name: HasLivePlanCrossCheck :one
@@ -386,6 +403,32 @@ func (q *Queries) LockWorkerRecoveryParents(ctx context.Context, arg LockWorkerR
 	return items, nil
 }
 
+const markPlanCrossCheckProceeded = `-- name: MarkPlanCrossCheckProceeded :one
+UPDATE cross_checks cc SET proceeded_at = now()
+FROM runs lead
+WHERE lead.id = cc.lead_run_id AND lead.id = $1 AND cc.stage = 'plan'
+  AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = lead.id AND latest.stage = 'plan')
+  AND cc.verdict = 'revise' AND cc.proceed_granted_at IS NOT NULL AND cc.proceeded_at IS NULL
+  AND cc.lead_claim_generation = lead.claim_generation
+RETURNING cc.round, cc.lead_claim_generation, cc.candidate_digest
+`
+
+type MarkPlanCrossCheckProceededRow struct {
+	Round               int32  `json:"round"`
+	LeadClaimGeneration int64  `json:"lead_claim_generation"`
+	CandidateDigest     []byte `json:"candidate_digest"`
+}
+
+// Issue #5338: stamp proceeded_at on the granted latest REVISE of the live claim, once. The caller
+// runs it in the transaction that stored the plan under that grant; no row means it was already
+// stamped (a retried report), so no second activity message is appended.
+func (q *Queries) MarkPlanCrossCheckProceeded(ctx context.Context, leadRunID uuid.UUID) (MarkPlanCrossCheckProceededRow, error) {
+	row := q.db.QueryRow(ctx, markPlanCrossCheckProceeded, leadRunID)
+	var i MarkPlanCrossCheckProceededRow
+	err := row.Scan(&i.Round, &i.LeadClaimGeneration, &i.CandidateDigest)
+	return i, err
+}
+
 const supersedeUnstoredPlanApproval = `-- name: SupersedeUnstoredPlanApproval :one
 UPDATE cross_checks cc SET verdict = 'failed', reason_class = 'approved_not_stored',
  interrupted_at = COALESCE(cc.interrupted_at, lead.claim_released_at, lead.status_since)
@@ -394,7 +437,7 @@ FROM runs lead WHERE lead.id = cc.lead_run_id AND lead.id = $1
  AND cc.lead_claim_generation <> lead.claim_generation AND cc.verdict = 'approve'
  AND cc.automatic_rounds_enabled
  AND lead.plan_md IS NULL AND lead.auto_approve AND lead.gate_revision = 0
-RETURNING cc.id, cc.lead_run_id, cc.stage, cc.round, cc.lead_claim_generation, cc.plan_md, cc.milestones, cc.required_capabilities, cc.required_tools, cc.size_class, cc.base_commit, cc.planning_diff, cc.candidate_digest, cc.checker_run_id, cc.checker_harness, cc.checker_model, cc.checker_effort, cc.verdict, cc.reason_class, cc.findings, cc.decided_at, cc.deadline_at, cc.created_at, cc.checker_model_source, cc.checker_effort_source, cc.automatic_revision_limit, cc.automatic_rounds_enabled, cc.interrupted_at, cc.wait_credited, cc.head_commit, cc.outcome, cc.code_context, cc.guidance_snapshot, cc.guidance_text, cc.guidance_digest, cc.repo_instructions_enabled, cc.repo_instructions_text, cc.repo_instructions_digest, cc.dispositions, cc.finalized_at, cc.repo_instructions_commit, cc.coverage
+RETURNING cc.id, cc.lead_run_id, cc.stage, cc.round, cc.lead_claim_generation, cc.plan_md, cc.milestones, cc.required_capabilities, cc.required_tools, cc.size_class, cc.base_commit, cc.planning_diff, cc.candidate_digest, cc.checker_run_id, cc.checker_harness, cc.checker_model, cc.checker_effort, cc.verdict, cc.reason_class, cc.findings, cc.decided_at, cc.deadline_at, cc.created_at, cc.checker_model_source, cc.checker_effort_source, cc.automatic_revision_limit, cc.automatic_rounds_enabled, cc.interrupted_at, cc.wait_credited, cc.head_commit, cc.outcome, cc.code_context, cc.guidance_snapshot, cc.guidance_text, cc.guidance_digest, cc.repo_instructions_enabled, cc.repo_instructions_text, cc.repo_instructions_digest, cc.dispositions, cc.finalized_at, cc.repo_instructions_commit, cc.coverage, cc.proceed_granted_at, cc.proceeded_at
 `
 
 func (q *Queries) SupersedeUnstoredPlanApproval(ctx context.Context, leadRunID uuid.UUID) (CrossCheck, error) {
@@ -443,6 +486,8 @@ func (q *Queries) SupersedeUnstoredPlanApproval(ctx context.Context, leadRunID u
 		&i.FinalizedAt,
 		&i.RepoInstructionsCommit,
 		&i.Coverage,
+		&i.ProceedGrantedAt,
+		&i.ProceededAt,
 	)
 	return i, err
 }

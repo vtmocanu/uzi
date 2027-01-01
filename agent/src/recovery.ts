@@ -4093,6 +4093,20 @@ export class RecoveryCoordinator {
         // mean the first request never arrived; a full retry still uses the same server marker.
         const response = await this.recoveryRPC(() => this.client.publishHeld!(record.runId, record.generation!, record.sourceSha,
           record.coverageDigest!, Buffer.alloc(0), maintenanceSignal(input.signal)));
+        // #5338: `excluded_origin` means no create was sent, so it ends the uncertainty like
+        // create_refused and the work is archived. The api marks a create only under the run lock, on a
+        // finished run that passed the same origin exclusions, and a finished run never gains an
+        // excluded origin or a proceeded plan afterwards. A lost first answer would otherwise leave this
+        // work on the worker for good. Only the server's own refusal statuses count; every other
+        // refusal stays kept.
+        const excludedOrigin = !response.ok && response.reason === "excluded_origin" &&
+          response.httpStatus !== undefined && HELD_REFUSAL_STATUSES.has(response.httpStatus);
+        if (excludedOrigin) {
+          record = await this.writeExistingRecord(record, cur => ({ ...cur, heldCreateUncertain: false }));
+          hold = await this.heldOperationState(record, input.signal);
+          if (hold !== "open") return this.heldStopped(record, hold);
+          return this.captureCycle({ ...input, record }, "grant");
+        }
         if (!response.ok && response.reason !== "pack_invalid") return outcome("kept");
         if (response.ok) {
           const body = response.body;
