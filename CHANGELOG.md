@@ -114,6 +114,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 - **The TUI shows Forgejo change requests as "changes requested" ([#5333](https://github.com/vtmocanu/uzi/pull/5333), [#5334](https://github.com/vtmocanu/uzi/pull/5334)).**
   In the pull request detail view, a Forgejo reviewer who requested changes now gets the amber ✎ and "changes requested" instead of a faint dot and the raw `REQUEST_CHANGES`.
 
+- **uxlab TUI screenshots now render without a drop shadow ([#5337](https://github.com/vtmocanu/uzi/pull/5337)).**
+  The shadow was near-invisible at margin 0; dark frames now show the configured background colour.
+
 ### Changed
 
 - **Routine dependency updates ([#5325](https://github.com/vtmocanu/uzi/pull/5325)).**
@@ -192,6 +195,9 @@ one-physical-line-per-bullet was the interim rule from 2026-08-21 through `[0.52
 
 - **Planning prompts keep CI ref and branch names, and a CI fix run's fallback context, as plain data (0a460d4cc).**
   Ref and branch names are shown exactly inside code spans that their own backticks cannot close, and a CI fix run without a pipeline snapshot fences its title and description as untrusted input, on both harnesses.
+
+- **CI job-log tails are redacted before they are cut (19ed63a94).**
+  A forge token printed into a job log is now removed from the whole log before the tail is taken for CI-fix snapshots and the CI scout.
 
 ## [0.87.1] - 2026-12-18
 
