@@ -7970,45 +7970,6 @@ it("#3727 M3 grant 3 sub-paths: an attested held-FINAL fallback and an uncertain
   }
 });
 
-// #5338: a lost first answer can hide an `excluded_origin` refusal; the probe that reads it back must
-// archive, and no other refusal may.
-for (const [name, answer, archived] of [
-  ["excluded_origin", { ok: false, reason: "excluded_origin", httpStatus: 409 }, true],
-  ["not_failed", { ok: false, reason: "not_failed", httpStatus: 409 }, false],
-  ["generation_mismatch", { ok: false, reason: "generation_mismatch", httpStatus: 409 }, false],
-  ["hold_missing", { ok: false, reason: "hold_missing", httpStatus: 409 }, false],
-  ["excluded_origin on HTTP 500", { ok: false, reason: "excluded_origin", httpStatus: 500 }, false],
-  ["excluded_origin without a status", { ok: false, reason: "excluded_origin" }, false],
-] as const) {
-  it(`#5338 a lost held answer then ${name} ${archived ? "archives the work" : "keeps it"}`, async () => {
-    const f = await v2FrozenFixture("issue", true);
-    try {
-      f.state.status = "failed";
-      closureHarness(f, { features: [] });
-      let calls = 0;
-      Object.assign(f.client, { publishHeld: async () => {
-        if (++calls === 1) throw new Error("connection lost");
-        return answer;
-      } });
-      await f.operate();
-      assert.equal((await f.coordinator.inspect(f.context.runId))[0]!.heldCreateUncertain, true);
-      assert.equal(archiveFinals(f), 0);
-      await f.operate();
-      assert.equal(calls, 2, "the second pass only reads the create back");
-      assert.equal(archiveFinals(f), archived ? 1 : 0);
-      const saved = (await f.coordinator.inspect(f.context.runId))[0];
-      if (archived) {
-        assert.equal(f.state.uploads, 1, "the work reached the private archive");
-        assert.equal(saved?.finalAcknowledged, true);
-        assert.notEqual(saved?.heldCreateUncertain, true);
-      } else {
-        assert.equal(saved?.heldCreateUncertain, true, "the create stays unresolved");
-        assert.equal(saved?.finalRequest, undefined);
-      }
-    } finally { await f.close(); }
-  });
-}
-
 it("#3727 M3 grant 2: a non-code-publishing run kind grants, an unknown run_status does not", async () => {
   const a = await v2FrozenFixture("chat", true);
   try {

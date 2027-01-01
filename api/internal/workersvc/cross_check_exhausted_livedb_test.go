@@ -116,7 +116,8 @@ func (f exhaustedProceedFixture) assertRefusedWrite(t *testing.T, generation int
 	t.Helper()
 	before := f.state(t)
 	result, err := f.report(t, generation)
-	if !errors.Is(err, ErrInvalidState) || result.Applied {
+	// A semantic attempt is refused by its own binding check, before the guarded write.
+	if (!errors.Is(err, ErrInvalidState) && !errors.Is(err, ErrSemanticGateMismatch)) || result.Applied {
 		t.Fatalf("plan write: applied=%v err=%v, want refused", result.Applied, err)
 	}
 	if after := f.state(t); after != before {

@@ -1312,15 +1312,11 @@ function isCheckedLifecycleControl(error: unknown): boolean {
 }
 
 /** Worker-reported fail_origin for an issues-mode prompt run stopped before publication because its
- *  empty diff against the configured default branch was not proven: the diff could not be computed,
- *  or it is not empty. */
+ *  diff could not be computed. */
 export const PROMPT_PUBLICATION_UNVERIFIED = "prompt_publication_unverified";
-/** Fixed, proposal-free failure_reason for that stop when the diff could not be computed. */
+/** Fixed, proposal-free failure_reason for that stop. */
 export const REASON_ISSUES_PROMPT_DIFF_UNKNOWN =
   "Proposal not filed: the worker could not compute this prompt run's diff, so it stopped before pushing a branch or opening a merge request.";
-/** Fixed, proposal-free failure_reason for that stop when the diff is not empty (#5338). */
-export const REASON_ISSUES_PROMPT_DIFF_NONEMPTY =
-  "Proposal not filed: this prompt run's final files differ from the repository's configured default branch, so it stopped before pushing a branch or opening a merge request.";
 
 /** PRD #974 follow-up (#1077): a terminal push_secret_blocked report whose reportState
  *  exhausted its bounded retries and threw. Carrying the typed origin + safe reason through
@@ -13056,52 +13052,40 @@ export class RunRunner {
     // guard — rather than failing. ADR-0279 §2 forbids broadening the issue-kind gate
     // onto other kinds precisely because they have their own terminal paths; this IS that
     // separate terminal for `prompt`. A prompt run that DID commit falls through to the
-    // normal push/MR path unchanged, unless it is in issues mode (below), which never publishes.
+    // normal push/MR path unchanged.
     if (claim.kind === "prompt") {
-      // #5338: an issues-mode run proves an empty diff on its OWN final commit (the shared
-      // tracking ref may have been replaced since fetch-back) against the configured default
-      // branch only, with no fallback ref. Every other prompt run keeps the tracking-ref diff.
-      const issuesMode = claim.config?.output_mode === "issues";
-      const changedForPrompt = issuesMode
-        ? await this.git.changedFilesFromConfiguredDefault(
-          barePath, claim.repo.default_branch?.trim(), publicationOriginalHead)
-        : await this.git.changedFiles(barePath, trackingRef);
-      // Issues-mode prompt run whose diff is unknown or not empty: the push/MR below would
+      const changedForPrompt = await this.git.changedFiles(barePath, trackingRef);
+      // Issues-mode prompt run whose diff could not be computed: the fail-open push/MR below would
       // publish a branch the issues-mode contract forbids, so stop BEFORE any push or MR. The
       // terminal is a typed failure carrying the redacted summary as report_md. The message fence
       // (messages_through_seq) rides only on the journaled and reserve-exhausted paths; a
       // no-outbox send stores the origin and reason but not the summary. closeBatcher() first so
       // nothing is sent after the fenced seq.
-      if (issuesMode && (changedForPrompt === null || changedForPrompt.length > 0)) {
-        const diffUnknown = changedForPrompt === null;
-        const reason = diffUnknown ? REASON_ISSUES_PROMPT_DIFF_UNKNOWN : REASON_ISSUES_PROMPT_DIFF_NONEMPTY;
+      if (changedForPrompt === null && claim.config?.output_mode === "issues") {
         batcher.emit({
           kind: "status",
           agent: "worker",
           payload: {
-            text: diffUnknown
-              ? "prompt run could not compute its diff: stopping before publication; the proposal is not filed"
-              : "prompt run's final files differ from the configured default branch: stopping before publication; the proposal is not filed",
+            text: "prompt run could not compute its diff: stopping before publication; the proposal is not filed",
           },
         });
         await closeBatcher();
         const body = {
           status: "failed" as const,
           fail_origin: PROMPT_PUBLICATION_UNVERIFIED,
-          failure_reason: reason,
+          failure_reason: REASON_ISSUES_PROMPT_DIFF_UNKNOWN,
           ...(result.summary ? { report_md: redactText(result.summary) } : {}),
         };
-        let unverifiedOutcome: TerminalNonDelivery | TerminalUnconfirmed | undefined;
+        let diffUnknownOutcome: TerminalNonDelivery | TerminalUnconfirmed | undefined;
         try {
-          unverifiedOutcome = await journalTerminalReport(body);
+          diffUnknownOutcome = await journalTerminalReport(body);
         } catch (e) {
           if (isCheckedLifecycleControl(e)) throw e;
-          throw new TerminalReportError(reason, PROMPT_PUBLICATION_UNVERIFIED, e, body.report_md);
+          throw new TerminalReportError(REASON_ISSUES_PROMPT_DIFF_UNKNOWN, PROMPT_PUBLICATION_UNVERIFIED, e, body.report_md);
         }
-        if (unverifiedOutcome === undefined)
-          runLog.info("prompt run failed: empty diff not proven in issues mode, nothing published", {
+        if (diffUnknownOutcome === undefined)
+          runLog.info("prompt run failed: diff unknown in issues mode, nothing published", {
             run_id: runId,
-            diff: diffUnknown ? "unknown" : "not_empty",
             has_proposal: result.proposal !== undefined,
           });
         return;
