@@ -104,6 +104,7 @@ type HeldPublishResult struct {
 type heldReader interface {
 	GetHeldPublicationHold(context.Context, store.GetHeldPublicationHoldParams) (store.RecoveryCustodyHold, error)
 	GetHeldPublicationByRunGeneration(context.Context, store.GetHeldPublicationByRunGenerationParams) (store.RunHeldPublication, error)
+	proceededReader
 }
 
 // AcquireHeldPublishSlot reserves one shared held/terminal upload slot without waiting.
@@ -192,7 +193,8 @@ type heldAdmission struct {
 
 // heldAdmit is the unlocked pre-body admission: no forge call and no write. It checks, in
 // order, the run's owner and lane (plus current worker ownership for V1), the switch
-// and worker capability, exact custody scope, then any existing publication row.
+// and worker capability, exact custody scope, any existing publication row, then the
+// publicationExcluded refusal unless that row's create was already sent.
 func (s *Service) heldAdmit(ctx context.Context, wkr store.Worker, runID uuid.UUID, req HeldPublishRequest) (heldAdmission, error) {
 	var run store.Run
 	var err error
@@ -234,6 +236,16 @@ func (s *Service) heldAdmit(ctx context.Context, wkr store.Worker, runID uuid.UU
 		adm.pub = &pub
 	case !errors.Is(err, pgx.ErrNoRows):
 		return heldAdmission{}, fmt.Errorf("held publication row: %w", err)
+	}
+	// Issue #5338: a create already sent still reconciles.
+	if adm.pub == nil || !adm.pub.CreateInvokedAt.Valid {
+		excluded, err := publicationExcluded(ctx, rd, wkr, run)
+		if err != nil {
+			return heldAdmission{}, err
+		}
+		if excluded {
+			return heldAdmission{}, &HeldRefusal{Reason: HeldReasonExcludedOrigin}
+		}
 	}
 	return adm, nil
 }
@@ -541,6 +553,14 @@ func (s *Service) heldInvoke(ctx context.Context, wkr store.Worker, runID uuid.U
 		return pub, false, &HeldRefusal{Reason: HeldReasonIdentityChanged}
 	}
 	if !pub.CreateInvokedAt.Valid {
+		// Issue #5338: asked again under the run lock; a refusal rolls the new row back.
+		excluded, xerr := publicationExcluded(ctx, qt, wkr, run)
+		if xerr != nil {
+			return pub, false, xerr
+		}
+		if excluded {
+			return pub, false, &HeldRefusal{Reason: HeldReasonExcludedOrigin}
+		}
 		marked, merr := qt.MarkHeldCreateInvoked(ctx, pub.ID)
 		switch {
 		case merr == nil:

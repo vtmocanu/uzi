@@ -616,6 +616,10 @@ func (s *traceTerminalStore) GetRunClaimContext(context.Context, uuid.UUID) (sto
 	return s.claim, nil
 }
 
+func (s *traceTerminalStore) RunPlanProceeded(context.Context, uuid.UUID) (bool, error) {
+	return false, nil
+}
+
 func (s *traceTerminalStore) GetHeldPublicationHold(context.Context, store.GetHeldPublicationHoldParams) (store.RecoveryCustodyHold, error) {
 	return store.RecoveryCustodyHold{}, pgx.ErrNoRows
 }

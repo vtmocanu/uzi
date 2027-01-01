@@ -1126,6 +1126,16 @@ func (f *fakeStore) MarkRunFailedByID(_ context.Context, arg store.MarkRunFailed
 	f.markedFailed = &arg
 	return 1, nil
 }
+
+// No fakeStore run has proceeded past an exhausted plan check (issue #5338).
+func (f *fakeStore) RunPublicationFenced(context.Context, uuid.UUID) (bool, error) {
+	return false, nil
+}
+
+func (f *fakeStore) GetProceededPlanCrossCheckFindings(context.Context, uuid.UUID) ([]byte, error) {
+	return nil, pgx.ErrNoRows
+}
+
 func (f *fakeStore) RecordLiveCheckpointPublishAttempt(_ context.Context, p store.RecordLiveCheckpointPublishAttemptParams) (uuid.UUID, error) {
 	// Legacy public Publish fixtures omit the owned row ID; configured IDs
 	// still bind admission to that fixture's authorization snapshot.

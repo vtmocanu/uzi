@@ -70,6 +70,12 @@ func catalogSlugString(sched store.RunSchedule) string {
 // best-effort side effect on the terminal `completed` report and must not be able to
 // fail a worker's report on a technicality.
 func clampWireProposal(run store.Run, p *ProposalPayload) *ProposalPayload {
+	return clampWireProposalBounded(run, p, ProposalBodyMaxBytes)
+}
+
+// clampWireProposalBounded is clampWireProposal with the body cap given, for a caller that adds its
+// own text to the body.
+func clampWireProposalBounded(run store.Run, p *ProposalPayload, bodyMaxBytes int) *ProposalPayload {
 	if p == nil {
 		return nil
 	}
@@ -81,7 +87,7 @@ func clampWireProposal(run store.Run, p *ProposalPayload) *ProposalPayload {
 	if title == "" {
 		return nil
 	}
-	body := scrubThenBound(p.Body, ProposalBodyMaxBytes)
+	body := scrubThenBound(p.Body, bodyMaxBytes)
 	return &ProposalPayload{Title: title, Body: body}
 }
 

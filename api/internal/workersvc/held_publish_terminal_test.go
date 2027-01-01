@@ -30,6 +30,10 @@ func (s *terminalHeldStore) GetRunOwnedByWorker(_ context.Context, p store.GetRu
 	}
 	return s.run, nil
 }
+func (s *terminalHeldStore) RunPlanProceeded(context.Context, uuid.UUID) (bool, error) {
+	return false, nil
+}
+
 func (s *terminalHeldStore) GetHeldPublicationHold(context.Context, store.GetHeldPublicationHoldParams) (store.RecoveryCustodyHold, error) {
 	return s.hold, nil
 }

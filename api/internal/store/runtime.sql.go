@@ -1670,6 +1670,10 @@ WITH checker_template_pins AS MATERIALIZED (
       -- keeps its field order, and mirrored for the fleet-spread peer below.
       AND (NOT fn_planning_wall_fresh_claim(r.kind, r.planning_wall_generation, r.session_id, r.planning_wall_session_proof_id, r.planning_wall_session_proof_generation)
            OR 'planning_wall_fresh_v1' = ANY($29::text[]))
+      -- Issue #5338: the NON-BYPASSABLE proceeded-run claim clause. A run that proceeded past an exhausted plan
+      -- check is claimable only by a worker reporting 'issues_mode_proceed_v1': an older worker would not hold its
+      -- publication back on resume. Mirrored for the fleet-spread peer below.
+      AND ('issues_mode_proceed_v1' = ANY($29::text[]) OR NOT EXISTS (SELECT 1 FROM cross_checks px WHERE px.lead_run_id = r.id AND px.stage = 'plan' AND px.proceeded_at IS NOT NULL))
       -- A claim outside a transaction cannot set the publication-resume opt-in the trigger requires.
       AND (NOT $30::boolean OR NOT EXISTS (SELECT 1 FROM run_publication_resume pr WHERE pr.run_id = r.id AND pr.state = 'active'))
       AND (r.completion_contract_version IS NULL
@@ -2035,6 +2039,9 @@ WITH checker_template_pins AS MATERIALIZED (
                 -- could DEFER a marked run to an older idle peer that the clause above would refuse.
                 AND (NOT fn_planning_wall_fresh_claim(r.kind, r.planning_wall_generation, r.session_id, r.planning_wall_session_proof_id, r.planning_wall_session_proof_generation)
                      OR 'planning_wall_fresh_v1' = ANY(p.protocol_capabilities))
+                -- Issue #5338: MIRROR the proceeded-run claim clause for the peer, so a run is not deferred to one
+                -- the claimant clause would refuse.
+                AND ('issues_mode_proceed_v1' = ANY(p.protocol_capabilities) OR NOT EXISTS (SELECT 1 FROM cross_checks px WHERE px.lead_run_id = r.id AND px.stage = 'plan' AND px.proceeded_at IS NOT NULL))
                 AND (r.completion_contract_version IS NULL
                      OR 'completion_interlock_v1' = ANY(p.protocol_capabilities))
                 -- PRD #2865: the NON-BYPASSABLE CI-config-guard claim clause (standalone, outside
