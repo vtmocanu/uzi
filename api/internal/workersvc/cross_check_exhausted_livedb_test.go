@@ -328,8 +328,11 @@ func enrollExhaustedSemantic(t *testing.T, f exhaustedProceedFixture) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// History revisions start at 1, and the checker digest covers the revision.
+	// The server mints criterion IDs and history revisions from 1; the checker digest covers both.
 	candidate.Revision = 1
+	for i := range candidate.Criteria {
+		candidate.Criteria[i].ID = uuid.NewString()
+	}
 	identity := f.candidate
 	identity.CandidateIdentityVersion, identity.SemanticCandidate = semanticIdentityVersion, &candidate
 	digest, err := semanticCheckerDigest(identity, candidate)
