@@ -9,6 +9,7 @@ import {
   buildCodexCIFixPlanPrompt,
   buildEnvironmentFactsBlock,
   buildImplementPrompt,
+  renderPlanApprovalAdvice,
   delegatesLine,
   depsProvisionImplementNote,
   depsProvisionPlanNote,
@@ -50,6 +51,7 @@ import {
 import type { CIFixPlanPromptInput } from "../src/prompt.js";
 import type { EnvFacts } from "../src/env-probe.js";
 import { isSeededOwnerPlan, SEEDED_PLAN_RULES } from "../src/seeded-plan.js";
+import { checkedImplementationContext } from "../src/checked-plan.js";
 import { reportIncidentalIssueToolName } from "../src/findings-tools.js";
 import { assembleAgents } from "../src/agents.js";
 import type {
@@ -3337,6 +3339,36 @@ describe("prior owner history (issue #3149)", () => {
     assert.match(REVIEWED_RESUME_APPROVAL_GUIDANCE, /approved at the plan gate in an earlier session/);
     assert.match(REVIEWED_RESUME_APPROVAL_GUIDANCE, /do not request plan approval again/);
     assert.match(REVIEWED_RESUME_APPROVAL_GUIDANCE, /not evidence that any step the plan itself scheduled before the gate/);
+  });
+});
+
+describe("issues-mode wording: a plan is accepted for implementation, never approved (#5338)", () => {
+  const milestones = [{ id: "m1", title: "One" }];
+  const findings = { summary: "check the scope", items: [] };
+  const base = { branch: "b", subagentNames: ["coder"], first: true, iteration: 1, issuesMode: true, milestones };
+
+  it("every implement framing, the milestone note and the checker's advice drop the word", () => {
+    const texts = [
+      buildImplementPrompt(base),
+      buildImplementPrompt({ ...base, reviewedPlanResume: true, seeded: false, seededPlan: "THE-PLAN-BODY" }),
+      buildImplementPrompt({ ...base, gateApprovedWithoutSession: true, seededPlan: "THE-PLAN-BODY" }),
+      checkedImplementationContext("THE-PLAN-BODY", milestones, true),
+      renderPlanApprovalAdvice(findings, undefined, true),
+    ];
+    for (const text of texts) {
+      // Tag names and the reminder scoped to issue runs are not statements about this run's plan.
+      const prose = text.replace(/<\/?approved_[a-z_]+>/g, "")
+        .replaceAll("when the approved plan permits leaving the issue open", "");
+      assert.doesNotMatch(prose, /\bapproved\b/i);
+      assert.match(prose, /accepted/);
+    }
+  });
+
+  it("other runs keep their wording", () => {
+    assert.match(buildImplementPrompt({ ...base, issuesMode: false }), /Your plan was approved\./);
+    assert.match(milestoneStatusNote(milestones, undefined), /Your approved plan is broken into these milestones\./);
+    assert.match(checkedImplementationContext("p", []), /explicitly approved for implementation/);
+    assert.match(renderPlanApprovalAdvice(findings), /non-gating approval advice[\s\S]*The approved canonical plan/);
   });
 });
 

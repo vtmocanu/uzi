@@ -9724,6 +9724,25 @@ describe("issue #3178 gate-approved plan reaches a session-less first implement 
     assert.ok(!prompt.includes(GATE_APPROVED_FRESH_SESSION_GUIDANCE));
   });
 
+  for (const [name, overrides, framing] of [
+    ["a reviewed resume", { planApproved: true, reviewedPlanResume: true, seeded: false }, "was accepted for implementation in an earlier session"],
+    ["a gate verdict with no session", base(), "accepted for implementation at the plan gate for this run"],
+  ] as const) {
+    it(`#5338: an issues-mode run never says its plan was approved (${name})`, async () => {
+      const { queryFn, turns } = fakeTurns([[signalDone(), resultSuccess()]]);
+      const probe = makeCtx({ ...overrides, sessionId: null, approvedPlan: SENTINEL, issuesMode: true,
+        frozenMilestones: [{ id: "m1", title: "One" }] });
+      await exec(queryFn, probe.ctx);
+      const prompt = turns[0]!.promptText ?? "";
+      assert.ok(prompt.includes(framing), prompt);
+      assert.ok(!probe.emits.some((m) => String(m.payload["text"] ?? "").includes("already-approved")));
+      // Tag names and the reminder scoped to issue runs aside, no sentence calls the plan approved.
+      const prose = prompt.replace(/<\/?approved_[a-z_]+>/g, "")
+        .replaceAll("when the approved plan permits leaving the issue open", "");
+      assert.doesNotMatch(prose, /\bapproved\b/i);
+    });
+  }
+
   it("guard: the M4 reviewed-resume first prompt keeps its own guidance and not the new one", async () => {
     const { queryFn, turns } = fakeTurns([[signalDone(), resultSuccess()]]);
     const probe = makeCtx({ planApproved: true, reviewedPlanResume: true, seeded: false, sessionId: null, approvedPlan: SENTINEL });

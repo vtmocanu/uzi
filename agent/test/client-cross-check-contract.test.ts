@@ -145,6 +145,23 @@ it("submit and status validate stored variants before exposing approve", async (
   }
 });
 
+it("only the boolean true decodes as permission to proceed on an exhausted check (#5338)", async (t) => {
+  // An api that never sends the field is an older one; every shape but `true` reads the same.
+  for (const [sent, decoded] of [[true, true], [false, undefined], [undefined, undefined], ["true", undefined],
+    [1, undefined], [null, undefined], [{}, undefined]] as const) {
+    for (const call of [
+      (c: WorkerClient) => c.submitPlanCrossCheck("run", 3, candidate),
+      (c: WorkerClient) => c.planCrossCheckStatus("run", 3),
+    ]) {
+      t.mock.method(globalThis, "fetch", async () => Response.json({ ...wire(),
+        ...(sent === undefined ? {} : { proceed_on_exhausted: sent }) }));
+      const response = await call(client());
+      assert.ok(response.result === "candidate");
+      assert.equal(response.proceed_on_exhausted, decoded, `sent ${JSON.stringify(sent)}`);
+    }
+  }
+});
+
 it("strict checked state rejects skew once with its exact generation and presentation identity", async (t) => {
   const c = client();
   c.protocolFeatures = ["gate_revision_v1", "claim_generation_fence"];

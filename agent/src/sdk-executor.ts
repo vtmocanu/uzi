@@ -30,7 +30,7 @@ import { ClaudeCommandLane, GuardedCommandUnconfirmedError, GUARDED_LANE_JOIN_MS
 import { buildGuardedCommandServer } from "./claude-command/server.js";
 import { GUARDED_COMMAND_SERVER, GUARDED_COMMAND_TOOL, shapeGuardedGrants, type UnavailableRole } from "./claude-command/grants.js";
 import type { CapturedMemoryContext } from "./codex/broker.js";
-import { checkedImplementationContext, nextAutomaticRound, validateCheckedPlanBundle } from "./checked-plan.js";
+import { checkedImplementationContext, nextAutomaticRound, PLAN_CHECK_UNMENTIONED_NOTE, validateCheckedPlanBundle } from "./checked-plan.js";
 import { recordRoot, type RecordedRoot, type StartTimeReader } from "./worker-spawn-mark.js";
 import { scopeCapAtBoundary, scopeCapAtDone, scopeSteerAckPayload } from "./scope-cap.js";
 import fs from "node:fs/promises";
@@ -341,9 +341,10 @@ const CLI_SIGNAL_DEATH_MAX_RETRIES = 2;
 /** Issue #4201: the lineage-break reason when a resume is refused after an applied in-place switch. */
 const CREDENTIAL_SWITCH_RESUME_REFUSED = "credential_switch_resume_refused";
 /** Issue #4201: prepended to the prompt of the one fresh-session restart, which has lost the session's history. */
-const RESUME_REFUSED_PROMPT_NOTE =
+const resumeRefusedPromptNote = (issuesMode?: boolean): string =>
   "Note: your earlier session could not be resumed after a credential switch, so this is a fresh session " +
-  "in the same working directory. Your work so far is in the tree and the branch; the approved plan is " +
+  "in the same working directory. Your work so far is in the tree and the branch; " +
+  `the ${issuesMode ? "plan accepted for implementation" : "approved plan"} is ` +
   "restated below, so check the current state of the tree against it before continuing.\n\n";
 /** Issue #5065: the planning-phase variant; a plan turn has no plan to re-read yet. */
 const RESUME_REFUSED_PLAN_PROMPT_NOTE =
@@ -1092,6 +1093,8 @@ interface DriveState {
   /** A human approved a presented canonical bundle; checker approval remains false. */
   humanCanonicalPlan?: boolean;
   checkedFindings?: PlanCrossCheckFindings | null;
+  /** The plan being implemented was not approved: the checker's last round still asked for changes. */
+  proceededPlan?: boolean;
   /** Once owner scope changes, the repeated approved contract stays suppressed through restarts. */
   approvedContractSuperseded?: boolean;
   /** Issue #3178: the plan gate approved (non-cross_check) while NO session exists to carry the
@@ -2823,7 +2826,7 @@ export class SdkExecutor implements Executor {
           payload: {
             text: ctx.seeded
               ? "implementing a user-supplied plan (seeded) — skipping the planning turn and the approval gate"
-              : "resuming an already-approved plan — skipping the planning turn and the approval gate",
+              : `resuming an already-${ctx.issuesMode ? "accepted" : "approved"} plan — skipping the planning turn and the approval gate`,
           },
         });
         approvedPlan = ctx.approvedPlan!;
@@ -3108,7 +3111,9 @@ export class SdkExecutor implements Executor {
               agent: "worker",
               payload: {
                 text: verdict.kind === "approve"
-                  ? "the re-presented plan was approved — implementing it"
+                  ? verdict.approval === "cross_check_exhausted"
+                    ? "the re-presented plan proceeded without approval — implementing it"
+                    : "the re-presented plan was approved — implementing it"
                   : verdict.reason === PLAN_APPROVAL_TIMEOUT_REASON
                     ? "the re-presented plan timed out waiting for approval — failing the run"
                     : "the re-presented plan was rejected — failing the run",
@@ -3278,20 +3283,22 @@ export class SdkExecutor implements Executor {
           throw new TrustedExecutionRefusal(
             `unexpected plan verdict: ${(verdict as { kind: string }).kind}`,
           );
-        if (verdict.approval === "cross_check" || verdict.canonical !== undefined) {
+        const checkedVerdict = verdict.approval === "cross_check" || verdict.approval === "cross_check_exhausted";
+        if (checkedVerdict || verdict.canonical !== undefined) {
           // Validate the entire bundle before adopting either value (checked-plan.ts).
           const canonical = validateCheckedPlanBundle(verdict.canonical, ctx.claimGeneration);
           approvedPlan = canonical.plan;
           candidateMilestones = canonical.milestones;
-          drive.humanCanonicalPlan = verdict.approval !== "cross_check";
-          if (verdict.approval === "cross_check") {
+          drive.humanCanonicalPlan = !checkedVerdict;
+          if (checkedVerdict) {
             drive.checkedPlan = true;
-            drive.checkedFindings = verdict.findings;
+            drive.checkedFindings = verdict.approval === "cross_check" ? verdict.findings : undefined;
+            drive.proceededPlan = verdict.approval === "cross_check_exhausted";
           }
         }
         // Issue #3178: keyed on the post-gate resumeId (a revise turn may have produced a
         // session), never ctx.sessionId. Cross-check approvals carry the canonical contract.
-        drive.gateApprovedWithoutSession = verdict.approval !== "cross_check" && resumeId === undefined;
+        drive.gateApprovedWithoutSession = !checkedVerdict && resumeId === undefined;
         // Issue #5065: this execution adopted a gate verdict, so a session-less rebuild may restate the plan.
         state.gateAdopted = true;
         approvedSelection = gateVerdictSelection(verdict.selection, ctx.approvedSelection, ctx.requestedAgentSource);
@@ -3523,7 +3530,9 @@ export class SdkExecutor implements Executor {
       const repeatingContract = drive.checkedPlan || drive.humanCanonicalPlan || ctx.repeatApprovedPlan === true;
       if (repeatingContract && hasClaimedOwnerCompletionScope(ctx)) drive.approvedContractSuperseded = true;
       const checkedContext = repeatingContract
-        ? checkedImplementationContext(approvedPlan, frozenMilestones ?? null) + renderPlanApprovalAdvice(drive.checkedFindings) : "";
+        ? checkedImplementationContext(approvedPlan, frozenMilestones ?? null, ctx.issuesMode) +
+          renderPlanApprovalAdvice(drive.checkedFindings, undefined, ctx.issuesMode) +
+          (drive.proceededPlan ? PLAN_CHECK_UNMENTIONED_NOTE : "") : "";
       const seededPlanBody = embedSeededPlan({
         preApproved,
         seeded: ctx.seeded === true,
@@ -4085,6 +4094,7 @@ export class SdkExecutor implements Executor {
             // NOT treated as first. Non-interactive runs never park → identical to before.
             first: firstImplementTurn,
             reviewedPlanResume: ctx.reviewedPlanResume === true && !ctx.sessionId,
+            issuesMode: ctx.issuesMode,
             // Issue #3178: gate-approved plan on a session-less first implement turn.
             gateApprovedWithoutSession: drive.gateApprovedWithoutSession === true,
             priorDecisionsMemo,
@@ -6507,7 +6517,7 @@ export class SdkExecutor implements Executor {
             // The refused attempt may have consumed beforeDispatch's once-only suffix (the interrupted-calls
             // note, issue #3179): the restart re-sends exactly what that dispatch appended.
             replayAfterEventFree = hookConsulted;
-            prompt = (phase === "plan" ? RESUME_REFUSED_PLAN_PROMPT_NOTE : RESUME_REFUSED_PROMPT_NOTE) + rebuilt;
+            prompt = (phase === "plan" ? RESUME_REFUSED_PLAN_PROMPT_NOTE : resumeRefusedPromptNote(ctx.issuesMode)) + rebuilt;
             this.emitCredentialResumeRefused(ctx, state, ctx.credential?.().ordinal ?? 0);
             continue;
           }

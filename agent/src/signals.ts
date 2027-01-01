@@ -639,7 +639,7 @@ export function buildSignalMcpServer(
         ? [
             tool(
               REPORT_PROGRESS_TOOL,
-              "Report which milestones from your approved plan are complete or in progress, so the run's progress is visible. " +
+              "Report which milestones from your plan are complete or in progress, so the run's progress is visible. " +
                 "Call this whenever a milestone COMPLETES or a new one STARTS. Pass milestone ids exactly as you gave them in your plan: " +
                 "`completed` is every id finished so far (it is fine to repeat ids you already reported — the server unions them), and " +
                 "`in_progress` is the ids you are actively working on right now. This does NOT end your turn — keep working after calling it. " +
