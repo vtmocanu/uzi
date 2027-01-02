@@ -268,7 +268,9 @@ recovery stays private.
 A public proposal requires a proven empty diff and readable checker findings
 with no error items. It carries a fixed notice about the exhausted check.
 If there are error items or the findings cannot be read, the proposal stays
-in the private run report. Raw checker findings stay private in both cases.
+in the private run report. The API does not attach raw findings to the public
+issue. An author may still repeat feedback from an earlier revision round
+in the proposal text.
 A non-empty or unverifiable diff stops the run before publication. See
 [proposal output](./scheduling.md#proposal-output-mr-or-issues) and
 [rollback](../deploy/README.md#rolling-back-issues-mode-continuation).
