@@ -1662,7 +1662,8 @@ describe("AdminSharedProviders — recipients (PRD #4540 M2)", () => {
     const directory = deferred<{ users: User[] }>();
     mockApi.listUsers.mockReturnValueOnce(directory.promise);
     await renderPage([operator(), codexOperator()]);
-    expect(mockApi.listUsers).toHaveBeenCalledTimes(1);
+    // An effect starts the load, and the list can be on screen before that effect has run.
+    await waitFor(() => expect(mockApi.listUsers).toHaveBeenCalledTimes(1));
 
     fireEvent.click(screen.getByRole("button", { name: "Edit org-gateway" }));
     const form = within(screen.getByRole("form", { name: "Edit org-gateway" }));
