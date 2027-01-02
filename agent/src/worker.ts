@@ -1032,6 +1032,12 @@ export class Worker {
           // Advertised UNCONDITIONALLY: the api refuses a claim carrying that field to a worker that
           // does not advertise this capability.
           "planning_wall_fresh_v1",
+          // Issue #5338: this image implements an issues-mode plan whose automatic revisions ran out when
+          // the api's status response permits it (`proceed_on_exhausted`), and stops such a run before
+          // any push when its final diff is not proven empty. Advertised UNCONDITIONALLY: the api never
+          // sends the permission to a worker without it, and lets no such worker claim a run that
+          // already proceeded, because it would push that run's branch.
+          "issues_mode_proceed_v1",
           "park_run_v1",
           "input_receipts_v1",
           // Issue #1800: this image reports when an owner follow-up was really put into an
