@@ -348,7 +348,7 @@ canonical authority apply independently.
 No additional gate, re-plan or revision round is required. There is no new
 wire/API/schema field, capability or persistence. Advice is worker-local and
 lost on reclaim; the dormant semantic human-gate path drops it when it drops
-`checkedApproval`. Mixed workers retain that boundary: old leads discard
+`checkedPlan`. Mixed workers retain that boundary: old leads discard
 approving findings, old checkers supply no new coverage account, and new leads
 render received findings. These are instruction and delivery contracts, not
 behavioral convergence guarantees. Code-stage revision prompt bytes stay

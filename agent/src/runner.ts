@@ -13061,7 +13061,7 @@ export class RunRunner {
       // #5338: an issues-mode run proves an empty diff on its OWN final commit (the shared
       // tracking ref may have been replaced since fetch-back) against the configured default
       // branch only, with no fallback ref. Every other prompt run keeps the tracking-ref diff.
-      const issuesMode = claim.config?.output_mode === "issues";
+      const issuesMode = isIssuesModeClaim(claim);
       const changedForPrompt = issuesMode
         ? await this.git.changedFilesFromConfiguredDefault(
           barePath, claim.repo.default_branch?.trim(), publicationOriginalHead)
