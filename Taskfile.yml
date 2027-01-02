@@ -3278,8 +3278,8 @@ tasks:
       # large file for wall time, not for the cap.
       #
       # PRD #1809 M2: the suite runs under a fresh, empty TMPDIR and the guard fails
-      # it when anything but the two tool caches (tsx's `tsx-<uid>`, npm's
-      # `node-compile-cache`) is left behind, so
+      # it when anything but the tool caches (tsx's `tsx-<uid>` and `tsx-cache-<uid>`,
+      # npm's `node-compile-cache`) is left behind, so
       # a test that forgets its mkdtemp cleanup goes red here instead of filling a
       # worker's scratch volume. The guard preserves npm test's own failure status
       # and always removes the scratch dir. It wraps `npm test`, never a bare node
