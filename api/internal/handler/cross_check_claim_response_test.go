@@ -129,6 +129,23 @@ func TestCrossCheckStatusLegacyAndErrorRemainUnmarked(t *testing.T) {
 	}
 }
 
+// Issue #5338: the proceed answer is on the wire only when the server granted it. An absent field is
+// what an older api sends, and a worker then keeps the human gate.
+func TestCrossCheckStatusProceedOnExhaustedField(t *testing.T) {
+	for _, granted := range []bool{true, false} {
+		rec := httptest.NewRecorder()
+		writeCrossCheckStatus(rec, workersvc.PlanCrossCheckStatusResult{ProceedOnExhausted: granted}, nil)
+		var body map[string]json.RawMessage
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusOK {
+			t.Fatalf("status=%d err=%v", rec.Code, err)
+		}
+		value, present := body["proceed_on_exhausted"]
+		if present != granted || (granted && string(value) != "true") {
+			t.Fatalf("granted=%v: field present=%v value=%s", granted, present, value)
+		}
+	}
+}
+
 func TestCheckerClaimResponseOwnerSteeringHeader(t *testing.T) {
 	snapshot := `{"version":1}`
 	sum := sha256.Sum256([]byte(snapshot))

@@ -24922,6 +24922,46 @@ export class GitCache {
   }
 
   /**
+   * #5338: the diff proof of an issues-mode prompt run, which may publish nothing: the files `head`
+   * (the run's own final commit) changed since the merge base with the repository's CONFIGURED
+   * default branch. Unlike {@link changedFiles} it never calls `defaultBranchRef`: a fallback
+   * (origin/HEAD, origin/main, origin/master, a local head, the bare HEAD) may point at the run's
+   * own commit and read as an empty diff. Only the exact, non-symbolic
+   * `refs/remotes/origin/<defaultBranch>` naming a commit counts. It is listed with `for-each-ref`
+   * and compared by full name, because `rev-parse` resolves a missing ref to a tag of the same name.
+   * The diff requires one unambiguous merge base with that commit. Returns null (NEVER []) when
+   * any of this cannot be proven or read, so the caller stops; `[]` means the diff is proven empty.
+   */
+  async changedFilesFromConfiguredDefault(
+    barePath: string,
+    defaultBranch: string | undefined,
+    head: string | null,
+  ): Promise<string[] | null> {
+    try {
+      if (head === null || !SHA40_RE.test(head)) return null;
+      if (defaultBranch === undefined || defaultBranch === "HEAD" ||
+          !(await this.isRemoteBranchName(barePath, defaultBranch))) return null;
+      const ref = `refs/remotes/origin/${defaultBranch}`;
+      // The pattern also lists children (`<ref>/x`), so keep the exact name only.
+      const listing = await this.runGitWithEnv(barePath,
+        ["for-each-ref", "--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)", ref], NO_REPLACE_ENV);
+      const row = listing.split("\n").map((line) => line.split("\0")).find(([name]) => name === ref);
+      if (row === undefined) return null;
+      const [, base, type, symref] = row;
+      if (base === undefined || !SHA40_RE.test(base) || type !== "commit" || symref !== "") return null;
+      const mergeBase = (await this.runGitWithEnv(barePath, ["merge-base", "--all", base, head], NO_REPLACE_ENV)).trim();
+      // A three-dot diff picks one of several merge bases and succeeds with only a warning.
+      if (!SHA40_RE.test(mergeBase)) return null;
+      const out = await this.runGitWithEnv(barePath,
+        ["diff", "--name-only", "-z", "--ignore-submodules=none", mergeBase, head], NO_REPLACE_ENV);
+      return out.split("\0").filter(Boolean);
+    } catch (err) {
+      if (err instanceof RunResidueBlockedError || isAbortLike(err) || this.boundaryAbortError(err)) throw err;
+      return null;
+    }
+  }
+
+  /**
    * The commit messages a push of `tip` would publish: every commit reachable from `tip` and not
    * from the worker's default ref (the same base as changedFiles), merge commits included. `tip`
    * must be a 40-hex object id. An empty range is a legitimate `[]`. Returns null (NEVER []) on

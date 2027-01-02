@@ -116,7 +116,7 @@ import { type CodexOperationController, type CodexOperationWaitPolicy } from "./
 import { CodexOperationAdmissionError } from "./client.js";
 import { transientOwnershipReadCause } from "./ownership-read-transient.js";
 import { OwnerRevisionAdmissionTimeout, PLAN_REVISION_RETRY_FEATURE, PlanRevisionRecovery, PlanRevisionRecoveryStoppedError, type PlanRevisionRetryPolicy } from "./plan-revision-retry.js";
-import { checkPlan, type CheckedHumanGate, type CheckedPlanDecision, type PlanCrossCheckTiming } from "./plan-cross-check-gate.js";
+import { checkPlan, type CheckedHumanGate, type CheckedPlanDecision, type PlanCrossCheckTiming, type StoredCheckedPlan } from "./plan-cross-check-gate.js";
 import { gatedPlanPresentation } from "./checked-plan.js";
 import { captureSemanticSources, parseSemanticEnrollment } from "./semantic-plan.js";
 import { SemanticPlanningGate } from "./semantic-planning-gate.js";
@@ -1312,11 +1312,15 @@ function isCheckedLifecycleControl(error: unknown): boolean {
 }
 
 /** Worker-reported fail_origin for an issues-mode prompt run stopped before publication because its
- *  diff could not be computed. */
+ *  empty diff against the configured default branch was not proven: the diff could not be computed,
+ *  or it is not empty. */
 export const PROMPT_PUBLICATION_UNVERIFIED = "prompt_publication_unverified";
-/** Fixed, proposal-free failure_reason for that stop. */
+/** Fixed, proposal-free failure_reason for that stop when the diff could not be computed. */
 export const REASON_ISSUES_PROMPT_DIFF_UNKNOWN =
   "Proposal not filed: the worker could not compute this prompt run's diff, so it stopped before pushing a branch or opening a merge request.";
+/** Fixed, proposal-free failure_reason for that stop when the diff is not empty (#5338). */
+export const REASON_ISSUES_PROMPT_DIFF_NONEMPTY =
+  "Proposal not filed: this prompt run's final files differ from the repository's configured default branch, so it stopped before pushing a branch or opening a merge request.";
 
 /** PRD #974 follow-up (#1077): a terminal push_secret_blocked report whose reportState
  *  exhausted its bounded retries and threw. Carrying the typed origin + safe reason through
@@ -13052,40 +13056,52 @@ export class RunRunner {
     // guard — rather than failing. ADR-0279 §2 forbids broadening the issue-kind gate
     // onto other kinds precisely because they have their own terminal paths; this IS that
     // separate terminal for `prompt`. A prompt run that DID commit falls through to the
-    // normal push/MR path unchanged.
+    // normal push/MR path unchanged, unless it is in issues mode (below), which never publishes.
     if (claim.kind === "prompt") {
-      const changedForPrompt = await this.git.changedFiles(barePath, trackingRef);
-      // Issues-mode prompt run whose diff could not be computed: the fail-open push/MR below would
+      // #5338: an issues-mode run proves an empty diff on its OWN final commit (the shared
+      // tracking ref may have been replaced since fetch-back) against the configured default
+      // branch only, with no fallback ref. Every other prompt run keeps the tracking-ref diff.
+      const issuesMode = isIssuesModeClaim(claim);
+      const changedForPrompt = issuesMode
+        ? await this.git.changedFilesFromConfiguredDefault(
+          barePath, claim.repo.default_branch?.trim(), publicationOriginalHead)
+        : await this.git.changedFiles(barePath, trackingRef);
+      // Issues-mode prompt run whose diff is unknown or not empty: the push/MR below would
       // publish a branch the issues-mode contract forbids, so stop BEFORE any push or MR. The
       // terminal is a typed failure carrying the redacted summary as report_md. The message fence
       // (messages_through_seq) rides only on the journaled and reserve-exhausted paths; a
       // no-outbox send stores the origin and reason but not the summary. closeBatcher() first so
       // nothing is sent after the fenced seq.
-      if (changedForPrompt === null && claim.config?.output_mode === "issues") {
+      if (issuesMode && (changedForPrompt === null || changedForPrompt.length > 0)) {
+        const diffUnknown = changedForPrompt === null;
+        const reason = diffUnknown ? REASON_ISSUES_PROMPT_DIFF_UNKNOWN : REASON_ISSUES_PROMPT_DIFF_NONEMPTY;
         batcher.emit({
           kind: "status",
           agent: "worker",
           payload: {
-            text: "prompt run could not compute its diff: stopping before publication; the proposal is not filed",
+            text: diffUnknown
+              ? "prompt run could not compute its diff: stopping before publication; the proposal is not filed"
+              : "prompt run's final files differ from the configured default branch: stopping before publication; the proposal is not filed",
           },
         });
         await closeBatcher();
         const body = {
           status: "failed" as const,
           fail_origin: PROMPT_PUBLICATION_UNVERIFIED,
-          failure_reason: REASON_ISSUES_PROMPT_DIFF_UNKNOWN,
+          failure_reason: reason,
           ...(result.summary ? { report_md: redactText(result.summary) } : {}),
         };
-        let diffUnknownOutcome: TerminalNonDelivery | TerminalUnconfirmed | undefined;
+        let unverifiedOutcome: TerminalNonDelivery | TerminalUnconfirmed | undefined;
         try {
-          diffUnknownOutcome = await journalTerminalReport(body);
+          unverifiedOutcome = await journalTerminalReport(body);
         } catch (e) {
           if (isCheckedLifecycleControl(e)) throw e;
-          throw new TerminalReportError(REASON_ISSUES_PROMPT_DIFF_UNKNOWN, PROMPT_PUBLICATION_UNVERIFIED, e, body.report_md);
+          throw new TerminalReportError(reason, PROMPT_PUBLICATION_UNVERIFIED, e, body.report_md);
         }
-        if (diffUnknownOutcome === undefined)
-          runLog.info("prompt run failed: diff unknown in issues mode, nothing published", {
+        if (unverifiedOutcome === undefined)
+          runLog.info("prompt run failed: empty diff not proven in issues mode, nothing published", {
             run_id: runId,
+            diff: diffUnknown ? "unknown" : "not_empty",
             has_proposal: result.proposal !== undefined,
           });
         return;
@@ -19167,6 +19183,7 @@ export class RunRunner {
       // emits the "plan supplied externally" feed line off this.
       seeded,
       approvedPlan: claim.plan_md ?? undefined,
+      ...(isIssuesModeClaim(claim) ? { issuesMode: true } : {}),
       // The session may still contain a pre-normalization draft. Enrollment scopes
       // replay of the persisted approved contract; it does not establish a checker pass.
       ...(!seeded && (claim.plan_cross_check_required === true || claim.plan_cross_check_gated === true)
@@ -19972,7 +19989,9 @@ export class RunRunner {
         // the human gate. This is a capability check, NOT a mapping of 409 refusals.
         const codexLeadUnsupported = isCodexBoundClaim(claim) && claim.plan_cross_check_codex_lead !== true;
         let crossCheckReason: string | undefined;
-        let checkedApproval: Extract<Awaited<ReturnType<typeof checkPlan>>, { kind: "approve" }>["response"] | undefined;
+        // The checked plan this gate stores: the checker approved it, or (issues mode) the server
+        // permits implementing it after the last revision round.
+        let checkedPlan: StoredCheckedPlan | undefined;
         let checkedFields: PlanCrossCheckStateRequest | undefined;
         let gatedPass: Extract<Awaited<ReturnType<typeof checkPlan>>, { kind: "gated_pass" }> | undefined;
         let releaseStateBarrier: (() => void) | undefined;
@@ -19998,12 +20017,27 @@ export class RunRunner {
         // exit and when a switch surfaces after the approve but before gatePlan retains the canonical
         // storage (the semantic review, gatePlan's early awaits): the re-run would otherwise lose the
         // approval. Once storage is retained, continueCheckedStorage owns the resume instead.
+        // An exhausted plan is never stashed: its reservation is live until the storage ACK, so a
+        // switch waits for that ACK instead of leaving this gate.
         const stashApproval = (): void => {
-          if (!checkedApproval || continueCheckedStorage) return;
+          if (checkedPlan?.outcome !== "approved" || continueCheckedStorage) return;
           pendingCheckedApproval = { claimGeneration: flight.claimGeneration, planMd,
-            round: checkedApproval.round, candidate_digest: checkedApproval.candidate_digest,
-            milestones: JSON.stringify(milestones ?? []), response: checkedApproval,
+            round: checkedPlan.response.round, candidate_digest: checkedPlan.response.candidate_digest,
+            milestones: JSON.stringify(milestones ?? []), response: checkedPlan.response,
             releaseStateBarrier, failStateBarrier };
+        };
+        // Runs after the applied storage ACK. An approved plan's reservation was released at the
+        // checker's decision; an exhausted one is released here, before anything waiting on the
+        // barrier may report, and only then is a waiting credential switch serviced.
+        const settleCheckedStorage = (): void => {
+          const exhausted = checkedPlan?.outcome === "exhausted" ? checkedPlan : undefined;
+          if (exhausted && !(exhausted.storageAck && exhausted.reservation.releaseAppliedStorage(exhausted.storageAck))) {
+            closeHoldNoService();
+            throw new Error("plan cross-check: exhausted plan settlement receipts unavailable");
+          }
+          releaseStateBarrier?.();
+          continueCheckedStorage = undefined;
+          if (exhausted) serviceHold();
         };
         // The give-up re-run consumes (or the mismatch clears) the stashed approve at entry.
         const adopted = pendingCheckedApproval;
@@ -20021,7 +20055,7 @@ export class RunRunner {
             adopted.failStateBarrier?.(mismatch);
             return checkedFailure(mismatch);
           }
-          checkedApproval = adopted.response;
+          checkedPlan = { outcome: "approved", response: adopted.response };
           releaseStateBarrier = adopted.releaseStateBarrier;
           failStateBarrier = adopted.failStateBarrier;
         } else if (eligible && !crossCheckSelected && !checkedHuman) {
@@ -20090,17 +20124,18 @@ export class RunRunner {
                     required_tools: toolchainDetection?.required_tools ?? [],
                     size_class: toolchainDetection?.size_class ?? "s", base_commit: runnerClone.baseCommit,
                     planning_diff: captured.diff }, batcher, signal: steering.lifecycleSignal(), timing: this.planCrossCheckTiming,
-                  round: crossCheckRound, allowAutomaticRevision: true as const };
+                  round: crossCheckRound, allowAutomaticRevision: true as const,
+                  issuesMode: isIssuesModeClaim(claim) };
                 // Literal-mode calls select the typed overloads: the gated result excludes
                 // "approve" at compile time (the runtime throw below stays as a backstop).
                 hold = steering.holdCredentialSwitch();
-                const gatedDecision: Exclude<CheckedPlanDecision, { kind: "approve" }> | undefined =
+                const gatedDecision: Exclude<CheckedPlanDecision, { kind: "approve" | "proceed_exhausted" }> | undefined =
                   gatedEligible ? await checkPlan({ ...checkOptions, mode: "gated" }) : undefined;
                 const decision = gatedDecision ?? await checkPlan({ ...checkOptions, mode: "required" });
                 if (decision.kind === "approve") {
                   // Gated mode never mints an approval: checkPlan returns gated_pass instead.
                   if (gatedEligible) throw new Error("plan cross-check: unexpected approval in gated mode");
-                  checkedApproval = decision.response;
+                  checkedPlan = { outcome: "approved", response: decision.response };
                   // The reservation is released: if a switch is in play, stash this decision before
                   // anything else can fail or emit, then service the hold. The throw below is the
                   // CredentialSwitchSignal control exit; the give-up re-run adopts the stash. All
@@ -20110,6 +20145,11 @@ export class RunRunner {
                     stashApproval();
                   }
                   serviceHold();
+                  steering.lifecycleSignal().throwIfAborted();
+                } else if (decision.kind === "proceed_exhausted") {
+                  // Not an approval. The reservation stays held until the storage ACK, so nothing
+                  // is stashed and the switch hold stays open.
+                  checkedPlan = { outcome: "exhausted", response: decision.response, reservation: decision.reservation };
                   steering.lifecycleSignal().throwIfAborted();
                 } else if (decision.kind === "gated_pass") {
                   // The checker approved, and a human still approves: present the ordinary gate
@@ -20207,7 +20247,7 @@ export class RunRunner {
           batcher.emit({ kind: "status", agent: "worker", payload: { event: "semantic_plan_coverage", ...coverage,
             server_outcome: outcome } });
           const maintainers = semanticCompiled.candidate.criteria.filter(c => c.kind === "maintainer").length;
-          const checkerMissing = claim.plan_cross_check_required === true && checkedApproval === undefined;
+          const checkerMissing = claim.plan_cross_check_required === true && checkedPlan === undefined;
           if (outcome !== "complete" || maintainers > 0 || checkerMissing) semanticHumanGate = true;
           if (!semanticParkOffered) {
             semanticParkOffered = true;
@@ -20215,15 +20255,16 @@ export class RunRunner {
             // by the checker alone supplies none (the existing cross-check reason applies).
             if (claim.auto_approve === true) semanticPark = expectedSemanticPark(outcome, maintainers);
           }
-          if (semanticHumanGate && checkedApproval) {
+          // An exhausted plan never gets here: checkPlan withholds it from a semantic candidate.
+          if (semanticHumanGate && checkedPlan) {
             // The checker verdict stays historical evidence only: it grants no approval here, and
             // the state barrier it held must not outlive the decision to take the human gate.
-            checkedApproval = undefined;
+            checkedPlan = undefined;
             releaseStateBarrier?.();
           }
         }
         const effectiveAutoApprove = (claim.auto_approve ?? false) && !forceGate && !semanticHumanGate && !ownerHistoryIncomplete &&
-          (!checkedHuman || checkedApproval !== undefined);
+          (!checkedHuman || checkedPlan !== undefined);
         // Issue #1604 (D3): a resumed claim with an unapproved persisted plan reports no
         // awaiting_approval before the inputs sent before the release are read (the replayed
         // backlog drained), whatever the executor. A gate shown first would bump the epoch, and a
@@ -20257,7 +20298,7 @@ export class RunRunner {
           presentedMilestones,
           batcher,
           steering,
-          semanticCompiled ? reportSemanticState : checkedHuman || checkedApproval ? reportCheckedState : reportState,
+          semanticCompiled ? reportSemanticState : checkedHuman || checkedPlan ? reportCheckedState : reportState,
           runLog,
           (text) => flight.redactText(text),
           effectiveAutoApprove,
@@ -20275,17 +20316,16 @@ export class RunRunner {
           settles,
           checkedHuman,
           checkedFields,
-          checkedApproval,
+          checkedPlan,
           checkedHuman ? () => steering.lifecycleSignal() : undefined,
-          checkedApproval ? (resume) => {
+          checkedPlan ? (resume) => {
             // Keep the canonical operation and its original barrier across a switch give-up.
             continueCheckedStorage = async () => {
               try {
-                const approved = await resume();
-                releaseStateBarrier?.();
-                continueCheckedStorage = undefined;
+                const stored = await resume();
+                settleCheckedStorage();
                 flight.ciFixHumanApproved = false;
-                return approved;
+                return stored;
               } catch (error) {
                 if (!(error instanceof CredentialSwitchSignal)) {
                   continueCheckedStorage = undefined;
@@ -20309,7 +20349,7 @@ export class RunRunner {
           releaseSwitchDefer,
           // Issue #4806: an ordinary human gate (no associated checked gate) keeps its published wait so an applied
           // in-place switch re-joins it.
-          !checkedHuman && !checkedApproval ? { set: (wait) => {
+          !checkedHuman && !checkedPlan ? { set: (wait) => {
             const gate = Symbol("ordinary-gate");
             flight.ordinaryGateWait = { gate, wait };
             return gate;
@@ -20328,7 +20368,7 @@ export class RunRunner {
             boundMs: this.planExpiryBoundMs,
           },
         ).catch((error) => {
-          if (checkedHuman || checkedApproval) {
+          if (checkedHuman || checkedPlan) {
             if (error instanceof CredentialSwitchSignal) {
               stashApproval();
             } else failStateBarrier?.(error);
@@ -20336,9 +20376,12 @@ export class RunRunner {
           }
           throw error;
         });
-        if (checkedApproval) {
-          releaseStateBarrier?.();
-          continueCheckedStorage = undefined;
+        if (checkedPlan) {
+          try { settleCheckedStorage(); }
+          catch (error) {
+            failStateBarrier?.(error);
+            return checkedFailure(error);
+          }
         }
         // Human-in-the-loop iff the plan reached an approve verdict via the PARK path
         // (not the auto short-circuit). Read by the pre-push guard below.
@@ -36639,7 +36682,7 @@ export class RunRunner {
     settles?: number,
     associated?: CheckedHumanGate,
     checkedFields?: PlanCrossCheckStateRequest,
-    checkedApproval?: Extract<Awaited<ReturnType<typeof checkPlan>>, { kind: "approve" }>["response"],
+    checkedPlan?: StoredCheckedPlan,
     ownerSignal?: () => AbortSignal,
     retainCheckedStorage?: (resume: () => Promise<PlanVerdict>) => void,
     prepareCheckpoint?: (candidate: Milestone[] | undefined) => Promise<StateRequest["gate_checkpoint_witness"]>,
@@ -36729,11 +36772,13 @@ export class RunRunner {
       // guard reads; without it a resumed autopilot run re-plans instead of
       // implementing (the RC1 incident).
       autopilotState.plan_md = planMd;
-      if (checkedApproval) {
-        const canonical = checkedApproval.candidate;
+      const checked = checkedPlan?.response;
+      const proceeded = checkedPlan?.outcome === "exhausted";
+      if (checked) {
+        const canonical = checked.candidate;
         Object.assign(autopilotState, { plan_md: canonical.plan_md, milestones: canonical.milestones,
           required_capabilities: canonical.required_capabilities, required_tools: canonical.required_tools,
-          size_class: canonical.size_class, candidate_digest: checkedApproval.candidate_digest });
+          size_class: canonical.size_class, candidate_digest: checked.candidate_digest });
       }
       // AWAIT the ack and gate the approve on PROVEN storage — no `.catch` swallow.
       // The ack is the storage proof: HTTP 200 ⟺ the plan is durably stored, because
@@ -36746,11 +36791,12 @@ export class RunRunner {
       // here rather than returning an approve verdict. Only a 200 (applied) proceeds.
       const completeStorage = async (): Promise<PlanVerdict> => {
         const ack = await reportState(autopilotState);
-        if (!ack.applied || (checkedApproval && (ack.status !== "running" || ack.staleClaim))) {
+        if (!ack.applied || (checked && (ack.status !== "running" || ack.staleClaim))) {
           throw new TrustedExecutionRefusal(
             `autopilot plan not durably stored — the run is ${ack.status ?? "no longer running"}`,
           );
         }
+        if (checkedPlan?.outcome === "exhausted") checkedPlan.storageAck = ack;
         // Admission belongs to the accepted storage ACK. Autopilot implementation
         // proceeds independently of the advisory model and its POST.
         if (onPlanPersisted && autopilotState.plan_md !== undefined) {
@@ -36766,9 +36812,9 @@ export class RunRunner {
         batcher.emit({
           kind: "status",
           agent: "worker",
-          payload: { text: autopilotSelectionText(selection, repoAgents.length, repoAgentFolder) },
+          payload: { text: autopilotSelectionText(selection, repoAgents.length, repoAgentFolder, proceeded) },
         });
-        runLog.info("plan gate: auto-approved (autopilot)", {
+        runLog.info(proceeded ? "plan gate: proceeded without approval (autopilot)" : "plan gate: auto-approved (autopilot)", {
           run_id: runId,
           agent_source: selection.source,
         });
@@ -36781,13 +36827,15 @@ export class RunRunner {
         // branch below (a human sees the plan + the nudge and can revise/reject). The verdict is
         // UNCHANGED — this arms guidance beside the approve, it does not alter it.
         if (proposesRewrite) steering.pushSafetySteer(composePlanGateNudge(publishedTip!));
-        if (checkedApproval) return { kind: "approve", approval: "cross_check", findings: checkedApproval.findings, selection: { status: "ok", selection },
-          canonical: { plan: checkedApproval.candidate.plan_md,
-            milestones: checkedApproval.candidate.milestones as Milestone[],
-            candidate_digest: checkedApproval.candidate_digest, claimGeneration: checkedApproval.candidate_generation } };
-        return { kind: "approve", selection: { status: "ok", selection } };
+        if (!checked) return { kind: "approve", selection: { status: "ok", selection } };
+        const canonical = { plan: checked.candidate.plan_md,
+          milestones: checked.candidate.milestones as Milestone[],
+          candidate_digest: checked.candidate_digest, claimGeneration: checked.candidate_generation };
+        // The last round's findings are never given to the author of an exhausted plan.
+        if (proceeded) return { kind: "approve", approval: "cross_check_exhausted", selection: { status: "ok", selection }, canonical };
+        return { kind: "approve", approval: "cross_check", findings: checked.findings, selection: { status: "ok", selection }, canonical };
       };
-      if (checkedApproval) retainCheckedStorage?.(completeStorage);
+      if (checked) retainCheckedStorage?.(completeStorage);
       return completeStorage();
     }
 
@@ -37863,14 +37911,22 @@ function redactDriftSource(x: SemanticObservationRecord["issue"], redact: (text:
   return { ...x, source_id: redact(x.source_id) };
 }
 
+/** A prompt run whose output is issues: it never publishes a branch, and only it may implement a
+ *  plan after the checker's last revision round (#5338). */
+function isIssuesModeClaim(claim: ClaimResponse): boolean {
+  return resolveRunKind(claim.kind) === "prompt" && claim.config?.output_mode === "issues";
+}
+
 /** Feed text for an autopilot run's resolved default selection (PRD #37 Decision
  *  6). Repo source names the count; own source names the fallback. */
 function autopilotSelectionText(
   selection: AgentSelection,
   repoCount: number,
   folder: RepoAgentFolder | null,
+  proceeded: boolean,
 ): string {
+  const lead = proceeded ? "autopilot (proceeded without approval)" : "autopilot";
   return selection.source === "repo"
-    ? `autopilot: using the ${repoCount} agent(s) from the repo's ${folder ?? ".claude/agents"}/`
-    : "autopilot: using your own agent templates";
+    ? `${lead}: using the ${repoCount} agent(s) from the repo's ${folder ?? ".claude/agents"}/`
+    : `${lead}: using your own agent templates`;
 }

@@ -725,3 +725,8 @@ are unchanged.
   It adds no model-free blocked/orphan producer (#3031), live-predecessor
   widening (#2969), writer design (#2852), plan-rejection producer/discard policy
   (#2884), zero-write fast path or workflow-file editing authority.
+
+**Amendment 2027-01-02 (#5338).** Issues-mode continuation and a capable
+worker's issues-mode publication stop exclude held-ref publication with
+`excluded_origin`. Recovery takes the private archive path, including when
+a lost refusal response is recovered by retry.

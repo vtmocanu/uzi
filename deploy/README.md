@@ -406,6 +406,9 @@ drain procedure first: with the upgraded api stopped, run
 `scripts/gated-cross-check-drain-check.sql` and abort if it reports a non-terminal gated run.
 See [Rolling back Plan cross-check before the human gate](../docs/cross-check.md#rolling-back-plan-cross-check-before-the-human-gate).
 
+The [issues-mode continuation rollback](#rolling-back-issues-mode-continuation)
+also requires draining the affected runs and holds.
+
 A rollback below the release that added `slack_run_messages.question_digest` (issue #4869)
 can leave that column in place. An older api can then re-render a question card in place,
 or write a new question onto a row still marked with the old digest, without touching the
@@ -450,6 +453,44 @@ main-push run on the tagged SHA or any visited coverage-chain commit vetoes publ
 tagged metadata, version/changelog, worker-image checks and real tagged
 KinD smoke before chart publication remain required. Push under the usual tag authority.
 See [ADR-1265](../adr/1265-rc-release-train.md) (D4) for the separate coverage window.
+
+### Rolling back issues-mode continuation
+
+Before starting an API that predates issues-mode continuation, finish or
+cancel proceeded runs and settle their open recovery holds. The older API
+does not enforce the proceeded-run filing and publication fences. Stop the
+upgraded API so no new proceeds are granted, then run this read-only query
+against its database:
+
+```sql
+WITH proceeded AS (
+    SELECT lead_run_id
+    FROM cross_checks
+    WHERE stage = 'plan' AND proceeded_at IS NOT NULL
+)
+SELECT r.id, r.status, r.fail_origin
+FROM runs r
+WHERE (r.id IN (SELECT lead_run_id FROM proceeded)
+       AND r.status NOT IN ('completed', 'failed', 'cancelled'))
+   OR ((r.id IN (SELECT lead_run_id FROM proceeded)
+        OR (r.output_mode = 'issues' AND r.fail_origin = 'prompt_publication_unverified'))
+       AND EXISTS (
+           SELECT 1 FROM recovery_custody_holds h
+           WHERE h.run_id = r.id AND h.state = 'open'
+       ));
+```
+
+If it returns rows, restart the upgraded API to finish or cancel those runs
+and export and settle their holds. Stop it and repeat the query. If it returns
+no rows, start the older API. Set `UZI_HELD_PUBLICATION=false` on that API
+while upgraded workers stay connected. A later issues-mode failure on an
+upgraded worker can otherwise reach the older API's held-publication route
+without the new exclusion. This switch disables held publication for all runs
+on that API.
+
+The columns can stay in place. If reversing the schema migration, run its
+down migration only after the older API has started. A grant that has yet to
+store the proceeded plan cannot authorize filing on an older API.
 
 ## Platform-admin prerequisites (one-time)
 

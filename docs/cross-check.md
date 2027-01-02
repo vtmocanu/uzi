@@ -168,10 +168,10 @@ setting `PLAN_CROSS_CHECK_MAX_REVISIONS=2` keep 2 after upgrading until the
 operator removes the line or sets it to 4; only installations without the line
 take the new default. Superseded attempts count across generations too,
 including recovery after worker loss; they do
-not spend your human revision allowance. Exhaustion parks with
+not spend your human revision allowance. Exhaustion normally parks with
 `plan cross-check: revisions exhausted`. A round-capable worker with a zero
-budget exhausts on REVISE; an older worker keeps the changes-requested human
-gate. BLOCK, timeout, failed or unavailable checker, refused candidate/diff
+budget exhausts on its first REVISE; an older worker keeps the changes-requested
+human gate. See the [issues-mode exception](#issues-mode-proposals-after-exhausted-revise). BLOCK, timeout, failed or unavailable checker, refused candidate/diff
 and submit failure retain their human fallback or terminal delivery exception.
 A Codex lead consumes automatic REVISE rounds without spending its human
 revision allowance, and implements from the approved canonical checked plan,
@@ -248,6 +248,32 @@ Anthropic token is not used instead (see
 [Checks on a Claude model provider](#checks-on-a-claude-model-provider)). A
 checker session whose confinement cannot be confirmed at startup fails the check
 with `confinement_failed`.
+
+### Issues-mode proposals after exhausted REVISE
+
+An auto-approved scheduled prompt run whose frozen output mode is `issues`
+can proceed with the exact last checked candidate after a valid REVISE
+exhausts the automatic revision budget, including when that budget is zero.
+The run records **Changes requested; proceeded without approval** in its
+cross-check summary. The checker verdict stays REVISE. Human-gated runs and
+BLOCK, invalid findings, timeouts, unavailable checkers, and refusals keep
+their existing fallback.
+
+Continuing requires a server grant and support on the worker
+(`issues_mode_proceed_v1`). If either side is too old or the grant is refused,
+the run takes the human gate. Once proceeded, the run can only be reclaimed
+by a capable worker. The grant fences checkpoint publication, and held
+recovery stays private.
+
+A public proposal requires a proven empty diff and readable checker findings
+with no error items. It carries a fixed notice about the exhausted check.
+If there are error items or the findings cannot be read, the proposal stays
+in the private run report. The API does not attach raw findings to the public
+issue. An author may still repeat feedback from an earlier revision round
+in the proposal text.
+A non-empty or unverifiable diff stops the run before publication. See
+[proposal output](./scheduling.md#proposal-output-mr-or-issues) and
+[rollback](../deploy/README.md#rolling-back-issues-mode-continuation).
 
 ### Automatic plan revision contract
 

@@ -431,6 +431,7 @@
       "cost_status": "x"
     },
     "historical": true,
+    "proceeded_on_exhausted": true,
     "rounds": [
       {
         "round": 1,

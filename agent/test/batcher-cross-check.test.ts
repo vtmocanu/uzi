@@ -1122,6 +1122,32 @@ it("forced applied gate ACK requires current settled proof and completed receipt
   assert.deepEqual(sent.flat().map((m) => m.seq), [1, 5]);
 });
 
+it("an applied storage ACK releases only a running report with a current settled proof (#5338)", async () => {
+  const { b, sent } = fixture();
+  b.emit(event("assigned"));
+  const r = b.reserveCandidateTransport();
+  b.emit(event("held"));
+  const ack = { applied: true, status: "running" as const, reconciliation: proof().reconciliation! };
+  assert.equal(r.releaseAppliedStorage(ack), false, "an unprepared reservation releases nothing");
+  assert.equal((await r.prepare()).prepared, true);
+  r.markSubmitted();
+  for (const bad of [
+    { ...ack, applied: false }, { ...ack, status: "awaiting_approval" as const }, { ...ack, status: undefined },
+    { ...ack, staleClaim: true }, { ...ack, reconciliation: undefined },
+    { ...ack, reconciliation: { ...ack.reconciliation, claimGeneration: 2 } },
+    { ...ack, reconciliation: { ...ack.reconciliation, planCrossCheckSettled: false } },
+    ...[-1, 0, NaN, 1.5, 0x80000000].map((leadLastSeq) =>
+      ({ ...ack, reconciliation: { ...ack.reconciliation, leadLastSeq } })),
+  ]) assert.equal(r.releaseAppliedStorage(bad), false, JSON.stringify(bad));
+  assert.equal(b.hasCandidateReservation(), true);
+  assert.equal(b.currentSeq(), 1);
+  assert.equal(r.releaseAppliedStorage(ack), true);
+  assert.equal(r.releaseAppliedStorage(ack), false);
+  await b.close();
+  // The server's own frames own the numbers up to the acknowledged cursor.
+  assert.deepEqual(sent.flat().map((m) => m.seq), [1, 5]);
+});
+
 it("irreversible usage loss is detected at preparation without retrying its missing receipt", async () => {
   let refused = true;
   let usagePosts = 0;

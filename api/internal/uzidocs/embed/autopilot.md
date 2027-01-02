@@ -19,6 +19,11 @@ implementation. Eligible changes requested go back to the lead
 for bounded automatic revisions. Exhaustion, blockers and check failures
 normally require a human decision; irrecoverable delivery losses fail the run.
 
+Scheduled issues-mode proposal runs have a separate
+[exhausted REVISE rule](./cross-check.md#issues-mode-proposals-after-exhausted-revise).
+Issue-triggered autopilot still requires approval of the checked plan or a
+human decision.
+
 Autopilot is not offered on a repo linked to an issue tracker: see
 [Issue trackers](./issue-trackers.md).
 

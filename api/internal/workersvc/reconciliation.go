@@ -110,6 +110,8 @@ type PlanCrossCheckStatusResult struct {
 	Verdict        string                   `json:"-"`
 	ReasonClass    string                   `json:"-"`
 	Reconciliation *LeadReconciliation      `json:"-"`
+	// ProceedOnExhausted (issue #5338) tells the worker it may proceed past an exhausted REVISE.
+	ProceedOnExhausted bool `json:"-"`
 }
 
 type reconciliationReader interface {

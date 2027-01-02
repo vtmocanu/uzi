@@ -172,6 +172,13 @@ describe("summary skipped note (#3248)", () => {
   });
 });
 
+it("renders the exhausted REVISE outcome in the status feed", () => {
+  const text = "Plan cross-check: the automatic plan revisions ran out and the checker did not approve the plan. The run proceeded with the last checked plan without approval.";
+  const payload = { outcome: "proceeded_on_exhausted", round: 5, candidate_digest: "a".repeat(64), claim_generation: 2, text };
+  const out = render(<RunEventRow msg={msg({ seq: 3, kind: "status", agent: null, payload })} live={false} />);
+  expect(out.getByText(text)).toBeTruthy();
+});
+
 describe("describeStatus", () => {
   it("renders worker progress text as-is", () => {
     expect(describeStatus({ text: "worktree ready on agent/issue-7" })).toBe(

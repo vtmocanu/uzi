@@ -156,3 +156,62 @@ SELECT worker.protocol_capabilities FROM workers worker JOIN runs lead ON lead.w
 WHERE lead.id = @lead_run_id AND worker.id = @worker_id AND worker.user_id = @user_id
  AND lead.user_id = worker.user_id AND lead.claim_generation = @claim_generation
  AND lead.claim_released_at IS NULL AND lead.status IN ('claimed','running','awaiting_approval');
+
+-- name: LockOpenPlanProceedHold :one
+-- The first proceed grant needs live private custody. The caller holds the run lock already.
+-- The share lock serializes with owner discard, which locks the hold and then its captures.
+SELECT EXISTS (
+    SELECT 1 FROM recovery_custody_holds
+    WHERE run_id = @run_id AND user_id = @user_id AND generation = @generation
+      AND state = 'open' AND inventory_guarded
+      AND original_worker_id = @worker_id::uuid AND live_worker_id = @worker_id::uuid
+      AND live_run_id = @run_id
+    FOR SHARE
+)::boolean AS open_hold;
+
+-- name: GrantPlanCrossCheckProceed :execrows
+-- Issue #5338: record that the server told the worker it may proceed past an exhausted REVISE.
+-- The caller holds the lead's row lock and has checked every grant condition (cross_check_exhausted.go).
+UPDATE cross_checks SET proceed_granted_at = now()
+WHERE id = @id AND stage = 'plan' AND verdict = 'revise' AND proceed_granted_at IS NULL;
+
+-- name: MarkPlanCrossCheckProceeded :one
+-- Issue #5338: stamp proceeded_at on the granted latest REVISE of the live claim, once. The caller
+-- runs it in the transaction that stored the plan under that grant; no row means it was already
+-- stamped (a retried report), so no second activity message is appended.
+UPDATE cross_checks cc SET proceeded_at = now()
+FROM runs lead
+WHERE lead.id = cc.lead_run_id AND lead.id = @lead_run_id AND cc.stage = 'plan'
+  AND cc.round = (SELECT max(latest.round) FROM cross_checks latest WHERE latest.lead_run_id = lead.id AND latest.stage = 'plan')
+  AND cc.verdict = 'revise' AND cc.proceed_granted_at IS NOT NULL AND cc.proceeded_at IS NULL
+  AND cc.lead_claim_generation = lead.claim_generation
+RETURNING cc.round, cc.lead_claim_generation, cc.candidate_digest;
+
+-- name: GetProceededPlanCrossCheckFindings :one
+-- Issue #5338: the findings of the plan round this run proceeded on, whatever its claim generation.
+-- No row means the run did not proceed. It reads no checker run, which can be deleted later.
+SELECT findings FROM cross_checks
+WHERE lead_run_id = @lead_run_id AND stage = 'plan' AND proceeded_at IS NOT NULL
+ORDER BY round DESC
+LIMIT 1;
+
+-- name: RunPlanProceeded :one
+-- Issue #5338: whether the run proceeded on an exhausted REVISE, at any claim generation.
+SELECT EXISTS (
+    SELECT 1 FROM cross_checks
+    WHERE lead_run_id = @lead_run_id AND stage = 'plan' AND proceeded_at IS NOT NULL
+);
+
+-- name: RunPublicationFenced :one
+-- Issue #5338: whether the run's checkpoint must not be published. True once it proceeded, and
+-- while it holds a grant at its live claim generation with no plan stored yet (the plan it may
+-- proceed on). A grant that ended at the human gate stops fencing when that plan is stored.
+SELECT EXISTS (
+    SELECT 1 FROM cross_checks cc
+    JOIN runs lead ON lead.id = cc.lead_run_id
+    WHERE cc.lead_run_id = @lead_run_id AND cc.stage = 'plan'
+      AND (cc.proceeded_at IS NOT NULL
+           OR (cc.proceed_granted_at IS NOT NULL
+               AND cc.lead_claim_generation = lead.claim_generation
+               AND lead.plan_md IS NULL))
+);

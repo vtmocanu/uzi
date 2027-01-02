@@ -16,7 +16,7 @@ const labels: Record<string, string> = {
   worker_lost: "worker lost",
   agent_failure: "agent failure",
   provider_policy_refusal: "provider safety-policy refusal",
-  prompt_publication_unverified: "proposal not published: diff unknown",
+  prompt_publication_unverified: "proposal not published",
   plan_rejected: "plan rejected",
   base_diverged: "rejected: base changed",
   auto_stopped: "auto stopped",

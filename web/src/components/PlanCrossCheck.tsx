@@ -57,6 +57,15 @@ function planCheckOutcome(verdict: unknown, reason: unknown): string {
   return "Outcome unavailable";
 }
 
+function summaryOutcome(summary: PlanCrossCheckSummary): string {
+  if (summary.proceeded_on_exhausted === true) {
+    return summary.verdict === "revise" && summary.reason_class === "revise"
+      ? "Changes requested; proceeded without approval"
+      : "Outcome unavailable";
+  }
+  return planCheckOutcome(summary.verdict, summary.reason_class);
+}
+
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" ? value as Record<string, unknown> : {};
 }
@@ -183,7 +192,7 @@ function reasonless(gate: unknown): boolean {
 // same rule.
 function passedRounds(run: Run): number | undefined {
   const s = run.plan_cross_check_summary;
-  if (!s || !reasonless(run.plan_cross_check_gate_reason) || s.historical || planCheckOutcome(s.verdict, s.reason_class) !== "Passed") return undefined;
+  if (!s || !reasonless(run.plan_cross_check_gate_reason) || s.historical || summaryOutcome(s) !== "Passed") return undefined;
   const rounds = Array.isArray(s.rounds) ? s.rounds : [];
   const last = rounds.length > 0 ? record(rounds[rounds.length - 1]) : undefined;
   if (last && planCheckOutcome(last.verdict, last.reason_class) !== "Passed") return undefined;
@@ -193,7 +202,7 @@ function passedRounds(run: Run): number | undefined {
 function gatedResult(run: Run): string {
   const s = run.plan_cross_check_summary;
   const gate = run.plan_cross_check_gate_reason;
-  if (s && !s.historical && s.verdict === "pending" && reasonless(gate)) return "Pending";
+  if (s && !s.historical && s.proceeded_on_exhausted !== true && s.verdict === "pending" && reasonless(gate)) return "Pending";
   if (revisingAfter(run) !== undefined) return "Check in progress";
   const passed = passedRounds(run);
   if (passed !== undefined) return `Passed after ${passed} ${passed === 1 ? "round" : "rounds"}`;
@@ -201,7 +210,7 @@ function gatedResult(run: Run): string {
   if (typeof gate === "string" && gate !== "") return planCrossCheckGateLabel(gate);
   if (s) {
     // An approval the passed rule refused (rounds skew, out-of-range round) is never a pass.
-    const outcome = planCheckOutcome(s.verdict, s.reason_class);
+    const outcome = summaryOutcome(s);
     return outcome === "Passed" ? "Outcome unavailable" : outcome;
   }
   return gatedPending(run) ? "Pending" : "Not checked";
@@ -218,7 +227,7 @@ function gatedPending(run: Run): boolean {
 function revisingAfter(run: Run): string | undefined {
   const s = run.plan_cross_check_summary;
   if (run.plan_cross_check_gated !== true || !s || s.historical || !reasonless(run.plan_cross_check_gate_reason)
-    || !gatedPending(run) || planCheckOutcome(s.verdict, s.reason_class) !== reasons.revise) return undefined;
+    || !gatedPending(run) || summaryOutcome(s) !== reasons.revise) return undefined;
   const n = safeRound(s.round);
   return n === undefined ? "" : String(n);
 }
@@ -249,7 +258,7 @@ export function PlanCrossCheck({ run, presentation = "standalone" }: { run: Run;
   const gate = run.plan_cross_check_gate_reason;
   const gated = run.plan_cross_check_gated === true;
   if (!s && !gate && !run.plan_cross_check_required && !gated) return null;
-  const outcome = s ? planCheckOutcome(s.verdict, s.reason_class)
+  const outcome = s ? summaryOutcome(s)
     : run.plan_cross_check_required || gated ? isTerminalRun(run.status) ? "Not recorded" : "Pending" : "Outcome unavailable";
   const result = gated ? gatedResult(run) : s?.historical ? "Superseded" : outcome;
   const rounds = Array.isArray(s?.rounds) && s.rounds.length > 0;
@@ -268,7 +277,7 @@ export function PlanCrossCheck({ run, presentation = "standalone" }: { run: Run;
     {gated && <p>Mode: checked before your review</p>}
     {gate && <p>Current gate: {reasonLabel(gate) ?? "Reason unavailable"}</p>}
     {gate === "planning_diff_refused" && run.plan_cross_check_diff_refusal != null && <p>Refusal: {diffRefusalLabel(run.plan_cross_check_diff_refusal)}</p>}
-    {s && <p>{`${s.historical ? "Earlier-plan evidence" : "Checked candidate"}: ${planCheckOutcome(s.verdict, s.reason_class)}`}</p>}
+    {s && <p>{`${s.historical ? "Earlier-plan evidence" : "Checked candidate"}: ${outcome}`}</p>}
     {!s && run.plan_cross_check_required && <p>{isTerminalRun(run.status) ? "This run ended without a plan cross-check result." : "Runs when the plan is ready, before it can proceed."}</p>}
     {!s && !run.plan_cross_check_required && gated && <p>{gatedPending(run) ? "Runs when the plan is ready, before your review." : "No check result for this plan."}</p>}
     {s && outcome === "Pending" && (deadline

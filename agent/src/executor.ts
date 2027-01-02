@@ -506,6 +506,9 @@ export interface RunContext {
    *  (a plan approved at the gate with no session to carry it), which does not use this flag.
    *  Absent/false ⇒ today's behaviour, byte-for-byte. */
   reviewedPlanResume?: boolean;
+  /** An issues-mode prompt run (#5338). Its prompts say a plan was "accepted for implementation",
+   *  never "approved": such a run may implement a plan no one approved. */
+  issuesMode?: boolean;
   /** Policy continuation's first model request carries pending owner inputs, including initial
    *  planning. Context only; never a grant to start a session or broaden approved scope. */
   policyOwnerContinuation?: boolean;
@@ -1953,7 +1956,7 @@ export class StubExecutor implements Executor {
           throw new PlanRejectedError(verdict.reason, verdict.sourceGateRevision);
         if (verdict.kind === "cancel") throw new Error("run cancelled");
         // Stub implementation is fixed behaviour and does not implement the approved plan text.
-        if (verdict.approval === "cross_check")
+        if (verdict.approval === "cross_check" || verdict.approval === "cross_check_exhausted")
           throw new TrustedExecutionRefusal("stub cannot consume checked plan approval");
       }
       if (notCode) {

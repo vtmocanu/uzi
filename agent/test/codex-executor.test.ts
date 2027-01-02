@@ -261,6 +261,11 @@ interface ResponderCtx {
 }
 type Responder = (c: ResponderCtx) => unknown;
 
+/** No sentence says a plan was approved: tag names and the reminder scoped to issue runs aside. */
+const saysApproved = (text: string): boolean => /\bapproved\b/i.test(text
+  .replace(/<\/?approved_[a-z_]+>/g, "")
+  .replaceAll("when the approved plan permits leaving the issue open", ""));
+
 describe("M1 dependency wait characterization Codex", () => {
   it("M1 dependency wait Codex prose exhausts iterations before completion", async (t) => {
     const leadScript = scriptedDependencyWait("identical");
@@ -11185,6 +11190,33 @@ describe("CodexExecutor: plan folding + implement/review loop (m2)", () => {
     assert.doesNotMatch(implement, /persisted reviewed plan/, "the persisted plan does not compete with the checked contract");
   });
 
+  it("#5338: an exhausted plan check adopts the server contract and never calls it approved", async () => {
+    const rig = planThenImplementRig();
+    let iterations = 0;
+    const { ctx } = makeCtx({
+      planApproved: false,
+      approvedPlan: undefined,
+      issuesMode: true,
+      claimGeneration: 7,
+      reportIteration: async () => { iterations++; return undefined; },
+      gatePlan: async () => ({
+        kind: "approve", approval: "cross_check_exhausted", selection: { status: "absent" },
+        canonical: { plan: "server canonical contract", milestones: [{ id: "m1", title: "Canonical one" }],
+          candidate_digest: "a".repeat(64), claimGeneration: 7 },
+      }) as never,
+    });
+    await withTimeout(makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx), 8000, "exhausted proceed");
+    assert.ok(iterations >= 1, "implementation started");
+    const implement = turnTexts(rig, 1).join("\n");
+    assert.match(implement, /server canonical contract/);
+    assert.match(implement, /explicitly accepted for implementation/);
+    assert.match(implement, /cross-checked and the server contract above was accepted for implementation/);
+    assert.match(implement, /The plan accepted for implementation is broken into these milestones/);
+    assert.match(implement, /Do not mention or quote the plan check in any proposal you write/);
+    assert.doesNotMatch(implement, /local plan 1/);
+    assert.equal(saysApproved(implement), false, implement);
+  });
+
   for (const [name, canonical, generation] of [
     ["a stale claim generation", { plan: "canonical", milestones: [], candidate_digest: "a".repeat(64), claimGeneration: 6 }, 7],
     ["a missing execution generation", { plan: "canonical", milestones: [], candidate_digest: "a".repeat(64), claimGeneration: 7 }, undefined],
@@ -21502,6 +21534,17 @@ describe("CodexExecutor owner follow-up (issue #1800)", () => {
       const [t] = turnTexts(rig.epochs[0]!.transport);
       assert.ok(t!.includes(REVIEWED_RESUME_APPROVAL_GUIDANCE));
       assert.ok(t!.includes("<approved_plan>\nREVIEWED-PLAN-BODY-3149\n</approved_plan>"));
+    });
+
+    it("#5338: an issues-mode resume after a reclaim never says the plan was approved", async () => {
+      const rig = makeMultiEpochRig([script("th-1", [(th, tn) => [done(11, th, tn)]])]);
+      const { ctx } = makeCtx({ sessionId: null, reviewedPlanResume: true, seeded: false, issuesMode: true,
+        approvedPlan: "RECLAIMED-PLAN-BODY-5338", config: { max_iterations: 6 } });
+      await withTimeout(makeExecutor(rig, bindingOf(SUBSCRIPTION)).run(ctx), 5000, "#5338 reclaim");
+      const [t] = turnTexts(rig.epochs[0]!.transport);
+      assert.ok(t!.includes("<approved_plan>\nRECLAIMED-PLAN-BODY-5338\n</approved_plan>"));
+      assert.ok(t!.includes("was accepted for implementation in an earlier session"), t);
+      assert.equal(saysApproved(t!), false, t);
     });
 
     it("a non-reviewed pre-approved resume keeps the bare approved plan", async () => {

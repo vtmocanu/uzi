@@ -1499,6 +1499,22 @@ func (q *Queries) ReopenCheckpointRetentionSupersededIfHeld(ctx context.Context,
 	return result.RowsAffected(), nil
 }
 
+const runHasAnyCheckpointPublishAttempt = `-- name: RunHasAnyCheckpointPublishAttempt :one
+SELECT EXISTS (
+    SELECT 1 FROM checkpoint_publish_attempts a WHERE a.run_id = $1
+)::bool AS attempted
+`
+
+// Issue #5338: whether ANY push of this run is admitted and unfinished or of unknown outcome, at
+// any claim generation. Read as its own statement after the run row lock, so a row committed by
+// the lock's previous holder is seen.
+func (q *Queries) RunHasAnyCheckpointPublishAttempt(ctx context.Context, runID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, runHasAnyCheckpointPublishAttempt, runID)
+	var attempted bool
+	err := row.Scan(&attempted)
+	return attempted, err
+}
+
 const runHasCheckpointPublishAttempt = `-- name: RunHasCheckpointPublishAttempt :one
 SELECT EXISTS (
     SELECT 1 FROM checkpoint_publish_attempts a

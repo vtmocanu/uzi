@@ -1,5 +1,6 @@
 // Fake only the provider boundary: both planning drivers and RunRunner stay real.
 import { PassThrough } from "node:stream";
+import { spawn } from "node:child_process";
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { SdkExecutor, type SdkExecutorOptions, type SdkQueryFn } from "../src/sdk-executor.js";
 import { CodexExecutor, type CodexExecutorDeps } from "../src/codex/codex-executor.js";
@@ -89,6 +90,38 @@ export function providerFixture(harness: "claude" | "codex", script: (n: number)
     provider: { name: "openai", baseUrl: "http://127.0.0.1:9/v1", envKey: "OPENAI_API_KEY", model: "gpt-6-astra" },
   }, { ...deps, ...options.deps }) };
 }
+
+/** Run real Git against the fixture through the Codex boundary while leaving fileop inert.
+ * Use with deferred teardown when RunRunner still has durability work after the executor returns. */
+export function gitSpawningEffectRoot(): NonNullable<CodexExecutorDeps["launchEffectRoot"]> {
+  return async (spec) => {
+    const split = spec.command.endsWith("uzi-codex-command-sandbox") ? spec.args.indexOf("--") : -1;
+    const command = split >= 0 ? spec.args[split + 1]! : spec.command;
+    const args = split >= 0 ? spec.args.slice(split + 2) : spec.args;
+    const fileop = command.includes("fileop");
+    const child = fileop ? undefined : spawn(command, args, { cwd: spec.cwd, env: spec.env, stdio: ["pipe", "pipe", "pipe"] });
+    const terminal = child ? new Promise<{ code: number }>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", (code) => resolve({ code: code ?? 1 }));
+    }) : Promise.resolve({ code: 0 });
+    return {
+      started: { event: "started", supervisorPid: 200, childPid: 201, subreaper: true,
+        nondumpable: true, uid: 10003, liveCapsZero: true, capBoundingSet: "0xc0", noNewPrivs: true },
+      supervisorPid: 200,
+      transport: { stdin: child?.stdin ?? new PassThrough(), stdout: child?.stdout ?? new PassThrough(), stderr: child?.stderr ?? new PassThrough() },
+      snapshot: async () => ({ event: "snapshot", id: 1, processes: [] }),
+      observe: async () => ({ event: "observe", id: 1, state: "unavailable", reason: "unreadable" }),
+      waitChild: async () => ({ event: "child_exit", ...(await terminal) }),
+      dispose: async () => {
+        if (child && child.exitCode === null) child.kill("SIGKILL");
+        await terminal;
+        return { clean: true, event: { event: "dispose", id: 1, state: "drained", authority: "ECHILD+__WALL" } };
+      },
+      failed: undefined, whenFailed: new Promise<Error>(() => {}),
+    };
+  };
+}
+
 
 class RevisionTransport implements CodexTransport {
   private queue: CodexNotification[] = [];

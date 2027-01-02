@@ -71,10 +71,11 @@ issue author and comments before honoring that request — see [Issue input
 and the approval gate](#issue-input-and-the-approval-gate). Turn the toggle
 off to have runs wait for a human, same as a manual start. For an owner who
 opted in to [Plan cross-check](./cross-check.md), an eligible auto-approved
-schedule run must pass that gate before implementing. A Claude lead proceeds
+schedule run normally must pass that gate before implementing. A Claude lead proceeds
 after a Codex APPROVE, and a Codex lead after a Claude APPROVE, of the latest exact plan; eligible changes requested
-receive bounded automatic revisions. Exhaustion, blockers and check failures
-normally park for a human decision even with auto-approve on. A Codex lead on
+receive bounded automatic revisions. Outside the
+[issues-mode exception](./cross-check.md#issues-mode-proposals-after-exhausted-revise),
+exhaustion, blockers and check failures park for a human decision even with auto-approve on. A Codex lead on
 a worker without `cross_check_codex_lead_v1` parks for a human too.
 Irrecoverable delivery losses fail the run; see
 [Cross-check](./cross-check.md#terminal-delivery-failures). A semantic run
@@ -305,14 +306,20 @@ CI-repair runs and runs created before this field existed carry none and keep
 today's behavior. An older API drops the field
 and an older worker ignores it, so both behave as before.
 
-**An unknown diff stops an issues-mode run.** An issues-mode run whose diff the
-worker cannot compute fails with `fail_origin = prompt_publication_unverified`
-before any branch push or merge request, and files no proposal. The failure
-reason reads "Proposal not filed: the worker could not compute this prompt
-run's diff, so it stopped before pushing a branch or opening a merge request."
-`mr`-mode, CI-repair and legacy prompt runs still push and open a merge
-request. See [the failure origin](./run-activity.md#when-a-proposal-run-cannot-verify-its-diff)
-for the summary message and its limits.
+**Issues-mode publication requires a proven empty diff.** An upgraded worker
+compares the run-owned final commit with the merge base of the repository's
+configured default branch, resolved by its exact remote-tracking ref. A
+non-empty or unverifiable diff fails with
+`fail_origin = prompt_publication_unverified` before a final branch push or
+merge request, and files no proposal. See
+[the failure origin](./run-activity.md#when-a-proposal-run-cannot-verify-its-diff).
+Earlier checkpoints on ordinary runs use the existing recovery rules.
+
+**Exhausted plan revisions.** An eligible auto-approved issues-mode run can
+[proceed after an exhausted REVISE](./cross-check.md#issues-mode-proposals-after-exhausted-revise).
+The run keeps any proposal private when the last check has an error item or
+its findings cannot be read. Otherwise the proposal includes a fixed notice
+that the plan proceeded without checker approval.
 
 **Dedup at fire time.** An issues-mode schedule does not re-file a proposal it
 already filed. Each time it fires, uzi lists that schedule's existing

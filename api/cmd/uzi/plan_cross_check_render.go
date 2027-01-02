@@ -101,7 +101,7 @@ func planCrossCheckRows(r apitypes.RunDTO) [][]string {
 	// Shared "passed" rule (any status): a gated run with no gate reason, whose latest
 	// check approved the current plan (not historical), may say it passed.
 	if r.PlanCrossCheckGated && r.PlanCrossCheckGateReason == nil &&
-		!s.Historical && s.Verdict == "approve" && s.Round > 0 {
+		!s.Historical && !s.ProceededOnExhausted && s.Verdict == "approve" && s.Round > 0 {
 		word := "rounds"
 		if s.Round == 1 {
 			word = "round"
@@ -113,7 +113,14 @@ func planCrossCheckRows(r apitypes.RunDTO) [][]string {
 		label = "EARLIER_PLAN_CHECK"
 		rows = append(rows, []string{label, "Earlier-plan findings; the current plan is not certified by this check"})
 	}
-	rows = append(rows, []string{label + "_RESULT", crossCheckPlain(s.Verdict)})
+	result := crossCheckPlain(s.Verdict)
+	if s.ProceededOnExhausted {
+		result = "Outcome unavailable"
+		if s.Verdict == "revise" && s.ReasonClass != nil && *s.ReasonClass == "revise" {
+			result = "Changes requested; proceeded without approval"
+		}
+	}
+	rows = append(rows, []string{label + "_RESULT", result})
 	if s.ReasonClass != nil {
 		rows = append(rows, []string{label + "_REASON", crossCheckPlain(*s.ReasonClass)})
 	}

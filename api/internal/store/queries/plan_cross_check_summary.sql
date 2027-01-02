@@ -30,7 +30,8 @@ SELECT cc.round, cc.verdict, cc.reason_class,
         AND cc.required_tools <@ lead.required_tools
         AND lead.required_tools <@ cc.required_tools
         AND cc.size_class = lead.size_class, false)
-     END)::boolean AS historical
+     END)::boolean AS historical,
+    (cc.proceeded_at IS NOT NULL)::boolean AS proceeded_on_exhausted
 FROM cross_checks cc
 JOIN runs lead ON lead.id = cc.lead_run_id
 LEFT JOIN runs checker ON checker.id = cc.checker_run_id

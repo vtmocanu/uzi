@@ -1666,6 +1666,10 @@ WITH checker_template_pins AS MATERIALIZED (
       -- keeps its field order, and mirrored for the fleet-spread peer below.
       AND (NOT fn_planning_wall_fresh_claim(r.kind, r.planning_wall_generation, r.session_id, r.planning_wall_session_proof_id, r.planning_wall_session_proof_generation)
            OR 'planning_wall_fresh_v1' = ANY(@worker_protocol_caps::text[]))
+      -- Issue #5338: the NON-BYPASSABLE proceeded-run claim clause. A run that proceeded past an exhausted plan
+      -- check is claimable only by a worker reporting 'issues_mode_proceed_v1': an older worker would not hold its
+      -- publication back on resume. Mirrored for the fleet-spread peer below.
+      AND ('issues_mode_proceed_v1' = ANY(@worker_protocol_caps::text[]) OR NOT EXISTS (SELECT 1 FROM cross_checks px WHERE px.lead_run_id = r.id AND px.stage = 'plan' AND px.proceeded_at IS NOT NULL))
       -- A claim outside a transaction cannot set the publication-resume opt-in the trigger requires.
       AND (NOT @skip_publication_resume::boolean OR NOT EXISTS (SELECT 1 FROM run_publication_resume pr WHERE pr.run_id = r.id AND pr.state = 'active'))
       AND (r.completion_contract_version IS NULL
@@ -2031,6 +2035,9 @@ WITH checker_template_pins AS MATERIALIZED (
                 -- could DEFER a marked run to an older idle peer that the clause above would refuse.
                 AND (NOT fn_planning_wall_fresh_claim(r.kind, r.planning_wall_generation, r.session_id, r.planning_wall_session_proof_id, r.planning_wall_session_proof_generation)
                      OR 'planning_wall_fresh_v1' = ANY(p.protocol_capabilities))
+                -- Issue #5338: MIRROR the proceeded-run claim clause for the peer, so a run is not deferred to one
+                -- the claimant clause would refuse.
+                AND ('issues_mode_proceed_v1' = ANY(p.protocol_capabilities) OR NOT EXISTS (SELECT 1 FROM cross_checks px WHERE px.lead_run_id = r.id AND px.stage = 'plan' AND px.proceeded_at IS NOT NULL))
                 AND (r.completion_contract_version IS NULL
                      OR 'completion_interlock_v1' = ANY(p.protocol_capabilities))
                 -- PRD #2865: the NON-BYPASSABLE CI-config-guard claim clause (standalone, outside
@@ -3848,7 +3855,8 @@ WHERE id = @id AND user_id = @user_id AND status = 'awaiting_approval'
 --   * plan_md IS NULL OR plan_md = @plan_md — write-once, but a re-send of the SAME body
 --     matches idempotently (a retry succeeds; a DIFFERENT body on an already-set row is
 --     refused).
--- Required cross-check plans additionally bind the latest opposite-harness approval,
+-- Required cross-check plans additionally bind the latest opposite-harness approval (or, issue
+-- #5338, an opposite-harness exhausted REVISE under a recorded proceed grant),
 -- current claim generation, server digest and every canonical approval-bearing field.
 -- The same guarded statement freezes those fields before SetRunRunning acknowledges it.
 UPDATE runs SET
@@ -3878,7 +3886,15 @@ WHERE runs.id = @id AND runs.worker_id = @worker_id
       WHERE cc.lead_run_id = runs.id AND cc.stage = 'plan'
         AND cc.round = (SELECT max(latest.round) FROM cross_checks latest
                         WHERE latest.lead_run_id = runs.id AND latest.stage = 'plan')
-        AND cc.verdict = 'approve' AND cc.checker_harness <> runs.harness
+        -- Issue #5338: an exhausted REVISE authorizes the write only through a recorded proceed
+        -- grant. Before the first store, no plan may exist and no checkpoint attempt row may exist
+        -- (at any claim generation); a retry of an already-proceeded row needs neither.
+        AND (cc.verdict = 'approve'
+             OR (cc.verdict = 'revise' AND cc.proceed_granted_at IS NOT NULL
+                 AND (cc.proceeded_at IS NOT NULL
+                      OR (runs.plan_md IS NULL
+                          AND NOT EXISTS (SELECT 1 FROM checkpoint_publish_attempts a WHERE a.run_id = runs.id)))))
+        AND cc.checker_harness <> runs.harness
         AND checker.kind = 'cross_check' AND checker.harness = cc.checker_harness
         AND cc.lead_claim_generation = runs.claim_generation
         AND cc.candidate_digest = sqlc.arg('candidate_digest')::bytea

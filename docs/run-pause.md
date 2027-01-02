@@ -128,6 +128,11 @@ interrupted step."*). An ordinary owner pause restarts work; the dependency
 path above waits for an answer instead. In a Claude run's implementation phase, if the interrupted step's guarded command could not be confirmed stopped when the step ended, the worker stops before restarting that step whenever the pause is declined; any "could not pause" feed line for that declined pause is written before that decision, so its "has restarted" wording does not apply. The `pause_failed` report itself sends no Slack
 DM because it is not a status transition; its reason is in the activity feed.
 
+An [issues-mode run that proceeded after exhausted REVISE](./cross-check.md#issues-mode-proposals-after-exhausted-revise)
+cannot publish the checkpoint needed for a pause. The worker can report
+that it could not pause and continue. Held recovery from that run uses a
+private archive.
+
 ## Resuming
 
 **Resume** on the run page, or `uzi run resume <id>`, moves the run from

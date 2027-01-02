@@ -348,7 +348,7 @@ canonical authority apply independently.
 No additional gate, re-plan or revision round is required. There is no new
 wire/API/schema field, capability or persistence. Advice is worker-local and
 lost on reclaim; the dormant semantic human-gate path drops it when it drops
-`checkedApproval`. Mixed workers retain that boundary: old leads discard
+`checkedPlan`. Mixed workers retain that boundary: old leads discard
 approving findings, old checkers supply no new coverage account, and new leads
 render received findings. These are instruction and delivery contracts, not
 behavioral convergence guarantees. Code-stage revision prompt bytes stay
@@ -1078,3 +1078,19 @@ The cap needs all three identifications. A plan whose red check an unrelated fai
 **Mixed versions.** Agent-only. A worker image without this change keeps the previous lead prompt and checker rule until the fleet rolls.
 
 **Evidence.** `agent/test/plan-cross-check-guidance.test.ts` pins the checker wording with two fixture cases in `fixtures/plan-cross-check/cases.json` (`self-improve-design-change-out-of-scope`, `self-improve-bounded-fix-same-area`); `agent/test/self-improve.test.ts` pins the lead wording on both harnesses; the self-improvement prompt goldens and `plan-cross-check-lead-kind.test.ts` are re-baselined. These are policy fixtures: they pin the text each side receives and do not measure live model behaviour.
+
+## Issues-mode continuation after exhausted REVISE (2027-01-02, #5338)
+
+An auto-approved scheduled prompt with frozen `issues` output can proceed
+with the exact last checked candidate after a valid REVISE exhausts the
+server-counted budget. This is a new outcome with the original REVISE verdict.
+Unsupported peers, refused grants and other checker outcomes keep the
+existing fallback. The server binds admission to the claim and digest and
+serializes it with checkpoint admission. A capable reclaim preserves the
+decision and its publication fences.
+
+The worker must prove the final diff empty before issue publication. When the
+final findings are readable and have no error items, the public issue carries
+a fixed notice about the outcome. Otherwise the proposal stays private in
+the run report. Raw findings are private. See the
+[rollback procedure](../deploy/README.md#rolling-back-issues-mode-continuation).
