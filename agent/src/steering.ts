@@ -79,6 +79,17 @@ export type PlanVerdict =
        * Consumers must adopt plan and milestones together; no local candidate fallback. */
       canonical: CanonicalPlanApproval;
     }
+  | {
+      kind: "approve";
+      /** Not an approval: the checker still asked for changes after its last round, and the server
+       * permits an issues-mode run to implement the stored plan. Worker-local, never sent; it
+       * passes the gate so that the executor starts implementing. */
+      approval: "cross_check_exhausted";
+      /** The last round's findings are never given to the author. */
+      findings?: never;
+      selection: AgentSelectionParse;
+      canonical: CanonicalPlanApproval;
+    }
   | { kind: "reject"; reason: string; sourceGateRevision?: number;
       /** Issue #5068: set only by the worker's own plan-approval expiry once the server ended the run
        *  `cancelled` (terminal_outcome plan_expiry). The reject is then a local unwind: the run's

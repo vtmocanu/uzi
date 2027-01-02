@@ -184,7 +184,7 @@ export function trunkClaim(overrides: Partial<ClaimResponse> = {}): ClaimRespons
 /** Run one case through RunRunner.execute with real git. */
 export async function runFallbackCase(
   c: FallbackCase,
-  opts: { executor?: Executor; claim?: Partial<ClaimResponse> } = {},
+  opts: { executor?: Executor; claim?: Partial<ClaimResponse>; joinToken?: string } = {},
 ): Promise<FallbackRun> {
   const forge = fakeGitlab();
   const pushes = countPushes();
@@ -195,7 +195,7 @@ export async function runFallbackCase(
     c.arrange(bare, tip);
     assert.equal(hermeticGit(bare, ["rev-parse", "--verify", `${c.decoy}^{commit}`]), tip, "the decoy names the run's commit");
   });
-  await runner(opts.executor ?? summaryExecutor(true), forge.gitlab).execute(claim);
+  await runner(opts.executor ?? summaryExecutor(true), forge.gitlab, opts.joinToken).execute(claim);
   assert.equal(hook.fired(), 1, "the refs changed after fetch-back");
   return { claim, forge, pushes, checkpoints };
 }

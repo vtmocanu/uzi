@@ -4,7 +4,7 @@ import {
   RequestError, type WorkerClient, type PlanCrossCheckCandidate, type PlanCrossCheckResponse,
   type PlanCrossCheckStateRequest, type PlanCrossCheckGateReason,
 } from "./client.js";
-import type { CandidateTransportReservation, MessageBatcher } from "./batcher.js";
+import type { CandidateStorageReservation, CandidateTransportReservation, MessageBatcher } from "./batcher.js";
 import type { StateAck } from "./protocol.js";
 
 /** Execution-local context only. Status proofs never create or replace a presentation. */
@@ -30,8 +30,19 @@ export type CheckedPlanDecision =
    * gate. Carries the checker's canonical candidate (response.candidate) and keeps the transport
    * reservation until the applied gate fences it; it never grants an approval. */
   | { kind: "gated_pass"; response: CandidateResponse; reservation: CandidateTransportReservation }
+  /** Required mode, issues-mode run: the last revision round still says REVISE and the server
+   * permits implementing that plan. Not an approval. The transport reservation stays held until
+   * the server acknowledges the stored plan. */
+  | { kind: "proceed_exhausted"; response: CandidateResponse; reservation: CandidateStorageReservation }
   | { kind: "human"; fields: PlanCrossCheckStateRequest; reservation?: CandidateTransportReservation;
       completePreparation?: (signal: AbortSignal) => Promise<void> };
+
+/** The checked plan the run is storing. Adopting, retaining and storing it treat both outcomes
+ * alike; only the verdict, the wording and the reservation handling read `outcome`. An exhausted
+ * plan keeps its transport reservation until `storageAck`, the applied storage ACK, releases it. */
+export type StoredCheckedPlan = { response: CandidateResponse } & (
+  | { outcome: "approved" }
+  | { outcome: "exhausted"; reservation: CandidateStorageReservation; storageAck?: StateAck });
 
 /** One checker candidate, bounded preparation and submission retries, owner-cancellable polling.
  * Each failed HTTP attempt is awaited through cancellation before any sibling request starts.
@@ -44,14 +55,16 @@ interface CheckPlanOptions {
   /** "required" (default): an APPROVE releases the autopilot approval. "gated": an APPROVE yields
    * gated_pass and a human still approves. */
   mode?: "required" | "gated";
+  /** The claim's output mode is "issues". Only such a run may receive proceed_exhausted. */
+  issuesMode?: boolean;
 }
 
 export function checkPlan(options: CheckPlanOptions & { mode: "gated"; allowAutomaticRevision?: false }):
-  Promise<Exclude<CheckedPlanDecision, { kind: "approve" | "revise" }>>;
+  Promise<Exclude<CheckedPlanDecision, { kind: "approve" | "revise" | "proceed_exhausted" }>>;
 export function checkPlan(options: CheckPlanOptions & { mode: "gated" }):
-  Promise<Exclude<CheckedPlanDecision, { kind: "approve" }>>;
+  Promise<Exclude<CheckedPlanDecision, { kind: "approve" | "proceed_exhausted" }>>;
 export function checkPlan(options: CheckPlanOptions & { mode?: "required"; allowAutomaticRevision?: false }):
-  Promise<Exclude<CheckedPlanDecision, { kind: "revise" | "gated_pass" }>>;
+  Promise<Exclude<CheckedPlanDecision, { kind: "revise" | "proceed_exhausted" | "gated_pass" }>>;
 export function checkPlan(options: CheckPlanOptions & { mode?: "required" }):
   Promise<Exclude<CheckedPlanDecision, { kind: "gated_pass" }>>;
 export function checkPlan(options: CheckPlanOptions): Promise<CheckedPlanDecision>;
@@ -64,7 +77,7 @@ export async function checkPlan(options: CheckPlanOptions): Promise<CheckedPlanD
   signal.throwIfAborted();
   if (!Number.isSafeInteger(generation) || generation <= 0)
     throw new Error("plan cross-check: invalid claim generation");
-  let reservation: CandidateTransportReservation;
+  let reservation: CandidateStorageReservation;
   try { reservation = batcher.reserveCandidateTransport(); }
   catch { throw new Error("plan cross-check: transport reservation unavailable"); }
   const cancel = (): void => reservation.cancel();
@@ -247,7 +260,14 @@ export async function checkPlan(options: CheckPlanOptions): Promise<CheckedPlanD
       return { kind: "approve", response: current };
     }
     if (current.verdict === "revise" && options.allowAutomaticRevision && current.automatic_rounds_enabled) {
-      if (round >= current.automatic_revision_limit + 1) return await human("revisions_exhausted");
+      if (round >= current.automatic_revision_limit + 1) {
+        // Every read of a decided REVISE carries the server's permission, so a response without
+        // it is the server's refusal (or an older api) and the human gate opens as before.
+        if (options.mode !== "gated" && options.issuesMode === true &&
+            current.proceed_on_exhausted === true && !candidate.semantic_candidate)
+          return { kind: "proceed_exhausted", response: current, reservation };
+        return await human("revisions_exhausted");
+      }
       // A decided REVISE was accepted before the server deadline. A delayed ACK does
       // not turn that decision back into a pending timeout; fresh submit revalidates eligibility.
       if (!reservation.release(current))

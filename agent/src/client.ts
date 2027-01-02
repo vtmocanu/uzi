@@ -212,7 +212,10 @@ export type PlanCrossCheckResponse = ({ reconciliation?: PlanCrossCheckReconcili
       candidate_generation: number; candidate: PlanCrossCheckCandidate;
       verdict: "pending" | "approve" | "revise" | "block" | "failed";
       reason_class: "" | "approve" | PlanCrossCheckGateReason;
-      findings: PlanCrossCheckFindings | null; deadline_at: string; lead_last_seq: number }));
+      findings: PlanCrossCheckFindings | null; deadline_at: string; lead_last_seq: number;
+      // The server's permission for an issues-mode run to implement this plan after its last
+      // revision round. Absent from an older api, which means the human gate.
+      proceed_on_exhausted?: boolean }));
 const CROSS_CHECK_FAILURE_REASONS = new Set([
   "malformed", "model_error", "model_timeout", "checker_unavailable", "confinement_failed",
   "timed_out", "superseded", "interrupted", "approved_not_stored",
@@ -368,6 +371,8 @@ function decodePlanCrossCheckResponse(value: unknown, generation: number, round:
   }
   Object.assign(decoded, snapshot);
   decoded.candidate = { ...c, required_capabilities: caps, required_tools: tools };
+  // Only the boolean true is a permission; any other shape is dropped.
+  if (wire.proceed_on_exhausted !== true) delete decoded.proceed_on_exhausted;
   return decoded as PlanCrossCheckResponse;
 }
 
