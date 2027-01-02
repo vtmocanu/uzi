@@ -9,8 +9,9 @@ import { WorkerClient, CodexOperationAdmissionError } from "../src/client.js";
 import { PlanRejectedError, PlanRevisionReplacedError, type RunContext } from "../src/executor.js";
 import { OwnerRevisionAdmissionTimeout, PlanRevisionRecoveryStoppedError } from "../src/plan-revision-retry.js";
 import { StaleClaimError } from "../src/runner.js";
+import { SteeringChannel } from "../src/steering.js";
 import { commitInTree, trackedFile } from "./runner-codex-sinks-fixture.js";
-import { it } from "node:test";
+import { it, type TestContext } from "node:test";
 import { api, client, fakeGitlab, installHarness, runner, runnerWith } from "./runner-harness.js";
 import { nullLogger } from "./helpers.js";
 import { freshClaim, gates, newApi, row, send, until } from "./gate-revision-harness.js";
@@ -25,6 +26,38 @@ function enable(): void {
   newApi();
   api.planRevisionRetries = true;
   client.protocolFeatures = [...client.protocolFeatures, "plan_revision_retry_v1", FEATURE];
+}
+/** Sends one input and returns its id once the worker has ROUTED it. The fake api records the ACK before the
+ *  response reaches the worker, and the worker routes the input only after that. The response is held until
+ *  the ACK is recorded, so the server's record alone never counts as delivery. */
+async function sendRouted(t: TestContext, runId: string, input: Parameters<typeof send>[1]): Promise<number> {
+  const routed = new Set<number | undefined>();
+  const channel = SteeringChannel.prototype as unknown as { route(kind: string, body: string | undefined, id?: number, ...rest: unknown[]): void };
+  const route = channel.route;
+  const routeMock = t.mock.method(channel, "route", function (this: typeof channel, ...args: Parameters<typeof route>) {
+    route.apply(this, args);
+    routed.add(args[2]);
+  });
+  const ack = client.ackInputs.bind(client);
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const ackMock = t.mock.method(client, "ackInputs", async (...args: Parameters<typeof ack>) => {
+    const receipt = await ack(...args);
+    await held;
+    return receipt;
+  });
+  try {
+    const [sent] = send(runId, input);
+    assert.ok(await until(() => api.isAcked(runId, sent!.id)), "the api recorded the ACK");
+    assert.equal(routed.has(sent!.id), false, "a recorded ACK is not yet a routed input");
+    release();
+    assert.ok(await until(() => routed.has(sent!.id)), "the worker routed the input");
+    return sent!.id;
+  } finally {
+    release();
+    ackMock.mock.restore();
+    routeMock.mock.restore();
+  }
 }
 for (const generation of [0, undefined]) for (const supported of [false, true])
   it(`M2 subscription missing positive generation ${generation} uses negotiated policy=${supported}`, async t => {
@@ -206,8 +239,7 @@ for (const boundary of ["cooldown", "HTTP"] as const)
       const [old] = send(id, row("revise_plan", "obsolete feedback unique"));
       assert.ok(await until(() => boundary === "HTTP" ? !!release : sleepSignals.length === 1));
       const before = registry.build().active.find(e => e.run_id === id)!;
-      const [replacement] = send(id, row("revise_plan", "replacement feedback unique"));
-      assert.ok(await until(() => api.isAcked(id, replacement!.id)), "replacement reached the real input delivery boundary");
+      const replacementId = await sendRouted(t, id, row("revise_plan", "replacement feedback unique"));
       if (boundary === "cooldown") {
         // No virtual time advance: a replacement must interrupt this exact sleeper.
         await flushUntil(() => sleepSignals[0]!.aborted).catch(() => {
@@ -222,7 +254,7 @@ for (const boundary of ["cooldown", "HTTP"] as const)
         assert.equal(fixture.starts.length, 1, "late HTTP admit dispatched obsolete revision feedback");
       }
       assert.equal(api.isApplied(id, old!.id), false);
-      assert.equal(api.isApplied(id, replacement!.id), false);
+      assert.equal(api.isApplied(id, replacementId), false);
       assert.equal(gates(id).length, 1);
       assert.deepEqual(gates(id)[0], source, "pending replacement retains the exact source presentation");
       const after = registry.build().active.find(e => e.run_id === id)!;
@@ -232,14 +264,14 @@ for (const boundary of ["cooldown", "HTTP"] as const)
       assert.ok(await until(() => clock.sleepers.size > 0));
       clock.advance(boundary === "cooldown" ? 1000 : 15000);
       assert.ok(await until(() => fixture.starts.length === 2));
-      assert.equal(reads.at(-1)!.source?.revision_input_id, replacement!.id);
+      assert.equal(reads.at(-1)!.source?.revision_input_id, replacementId);
       assert.notEqual(reads.at(-1)!.operation_id, reads[1]!.operation_id);
       assert.equal(reads.at(-1)!.source?.presentation_id, source.presentation_id);
       assert.equal(fixture.starts[1]!.threadId, fixture.starts[0]!.threadId);
       assert.match(fixture.starts[1]!.prompt, /replacement feedback unique/);
       assert.doesNotMatch(fixture.starts[1]!.prompt, /obsolete feedback unique/);
       assert.ok(await until(() => gates(id).length === 2));
-      assert.ok(api.isApplied(id, replacement!.id));
+      assert.ok(api.isApplied(id, replacementId));
       send(id, row("cancel"));
       await done;
     } finally { release?.(); r.shutdown(); await done; }
@@ -562,10 +594,9 @@ for (const control of ["cancel", "fence", "shutdown", "replace", "reject", "bare
         send(id, row("cancel"));
         assert.ok(await until(() => context.cancelRequested?.() === true), "real input poll recorded cancel");
       } else if (control === "replace" || control === "reject") {
-        const [verdict] = send(id, control === "replace" ? row("revise_plan", "successor feedback")
+        const verdictId = await sendRouted(t, id, control === "replace" ? row("revise_plan", "successor feedback")
           : row("reject_plan", "owner rejection at timeout"));
-        assert.ok(await until(() => api.isAcked(id, verdict!.id)), "real input poll routed the verdict");
-        if (control === "replace") replacementId = verdict!.id;
+        if (control === "replace") replacementId = verdictId;
       }
       assert.equal(failures.length, 0, "control reached the flight before the admission catch");
       assert.equal(api.isApplied(id, oldInputId), false);
@@ -781,8 +812,7 @@ it("M2 re-registration plus source replacement at final guard preserves unavaila
     assert.ok(await until(() => !!release));
     client.clearFeatures();
     client.protocolFeatures = features;
-    const [replacement] = send(claim.run_id, row("revise_plan", "new feedback"));
-    assert.ok(await until(() => api.isAcked(claim.run_id, replacement!.id)));
+    await sendRouted(t, claim.run_id, row("revise_plan", "new feedback"));
     release!();
     assert.ok(await until(() => reads > 2 || clock.sleepers.size > 0));
     assert.equal(reads, 2, "obsolete permit must establish 15s unavailable deadline before replacement reads");
