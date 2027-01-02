@@ -7,7 +7,7 @@
 # `git http-backend`, which alpine's git package does not ship but debian's does
 # (/usr/lib/git-core/git-http-backend). Alpine puts it in the separate git-daemon
 # subpackage, which the worker templates install.
-FROM node:26-bookworm-slim@sha256:88e480776c6149ff1d098cd304f44bf18057fb5d284a3329b78162d29821e28c
+FROM node:26-bookworm-slim@sha256:91800df00693b328158b9ed5ed77eb28d63afdba500fed37789eed57dc17e214
 WORKDIR /app
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates \
