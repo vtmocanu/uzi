@@ -18,10 +18,10 @@
 # --- Package identity (upstream release coordinates) -------------------------------
 # Renovate updates this identity block and both per-arch tag/hash pairs in one PR.
 # install-codex.sh rejects disagreement even when only one architecture is built.
-CODEX_VERSION=0.177.3
-CODEX_MANIFEST_VERSION=0.177.3
-CODEX_TAG=rust-v0.177.3
-CODEX_SOURCE_COMMIT=58a34cdec07973026e933ce8ee6d436df11d22b9
+CODEX_VERSION=0.180.0
+CODEX_MANIFEST_VERSION=0.180.0
+CODEX_TAG=rust-v0.180.0
+CODEX_SOURCE_COMMIT=cc8ab2ea5654c15673ca3095fee461c88429a0c3
 # Artifacts live at ${CODEX_BASE_URL}/${CODEX_TAG}/${artifact}.
 CODEX_BASE_URL=https://github.com/openai/codex/releases/download
 
@@ -43,11 +43,11 @@ CODEX_MEMBERS=bin/codex bin/codex-code-mode-host codex-package.json codex-path/r
 # amd64 -> x86_64 musl
 CODEX_TARGET_amd64=x86_64-unknown-linux-musl
 CODEX_ARTIFACT_amd64=codex-package-x86_64-unknown-linux-musl.tar.gz
-CODEX_TAG_amd64=rust-v0.177.3
-CODEX_SHA256_amd64=385ad23ba6e5c83fecd3dba8e01f03b1aa3f86d183e0828a0e7af8699f0db850
+CODEX_TAG_amd64=rust-v0.180.0
+CODEX_SHA256_amd64=2cb8bcc392ab7d5a18e767bbd7350fbd88d499ada25d6ba7baaf33dc10b70cb2
 
 # arm64 -> aarch64 musl
 CODEX_TARGET_arm64=aarch64-unknown-linux-musl
 CODEX_ARTIFACT_arm64=codex-package-aarch64-unknown-linux-musl.tar.gz
-CODEX_TAG_arm64=rust-v0.177.3
-CODEX_SHA256_arm64=a2cc80cb84f729216d0c52304acb358cde6f0899b15306bbc81e995ecee55002
+CODEX_TAG_arm64=rust-v0.180.0
+CODEX_SHA256_arm64=bb96fb69894e0047233cb116a231cb14048c48245dd3a78cc4133925e5c580d8
