@@ -33,7 +33,7 @@
   },
   "overrides": {
     "mermaid": {
-      "katex": "0.19.1"
+      "katex": "0.19.2"
     },
     "ws": "8.23.4"
   },
