@@ -173,7 +173,7 @@ func runCCDDeadlock(t *testing.T, f crossCheckContentionFixture, mutate func(con
 		}()
 		for {
 			var blocked bool
-			if err := f.env.pool.QueryRow(ctx, `SELECT $1::int = ANY(pg_blocking_pids($2::int))`, int32(beginner.createPID), int32(bPID)).Scan(&blocked); err != nil {
+			if err := f.env.pool.QueryRow(ctx, `SELECT $1::int = ANY(pg_blocking_pids($2::int))`, beginner.createPID, bPID).Scan(&blocked); err != nil {
 				hookErr = fmt.Errorf("waiting for session B to block on the submit: %w", err)
 				return
 			}
@@ -190,14 +190,15 @@ func runCCDDeadlock(t *testing.T, f crossCheckContentionFixture, mutate func(con
 	}}
 	trace := traceService(t, f.env, f.svc, false, hook)
 	beginner.TxBeginner = f.svc.txBeginner
+	var committedErr error
 	beginner.beforeSecond = func(ctx context.Context) error {
 		if err := awaitB(ctx); err != nil {
 			return err
 		}
 		if committed != nil {
-			return committed(ctx)
+			committedErr = committed(ctx)
 		}
-		return nil
+		return committedErr
 	}
 	f.svc.SetTxBeginner(beginner)
 
@@ -215,6 +216,9 @@ func runCCDDeadlock(t *testing.T, f crossCheckContentionFixture, mutate func(con
 		cancel()
 		<-bDone
 		t.Fatalf("setup: session B did not commit cleanly: %v; submit error: %v", err, submitErr)
+	}
+	if committedErr != nil {
+		t.Fatalf("setup: session B's change was not read back: %v", committedErr)
 	}
 	deadlocks := 0
 	for _, r := range trace.named(ccdChildInsert) {
