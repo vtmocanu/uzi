@@ -20,6 +20,7 @@ import { newApi, gates, statuses, feed, until } from "./gate-revision-harness.js
 import { PROPOSAL, SUMMARY, assertUnverifiedBody, failedWires, issuesClaim } from "./prompt-diff-unknown-fixture.js";
 import { FALLBACK_CASES, assertNoPublication, hermeticGit, runFallbackCase } from "./prompt-default-ref-fixture.js";
 import { HELD_LINUX_ONLY, JOIN_TOKEN, heldServer } from "./runner-held-publication-fixture.js";
+import { providerFixture } from "./plan-revision-provider-fixture.js";
 
 installHarness();
 beforeEach(() => {
@@ -268,6 +269,59 @@ describe("issues-mode run proceeding on an exhausted plan check (#5338)", { skip
     assertNeverSaysApproved(implement);
   });
 
+  for (const applied of [true, false]) {
+    it(`the real Codex executor ${applied ? "implements after an applied storage ACK" : "stops after a stale storage ACK"}`, async () => {
+      const events: string[] = [];
+      const fixture = providerFixture("codex", n => {
+        if (n === 1) return { plan: PLAN };
+        if (n === 2) events.push("implement");
+        return { done: true };
+      });
+      const claim = proceedClaim({
+        plan_cross_check_codex_lead: true,
+        secrets: { forge_pat: "fixture-forge-pat-000000", codex: fixture.credential },
+      });
+      permitExhausted();
+
+      const restore = watchReservation(events);
+      watchStorage(events, ack => applied ? ack : { ...ack, applied: false, staleClaim: true });
+      let releaseAck!: () => void;
+      api.afterPersistState(claim.run_id, storesPlan, new Promise<void>(resolve => { releaseAck = resolve; }));
+      const r = runner(fixture.executor, fakeGitlab().gitlab, undefined, {
+        planCrossCheckTiming: timing, planApprovalTimeoutMs: 2000,
+      });
+      const done = r.execute(claim);
+      try {
+        assert.ok(await until(() => planStores(claim.run_id).length === 1), "Codex submitted a plan storage report");
+        assert.deepEqual(events, ["store"], "the storage ACK is still held");
+        assert.equal(fixture.starts.length, 1, "only planning may run before storage is acknowledged");
+
+        releaseAck();
+        await done;
+        assert.equal(gates(claim.run_id).length, 0);
+        if (!applied) {
+          assert.deepEqual(events, ["store", "ack"]);
+          assert.equal(fixture.starts.length, 1, "a stale ACK admits no implementation turn");
+          assert.ok(!statuses(claim.run_id).includes("completed"));
+          return;
+        }
+
+        assert.deepEqual(events, ["store", "ack", "release:true", "implement"]);
+        assert.ok(statuses(claim.run_id).includes("completed"), JSON.stringify(statuses(claim.run_id)));
+        assert.ok(fixture.starts.length > 1, "the applied ACK admits implementation");
+        const implement = fixture.starts[1]!.prompt;
+        assert.ok(implement.includes(NORMALIZED), implement);
+        assert.ok(implement.includes("canonical milestone"), implement);
+        assert.ok(!implement.includes(FINDING), implement);
+        assertNeverSaysApproved(implement);
+      } finally {
+        releaseAck();
+        r.shutdown();
+        try { await done; } finally { restore(); }
+      }
+    });
+  }
+
   it("a credential switch during storage waits for the ACK, is then served, and nothing is stashed", async () => {
     const claim = proceedClaim();
     permitExhausted();
@@ -346,29 +400,30 @@ describe("issues-mode run proceeding on an exhausted plan check (#5338)", { skip
 });
 
 describe("a proceeded run publishes nothing (#5338)", { skip: LINUX_CAPTURE || HELD_LINUX_ONLY }, () => {
-  it("a missing configured ref is a typed stop: no push, MR or checkpoint, and no held ref", async () => {
-    const claim = { run_id: randomUUID(), claim_generation: 71, inventory_guarded: true, auto_approve: true,
-      plan_cross_check_required: true };
-    api.setInputClaimGeneration(claim.run_id, claim.claim_generation);
-    permitExhausted(claim.claim_generation);
-    const held = heldServer(claim);
-    held.heldAnswer = () => ({ ok: false, reason: "excluded_origin", httpStatus: 409 });
-    const { executor, verdicts } = gateOnce([], async (ctx) => {
-      fs.writeFileSync(path.join(ctx.worktreePath, "CHANGE.txt"), "the change a proceeded run must not publish\n");
-      hermeticGit(ctx.worktreePath, ["add", "CHANGE.txt"]);
-      hermeticGit(ctx.worktreePath, ["-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-m", "change"]);
+  for (const fallback of FALLBACK_CASES) {
+    it(`rejects ${fallback.name} without a push, MR, checkpoint or held ref`, async () => {
+      const claim = { run_id: randomUUID(), claim_generation: 71, inventory_guarded: true, auto_approve: true,
+        plan_cross_check_required: true };
+      api.setInputClaimGeneration(claim.run_id, claim.claim_generation);
+      permitExhausted(claim.claim_generation);
+      const held = heldServer(claim);
+      held.heldAnswer = () => ({ ok: false, reason: "excluded_origin", httpStatus: 409 });
+      const { executor, verdicts } = gateOnce([], async (ctx) => {
+        fs.writeFileSync(path.join(ctx.worktreePath, "CHANGE.txt"), "the change a proceeded run must not publish\n");
+        hermeticGit(ctx.worktreePath, ["add", "CHANGE.txt"]);
+        hermeticGit(ctx.worktreePath, ["-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-m", "change"]);
+      });
+      const run = await runFallbackCase(fallback, { executor, claim, joinToken: JOIN_TOKEN });
+      assertProceeded(verdicts[0]);
+      assertNoPublication(run);
+      const failed = failedWires(claim.run_id);
+      assert.equal(failed.length, 1, "exactly one failed report");
+      assertUnverifiedBody(failed[0]!, true, REASON_ISSUES_PROMPT_DIFF_UNKNOWN);
+      assert.equal(held.heldCalls.length, 1, "the worker asked for a held ref");
+      assert.ok(held.finals.every((f) => f.disposition?.kind !== "held_publication"), "no held ref was created");
+      assert.equal(held.archiveUploads(), 1, "the refused work is archived instead");
     });
-    const originMain = FALLBACK_CASES.find((c) => c.name === "refs/remotes/origin/main")!;
-    const run = await runFallbackCase(originMain, { executor, claim, joinToken: JOIN_TOKEN });
-    assertProceeded(verdicts[0]);
-    assertNoPublication(run);
-    const failed = failedWires(claim.run_id);
-    assert.equal(failed.length, 1, "exactly one failed report");
-    assertUnverifiedBody(failed[0]!, true, REASON_ISSUES_PROMPT_DIFF_UNKNOWN);
-    assert.equal(held.heldCalls.length, 1, "the worker asked for a held ref");
-    assert.ok(held.finals.every((f) => f.disposition?.kind !== "held_publication"), "no held ref was created");
-    assert.equal(held.archiveUploads(), 1, "the refused work is archived instead");
-  });
+  }
 });
 
 /** No sentence says a plan was approved. Tag names and the reminder scoped to issue runs are not
