@@ -1,9 +1,10 @@
 import { describe, it, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs, { mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { PassThrough } from "node:stream";
+import { gitSpawningEffectRoot } from "./plan-revision-provider-fixture.js";
 import { createInterface } from "node:readline";
 import { CodexExecutor, type CodexExecutorDeps } from "../src/codex/codex-executor.js";
 import { CodexSessionStore } from "../src/codex/session-state.js";
@@ -2193,40 +2194,6 @@ describe("#5276 RunRunner with a Codex ci_fix not_code verdict", () => {
   const NOT_CODE_PLAN = `${NOT_CODE_MARKER}\nThe pipeline failed on a runner outage, not on a change in this repository.`;
   const CI_CONFIG_PLAN = `${CI_CONFIG_MARKER}\nEdit .gitlab-ci.yml to add the missing job`;
   const RUN_MS = 60000;
-
-  /** Under deferred teardown a run whose finalize runs Git (a regression that implements and publishes) runs it through
-   *  the executor's effect root. The stub root of codexSummaryDeps hands that child a stdout that never ends, so such a
-   *  run would hang to the deadline instead of failing on an assertion: this root runs the boundary Git child against
-   *  the fixture, as runner-ask-user.test.ts does, and
-   *  treats fileop as inert. The sandbox wrapper names the real command only after `--`. */
-  function gitSpawningEffectRoot(): NonNullable<CodexExecutorDeps["launchEffectRoot"]> {
-    return async (spec) => {
-      const split = spec.command.endsWith("uzi-codex-command-sandbox") ? spec.args.indexOf("--") : -1;
-      const command = split >= 0 ? spec.args[split + 1]! : spec.command;
-      const args = split >= 0 ? spec.args.slice(split + 2) : spec.args;
-      const fileop = command.includes("fileop");
-      const child = fileop ? undefined : spawn(command, args, { cwd: spec.cwd, env: spec.env, stdio: ["pipe", "pipe", "pipe"] });
-      const terminal = child ? new Promise<{ code: number }>((resolve, reject) => {
-        child.once("error", reject);
-        child.once("exit", (code) => resolve({ code: code ?? 1 }));
-      }) : Promise.resolve({ code: 0 });
-      return {
-        started: { event: "started", supervisorPid: 200, childPid: 201, subreaper: true,
-          nondumpable: true, uid: 10003, liveCapsZero: true, capBoundingSet: "0xc0", noNewPrivs: true },
-        supervisorPid: 200,
-        transport: { stdin: child?.stdin ?? new PassThrough(), stdout: child?.stdout ?? new PassThrough(), stderr: child?.stderr ?? new PassThrough() },
-        snapshot: async () => ({ event: "snapshot", id: 1, processes: [] }),
-        observe: async () => ({ event: "observe", id: 1, state: "unavailable", reason: "unreadable" }),
-        waitChild: async () => ({ event: "child_exit", ...(await terminal) }),
-        dispose: async () => {
-          if (child && child.exitCode === null) child.kill("SIGKILL");
-          await terminal;
-          return { clean: true, event: { event: "dispose", id: 1, state: "drained", authority: "ECHILD+__WALL" } };
-        },
-        failed: undefined, whenFailed: new Promise<Error>(() => {}),
-      };
-    };
-  }
 
   const pipeline = () => ({
     id: 5276, ref: "main", sha: "0a1b2c3d4e5f60718293a4b5c6d7e8f901234567",

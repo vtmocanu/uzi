@@ -20,7 +20,7 @@ import { newApi, gates, statuses, feed, until } from "./gate-revision-harness.js
 import { PROPOSAL, SUMMARY, assertUnverifiedBody, failedWires, issuesClaim } from "./prompt-diff-unknown-fixture.js";
 import { FALLBACK_CASES, assertNoPublication, hermeticGit, runFallbackCase } from "./prompt-default-ref-fixture.js";
 import { HELD_LINUX_ONLY, JOIN_TOKEN, heldServer } from "./runner-held-publication-fixture.js";
-import { providerFixture } from "./plan-revision-provider-fixture.js";
+import { gitSpawningEffectRoot, providerFixture } from "./plan-revision-provider-fixture.js";
 
 installHarness();
 beforeEach(() => {
@@ -276,7 +276,7 @@ describe("issues-mode run proceeding on an exhausted plan check (#5338)", { skip
         if (n === 1) return { plan: PLAN };
         if (n === 2) events.push("implement");
         return { done: true };
-      });
+      }, false, { deps: { deferRegistryTeardown: true, launchEffectRoot: gitSpawningEffectRoot() } });
       const claim = proceedClaim({
         plan_cross_check_codex_lead: true,
         secrets: { forge_pat: "fixture-forge-pat-000000", codex: fixture.credential },
@@ -307,7 +307,8 @@ describe("issues-mode run proceeding on an exhausted plan check (#5338)", { skip
         }
 
         assert.deepEqual(events, ["store", "ack", "release:true", "implement"]);
-        assert.ok(statuses(claim.run_id).includes("completed"), JSON.stringify(statuses(claim.run_id)));
+        assert.ok(statuses(claim.run_id).includes("completed"),
+          JSON.stringify({ statuses: statuses(claim.run_id), failures: failedWires(claim.run_id) }));
         assert.ok(fixture.starts.length > 1, "the applied ACK admits implementation");
         const implement = fixture.starts[1]!.prompt;
         assert.ok(implement.includes(NORMALIZED), implement);
@@ -419,9 +420,10 @@ describe("a proceeded run publishes nothing (#5338)", { skip: LINUX_CAPTURE || H
       const failed = failedWires(claim.run_id);
       assert.equal(failed.length, 1, "exactly one failed report");
       assertUnverifiedBody(failed[0]!, true, REASON_ISSUES_PROMPT_DIFF_UNKNOWN);
-      assert.equal(held.heldCalls.length, 1, "the worker asked for a held ref");
+      assert.equal(held.heldCalls.length, fallback.heldRangeUnresolved ? 0 : 1,
+        fallback.heldRangeUnresolved ? "no held ref request without a pack floor" : "the server refused the held ref request");
       assert.ok(held.finals.every((f) => f.disposition?.kind !== "held_publication"), "no held ref was created");
-      assert.equal(held.archiveUploads(), 1, "the refused work is archived instead");
+      assert.equal(held.archiveUploads(), 1, "the work is preserved in a private archive");
     });
   }
 });

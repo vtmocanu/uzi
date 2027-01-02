@@ -96,6 +96,8 @@ export interface FallbackCase {
   arrange: (bare: string, tip: string) => void;
   /** The name under which the run's own commit now resolves, proving the trap is armed. */
   decoy: string;
+  /** No candidate for defaultBranchRef survives, so held publication cannot resolve a pack floor. */
+  heldRangeUnresolved?: true;
 }
 
 const direct = (position: number, ref: string): FallbackCase => ({
@@ -135,6 +137,7 @@ export const FALLBACK_CASES: FallbackCase[] = [
       hermeticGit(bare, ["update-ref", `refs/tags/${CONFIGURED_REF}`, tip]);
     },
     decoy: CONFIGURED_REF,
+    heldRangeUnresolved: true,
   },
   {
     name: "a child of the missing configured ref",
@@ -143,6 +146,7 @@ export const FALLBACK_CASES: FallbackCase[] = [
       hermeticGit(bare, ["update-ref", `${CONFIGURED_REF}/child`, tip]);
     },
     decoy: `${CONFIGURED_REF}/child`,
+    heldRangeUnresolved: true,
   },
   {
     name: "a symbolic configured ref",
@@ -190,10 +194,15 @@ export async function runFallbackCase(
   const pushes = countPushes();
   const checkpoints = countCheckpointPublications();
   const claim = trunkClaim(opts.claim);
-  const hook = afterFetchBack(({ bare, tip }) => {
+  const hook = afterFetchBack(async ({ bare, tip, trackingRef }) => {
     drop(bare, CONFIGURED_REF);
     c.arrange(bare, tip);
     assert.equal(hermeticGit(bare, ["rev-parse", "--verify", `${c.decoy}^{commit}`]), tip, "the decoy names the run's commit");
+    if (c.heldRangeUnresolved) {
+      const branch = trackingRef.slice("refs/uzi-runner/".length);
+      assert.equal(await git.resolveCheckpointRange(bare, branch, { tipSha: tip, defaultBranch: CONFIGURED_BRANCH }),
+        null, "held publication has no pack floor in this fixture");
+    }
   });
   await runner(opts.executor ?? summaryExecutor(true), forge.gitlab, opts.joinToken).execute(claim);
   assert.equal(hook.fired(), 1, "the refs changed after fetch-back");
