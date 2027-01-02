@@ -220,6 +220,38 @@ func (q *Queries) HasPendingPlanCrossCheck(ctx context.Context, leadRunID uuid.U
 	return has_pending_plan_cross_check, err
 }
 
+const lockOpenPlanProceedHold = `-- name: LockOpenPlanProceedHold :one
+SELECT EXISTS (
+    SELECT 1 FROM recovery_custody_holds
+    WHERE run_id = $1 AND user_id = $2 AND generation = $3
+      AND state = 'open' AND inventory_guarded
+      AND original_worker_id = $4::uuid AND live_worker_id = $4::uuid
+      AND live_run_id = $1
+    FOR SHARE
+)::boolean AS open_hold
+`
+
+type LockOpenPlanProceedHoldParams struct {
+	RunID      uuid.UUID `json:"run_id"`
+	UserID     uuid.UUID `json:"user_id"`
+	Generation int64     `json:"generation"`
+	WorkerID   uuid.UUID `json:"worker_id"`
+}
+
+// The first proceed grant needs live private custody. The caller holds the run lock already.
+// The share lock serializes with owner discard, which locks the hold and then its captures.
+func (q *Queries) LockOpenPlanProceedHold(ctx context.Context, arg LockOpenPlanProceedHoldParams) (bool, error) {
+	row := q.db.QueryRow(ctx, lockOpenPlanProceedHold,
+		arg.RunID,
+		arg.UserID,
+		arg.Generation,
+		arg.WorkerID,
+	)
+	var open_hold bool
+	err := row.Scan(&open_hold)
+	return open_hold, err
+}
+
 const lockWorkerRecoveryParents = `-- name: LockWorkerRecoveryParents :many
 WITH queued_continuations AS MATERIALIZED (
     -- Only the newly added queued population is bounded here. Existing active,

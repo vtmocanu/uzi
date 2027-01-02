@@ -317,6 +317,59 @@ func TestExhaustedProceedIneligibleLiveDB(t *testing.T) {
 	}
 }
 
+func TestExhaustedProceedDiscardedHoldKeepsGateLiveDB(t *testing.T) {
+	f := newExhaustedProceedFixture(t, 0)
+	f.decideRounds(t, 1, exhaustedFindings)
+
+	f.discardHold(t)
+
+	status := f.status(t, 1, 1)
+	if status.ProceedOnExhausted || status.Verdict != "revise" || f.state(t).granted.Valid {
+		t.Fatalf("discarded hold authorized proceeding: %+v", status)
+	}
+	f.assertRefusedWrite(t, 1)
+
+	c := f.candidate
+	generation, presentation, reason := int64(1), uuid.New(), "revisions_exhausted"
+	gate, err := f.svc.SetStateReportWithReconciliation(f.env.ctx, f.worker, f.lead, StateRequest{
+		State: "awaiting_approval", ClaimGeneration: &generation, PlanMd: &c.PlanMd, SizeClass: &c.SizeClass,
+		Milestones: &[]Milestone{}, RequiredCapabilities: &c.RequiredCapabilities, RequiredTools: &c.RequiredTools,
+		PresentationID: &presentation, PlanCrossCheckGateReason: &reason,
+	})
+	if err != nil || !gate.Applied || !f.status(t, 1, 1).Parked {
+		t.Fatalf("human gate: applied=%v err=%v", gate.Applied, err)
+	}
+}
+
+func TestExhaustedProceedGrantReplaysAfterDiscardLiveDB(t *testing.T) {
+	f := newExhaustedProceedFixture(t, 0)
+	f.decideRounds(t, 1, exhaustedFindings)
+	if !f.status(t, 1, 1).ProceedOnExhausted {
+		t.Fatal("an open guarded hold did not authorize proceeding")
+	}
+	granted := f.state(t).granted
+	f.discardHold(t)
+
+	if !f.status(t, 1, 1).ProceedOnExhausted || !granted.Valid || f.state(t).granted != granted {
+		t.Fatal("discard withdrew or replaced a committed grant")
+	}
+}
+
+func (f exhaustedProceedFixture) discardHold(t *testing.T) {
+	t.Helper()
+	var holdID uuid.UUID
+	if err := f.env.pool.QueryRow(f.env.ctx, `SELECT id FROM recovery_custody_holds WHERE run_id=$1 AND generation=1`, f.lead).Scan(&holdID); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := store.New(f.env.pool).DiscardCustodyHoldForOwner(f.env.ctx, store.DiscardCustodyHoldForOwnerParams{
+		HoldID: holdID, RunID: f.lead, UserID: f.worker.UserID,
+		ReleaseEvidence: pgtype.Text{String: "owner_discard", Valid: true},
+	})
+	if err != nil || rows != 1 {
+		t.Fatalf("discard: rows=%d err=%v", rows, err)
+	}
+}
+
 // enrollExhaustedSemantic turns the decided attempt into a semantic one: an immutable candidate in
 // history, its digest on the row, and the run's semantic_planning enrollment.
 func enrollExhaustedSemantic(t *testing.T, f exhaustedProceedFixture) {

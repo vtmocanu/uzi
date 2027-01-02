@@ -97,9 +97,9 @@ func exhaustedReviseProceeds(ctx context.Context, q *store.Queries, worker store
 	if !slices.Contains(caps, capability.IssuesModeProceedV1) {
 		return false, nil
 	}
-	// Work can be preserved privately only under this claim's guarded recovery hold, which is fixed
-	// when the run is claimed.
-	return q.RunHasGuardedInventoryHold(ctx, store.RunHasGuardedInventoryHoldParams{
+	// Check and lock live custody until the first grant commits. An owner discard after the
+	// grant is an explicit disposition and does not invalidate replay of the committed grant.
+	return q.LockOpenPlanProceedHold(ctx, store.LockOpenPlanProceedHoldParams{
 		RunID: lead.ID, UserID: worker.UserID, WorkerID: worker.ID, Generation: lead.ClaimGeneration,
 	})
 }

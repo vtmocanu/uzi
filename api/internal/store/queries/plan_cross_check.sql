@@ -157,6 +157,18 @@ WHERE lead.id = @lead_run_id AND worker.id = @worker_id AND worker.user_id = @us
  AND lead.user_id = worker.user_id AND lead.claim_generation = @claim_generation
  AND lead.claim_released_at IS NULL AND lead.status IN ('claimed','running','awaiting_approval');
 
+-- name: LockOpenPlanProceedHold :one
+-- The first proceed grant needs live private custody. The caller holds the run lock already.
+-- The share lock serializes with owner discard, which locks the hold and then its captures.
+SELECT EXISTS (
+    SELECT 1 FROM recovery_custody_holds
+    WHERE run_id = @run_id AND user_id = @user_id AND generation = @generation
+      AND state = 'open' AND inventory_guarded
+      AND original_worker_id = @worker_id::uuid AND live_worker_id = @worker_id::uuid
+      AND live_run_id = @run_id
+    FOR SHARE
+)::boolean AS open_hold;
+
 -- name: GrantPlanCrossCheckProceed :execrows
 -- Issue #5338: record that the server told the worker it may proceed past an exhausted REVISE.
 -- The caller holds the lead's row lock and has checked every grant condition (cross_check_exhausted.go).
