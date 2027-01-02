@@ -8,8 +8,9 @@
 # green test run, so the only standing control is to look at the directory
 # afterwards. `task test:agent` wraps `npm test` with this.
 #
-# Two entries are tolerated, both tool caches created on every run regardless of test
-# hygiene: tsx's compile cache `tsx-<uid>` (tsx 4.x FileCache, under os.tmpdir()), and
+# Three entries are tolerated, all created by tools on every run regardless of test
+# hygiene: tsx's `tsx-<uid>` (its pipes, and its compile cache before tsx 4.23.16), tsx's
+# compile cache `tsx-cache-<uid>` (since tsx 4.23.16), both under os.tmpdir(), and
 # `node-compile-cache`, which npm's own CLI creates by calling
 # module.enableCompileCache() at startup (npm 11, lib/cli.js), so `npm test` makes it
 # before any test runs. Nothing else is allowed.
@@ -33,7 +34,7 @@
 #     prints, and the scratch dir is still removed)
 #   1 = the command passed but left something in the scratch dir
 #   2 = usage / could not create the scratch dir or the ledger file
-#   0 = the command passed and the scratch dir holds nothing but the two tool caches
+#   0 = the command passed and the scratch dir holds nothing but those tool entries
 # POSIX sh on purpose: runs under busybox sh, dash and macOS /bin/sh alike.
 set -u
 
@@ -90,14 +91,14 @@ trap 'exit 143' TERM
 rc=0
 TMPDIR="$scratch" UZI_TMPDIR_GUARD_LEDGER="$ledger" "$@" || rc=$?
 
-tsx_cache="tsx-$(id -u)"
+uid="$(id -u)"
 leftover=0
 for entry in "$scratch"/* "$scratch"/.[!.]* "$scratch"/..?*; do
   # An unmatched glob stays literal; skip it unless something by that name exists.
   [ -e "$entry" ] || [ -L "$entry" ] || continue
   name="${entry##*/}"
   case "$name" in
-    "$tsx_cache" | node-compile-cache) continue ;;
+    "tsx-$uid" | "tsx-cache-$uid" | node-compile-cache) continue ;;
   esac
   if [ "$leftover" -eq 0 ]; then
     echo "tmpdir-leak-guard: the command left these entries in its TMPDIR ($scratch):" >&2

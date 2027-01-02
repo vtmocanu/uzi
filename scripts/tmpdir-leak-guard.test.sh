@@ -140,6 +140,19 @@ run_guard clean
 check "d: rc=0" rc_is 0
 check "d: scratch and ledger removed" outer_empty
 
+# i. the tool caches are tolerated under their exact names: tsx's pipe directory, its compile
+# cache (a separate directory since tsx 4.23.16) and npm's. Another uid's name is a leftover.
+uid="$(id -u)"
+for cache in "tsx-$uid" "tsx-cache-$uid" node-compile-cache; do
+  run_guard leave "$cache" none
+  check "i: $cache: rc=0" rc_is 0
+  check "i: $cache: not reported" err_lacks "$cache"
+  check "i: $cache: scratch and ledger removed" outer_empty
+done
+run_guard leave "tsx-cache-${uid}0" none
+check "i: other tsx-cache name: rc=1" rc_is 1
+check "i: other tsx-cache name: reported" err_line "  tsx-cache-${uid}0"
+
 # e. failing command keeps its own status.
 run_guard fail 7
 check "e: rc=7" rc_is 7
