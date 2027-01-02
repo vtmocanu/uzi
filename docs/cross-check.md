@@ -1385,6 +1385,9 @@ model and effort pins for each checker family, beside the Plan row (see
    is strictly pinned to that worker; no other worker can take it. A lead on a
    worker that cannot run the check records "Code cross-check incomplete:
    worker unsupported" and continues.
+   If PostgreSQL aborts the submission as a deadlock victim, the api retries
+   it, up to three tries in total within the worker's request; the worker
+   itself never resubmits after a server error.
 4. With findings, the lead gets **one** repair turn. It verifies each
    finding, fixes what it accepts, and reports a disposition for every
    finding through the `report_cross_check_dispositions` tool: `addressed` or

@@ -58,7 +58,7 @@ func (s *Service) RecordCodeCrossCheckFailure(ctx context.Context, worker store.
 	if !noSnapshot {
 		frozen, freezeErr := freezeCodeCrossCheckInputs(ctx, q, lead, input)
 		if freezeErr != nil {
-			return result, freezeErr
+			return result, ErrCrossCheckRefused // not retried here, so a deadlock stays a plain refusal
 		}
 		params.GuidanceText = frozen.GuidanceText.String
 		params.RepoInstructionsCommit = frozen.RepoInstructionsCommit

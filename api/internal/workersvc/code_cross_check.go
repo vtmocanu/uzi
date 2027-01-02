@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/vtmocanu/uzi/api/internal/capability"
 	"github.com/vtmocanu/uzi/api/internal/pgconv"
@@ -28,6 +29,25 @@ func validCodeSHA(value string) bool {
 func codeCrossCheckCustodyStatus(lead store.Run) bool {
 	return lead.Status == "claimed" || lead.Status == "running" ||
 		(lead.Status == "awaiting_followup" && lead.Kind == runkind.Task && lead.Interactive)
+}
+
+// codeCrossCheckCreateTries bounds the create transaction, the first try included.
+const codeCrossCheckCreateTries = 3
+
+// deadlockAborted reports a server-confirmed deadlock abort (SQLSTATE 40P01): the transaction's
+// writes did not commit. A lost connection is not one, because its outcome is unknown.
+func deadlockAborted(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "40P01"
+}
+
+// refusedKeepingDeadlock maps a failed read to ErrCrossCheckRefused, keeping a deadlock abort in the
+// chain so the create loop can see it.
+func refusedKeepingDeadlock(err error) error {
+	if deadlockAborted(err) {
+		return errors.Join(ErrCrossCheckRefused, err)
+	}
+	return ErrCrossCheckRefused
 }
 
 // SubmitCodeCrossCheck atomically freezes one local snapshot and creates its child.
@@ -96,13 +116,16 @@ func (s *Service) SubmitCodeCrossCheck(ctx context.Context, worker store.Worker,
 	// read here against the locked lead, as a fail-closed fence (a lead whose binding changed between
 	// the read and the lock is refused).
 	leadProviderBound := providerBoundRun(owned)
-	_, err = s.createRunResolved(ctx, lead.UserID, &harness, func(q Store, resolved resolvedHarness) (store.Run, error) {
+	create := func(q Store, resolved resolvedHarness) (store.Run, error) {
 		txq, ok := q.(*store.Queries)
 		if !ok {
 			return store.Run{}, ErrCrossCheckRefused
 		}
 		locked, e := txq.GetRunOwnedByWorkerForUpdate(ctx, store.GetRunOwnedByWorkerForUpdateParams{ID: leadID, WorkerID: pgconv.UUID(worker.ID)})
-		if e != nil || locked.UserID != worker.UserID || locked.ClaimGeneration != generation || locked.ClaimReleasedAt.Valid ||
+		if e != nil {
+			return store.Run{}, refusedKeepingDeadlock(e)
+		}
+		if locked.UserID != worker.UserID || locked.ClaimGeneration != generation || locked.ClaimReleasedAt.Valid ||
 			!codeCrossCheckCustodyStatus(locked) || !locked.CodeCrossCheckRequired || !runkind.CodeCrossCheckable(locked.Kind) ||
 			locked.Harness != lead.Harness || validateCrossCheckContext(locked.IssueTitle, locked.IssueDescription) != nil {
 			return store.Run{}, ErrCrossCheckRefused
@@ -177,7 +200,20 @@ func (s *Service) SubmitCodeCrossCheck(ctx context.Context, worker store.Worker,
 		}
 		result, e = txq.InsertCodeCrossCheck(ctx, store.InsertCodeCrossCheckParams{LeadRunID: leadID, CheckerRunID: child.ID, BaseCommit: base, HeadCommit: head, CandidateDigest: digest, CodeContext: contextBytes, GuidanceText: frozen.GuidanceText.String, RepoInstructionsCommit: frozen.RepoInstructionsCommit, RepoInstructionsEnabled: frozen.RepoInstructionsEnabled, RepoInstructionsText: frozen.RepoInstructionsText.String, DeadlineAt: pgtype.Timestamptz{Time: s.now().Add(timeout), Valid: true}})
 		return child, e
-	}, harnessCreationOrigin{CheckerLane: true}) // checkerLaneDecision, under the shared secret lock.
+	}
+	// The worker never resubmits after a 5xx, so a create transaction PostgreSQL aborted as a deadlock
+	// victim (40P01, for example against worker recovery, which locks the worker row before the lead)
+	// would leave no attempt. Only that definite abort is retried. Every try is a fresh transaction whose
+	// closure rechecks ownership, claim generation and the one-attempt limit. No sleep: the worker's
+	// request budget is a few seconds.
+	for try := 1; ; try++ {
+		result = store.CrossCheck{} // an aborted try may have set it
+		// checkerLaneDecision, under the shared secret lock.
+		_, err = s.createRunResolved(ctx, lead.UserID, &harness, create, harnessCreationOrigin{CheckerLane: true})
+		if try == codeCrossCheckCreateTries || ctx.Err() != nil || !deadlockAborted(err) {
+			break
+		}
+	}
 	if errors.Is(err, retry) {
 		return result, nil
 	}
@@ -298,7 +334,7 @@ func freezeCodeCrossCheckInputs(ctx context.Context, q *store.Queries, lead stor
 	var cc store.CrossCheck
 	settings, err := q.GetCodeCrossCheckRepoInputsForUpdate(ctx, store.GetCodeCrossCheckRepoInputsForUpdateParams{RepoID: uuid.UUID(lead.RepoID.Bytes), UserID: lead.UserID})
 	if err != nil {
-		return cc, ErrCrossCheckRefused
+		return cc, refusedKeepingDeadlock(err)
 	}
 	if settings.CrossCheckRepoInstructionsEnabled != input.enabled() {
 		return cc, ErrCrossCheckRefused
