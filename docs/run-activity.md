@@ -1115,19 +1115,22 @@ is deleted with the run's history.
 
 ## When a proposal run cannot verify its diff
 
-A scheduled prompt run in [`issues` output mode](./scheduling.md#proposal-output-mr-or-issues)
-whose diff the worker cannot compute stops before pushing a branch or opening a
-merge request and files no proposal. The run fails with
-`fail_origin = prompt_publication_unverified`, shown as **proposal not published:
-diff unknown** in the Overview failure breakdown ("Top causes" and "Latest
-failure"); run and board badges show the generic failed state. The failure reason is "Proposal not
-filed: the worker could not compute this prompt run's diff, so it stopped before
-pushing a branch or opening a merge request."
+An upgraded worker stops a scheduled prompt run in
+[`issues` output mode](./scheduling.md#proposal-output-mr-or-issues) before any
+final branch push, merge request or proposal when its diff is non-empty or
+cannot be verified. The run fails with
+`fail_origin = prompt_publication_unverified`, shown as **proposal not
+published** in the Overview failure breakdown. Run and board badges show
+the generic failed state. The failure reason distinguishes a non-empty
+diff from an unverifiable diff.
 
-This origin is never judged and is not human-landable. Committed work follows
-normal failed-run custody: there is no branch or merge request for it, but a
-failed run may still get a held recovery ref (see
-[run recovery](./run-recovery.md)).
+This origin is never judged. For a capable worker's typed stop, and for
+any run that proceeded after exhausted REVISE, held recovery uses a private
+archive in place of a recovery ref. See [run recovery](./run-recovery.md).
+
+When an eligible run [proceeds after exhausted REVISE](./cross-check.md#issues-mode-proposals-after-exhausted-revise),
+the web card and `uzi run get` show **Changes requested; proceeded without
+approval**. The activity feed records the decision as a status message.
 
 **Run summary message.** The API stores the run's summary as one transcript
 message authored as `worker`, led by "Run summary (proposal not filed):". The

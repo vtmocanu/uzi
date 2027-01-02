@@ -72,6 +72,16 @@ func TestPlanCrossCheckSummaryResults(t *testing.T) {
 	}
 }
 
+func TestPlanCrossCheckSummaryProceeded(t *testing.T) {
+	q := &summaryTestStore{row: store.GetLatestPlanCrossCheckSummaryRow{
+		Round: 5, Verdict: "revise", ProceededOnExhausted: true,
+	}}
+	got, err := (&Service{q: q}).PlanCrossCheckSummary(t.Context(), uuid.New(), uuid.New())
+	if err != nil || got == nil || got.Verdict != "revise" || !got.ProceededOnExhausted {
+		t.Fatalf("proceeded REVISE summary: %+v, %v", got, err)
+	}
+}
+
 func TestPlanCrossCheckSummaryAbsenceAndErrors(t *testing.T) {
 	for _, err := range []error{pgx.ErrNoRows, errors.New("read failed")} {
 		q := &summaryTestStore{err: err}

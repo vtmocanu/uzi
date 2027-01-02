@@ -41,7 +41,8 @@ SELECT cc.round, cc.verdict, cc.reason_class,
         AND cc.required_tools <@ lead.required_tools
         AND lead.required_tools <@ cc.required_tools
         AND cc.size_class = lead.size_class, false)
-     END)::boolean AS historical
+     END)::boolean AS historical,
+    (cc.proceeded_at IS NOT NULL)::boolean AS proceeded_on_exhausted
 FROM cross_checks cc
 JOIN runs lead ON lead.id = cc.lead_run_id
 LEFT JOIN runs checker ON checker.id = cc.checker_run_id
@@ -63,24 +64,25 @@ type GetLatestPlanCrossCheckSummaryParams struct {
 }
 
 type GetLatestPlanCrossCheckSummaryRow struct {
-	Round               int32          `json:"round"`
-	Verdict             string         `json:"verdict"`
-	ReasonClass         pgtype.Text    `json:"reason_class"`
-	Findings            []byte         `json:"findings"`
-	CheckerRunID        pgtype.UUID    `json:"checker_run_id"`
-	CheckerModel        pgtype.Text    `json:"checker_model"`
-	CheckerEffort       pgtype.Text    `json:"checker_effort"`
-	CheckerModelSource  pgtype.Text    `json:"checker_model_source"`
-	CheckerEffortSource pgtype.Text    `json:"checker_effort_source"`
-	HasChild            bool           `json:"has_child"`
-	HasUsage            bool           `json:"has_usage"`
-	InputTokens         int64          `json:"input_tokens"`
-	CacheReadTokens     int64          `json:"cache_read_tokens"`
-	CacheCreationTokens int64          `json:"cache_creation_tokens"`
-	OutputTokens        int64          `json:"output_tokens"`
-	CostUsd             pgtype.Numeric `json:"cost_usd"`
-	CostStatus          pgtype.Text    `json:"cost_status"`
-	Historical          bool           `json:"historical"`
+	Round                int32          `json:"round"`
+	Verdict              string         `json:"verdict"`
+	ReasonClass          pgtype.Text    `json:"reason_class"`
+	Findings             []byte         `json:"findings"`
+	CheckerRunID         pgtype.UUID    `json:"checker_run_id"`
+	CheckerModel         pgtype.Text    `json:"checker_model"`
+	CheckerEffort        pgtype.Text    `json:"checker_effort"`
+	CheckerModelSource   pgtype.Text    `json:"checker_model_source"`
+	CheckerEffortSource  pgtype.Text    `json:"checker_effort_source"`
+	HasChild             bool           `json:"has_child"`
+	HasUsage             bool           `json:"has_usage"`
+	InputTokens          int64          `json:"input_tokens"`
+	CacheReadTokens      int64          `json:"cache_read_tokens"`
+	CacheCreationTokens  int64          `json:"cache_creation_tokens"`
+	OutputTokens         int64          `json:"output_tokens"`
+	CostUsd              pgtype.Numeric `json:"cost_usd"`
+	CostStatus           pgtype.Text    `json:"cost_status"`
+	Historical           bool           `json:"historical"`
+	ProceededOnExhausted bool           `json:"proceeded_on_exhausted"`
 }
 
 // Owner detail only; no locks, expiry writes, candidate/diff/context serialization,
@@ -108,6 +110,7 @@ func (q *Queries) GetLatestPlanCrossCheckSummary(ctx context.Context, arg GetLat
 		&i.CostUsd,
 		&i.CostStatus,
 		&i.Historical,
+		&i.ProceededOnExhausted,
 	)
 	return i, err
 }

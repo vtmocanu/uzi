@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -152,5 +153,32 @@ func TestRunGetPlanCrossCheckDiffRefusal(t *testing.T) {
 				t.Errorf("sub-code leaked in:\n%s", out)
 			}
 		})
+	}
+}
+
+func TestRunGetPlanCrossCheckProceeded(t *testing.T) {
+	fc := &uzicli.FakeClient{RunByID: map[string]apitypes.RunDTO{
+		"r1": {ID: "r1", Kind: "prompt", Status: "running", PlanCrossCheckSummary: &apitypes.PlanCrossCheckSummaryDTO{
+			Verdict: "revise", ProceededOnExhausted: true,
+		}},
+	}}
+	out, stderr, code := runCLI(t, fakeEnv(fc), "run", "get", "r1")
+	if code != uzicli.ExitOK || !strings.Contains(out, "Changes requested; proceeded without approval") {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+}
+
+func TestPlanCrossCheckProceededStatusFeed(t *testing.T) {
+	const want = "Plan cross-check: the automatic plan revisions ran out and the checker did not approve the plan. The run proceeded with the last checked plan without approval."
+	payload := `{"candidate_digest":"` + strings.Repeat("a", 64) + `","claim_generation":2,"outcome":"proceeded_on_exhausted","round":5,"text":"` + want + `"}`
+	msg := apitypes.MessageDTO{Seq: 3, Kind: "status", Payload: json.RawMessage(payload)}
+	fc := &uzicli.FakeClient{LogsByID: map[string][]apitypes.MessageDTO{"r1": {msg}}}
+	out, stderr, code := runCLI(t, fakeEnv(fc), "run", "logs", "r1")
+	if code != uzicli.ExitOK || !strings.Contains(out, want) {
+		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, stderr)
+	}
+	m := loadDetail(t, "aaaa1111-2222", "ok", []apitypes.MessageDTO{msg})
+	if got := transcriptOf(t, m); !strings.Contains(strings.Join(strings.Fields(got), " "), want) {
+		t.Fatalf("missing TUI status text %q in %q", want, got)
 	}
 }

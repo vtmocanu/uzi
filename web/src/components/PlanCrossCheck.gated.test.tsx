@@ -77,6 +77,15 @@ describe("required mode with the new fields", () => {
   });
 });
 
+it("shows a proceeded REVISE in the required run's cross-check summary", () => {
+  const { badge } = view({ ...awaiting, status: "running", plan_cross_check_required: true,
+    plan_cross_check_gate_reason: null, plan_cross_check_summary: summary({
+      verdict: "revise", reason_class: "revise", proceeded_on_exhausted: true,
+    }),
+  });
+  expect(within(badge).getByText("Changes requested; proceeded without approval")).toBeTruthy();
+});
+
 describe("the shared passed rule", () => {
   const passed = summary({ round: 2, rounds: [round(1, "revise"), round(2, "approve")] });
   it("says passed only for an unrevised approval with no gate reason", () => {

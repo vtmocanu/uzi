@@ -42,10 +42,11 @@ func (s *Service) PlanCrossCheckSummary(ctx context.Context, userID, leadID uuid
 		CheckerModelSource:  textPtr(row.CheckerModelSource),
 		CheckerEffortSource: textPtr(row.CheckerEffortSource),
 		Round:               row.Round, Verdict: scrubThenBound(row.Verdict, 512),
-		ReasonClass:   planCrossCheckSummaryLabel(row.ReasonClass),
-		CheckerModel:  planCrossCheckSummaryLabel(row.CheckerModel),
-		CheckerEffort: planCrossCheckSummaryLabel(row.CheckerEffort),
-		Historical:    row.Historical,
+		ReasonClass:          planCrossCheckSummaryLabel(row.ReasonClass),
+		CheckerModel:         planCrossCheckSummaryLabel(row.CheckerModel),
+		CheckerEffort:        planCrossCheckSummaryLabel(row.CheckerEffort),
+		Historical:           row.Historical,
+		ProceededOnExhausted: row.ProceededOnExhausted,
 	}
 	dto.Findings = planCrossCheckFindings(row.Verdict, row.ReasonClass.String, row.Findings)
 	// The per-round history is supplementary: losing it must not hide the summary

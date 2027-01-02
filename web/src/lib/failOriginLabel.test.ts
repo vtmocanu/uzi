@@ -7,7 +7,7 @@ describe("failOriginLabel", () => {
   });
 
   it("labels the prompt_publication_unverified origin (issue #5157)", () => {
-    expect(failOriginLabel("prompt_publication_unverified")).toBe("proposal not published: diff unknown");
+    expect(failOriginLabel("prompt_publication_unverified")).toBe("proposal not published");
   });
 
   it("labels the plan_missing origin (issue #1593)", () => {

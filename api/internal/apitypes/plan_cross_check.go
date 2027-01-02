@@ -31,6 +31,9 @@ type PlanCrossCheckSummaryDTO struct {
 	CheckerEffort       *string                    `json:"checker_effort"`
 	Usage               *UsageDTO                  `json:"usage"`
 	Historical          bool                       `json:"historical"`
+	// ProceededOnExhausted means this checked candidate was stored after exhausted REVISE.
+	// The checker verdict remains REVISE. Older servers omit this field.
+	ProceededOnExhausted bool `json:"proceeded_on_exhausted,omitempty"`
 	// Rounds (PRD #3708) is the newest five rounds in chronological order, each with the
 	// lead's bounded response to its findings. Older servers omit it.
 	Rounds []PlanCrossCheckRoundDTO `json:"rounds,omitempty"`

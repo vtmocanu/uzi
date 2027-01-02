@@ -1020,8 +1020,14 @@ This prompt contract adds no parser, fields, transport, history or authority:
 dispositions are untrusted content within the exact candidate digest. See
 [Cross-check](docs/cross-check.md#automatic-plan-revision-contract) and the dated
 [#3091 amendment](adr/2149-cross-check.md#default-and-plan-prompt-amendment-2026-10-17-3091).
-Exhaustion, BLOCK, timeout
-and other failures keep their fallbacks. A Codex lead consumes automatic
+Exhaustion, BLOCK, timeout and other failures normally keep their fallbacks.
+An eligible auto-approved scheduled prompt with frozen `issues` output may use
+the exact exhausted REVISE candidate without approval. The API binds the grant
+to the claim and candidate, fences checkpoint admission, and persists the
+proceeded decision when the plan is stored. Reclaims require a capable worker.
+Public filing requires a positively empty diff and readable final findings
+without errors. The API uses a fixed public notice and otherwise retains the
+proposal privately for the run owner. A Codex lead consumes automatic
 rounds without spending its human revision budget and implements from the
 acknowledged canonical checked plan, which remains authoritative. Both lead
 families also receive approving findings as described below. Its submit

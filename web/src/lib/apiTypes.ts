@@ -5497,6 +5497,8 @@ export interface PlanCrossCheckSummary {
   checker_effort_source: "pin" | "worker default" | "cross-check default" | null;
   usage: RunUsage | null;
   historical: boolean;
+  /** This candidate proceeded on exhausted REVISE; the checker verdict is still REVISE. */
+  proceeded_on_exhausted?: boolean;
   /** PRD #3708: the newest five rounds, oldest first. Older servers omit it. */
   rounds?: PlanCrossCheckRound[];
   /** PRD #3708: the latest round's checker deadline, only while it is pending. */

@@ -2144,15 +2144,19 @@ func renderMessage(p *uzicli.Printer, m apitypes.MessageDTO) error {
 		payload = line
 	} else if m.Kind == "status" {
 		var diagnostic struct {
-			Event string  `json:"event"`
-			Text  *string `json:"text"`
+			Event   string  `json:"event"`
+			Outcome string  `json:"outcome"`
+			Text    *string `json:"text"`
 		}
-		// Display worker-authored text without interpreting its code or cause.
+		// Display status text without interpreting its code or cause.
 		// Missing, null or nonstring text keeps the generic payload row.
-		if json.Unmarshal(m.Payload, &diagnostic) == nil && diagnostic.Event == "cross_check_diagnostic" && diagnostic.Text != nil {
+		if json.Unmarshal(m.Payload, &diagnostic) == nil && diagnostic.Text != nil &&
+			(diagnostic.Event == "cross_check_diagnostic" || diagnostic.Outcome == "proceeded_on_exhausted") {
 			text := *diagnostic.Text
-			if cls, ok := diagnosticProviderClass(m.Payload); ok {
-				text += " (provider class: " + cls + ")"
+			if diagnostic.Event == "cross_check_diagnostic" {
+				if cls, ok := diagnosticProviderClass(m.Payload); ok {
+					text += " (provider class: " + cls + ")"
+				}
 			}
 			payload = capCell(cellText(text), 200)
 		}
