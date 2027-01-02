@@ -24928,9 +24928,9 @@ export class GitCache {
    * (origin/HEAD, origin/main, origin/master, a local head, the bare HEAD) may point at the run's
    * own commit and read as an empty diff. Only the exact, non-symbolic
    * `refs/remotes/origin/<defaultBranch>` naming a commit counts. It is listed with `for-each-ref`
-   * and compared by full name, because `rev-parse` resolves a missing ref to a tag of the same name,
-   * and the diff then uses that commit id. Returns null (NEVER []) when any of this cannot be
-   * proven or read, so the caller stops; `[]` means the diff was computed and is empty.
+   * and compared by full name, because `rev-parse` resolves a missing ref to a tag of the same name.
+   * The diff requires one unambiguous merge base with that commit. Returns null (NEVER []) when
+   * any of this cannot be proven or read, so the caller stops; `[]` means the diff is proven empty.
    */
   async changedFilesFromConfiguredDefault(
     barePath: string,
@@ -24949,8 +24949,11 @@ export class GitCache {
       if (row === undefined) return null;
       const [, base, type, symref] = row;
       if (base === undefined || !SHA40_RE.test(base) || type !== "commit" || symref !== "") return null;
+      const mergeBase = (await this.runGitWithEnv(barePath, ["merge-base", "--all", base, head], NO_REPLACE_ENV)).trim();
+      // A three-dot diff picks one of several merge bases and succeeds with only a warning.
+      if (!SHA40_RE.test(mergeBase)) return null;
       const out = await this.runGitWithEnv(barePath,
-        ["diff", "--name-only", "-z", "--ignore-submodules=none", `${base}...${head}`], NO_REPLACE_ENV);
+        ["diff", "--name-only", "-z", "--ignore-submodules=none", mergeBase, head], NO_REPLACE_ENV);
       return out.split("\0").filter(Boolean);
     } catch (err) {
       if (err instanceof RunResidueBlockedError || isAbortLike(err) || this.boundaryAbortError(err)) throw err;

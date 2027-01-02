@@ -86,6 +86,18 @@ it("shows a proceeded REVISE in the required run's cross-check summary", () => {
   expect(within(badge).getByText("Changes requested; proceeded without approval")).toBeTruthy();
 });
 
+it("rejects a proceeded marker with an inconsistent verdict or reason", () => {
+  for (const [verdict, reason_class] of [["revise", "block"], ["approve", "approve"]] as const) {
+    const { badge } = view({ ...awaiting, status: "running", plan_cross_check_required: true,
+      plan_cross_check_gate_reason: null, plan_cross_check_summary: summary({
+        verdict, reason_class, proceeded_on_exhausted: true,
+      }),
+    });
+    expect(within(badge).getByText("Outcome unavailable")).toBeTruthy();
+    cleanup();
+  }
+});
+
 describe("the shared passed rule", () => {
   const passed = summary({ round: 2, rounds: [round(1, "revise"), round(2, "approve")] });
   it("says passed only for an unrevised approval with no gate reason", () => {

@@ -158,6 +158,28 @@ describe("GitCache.changedFilesFromConfiguredDefault (#5338)", () => {
     assert.equal(await git.changedFilesFromConfiguredDefault(bare, "main", unrelated), null, "no common history");
   });
 
+  it("answers null when two best common ancestors give different diffs", async () => {
+    const { bare, base, head: changed } = await scene();
+    const baseTree = hermeticGit(bare, ["rev-parse", `${base}^{tree}`]);
+    const changedTree = hermeticGit(bare, ["rev-parse", `${changed}^{tree}`]);
+    const commit = (tree: string, message: string, parents: string[]) =>
+      hermeticGit(bare, ["-c", "user.name=t", "-c", "user.email=t@example.test",
+        "commit-tree", tree, "-m", message, ...parents.flatMap(parent => ["-p", parent])]);
+
+    // Both tips merge the same divergent branches independently. The run keeps
+    // the changed side's tree, so a three-dot comparison can report no changes.
+    const other = commit(baseTree, "other side", [base]);
+    const main = commit(baseTree, "merge onto default", [changed, other]);
+    const run = commit(changedTree, "merge onto run branch", [other, changed]);
+    hermeticGit(bare, ["update-ref", "refs/remotes/origin/main", main]);
+
+    assert.deepEqual(hermeticGit(bare, ["merge-base", "--all", main, run]).split("\n").sort(),
+      [changed, other].sort());
+    assert.equal(hermeticGit(bare, ["diff", "--name-only", changed, run]), "");
+    assert.equal(hermeticGit(bare, ["diff", "--name-only", other, run]), "README.md");
+    assert.equal(await git.changedFilesFromConfiguredDefault(bare, "main", run), null);
+  });
+
   it("ignores replace refs and a config that hides submodule changes", async () => {
     const { bare, base, head } = await scene();
     hermeticGit(bare, ["replace", head, base]);

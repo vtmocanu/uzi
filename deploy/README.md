@@ -482,10 +482,15 @@ WHERE (r.id IN (SELECT lead_run_id FROM proceeded)
 
 If it returns rows, restart the upgraded API to finish or cancel those runs
 and export and settle their holds. Stop it and repeat the query. If it returns
-no rows, start the older API. The columns can stay in place. If reversing the
-schema migration, run its down migration only after the older API has started.
-A grant that has yet to store the proceeded plan cannot authorize filing on
-an older API.
+no rows, start the older API. Set `UZI_HELD_PUBLICATION=false` on that API
+while upgraded workers stay connected. A later issues-mode failure on an
+upgraded worker can otherwise reach the older API's held-publication route
+without the new exclusion. This switch disables held publication for all runs
+on that API.
+
+The columns can stay in place. If reversing the schema migration, run its
+down migration only after the older API has started. A grant that has yet to
+store the proceeded plan cannot authorize filing on an older API.
 
 ## Platform-admin prerequisites (one-time)
 

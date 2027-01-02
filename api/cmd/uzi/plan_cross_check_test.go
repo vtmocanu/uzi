@@ -157,14 +157,26 @@ func TestRunGetPlanCrossCheckDiffRefusal(t *testing.T) {
 }
 
 func TestRunGetPlanCrossCheckProceeded(t *testing.T) {
-	fc := &uzicli.FakeClient{RunByID: map[string]apitypes.RunDTO{
-		"r1": {ID: "r1", Kind: "prompt", Status: "running", PlanCrossCheckSummary: &apitypes.PlanCrossCheckSummaryDTO{
-			Verdict: "revise", ProceededOnExhausted: true,
-		}},
-	}}
-	out, stderr, code := runCLI(t, fakeEnv(fc), "run", "get", "r1")
-	if code != uzicli.ExitOK || !strings.Contains(out, "Changes requested; proceeded without approval") {
-		t.Fatalf("exit %d, stdout %q, stderr %q", code, out, stderr)
+	for _, tc := range []struct {
+		verdict string
+		reason  string
+		want    string
+	}{
+		{"revise", "revise", "Changes requested; proceeded without approval"},
+		{"revise", "block", "Outcome unavailable"},
+		{"approve", "approve", "Outcome unavailable"},
+	} {
+		t.Run(tc.verdict+"/"+tc.reason, func(t *testing.T) {
+			fc := &uzicli.FakeClient{RunByID: map[string]apitypes.RunDTO{
+				"r1": {ID: "r1", Kind: "prompt", Status: "running", PlanCrossCheckSummary: &apitypes.PlanCrossCheckSummaryDTO{
+					Verdict: tc.verdict, ReasonClass: &tc.reason, ProceededOnExhausted: true,
+				}},
+			}}
+			out, stderr, code := runCLI(t, fakeEnv(fc), "run", "get", "r1")
+			if code != uzicli.ExitOK || !strings.Contains(out, tc.want) {
+				t.Fatalf("exit %d, stdout %q, stderr %q", code, out, stderr)
+			}
+		})
 	}
 }
 
